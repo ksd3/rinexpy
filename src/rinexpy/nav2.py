@@ -187,12 +187,11 @@ def rinexnav2(
             except ValueError:
                 continue
 
-            if tlim is not None:
-                if t < tlim[0]:
-                    _skip(f, nl_extra)
-                    continue
-                if t > tlim[1]:
-                    break
+            # NAV files can be ordered by satellite or transmission time,
+            # so an epoch beyond the window does not end the search.
+            if tlim is not None and not tlim[0] <= t <= tlim[1]:
+                _skip(f, nl_extra)
+                continue
 
             svs.append(f"{sv_letter}{line[:2]}")
             times.append(t)

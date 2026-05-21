@@ -112,3 +112,14 @@ def test_nav2_vs_reference_nc():
     truth = xr.open_dataset(fixture("r2all.nc"), group="NAV")
     nav = rp.load(fixture("demo.10n"))
     assert nav.equals(truth)
+
+
+def test_nav2_unsorted_time_window():
+    # Four ephemerides in ab422100 are broadcast with a clock epoch just
+    # before 04:00, after records with later clock epochs.
+    fn = fixture("ab422100.18n")
+    epoch = datetime(2018, 7, 29, 3, 59, 44)
+    window = rp.load(fn, tlim=(epoch, epoch))
+    expected = rp.load(fn).sel(time=[epoch]).dropna(dim="sv", how="all")
+    assert window.sv.values.tolist() == ["G18", "G20", "G24", "G27"]
+    xr.testing.assert_identical(window, expected)
