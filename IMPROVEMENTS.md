@@ -2,7 +2,7 @@
 
 1. A receiver can log an entire day at one sample per second. Reading the first line of a 64 MiB plain file used about 320 MiB of Python memory. A ZIP file containing two stations could fail while closing the first one.
 2. A single station can track dozens of signals. In a mixed observation file, a list of exactly 13 signals could hide the next constellation. Rewriting a file could also discard whole epochs, fractional seconds or lock indicators.
-3. Broadcast messages from several satellites can arrive out of time order. A search for a single instant in the bundled Alaska station file missed all four satellites at that instant.
+3. Broadcast messages from several satellites can arrive out of time order. A search for a single instant in the bundled `ab422100.18n` file missed all four satellites at that instant.
 4. Precise positioning combines observations, satellite coordinates and clocks from different sources. A mismatch of metres and kilometres can leave the answer at its starting position. Missing clock samples can look like zero errors.
 5. A short data gap or a change in tracking mode can look like a jump in the physical signal. Researchers need to distinguish receiver behaviour from the effect they want to measure.
 
@@ -13,6 +13,8 @@
 1. **Read plain and ZIP files incrementally.** `opener` inspects the same file handle it reads, streams the first regular ZIP member and checks for compact RINEX inside it. It uses the container signature even when the filename is misleading. Seekable input handles can be reused after a header probe and stay open. This avoids copying large files into strings just to inspect or stream them. LZW and Hatanaka decompression still materialize the input.
 
 ## Correctness and interoperability
+
+1. **Keep every constellation in mixed OBS headers.** An exact multiple of 13 observation codes now consumes only its own lines. Filters clear the unused columns for systems with fewer measurements, so a previous allocation cannot select extra data.
 
 ## Measurements and verification
 

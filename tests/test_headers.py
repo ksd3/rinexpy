@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from io import StringIO
+
 import pytest
 from pytest import approx
 
@@ -74,6 +76,29 @@ def test_obsheader3_use_filter():
 def test_obsheader3_use_unknown():
     with pytest.raises(KeyError):
         obsheader3(fixture("obs3.01gage.10o"), use={"Z"})
+
+
+@pytest.mark.parametrize("n_types", [13, 26])
+def test_obsheader3_full_lines_preserve_next_system_and_mask_padding(n_types):
+    codes = [t + band for band in ("1C", "2W", "2L", "5Q", "1P", "1W", "1X") for t in "CLDS"]
+    lines = ["     3.05           OBSERVATION DATA    M                   RINEX VERSION / TYPE"]
+    for start in range(0, n_types, 13):
+        prefix = f"G  {n_types:3d}" if start == 0 else " " * 6
+        block = " ".join(codes[start : start + 13])
+        lines.append(f"{prefix} {block:53s}SYS / # / OBS TYPES")
+    lines.extend(
+        [
+            f"{'R    1 C1C':60s}SYS / # / OBS TYPES",
+            f"{'':60s}END OF HEADER",
+            "> 2026 03 05 00 00 00.0000000  0  0",
+        ]
+    )
+    stream = StringIO("\n".join(lines))
+    hdr = obsheader3(stream, meas="C1C")
+    assert hdr["fields"] == {"G": ["C1C"], "R": ["C1C"]}
+    assert hdr["Fmax"] == n_types
+    assert hdr["fields_ind"]["R"].nonzero()[0].tolist() == [0, 1, 2]
+    assert stream.readline().startswith("> ")
 
 
 def test_navheader2():

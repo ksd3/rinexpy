@@ -302,14 +302,16 @@ def obsheader3(
             n_types = int(content[3:6])
             fields[sys_letter] = content[6:60].split()
 
-            f_max = max(n_types, f_max)
             n_per_line = 13
-            for _ in range(n_types // n_per_line):
+            # The first 13 codes are already in hand. Reading one extra
+            # record here consumes the next system or even END OF HEADER.
+            for _ in range(n_per_line, n_types, n_per_line):
                 cont = f.readline()
                 if "SYS / # / OBS TYPES" not in cont[60:]:
                     log.warning("OBS-type continuation line missing label: %r", cont[60:])
                 fields[sys_letter] += cont[6:60].split()
 
+            f_max = max(f_max, n_types, len(fields[sys_letter]))
             if sys_letter == "S":
                 # SBAS may declare additional ranging codes
                 if len(fields[sys_letter]) not in {n_types, n_types * 2}:
@@ -357,9 +359,10 @@ def obsheader3(
                         mask[i] = True
             fields[sk] = [f for f, keep in zip(fields[sk], mask) if keep]
             # Per-system masks: each obs type uses 3 cells (value, LLI, SSI).
-            row = np.empty(f_max * 3, dtype=bool)
-            for j, keep in enumerate(mask):
-                row[j * 3 : j * 3 + 3] = keep
+            # Shorter systems have unused cells up to Fmax. They must
+            # never be selected, even when this allocation reuses memory.
+            row = np.zeros(f_max * 3, dtype=bool)
+            row[: mask.size * 3] = mask.repeat(3)
             sys_ind[sk] = row
     else:
         sys_ind = dict.fromkeys(fields, np.s_[:])
