@@ -1,0 +1,21 @@
+# REAL PROBLEMS
+
+1. A receiver can log an entire day at one sample per second. Reading the first line of a 64 MiB plain file used about 320 MiB of Python memory. A ZIP file containing two stations could fail while closing the first one.
+2. A single station can track dozens of signals. In a mixed observation file, a list of exactly 13 signals could hide the next constellation. Rewriting a file could also discard whole epochs, fractional seconds or lock indicators.
+3. Broadcast messages from several satellites can arrive out of time order. A search for a single instant in the bundled Alaska station file missed all four satellites at that instant.
+4. Precise positioning combines observations, satellite coordinates and clocks from different sources. A mismatch of metres and kilometres can leave the answer at its starting position. Missing clock samples can look like zero errors.
+5. A short data gap or a change in tracking mode can look like a jump in the physical signal. Researchers need to distinguish receiver behaviour from the effect they want to measure.
+
+## New features
+
+## Speedups and optimizations
+
+1. **Read plain and ZIP files incrementally.** `opener` inspects the same file handle it reads, streams the first regular ZIP member and checks for compact RINEX inside it. It uses the container signature even when the filename is misleading. Seekable input handles can be reused after a header probe and stay open. This avoids copying large files into strings just to inspect or stream them. LZW and Hatanaka decompression still materialize the input.
+
+## Correctness and interoperability
+
+## Measurements and verification
+
+The baseline is commit `46b6fe5`. Runs use `uv`, CPython 3.13.5, NumPy 2.4.4, xarray 2026.4.0 and the local native extension on an Intel Core i7-14700KF. With the test data cached, the baseline passed 922 tests.
+
+**First-line access.** On a 64 MiB file made by repeating the observation body of `obs3.01gage.10o`, the median of seven warm opens and first-line reads fell from 100 ms to 0.010 ms for plain text and from 199 ms to 0.093 ms for DEFLATE ZIP. Peak Python allocations measured separately with `tracemalloc` fell from 320 MiB to 23 KiB and 77 KiB respectively. These numbers describe opening and reading one line. They exclude parsing observations.

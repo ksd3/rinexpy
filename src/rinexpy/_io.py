@@ -12,9 +12,9 @@ yields a text stream for any supported input:
   optional ``hatanaka`` extra;
 - in-memory ``StringIO`` / generic text streams (passed through).
 
-Magic-number detection is preferred over extension matching, because the
-upstream world is unfortunately full of mis-extended files. Extensions are
-used only as a tie-breaker.
+Container signatures determine compression, even for renamed files. Plain
+text, gzip, bzip2 and ZIP stream through bounded buffers. The LZW and
+CRINEX decoders require the whole payload.
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ import io
 import logging
 import zipfile
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import IO
 
@@ -48,29 +48,12 @@ except ImportError:
 # File-signature byte sequences. See https://en.wikipedia.org/wiki/List_of_file_signatures
 _MAGIC_GZIP = b"\x1f\x8b"
 _MAGIC_BZIP2 = b"\x42\x5a\x68"
-_MAGIC_ZIP = b"\x50\x4b"
+_MAGIC_ZIP = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
 _MAGIC_LZW = b"\x1f\x9d"
 
 # Files larger than this trigger an INFO log message at open time so the user
 # notices when they're about to wait for a multi-hundred-MB read.
 _LARGE_FILE_THRESHOLD_BYTES = 100_000_000
-
-# Plain-text files this big or bigger get mmap'd instead of fully read.
-# Below this we just read() because the syscall overhead of mmap dominates.
-_MMAP_THRESHOLD_BYTES = 50_000_000
-
-
-def _mmap_text(path: Path) -> str:
-    """Return ``path`` decoded as ASCII, via ``mmap``.
-
-    Saves a copy through the heap on multi-GB plain-text files. Decode
-    is still required because Python text streams want ``str``, not
-    ``bytes``; the savings come from skipping the explicit ``read()``.
-    """
-    import mmap
-
-    with path.open("rb") as fp, mmap.mmap(fp.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-        return mm[:].decode("ascii", errors="ignore")
 
 
 def _is_crinex_stream(stream: IO[str]) -> bool:
@@ -100,8 +83,10 @@ def _decode_crinex(stream: IO[str]) -> io.StringIO:
     # In-tree decoder first when the C++ kernels are available.
     try:
         from . import _native
+
         if _native.TextDiffState is not None and _native.CrinexChannel is not None:
             from .crinex import crx2rnx as _intree_crx2rnx
+
             return io.StringIO(_intree_crx2rnx(raw))
     except (ImportError, ValueError, NotImplementedError):
         pass
@@ -147,88 +132,50 @@ def opener(fn: FileLike, *, header: bool = False) -> Iterator[IO[str]]:
     if isinstance(fn, str):
         fn = Path(fn).expanduser()
 
-    if isinstance(fn, io.StringIO):
-        fn.seek(0)
-        yield fn
-        return
-
     if not isinstance(fn, Path):
-        # Generic text stream (e.g. TextIOWrapper). Pass through as-is.
+        # Streams owned by the caller must stay open after this context.
+        if getattr(fn, "seekable", lambda: False)():
+            if header:
+                fn.seek(0)
+            elif _is_crinex_stream(fn):
+                with _decode_crinex(fn) as decoded:
+                    yield decoded
+                return
         yield fn
         return
 
-    if not fn.is_file():
-        raise FileNotFoundError(fn)
+    size = fn.stat().st_size
+    if size > _LARGE_FILE_THRESHOLD_BYTES:
+        log.info("opening %.1f MB %s", size / 1e6, fn.name)
 
-    finfo = fn.stat()
-    if finfo.st_size > _LARGE_FILE_THRESHOLD_BYTES:
-        log.info("opening %.1f MB %s", finfo.st_size / 1e6, fn.name)
+    with ExitStack() as stack:
+        raw = stack.enter_context(fn.open("rb"))
+        magic = raw.peek(4)[:4]
+        # Wrap the already-open file. In particular, never copy a whole
+        # plain or zipped file to StringIO for a one-line header probe.
+        binary: IO[bytes]
+        if magic.startswith(_MAGIC_GZIP):
+            binary = stack.enter_context(gzip.GzipFile(fileobj=raw, mode="rb"))
+        elif magic.startswith(_MAGIC_BZIP2):
+            binary = stack.enter_context(bz2.BZ2File(raw, mode="rb"))
+        elif magic.startswith(_MAGIC_ZIP):
+            archive = stack.enter_context(zipfile.ZipFile(raw))
+            member = next((m for m in archive.infolist() if not m.is_dir()), None)
+            if member is None:
+                raise ValueError(f"no files in ZIP archive: {fn}")
+            binary = stack.enter_context(archive.open(member))
+        elif magic.startswith(_MAGIC_LZW):
+            if _unlzw is None:
+                raise ImportError("LZW input requires ncompress. Run uv sync --extra lzw.")
+            binary = io.BytesIO(_unlzw(raw.read()))
+        else:
+            binary = raw
 
-    # Read the magic bytes for content-based dispatch.
-    with fn.open("rb") as raw:
-        magic = raw.read(4)
-
-    suffix = fn.suffix.lower()
-
-    if suffix == ".gz" or magic.startswith(_MAGIC_GZIP):
-        with gzip.open(fn, "rt", encoding="ascii", errors="ignore") as f:
-            if not header and _is_crinex_stream(f):
-                # gzip's transparent decoding doesn't materialize content
-                # until the first read, so we have to fully consume it before
-                # the Hatanaka decoder can see it.
-                yield _decode_crinex(f)
-            else:
-                yield f
-        return
-
-    if suffix == ".bz2" or magic.startswith(_MAGIC_BZIP2):
-        with bz2.open(fn, "rt", encoding="ascii", errors="ignore") as f:
-            if not header and _is_crinex_stream(f):
-                yield _decode_crinex(f)
-            else:
-                yield f
-        return
-
-    if suffix == ".zip" or magic.startswith(_MAGIC_ZIP):
-        with zipfile.ZipFile(fn, "r") as z:
-            for member in z.namelist():
-                with z.open(member, "r") as raw:
-                    text = io.TextIOWrapper(raw, encoding="ascii", errors="ignore").read()
-                    yield io.StringIO(text)
-        return
-
-    if suffix == ".z" or magic.startswith(_MAGIC_LZW):
-        if _unlzw is None:
-            raise ImportError(
-                "ncompress extra is required for .Z (LZW) input: "
-                "`uv add 'rinexpy[lzw]'` or `pip install ncompress`."
-            )
-        with fn.open("rb") as raw:
-            text = _unlzw(raw.read()).decode("ascii", errors="ignore")
-        stream = io.StringIO(text)
+        stream = stack.enter_context(io.TextIOWrapper(binary, encoding="ascii", errors="ignore"))
         if not header and _is_crinex_stream(stream):
-            yield _decode_crinex(stream)
+            yield stack.enter_context(_decode_crinex(stream))
         else:
             yield stream
-        return
-
-    # Plain text fallback — could still be Hatanaka CRINEX though.
-    if not header and finfo.st_size > _MMAP_THRESHOLD_BYTES:
-        # For really large local plain-text files, mmap saves the read()
-        # of the whole file into the heap — we get a virtual view that
-        # the OS pages in on demand.
-        text = _mmap_text(fn)
-        with io.StringIO(text) as f:
-            if _is_crinex_stream(f):
-                yield _decode_crinex(f)
-            else:
-                yield f
-        return
-    with fn.open("r", encoding="ascii", errors="ignore") as f:
-        if not header and _is_crinex_stream(f):
-            yield _decode_crinex(f)
-        else:
-            yield f
 
 
 __all__ = ["opener"]
