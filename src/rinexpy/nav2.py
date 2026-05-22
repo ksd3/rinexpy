@@ -1,29 +1,18 @@
-"""RINEX-2 navigation message reader.
-
-Compared to ``georinex.nav2``, this module:
-
-- Uses :func:`rinexpy._time.parse_nav2_epoch` (positional args, not kwargs)
-  for the inner-loop date parse.
-- Avoids the pre-allocate-with-NaN-then-fill pattern in favor of a single
-  vectorized parse using :func:`numpy.fromstring` with fixed widths.
-- Builds the final ``xarray.Dataset`` exactly once, never with merge-in-loop.
-- Properly handles the GLONASS km-to-m unit conversion in a single broadcast
-  multiply at the end, instead of looping over field names with `*=`.
-"""
+"""RINEX-2 navigation message reader."""
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Hashable
 from datetime import datetime
 from pathlib import Path
-from typing import IO, Any
+from typing import IO
 
 import numpy as np
 import xarray as xr
 
 from ._common import fortran_float
 from ._io import opener
+from ._nav import NavBatch, nav_blocks, nav_dataset, pack_nav
 from ._time import parse_nav2_epoch
 from ._types import FileLike
 from .headers import navheader2
@@ -32,14 +21,6 @@ log = logging.getLogger(__name__)
 
 # Number of additional SV-data lines after the epoch line, per system letter.
 _NL_BY_SYS: dict[str, int] = {"G": 7, "R": 3, "E": 7}
-
-# Column where numerical data starts on continuation lines (RINEX 2).
-_STARTCOL = 3
-# Width of one Fortran ``D``/``E`` numeric field.
-_FIELD_WIDTH = 19
-
-#: GLONASS fields that need km->m conversion to match RINEX 3 conventions.
-_GLO_M_FIELDS: frozenset[str] = frozenset({"X", "Y", "Z", "dX", "dY", "dZ", "dX2", "dY2", "dZ2"})
 
 #: Per-system NAV field names. The order is **load-bearing**: the values are
 #: positionally extracted from the raw ``D``-exponent stream.
@@ -155,6 +136,8 @@ def rinexnav2(
         Coords ``time`` (``datetime64[ns]``) and ``sv`` (string). One data
         variable per Keplerian/orbital field for the file's system. GLONASS
         positions/velocities/accelerations are converted to meters.
+        Duplicate broadcasts for one satellite and epoch are assigned
+        suffixes (e.g. ``G06_1``, ``G06_2``) in file order, as in NAV 3.
 
     Raises
     ------
@@ -165,10 +148,6 @@ def rinexnav2(
     if isinstance(fn, (str, Path)):
         fn = Path(fn).expanduser()
 
-    svs: list[str] = []
-    times: list[datetime] = []
-    raws: list[str] = []
-
     with opener(fn) as f:
         header = navheader2(f)
 
@@ -178,10 +157,10 @@ def rinexnav2(
             raise NotImplementedError(
                 f"unhandled RINEX-2 NAV system {header.get('systems')} ({fn})"
             ) from e
-        fields = _FIELDS_BY_SYS[sv_letter]
+        batch = NavBatch(_FIELDS_BY_SYS[sv_letter])
         nl_extra = _NL_BY_SYS[sv_letter]
 
-        for line in f:
+        for line, body in nav_blocks(f):
             try:
                 t = parse_nav2_epoch(line)
             except ValueError:
@@ -190,71 +169,20 @@ def rinexnav2(
             # NAV files can be ordered by satellite or transmission time,
             # so an epoch beyond the window does not end the search.
             if tlim is not None and not tlim[0] <= t <= tlim[1]:
-                _skip(f, nl_extra)
                 continue
 
-            svs.append(f"{sv_letter}{line[:2]}")
-            times.append(t)
-            # First line: cols 22-79; continuation lines: cols 3-79. We must
-            # use 79, not 80: some files put '\n' a column early.
-            raw = line[22:79]
-            for _ in range(nl_extra):
-                raw += f.readline()[_STARTCOL:79]
-            # Convert Fortran ``D`` exponent to ``E``, drop newlines.
-            raws.append(raw.replace("D", "E").replace("\n", ""))
+            if len(body) < nl_extra:
+                log.warning("skipping truncated NAV 2 record at %s for PRN %s", t, line[:2])
+                continue
+            raw = pack_nav(line, body, 3)
+            if sv_letter == "E":
+                # The Galileo layout here has no spare after GALWeek.
+                # Discard a padded fourth slot on broadcast line 5.
+                raw = raw[: 22 * 19] + raw[23 * 19 :]
+            sv = sv_letter + line[:2].replace(" ", "0")
+            batch.add(sv, t, raw)
 
-    return _assemble_nav2(header, svs, times, raws, fields, sv_letter, fn)
-
-
-def _assemble_nav2(
-    header: dict[Hashable, Any],
-    svs: list[str],
-    times: list[datetime],
-    raws: list[str],
-    fields: list[str],
-    sv_letter: str,
-    fn: FileLike,
-) -> xr.Dataset:
-    """Materialize the ``xarray.Dataset`` from collected parse buffers."""
-    svs = [s.replace(" ", "0") for s in svs]
-    sv_unique = sorted(set(svs))
-
-    times_arr = np.asarray(times)
-    times_unique = np.unique(times_arr)
-    n_fields = len(fields)
-    data = np.full((n_fields, times_unique.size, len(sv_unique)), np.nan, dtype=float)
-
-    sv_index = {sv: i for i, sv in enumerate(sv_unique)}
-    time_index = {t: i for i, t in enumerate(times_unique.tolist())}
-
-    for sv in sv_unique:
-        # All record indices for this SV.
-        rows = [i for i, s in enumerate(svs) if s == sv]
-        sv_times = times_arr[rows]
-        if np.unique(sv_times).size != sv_times.size:
-            log.warning("duplicate times detected for SV %s; skipping", sv)
-            continue
-        for i in rows:
-            it = time_index[times[i]]
-            raw = raws[i]
-            n = min(n_fields, len(raw) // _FIELD_WIDTH)
-            for k in range(n):
-                start = k * _FIELD_WIDTH
-                data[k, it, sv_index[sv]] = float(raw[start : start + _FIELD_WIDTH])
-
-    nav = xr.Dataset(
-        {field: (("time", "sv"), data[i]) for i, field in enumerate(fields)},
-        coords={
-            "time": times_unique.astype("datetime64[ns]"),
-            "sv": sv_unique,
-        },
-    )
-
-    # GLONASS is the only RINEX-2 NAV system that reports positions in km.
-    if sv_letter == "R":
-        for name in _GLO_M_FIELDS:
-            if name in nav:
-                nav[name] = nav[name] * 1000.0
+    nav = nav_dataset({sv_letter: batch})
 
     nav.attrs["version"] = header["version"]
     nav.attrs["svtype"] = [sv_letter]

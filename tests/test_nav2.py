@@ -133,3 +133,40 @@ def test_nav2_decimal_tenths_survive_time_filter(second):
     np.testing.assert_array_equal(rp.gettime(StringIO(raw)), np.array([t], "datetime64[ms]"))
     ds = rp.load(StringIO(raw), tlim=(t, t))
     np.testing.assert_array_equal(ds.time.values, np.array([t], "datetime64[ns]"))
+
+
+def test_nav2_duplicate_epochs_do_not_erase_other_broadcasts():
+    data = fixture("minimal2.10n").read_text().splitlines()
+    header = "\n".join(data[:2])
+    record = "\n".join(data[2:])
+    other = record.replace("910000000000D+02", "920000000000D+02")
+    later = record.replace("19  0  0.0", "20  0  0.0")
+    ds = rp.load(StringIO("\n".join([header, record, other, later])))
+    assert ds.sv.values.tolist() == ["G06", "G06_1"]
+    np.testing.assert_array_equal(ds.IODE.values, [[91, 92], [91, np.nan]])
+
+
+def test_nav2_omitted_fields_do_not_shift_next_line():
+    lines = fixture("minimal2.10n").read_text().splitlines()
+    lines[3] = lines[3][:60]  # Missing M0.
+    lines[-1] = lines[-1][:22]  # Missing FitIntvl.
+    nav = rp.load(StringIO("\n".join(lines).replace("D+", "d+").replace("D-", "d-")))
+    assert np.isnan(nav.M0.item())
+    assert nav.Cuc.item() == approx(4.84101474285e-06)
+    assert nav.TransTime.item() == 406800
+    assert np.isnan(nav.FitIntvl.item())
+
+
+def test_nav2_padded_galileo_line():
+    lines = fixture("ceda2100.18e").read_text().splitlines()
+    padded = "\n".join(line.ljust(79) for line in lines)
+    xr.testing.assert_equal(rp.load(StringIO(padded)), rp.load(fixture("ceda2100.18e")))
+
+
+def test_nav2_resumes_at_next_prn_after_truncated_record(caplog):
+    lines = fixture("minimal2.10n").read_text().splitlines()
+    text = "\n".join(lines[:-2] + lines[2:])
+    nav = rp.load(StringIO(text))
+    assert "truncated" in caplog.text
+    assert nav.sv.values.tolist() == ["G06"]
+    assert nav.TransTime.item() == 406800
