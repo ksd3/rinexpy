@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from io import StringIO
 
 import numpy as np
 import pytest
@@ -123,3 +124,12 @@ def test_nav2_unsorted_time_window():
     expected = rp.load(fn).sel(time=[epoch]).dropna(dim="sv", how="all")
     assert window.sv.values.tolist() == ["G18", "G20", "G24", "G27"]
     xr.testing.assert_identical(window, expected)
+
+
+@pytest.mark.parametrize("second", ["12.1", "20.2", "59.9"])
+def test_nav2_decimal_tenths_survive_time_filter(second):
+    raw = fixture("minimal2.10n").read_text().replace("19  0  0.0", f"19  0 {second}")
+    t = datetime(1999, 9, 2, 19, 0, int(second[:2]), int(second[-1]) * 100_000)
+    np.testing.assert_array_equal(rp.gettime(StringIO(raw)), np.array([t], "datetime64[ms]"))
+    ds = rp.load(StringIO(raw), tlim=(t, t))
+    np.testing.assert_array_equal(ds.time.values, np.array([t], "datetime64[ns]"))

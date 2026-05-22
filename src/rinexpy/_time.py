@@ -194,10 +194,10 @@ def parse_nav2_epoch(line: str) -> datetime:
     else:
         raise ValueError(f"unknown year format {year}")
 
-    try:
-        usec = int(float(line[17:22]) % 1 * 1_000_000)
-    except ValueError:
-        usec = 0
+    # The F5.1 clock contains decimal tenths. Splitting the field avoids
+    # truncating e.g. 12.1 s to 12.099999 s on conversion to microseconds.
+    seconds, _, fraction = line[17:22].partition(".")
+    usec = int(fraction.strip().ljust(6, "0"))
 
     return datetime(
         year,
@@ -205,7 +205,7 @@ def parse_nav2_epoch(line: str) -> datetime:
         int(line[9:11]),
         int(line[12:14]),
         int(line[15:17]),
-        int(float(line[17:20])),
+        int(seconds),
         usec,
     )
 
