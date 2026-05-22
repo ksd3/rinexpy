@@ -11,6 +11,7 @@
 ## Speedups and optimizations
 
 1. **Read plain and ZIP files incrementally.** `opener` inspects the same file handle it reads, streams the first regular ZIP member and checks for compact RINEX inside it. It uses the container signature even when the filename is misleading. Seekable input handles can be reused after a header probe and stay open. This avoids copying large files into strings just to inspect or stream them. LZW and Hatanaka decompression still materialize the input.
+2. **Load satellite clocks once per epoch.** A final IGS clock product contained 66,326 receiver records and 8,900 satellite records. Reading receiver names directly and sharing the timestamp across satellites reduced the median of seven reads from 44.3 to 16.6 ms on `igs20010.clk`. The reader also preserves fractional seconds, understands the wider [RINEX Clock 3.04 header](https://files.igs.org/pub/data/format/rinex_clock304.txt) and accepts `use` and inclusive `tlim` filters so callers can restrict the result.
 
 ## Correctness and interoperability
 

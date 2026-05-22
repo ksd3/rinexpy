@@ -1,125 +1,144 @@
-"""RINEX clock (.clk) file reader.
+"""RINEX clock product reader and interpolation in seconds.
 
-Reference: ftp://igs.org/pub/data/format/rinex_clock304.txt
+The satellite records in IGS files share timestamps. Receiver records can
+outnumber satellites many times over. We collect their names without
+parsing receiver clock values when reading satellite products.
 
-The data section consists of one record per line:
-
-    <type> <name>  <YYYY MM DD HH MM SS.SSSSSS> <N> <values...>
-
-where ``type`` is one of ``AR`` (receiver), ``AS`` (satellite), ``CR``
-(combined receiver), ``DR`` (discontinuity receiver). ``N`` is the
-number of values that follow (typically 1 for the bias, sometimes 2 for
-bias+drift, 3 for bias+drift+accel). The ``values...`` are 19-byte
-Fortran D-exponent floats. We currently emit just the bias.
+See the RINEX Clock 3.04 format, Tables A15-A16.
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Hashable
 from datetime import datetime
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 import xarray as xr
 
 from ._common import fortran_float
 from ._io import opener
-from ._types import FileLike
+from ._time import normalize_tlim
+from ._types import FileLike, SystemSelection, TimeLimit
 
 log = logging.getLogger(__name__)
 
 
-def load_clk(fn: FileLike) -> xr.Dataset:
-    """Read a RINEX clock (.clk) file into an ``xarray.Dataset``.
+def _clock_epoch(parts: list[str]) -> datetime:
+    # F9.6. Parsing the fraction separately avoids rounding down by a us.
+    seconds, _, fraction = parts[5].partition(".")
+    return datetime(
+        int(parts[0]),
+        int(parts[1]),
+        int(parts[2]),
+        int(parts[3]),
+        int(parts[4]),
+        int(seconds),
+        int(fraction.ljust(6, "0")),
+    )
+
+
+def load_clk(
+    fn: FileLike,
+    *,
+    use: SystemSelection = None,
+    tlim: TimeLimit = None,
+) -> xr.Dataset:
+    """Read satellite clock biases from a RINEX clock file.
 
     Parameters
     ----------
     fn:
-        Path or open text stream of a ``.clk`` file (any opener-recognized
-        compression is fine).
+        Path or open text file. Supports the same compression as :func:`rinexpy.opener`.
+    use:
+        System letters to keep. All satellite systems are read by default.
+    tlim:
+        Inclusive time bounds in the file's time system. Accepts datetime
+        objects or ISO strings.
 
     Returns
     -------
     xarray.Dataset
-        Coords: ``time`` (``datetime64[ns]``), ``sv`` (string).
-        Data variables: ``bias`` (seconds, ``float64``).
-        Attribute ``stations`` lists any ``AR``/``CR`` receiver labels seen.
+        Satellite ``bias(time, sv)`` in seconds, with missing cells as NaN.
+        The ``stations`` attribute lists AR and CR receiver labels in the
+        entire file. If records repeat, the last valid bias wins.
+
+    Raises
+    ------
+    ValueError
+        If the time bounds are invalid.
     """
-    sv_records: dict[str, list[tuple[datetime, float]]] = {}
+    bounds = normalize_tlim(tlim)
+    systems = set(use) if use else None
+    rows: dict[datetime, dict[str, float]] = {}
+    satellites: set[str] = set()
     stations: set[str] = set()
-    header: dict[Hashable, Any] = {"rinextype": "clk"}
-
+    header = {"rinextype": "clk"}
     with opener(fn) as f:
-        in_header = True
+        # Clock 3.04 widened the header by five columns. Detect it from
+        # the label, since some producers still use the previous layout.
+        width = 60
         for line in f:
-            if in_header:
-                if "END OF HEADER" in line:
-                    in_header = False
-                else:
-                    label = line[60:].strip()
-                    if label:
-                        header.setdefault(label, line[:60])
-                continue
+            if "END OF HEADER" in line:
+                break
+            if line[65:85] == "RINEX VERSION / TYPE":
+                width = 65
+            label = line[width:].strip()
+            if label:
+                header.setdefault(label, line[:width])
 
-            if len(line) < 40:
+        last_fields = None
+        for line in f:
+            kind = line[:2]
+            if kind in {"AR", "CR"}:
+                fields = line.split(None, 2)
+                if len(fields) == 3:
+                    stations.add(fields[1])
                 continue
-            # Whitespace-tokenized parsing: IGS final clocks use a more
-            # compact column layout than the RINEX CLOCK spec example, and
-            # different ACs vary slightly. Splitting on whitespace handles
-            # every flavor seen in practice.
-            parts = line.split()
-            if len(parts) < 10:
+            if kind != "AS":
                 continue
-            rec_type, name = parts[0], parts[1]
+            # Shifted columns occur even in final products. Whitespace
+            # tokenization accepts both 4- and 9-character name layouts.
+            fields = line.split(None, 10)
+            if len(fields) < 10:
+                continue
+            name = fields[1]
+            if systems is not None and name[0] not in systems:
+                continue
+            stamp = fields[2:8]
             try:
-                t = datetime(
-                    int(parts[2]),
-                    int(parts[3]),
-                    int(parts[4]),
-                    int(parts[5]),
-                    int(parts[6]),
-                    int(float(parts[7])),
-                )
-                # parts[8] is the N value count, not used here.
-                bias = fortran_float(parts[9])
-            except (ValueError, IndexError) as e:
+                if stamp != last_fields:
+                    epoch = _clock_epoch(stamp)
+                    last_fields = stamp
+                    in_range = bounds is None or bounds[0] <= epoch <= bounds[1]
+                if not in_range or int(fields[8]) < 1:
+                    continue
+                value = fortran_float(fields[9])
+            except ValueError as e:
                 log.debug("skip clk line %r: %s", line[:80], e)
                 continue
+            rows.setdefault(epoch, {})[name] = value
+            satellites.add(name)
 
-            if rec_type == "AS":
-                sv_records.setdefault(name, []).append((t, bias))
-            elif rec_type in ("AR", "CR"):
-                stations.add(name)
-
-    if not sv_records:
-        ds = xr.Dataset(coords={"time": [], "sv": []})
-        ds.attrs.update(header)
-        ds.attrs["stations"] = sorted(stations)
-        return ds
-
-    all_times = sorted({t for recs in sv_records.values() for t, _ in recs})
-    sv_labels = sorted(sv_records)
-    t_idx = {t: i for i, t in enumerate(all_times)}
-    s_idx = {s: i for i, s in enumerate(sv_labels)}
-
-    bias = np.full((len(all_times), len(sv_labels)), np.nan, dtype=float)
-    for sv, recs in sv_records.items():
-        for t, b in recs:
-            bias[t_idx[t], s_idx[sv]] = b
+    times = sorted(rows)
+    labels = sorted(satellites)
+    columns = {sv: i for i, sv in enumerate(labels)}
+    bias = np.full((len(times), len(labels)), np.nan)
+    for i, epoch in enumerate(times):
+        for sv, value in rows[epoch].items():
+            bias[i, columns[sv]] = value
 
     ds = xr.Dataset(
-        {"bias": (("time", "sv"), bias)},
+        {"bias": (("time", "sv"), bias, {"units": "s"})},
         coords={
-            "time": np.array(all_times, dtype="datetime64[ns]"),
-            "sv": sv_labels,
+            "time": np.asarray(times, dtype="datetime64[ns]"),
+            "sv": np.asarray(labels, dtype=str),
         },
+        attrs=header,
     )
-    ds.attrs.update(header)
     ds.attrs["stations"] = sorted(stations)
-    if isinstance(fn, Path):
-        ds.attrs["filename"] = fn.name
+    if isinstance(fn, (str, Path)):
+        ds.attrs["filename"] = Path(fn).name
     return ds
 
 
