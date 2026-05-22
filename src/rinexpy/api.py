@@ -42,7 +42,7 @@ def load(
 ):
     """Auto-detect the type of ``rinexfn`` and dispatch to the right reader.
 
-    Supports RINEX 2/3 NAV and OBS, SP3-a/c/d, and pre-converted ``.nc``
+    Supports RINEX 2/3 NAV and RINEX 2/3/4 OBS, SP3-a/c/d, and pre-converted ``.nc``
     files. For ``.nc`` files containing both ``NAV`` and ``OBS`` groups, a
     ``{"nav": ..., "obs": ...}`` dict is returned.
 
@@ -170,7 +170,7 @@ def rinexobs(
     fast: bool = True,
     interval: float | int | timedelta | None = None,
 ) -> xr.Dataset:
-    """Read any RINEX-2 or RINEX-3 OBS file (or open a ``.nc`` group).
+    """Read any RINEX 2, 3 or 4 OBS file (or open a ``.nc`` group).
 
     Parameters mirror :func:`rinexnav` plus the OBS-specific switches
     documented on :func:`rinexpy.obs2.rinexsystem2` and
@@ -200,7 +200,7 @@ def rinexobs(
             fast=fast,
             interval=interval,
         )
-    elif version == 3:
+    elif version in {3, 4}:
         obs = rinexobs3(
             fn,
             use_norm,

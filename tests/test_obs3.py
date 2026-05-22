@@ -224,3 +224,41 @@ def test_obs3_resynchronize_when_record_is_truncated():
         "> 2019 07 19 00 00 10.0000000  0  2\nG01         3.000\n"
     )
     assert rp.load(stream).C1C.values[:, 0].tolist() == [1, 2, 3]
+
+
+def test_obs4_picosecond_resolution_and_clock_offsets():
+    import numpy as np
+
+    stream = _obs3_stream(
+        "> 2019 07 19 00 00 01.1234567  0  1      -0.000000000001 89012\nG07         1.000\n"
+        "> 2019 07 19 00 00 02.0000000  0  1\nG07         2.000\n",
+        version="4.02",
+    )
+    assert rp.rinexheader(stream)["version"] == 4.02
+    ds = rp.rinexobs3(stream)
+    assert ds.time.values[0] == np.datetime64("2019-07-19T00:00:01.123456789")
+    assert ds.time_residual_ps.values.tolist() == [12, 0]
+    assert ds.receiver_clock_offset.dims == ("time",)
+    np.testing.assert_equal(ds.receiver_clock_offset.values, [-1e-12, np.nan])
+    assert ds.isel(time=0).time_residual_ps.item() == 12
+
+
+def test_obs4_picoseconds_participate_in_filters():
+    stream = _obs3_stream(
+        "> 2019 07 19 00 00 01.0000000  0  1                      00001\nG07         1.000\n"
+        "> 2019 07 19 00 00 02.0000000  0  1\nG07         2.000\n"
+        "> 2019 07 19 00 00 03.0000000  0  1                      00001\nG07         3.000\n",
+        version="4.02",
+    )
+    assert rp.rinexobs3(stream, interval=1).C1C.values[:, 0].tolist() == [1, 3]
+    bounds = (datetime(2019, 7, 19), datetime(2019, 7, 19, 0, 0, 3))
+    assert rp.rinexobs3(stream, tlim=bounds).C1C.values[:, 0].tolist() == [1, 2]
+
+
+def test_obs4_reject_invalid_picosecond_field():
+    stream = _obs3_stream(
+        "> 2019 07 19 00 00 01.1234567  0  1      -0.000000000001 89xx2\nG07         1.000\n",
+        version="4.02",
+    )
+    with pytest.raises(ValueError, match="picosecond"):
+        rp.rinexobs3(stream)

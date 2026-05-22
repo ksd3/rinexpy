@@ -1,4 +1,4 @@
-"""RINEX-3 observation file reader.
+"""RINEX 3 and 4 observation file reader.
 
 This is the headline optimization in rinexpy. ``georinex.obs3._epoch`` builds
 an ``xarray.Dataset`` for each (epoch, system) tuple and ``xarray.merge``s it
@@ -62,12 +62,12 @@ def rinexobs3(
     use_jit: bool | None = None,
     use_native: bool | None = None,
 ) -> xr.Dataset:
-    """Read a RINEX-3 OBS file into an ``xarray.Dataset``.
+    """Read a RINEX 3 or 4 OBS file into an ``xarray.Dataset``.
 
     Parameters
     ----------
     fn:
-        Path or open text stream of a RINEX-3 OBS file.
+        Path or open text stream of a RINEX 3 or 4 OBS file.
     use:
         Optional set of single-letter system codes to keep.
     tlim:
@@ -106,14 +106,18 @@ def rinexobs3(
     xarray.Dataset
         With coords ``time`` and ``sv``, one data variable per measurement
         label, plus measurement-specific ``ssi``/``lli`` columns when
-        ``useindicators`` is set.
+        ``useindicators`` is set. RINEX 4.02 timestamps with extra digits
+        are split into a ``datetime64[ns]`` time and a ``time_residual_ps``
+        coordinate giving the remaining 0 to 999 picoseconds. Optional
+        RINEX 4 receiver clock offsets are also coordinates, in seconds.
 
     Raises
     ------
     TypeError
         If ``tlim`` is provided with non-``datetime`` bounds.
     ValueError
-        If a special event redefines the observation columns mid-file.
+        If a special event redefines the observation columns mid-file,
+        or if a RINEX 4.02 timestamp extension is malformed.
     """
     interval = normalize_interval(interval)
 
@@ -173,8 +177,9 @@ def _iter_obs3_epochs(
     event as a measurement (RINEX 3.05, Table A3).
     """
     fields = hdr["fields"]
-    bounds = (datetime_to_ns(tlim[0]), datetime_to_ns(tlim[1])) if tlim else None
-    spacing = (interval // timedelta(microseconds=1)) * 1000 if interval else 0
+    has_ps = hdr["version"] >= 4.02
+    bounds = (datetime_to_ns(tlim[0]) * 1000, datetime_to_ns(tlim[1]) * 1000) if tlim else None
+    spacing = (interval // timedelta(microseconds=1)) * 1_000_000 if interval else 0
     last_kept: int | None = None
     pending = ""
     while line := pending or f.readline():
@@ -209,16 +214,28 @@ def _iter_obs3_epochs(
             log.debug("invalid OBS3 epoch time: %r", line[:80])
             continue
 
+        # RINEX 4.02 Table A3 appends five decimal digits to F11.7.
+        # Use Python integers for filtering, as absolute picoseconds would
+        # overflow an int64 for modern dates.
+        residual = None
+        if has_ps and len(line) > 57 and line[57:62].strip():
+            tail = line[57:62]
+            if len(tail) != 5 or not tail.isdigit():
+                raise ValueError(f"invalid RINEX 4.02 picosecond field: {tail!r}")
+            extra_ns, residual = divmod(int(tail), 1000)
+            t_ns += extra_ns
+        t_ps = t_ns * 1000 + (residual or 0)
+
         # For skipped epochs just scan to the next marker, without creating
         # satellite strings, arrays or clock entries for the rejected rows.
         if bounds is not None:
-            if t_ns < bounds[0]:
+            if t_ps < bounds[0]:
                 continue
-            if t_ns > bounds[1]:
+            if t_ps > bounds[1]:
                 break
-        if spacing and last_kept is not None and t_ns - last_kept < spacing:
+        if spacing and last_kept is not None and t_ps - last_kept < spacing:
             continue
-        last_kept = t_ns
+        last_kept = t_ps
 
         if verbose:
             print(t_ns, end="\r")
@@ -243,7 +260,7 @@ def _iter_obs3_epochs(
             if row[0] in fields and len(row) >= 3:
                 svs.append(row[:3].replace(" ", "0"))
                 raws.append(row[3:])
-        yield t_ns, svs, raws, offset, None
+        yield t_ns, svs, raws, offset, residual
 
 
 def _assemble_obs3(
@@ -257,14 +274,28 @@ def _assemble_obs3(
     """Assemble a whole file or a chunk of selected epochs."""
     selected = []
     offsets = []
-    for t_ns, svs, raws, offset, _ in epochs:
+    residuals = []
+    for t_ns, svs, raws, offset, residual in epochs:
         selected.append((t_ns, svs, raws))
         offsets.append(offset)
+        residuals.append(residual)
     data = _decode_epochs(
         selected, hdr, useindicators=useindicators, use_jit=use_jit, use_native=use_native
     )
     if any(t is not None for t in offsets):
         data.attrs["time_offset"] = [t if t is not None else np.nan for t in offsets]
+        if hdr["version"] >= 4:
+            data.coords["receiver_clock_offset"] = (
+                "time",
+                data.attrs["time_offset"],
+                {"units": "s"},
+            )
+    if any(r is not None for r in residuals):
+        data.coords["time_residual_ps"] = (
+            "time",
+            np.asarray([r or 0 for r in residuals], dtype=np.int16),
+            {"units": "ps"},
+        )
     return data
 
 

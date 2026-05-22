@@ -8,6 +8,8 @@
 
 ## New features
 
+1. **Read RINEX 4 observations through `load` and `rinexobs`.** [RINEX 4.02, Table A3](https://files.igs.org/pub/data/format/rinex_4.02.pdf#page=69) adds optional digits finer than a nanosecond. Read `time` together with the 0–999 picosecond remainder `time_residual_ps` when present. Clock offsets are time coordinates in 4.x, so they stay aligned when slicing or saving to NetCDF.
+
 ## Speedups and optimizations
 
 1. **Read plain and ZIP files incrementally.** `opener` inspects the same file handle it reads, streams the first regular ZIP member and checks for compact RINEX inside it. It uses the container signature even when the filename is misleading. Seekable input handles can be reused after a header probe and stay open. This avoids copying large files into strings just to inspect or stream them. LZW and Hatanaka decompression still materialize the input.

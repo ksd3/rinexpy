@@ -126,3 +126,26 @@ def test_importlib_resources_compat():
     fn = ir.files(f"{__package__}.data") / "demo.10o"
     obs = rp.load(fn)
     assert obs.C1.size > 0
+
+
+def test_load_obs4_dispatch_and_netcdf(tmp_path):
+    import io
+
+    import numpy as np
+
+    source = io.StringIO(
+        "     4.02           OBSERVATION DATA    G                   RINEX VERSION / TYPE\n"
+        f"{'G    1 C1C':60s}SYS / # / OBS TYPES\n"
+        f"{'':60s}END OF HEADER\n"
+        "> 2023 01 02 00 00 00.0000001  0  1                      01789\n"
+        "G01  12345678.500\n"
+    )
+    ds = rp.load(source)
+    assert ds.C1C.item() == 12345678.5
+    assert ds.time.values[0] == np.datetime64("2023-01-02T00:00:00.000000101")
+    assert ds.time_residual_ps.item() == 789
+    pytest.importorskip("netCDF4")
+    out = tmp_path / "exact.nc"
+    rp.rinexobs(source, outfn=out)
+    with rp.load(out) as restored:
+        assert restored.equals(ds)
