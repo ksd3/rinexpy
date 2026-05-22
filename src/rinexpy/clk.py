@@ -145,50 +145,136 @@ def load_clk(
 def interpolate_clk(
     ds: xr.Dataset,
     sv: str,
-    epoch: datetime,
+    epoch: datetime | np.datetime64,
+    *,
+    max_gap: float | None = None,
 ) -> float:
-    """Linearly interpolate the clock bias of one SV at an arbitrary epoch.
+    """Linearly interpolate one satellite's clock bias.
 
     Parameters
     ----------
     ds:
-        Clock dataset from :func:`load_clk`.
+        Dataset from :func:`load_clk`, sorted on time.
     sv:
-        Satellite label (e.g. ``"G07"``).
+        Satellite identifier.
     epoch:
-        Time at which to interpolate.
+        Instant in the clock product's time system.
+    max_gap:
+        Largest span between bracketing samples, in seconds. Default unlimited.
 
     Returns
     -------
     float
-        Clock bias in seconds. Returns NaN outside the dataset's time
-        range or when the requested SV is absent.
+        Bias in seconds or NaN outside coverage, for a missing satellite,
+        or when either required sample is missing. Exact matches use only
+        the measured sample. For many queries use :func:`interpolate_clocks`.
 
-    Notes
-    -----
-    Linear interpolation is the IGS-recommended method for 5-minute
-    clock files (the products themselves are smoother than that to
-    sub-ns level). For 30-second clocks, linear is exact for nearby
-    queries.
+    Raises
+    ------
+    ValueError
+        If the gap limit is negative or non-finite.
     """
-    if sv not in ds.sv.values:
-        return float("nan")
+    _check_max_gap(max_gap)
+    times = ds["time"].values
     target = np.datetime64(epoch, "ns")
-    times = ds.time.values
-    if target < times[0] or target > times[-1]:
+    if not times.size or np.isnat(target) or target < times[0] or target > times[-1]:
         return float("nan")
-    after = int(np.searchsorted(times, target))
-    before = max(0, after - 1)
-    if after >= times.size:
-        after = times.size - 1
-    series = ds.bias.sel(sv=sv).values
-    if before == after:
-        return float(series[before])
-    span = (times[after] - times[before]).astype("timedelta64[ns]").astype(float)
-    if span == 0:
-        return float(series[before])
-    w = (target - times[before]).astype("timedelta64[ns]").astype(float) / span
-    return float(series[before] * (1 - w) + series[after] * w)
+    try:
+        j = ds.indexes["sv"].get_loc(sv)
+    except KeyError:
+        return float("nan")
+    idx = int(np.searchsorted(times, target))
+    values = ds["bias"].transpose("time", "sv").values
+    if times[idx] == target:
+        return float(values[idx, j])
+    span = (times[idx] - times[idx - 1]) / np.timedelta64(1, "s")
+    if max_gap is not None and span > max_gap:
+        return float("nan")
+    weight = (target - times[idx - 1]) / (times[idx] - times[idx - 1])
+    return float(values[idx - 1, j] * (1 - weight) + values[idx, j] * weight)
 
 
-__all__ = ["interpolate_clk", "load_clk"]
+def _check_max_gap(max_gap: float | None) -> None:
+    if max_gap is not None and (not np.isfinite(max_gap) or max_gap < 0):
+        raise ValueError("max_gap must be finite and nonnegative")
+
+
+def interpolate_clocks(
+    ds: xr.Dataset,
+    times: np.ndarray | xr.DataArray | list[datetime],
+    *,
+    svs: list[str] | np.ndarray | None = None,
+    max_gap: float | None = None,
+) -> xr.DataArray:
+    """Interpolate satellite clocks on a common time grid.
+
+    Parameters
+    ----------
+    ds:
+        Dataset from :func:`load_clk` in strictly increasing time order.
+    times:
+        One-dimensional query epochs in the clock product's time system.
+        Queries may be unsorted or repeated.
+    svs:
+        Requested satellite order. Missing satellites give NaN columns.
+        Defaults to all satellites in the product.
+    max_gap:
+        Largest bracketing interval in seconds. Use zero to accept only
+        measured samples. Default unlimited.
+
+    Returns
+    -------
+    xarray.DataArray
+        Clock bias in seconds, with dimensions ``(time, sv)``. Unavailable
+        samples and out-of-range epochs are NaN. This function never
+        extrapolates or fills across missing samples.
+
+    Raises
+    ------
+    ValueError
+        If the source time axis is invalid, labels or queries are not
+        vectors, or the gap limit is negative or non-finite.
+    """
+    _check_max_gap(max_gap)
+    source = ds["time"].values.astype("datetime64[ns]", copy=False)
+    query = np.asarray(times, dtype="datetime64[ns]")
+    labels = ds["sv"].values if svs is None else np.asarray(svs, dtype=str)
+    if query.ndim != 1 or labels.ndim != 1:
+        raise ValueError("times and svs must be one-dimensional")
+    if np.isnat(source).any() or (source[1:] <= source[:-1]).any():
+        raise ValueError("clock epochs must be strictly increasing")
+
+    out = np.full((query.size, labels.size), np.nan)
+    if source.size and ds.sizes["sv"] and query.size and labels.size:
+        columns = ds.indexes["sv"].get_indexer(labels)
+        values = ds["bias"].transpose("time", "sv").values
+        valid = (query >= source[0]) & (query <= source[-1])
+        qi = np.flatnonzero(valid)
+        right = np.searchsorted(source, query[qi])
+        exact = source[right] == query[qi]
+        # Taking exact samples directly avoids 0 * NaN when an adjacent
+        # clock is unavailable. This is also the usual fast path for PPP.
+        out[qi[exact]] = values[right[exact, None], columns]
+        if not exact.all():
+            qi = qi[~exact]
+            right = right[~exact]
+            span = source[right] - source[right - 1]
+            if max_gap is not None:
+                keep = span / np.timedelta64(1, "s") <= max_gap
+                qi, right, span = qi[keep], right[keep], span[keep]
+            w = ((query[qi] - source[right - 1]) / span)[:, None]
+            out[qi] = (
+                values[right[:, None] - 1, columns] * (1 - w) + values[right[:, None], columns] * w
+            )
+        out[:, columns < 0] = np.nan
+
+    return xr.DataArray(
+        out,
+        dims=("time", "sv"),
+        coords={"time": query, "sv": labels},
+        name="bias",
+        attrs={"units": "s"},
+    )
+
+
+__all__ = ["interpolate_clk", "interpolate_clocks", "load_clk"]
