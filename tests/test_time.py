@@ -61,6 +61,26 @@ def test_parse_obs3_epoch_ns_rejects_bad_line():
         parse_obs3_epoch_ns("X 2018 05 13 01 30 00.0000000  0 25")
 
 
+@pytest.mark.parametrize(
+    ("second", "ns"),
+    [
+        ("30.2000000", 200_000_000),
+        ("30.0000001", 100),
+        ("30.9999999", 999_999_900),
+        ("30.5      ", 500_000_000),
+    ],
+)
+def test_observation_fraction_precision(second, ns):
+    from rinexpy._time import datetime_to_ns, parse_obs3_epoch_ns
+
+    t = datetime(2018, 5, 13, 1, 30, 30)
+    obs2 = f" 18  5 13  1 30 {second}  0  3"
+    obs3 = f"> 2018 05 13 01 30 {second}  0  3"
+    assert parse_obs3_epoch_ns(obs3) == datetime_to_ns(t) + ns
+    expected = t.replace(microsecond=ns // 1000)
+    assert parse_obs3_epoch(obs3) == parse_obs2_epoch(obs2) == expected
+
+
 def test_datetime_to_ns_round_trip():
     """``datetime_to_ns`` and ``parse_obs3_epoch_ns`` use the same algorithm."""
     import numpy as np

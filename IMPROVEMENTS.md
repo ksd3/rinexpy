@@ -16,6 +16,7 @@
 
 1. **Keep every constellation in mixed OBS headers.** An exact multiple of 13 observation codes now consumes only its own lines. Filters clear the unused columns for systems with fewer measurements, so a previous allocation cannot select extra data.
 2. **Find messages in unsorted RINEX 2 navigation files.** Searching through the last record recovers G18, G20, G24 and G27 at 03:59:44 on 29 July 2018 in `ab422100.18n`. The old scan stopped at the first later timestamp.
+3. **Keep fractional observation times.** The reader parses decimal digits as integers so 30.2 seconds stays inside a window starting at 30.2. The RINEX 3 dataset retains the seventh decimal digit. Python datetime values have microsecond precision.
 
 ## Measurements and verification
 

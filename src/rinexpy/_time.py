@@ -16,6 +16,15 @@ from dateutil.parser import parse as _date_parse
 from ._types import TimeLimit
 
 
+def _fraction_ns(digits: str) -> int:
+    """Read the seven digits after the F11.7 decimal, allowing short fields."""
+    if digits == "0000000":
+        return 0
+    # Going through float seconds can turn 30.2 into 30.199999... and
+    # move an epoch just outside a time window.
+    return int(digits.rstrip().ljust(7, "0")) * 100
+
+
 def parse_obs2_epoch(line: str) -> datetime:
     """Parse a RINEX-2 OBS epoch line into a ``datetime``.
 
@@ -44,13 +53,6 @@ def parse_obs2_epoch(line: str) -> datetime:
     year = int(line[1:3])
     year += 2000 if year < 80 else 1900
 
-    # Microseconds — only the slice 16-26 holds the seconds field, but RINEX
-    # 2 actually allows up to ``%11.7f`` so we float-parse and modulo it.
-    try:
-        usec = int(float(line[16:26]) % 1 * 1_000_000)
-    except ValueError:
-        usec = 0
-
     epoch = datetime(
         year,
         int(line[4:6]),
@@ -58,10 +60,10 @@ def parse_obs2_epoch(line: str) -> datetime:
         int(line[10:12]),
         int(line[13:15]),
         int(line[16:18]),
-        usec,
+        _fraction_ns(line[19:26]) // 1000,
     )
 
-    flag = int(line[28])
+    flag = int(line[28:29])
     if flag not in {0, 1, 5, 6}:
         raise ValueError(f"{epoch}: epoch flag {flag}")
     return epoch
@@ -87,10 +89,6 @@ def parse_obs3_epoch(line: str) -> datetime:
     """
     if not line.startswith("> "):
         raise ValueError("RINEX 3 epoch line must begin with '> '")
-    try:
-        usec = int(float(line[19:29]) % 1 * 1_000_000)
-    except ValueError:
-        usec = 0
     return datetime(
         int(line[2:6]),
         int(line[7:9]),
@@ -98,7 +96,7 @@ def parse_obs3_epoch(line: str) -> datetime:
         int(line[13:15]),
         int(line[16:18]),
         int(line[19:21]),
-        usec,
+        _fraction_ns(line[22:29]) // 1000,
     )
 
 
@@ -151,12 +149,9 @@ def parse_obs3_epoch_ns(line: str) -> int:
     h = int(line[13:15])
     mi = int(line[16:18])
     s = int(line[19:21])
-    try:
-        usec = int(float(line[19:29]) % 1 * 1_000_000)
-    except ValueError:
-        usec = 0
+    fraction = _fraction_ns(line[22:29])
     days = _days_from_civil(y, mo, d)
-    return (days * 86400 + h * 3600 + mi * 60 + s) * 1_000_000_000 + usec * 1000
+    return (days * 86400 + h * 3600 + mi * 60 + s) * 1_000_000_000 + fraction
 
 
 def datetime_to_ns(dt: datetime) -> int:
