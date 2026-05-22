@@ -110,6 +110,8 @@ def rinexobs3(
         are split into a ``datetime64[ns]`` time and a ``time_residual_ps``
         coordinate giving the remaining 0 to 999 picoseconds. Optional
         RINEX 4 receiver clock offsets are also coordinates, in seconds.
+        When a power failure was reported, ``epoch_flag`` is 1 at the
+        first affected epoch and 0 at the other epochs.
 
     Raises
     ------
@@ -158,8 +160,8 @@ def rinexobs3(
 
 
 # Timestamp (ns), SV names, fixed-width measurements, receiver clock (s),
-# optional sub-nanosecond remainder (ps).
-_Epoch = tuple[int, list[str], list[str], float | None, int | None]
+# optional sub-nanosecond remainder (ps), epoch flag.
+_Epoch = tuple[int, list[str], list[str], float | None, int | None, int]
 
 
 def _iter_obs3_epochs(
@@ -260,7 +262,7 @@ def _iter_obs3_epochs(
             if row[0] in fields and len(row) >= 3:
                 svs.append(row[:3].replace(" ", "0"))
                 raws.append(row[3:])
-        yield t_ns, svs, raws, offset, residual
+        yield t_ns, svs, raws, offset, residual, int(flag)
 
 
 def _assemble_obs3(
@@ -275,10 +277,12 @@ def _assemble_obs3(
     selected = []
     offsets = []
     residuals = []
-    for t_ns, svs, raws, offset, residual in epochs:
+    flags = []
+    for t_ns, svs, raws, offset, residual, flag in epochs:
         selected.append((t_ns, svs, raws))
         offsets.append(offset)
         residuals.append(residual)
+        flags.append(flag)
     data = _decode_epochs(
         selected, hdr, useindicators=useindicators, use_jit=use_jit, use_native=use_native
     )
@@ -296,6 +300,8 @@ def _assemble_obs3(
             np.asarray([r or 0 for r in residuals], dtype=np.int16),
             {"units": "ps"},
         )
+    if any(flags):
+        data.coords["epoch_flag"] = ("time", np.asarray(flags, dtype=np.int8))
     return data
 
 

@@ -172,6 +172,8 @@ def test_obs3_event_records_never_become_measurements():
     ds = rp.load(stream)
     assert ds.sv.values.tolist() == ["G07"]
     assert ds.C1C.values[:, 0].tolist() == [1, 2]
+    assert ds.epoch_flag.values.tolist() == [0, 1]
+    assert ds.isel(time=1).epoch_flag.item() == 1
     assert rp.gettime(stream).tolist() == [datetime(2019, 7, 19, 0, 0, i) for i in (0, 3)]
 
 
