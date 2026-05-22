@@ -146,3 +146,81 @@ def test_obs3_all_indicators():
 def test_obs3_time_system(fn, tname):
     obs = rp.load(fixture(fn))
     assert obs.attrs["time_system"] == tname
+
+
+def _obs3_stream(body, *, version="3.05"):
+    from io import StringIO
+
+    return StringIO(
+        f"     {version}           OBSERVATION DATA    M                   RINEX VERSION / TYPE\n"
+        "  2019     7    19     0     0    0.0000000     GPS         TIME OF FIRST OBS\n"
+        f"{'G    1 C1C':60s}SYS / # / OBS TYPES\n"
+        f"{'R    1 C1C':60s}SYS / # / OBS TYPES\n"
+        f"{'':60s}END OF HEADER\n" + body
+    )
+
+
+def test_obs3_event_records_never_become_measurements():
+    stream = _obs3_stream(
+        "> 2019 07 19 00 00 00.0000000  0  1\nG07         1.000\n"
+        "> 2019 07 19 00 00 01.0000000  6  1\nG07       999.000\n"
+        ">                              4  1\n"
+        f"{'G01 comment':60s}COMMENT\n"
+        "> 2019 07 19 00 00 02.0000000  5  1\nG01 event\n"
+        "> 2019 07 19 00 00 03.0000000  1  1\nG07         2.000\n"
+    )
+    ds = rp.load(stream)
+    assert ds.sv.values.tolist() == ["G07"]
+    assert ds.C1C.values[:, 0].tolist() == [1, 2]
+    assert rp.gettime(stream).tolist() == [datetime(2019, 7, 19, 0, 0, i) for i in (0, 3)]
+
+
+def test_obs3_changed_header_does_not_silently_relabel_columns():
+    stream = _obs3_stream(
+        f"> 2019 07 19 00 00 00.0000000  4  1\n{'G    1 L1C':60s}SYS / # / OBS TYPES\n"
+    )
+    with pytest.raises(ValueError, match="SYS / # / OBS TYPES"):
+        rp.load(stream)
+
+
+def test_obs3_after_gaps_decimation_and_clock_offsets_stay_aligned():
+    import numpy as np
+
+    stream = _obs3_stream(
+        "> 2019 07 19 00 00 00.0000000  0  1       0.000000000001\nG01         1.000\n"
+        "> 2019 07 19 00 00 01.0000000  0  1       0.000000000002\nG01         2.000\n"
+        "> 2019 07 19 00 00 20.0000000  0  1\nG01         3.000\n"
+        "> 2019 07 19 00 00 21.0000000  0  1       0.000000000004\nG01         4.000\n"
+        "> 2019 07 19 00 00 25.0000000  0  1      -0.000000000005\nG01         5.000\n"
+        "> 2019 07 19 00 00 30.0000000  0  1       0.000000000006\nG01         6.000\n"
+    )
+    ds = rp.load(stream, interval=5, tlim=("2019-07-19T00:00:01", "2019-07-19T00:00:25"))
+    assert ds.C1C.values[:, 0].tolist() == [2, 3, 5]
+    np.testing.assert_equal(ds.attrs["time_offset"], [2e-12, np.nan, -5e-12])
+
+
+def test_obs3_short_count_preserves_negative_clock_offset():
+    ds = rp.load(fixture("obs3.01gage.10o"))
+    assert ds.attrs["time_offset"] == [-0.123456789012] * 2
+
+
+def test_obs3_three_digit_satellite_count():
+    rows = "".join(f"{system}{i:02} {i:13.3f}\n" for system in "GR" for i in range(1, 51))
+    stream = _obs3_stream(
+        "> 2019 07 19 00 00 00.0000000  0100\n"
+        + rows
+        + "> 2019 07 19 00 00 01.0000000  0  1\nR50        51.000\n"
+    )
+    ds = rp.load(stream)
+    assert ds.sizes == {"time": 2, "sv": 100}
+    assert ds.C1C.sel(sv="R50").values.tolist() == [50, 51]
+
+
+def test_obs3_resynchronize_when_record_is_truncated():
+    stream = _obs3_stream(
+        "> 2019 07 19 00 00 00.0000000  0  2\nG01         1.000\n"
+        "> 2019 07 19 00 00 05.0000000  0  1\nG01         2.000\n"
+        "\n"
+        "> 2019 07 19 00 00 10.0000000  0  2\nG01         3.000\n"
+    )
+    assert rp.load(stream).C1C.values[:, 0].tolist() == [1, 2, 3]

@@ -19,6 +19,7 @@
 2. **Find messages in unsorted RINEX 2 navigation files.** Searching through the last record recovers G18, G20, G24 and G27 at 03:59:44 on 29 July 2018 in `ab422100.18n`. The old scan stopped at the first later timestamp.
 3. **Keep fractional observation times.** The reader parses decimal digits as integers so 30.2 seconds stays inside a window starting at 30.2. The RINEX 3 dataset retains the seventh decimal digit. Python datetime values have microsecond precision.
 4. **Keep navigation clock tenths.** The RINEX 2 navigation reader now reports 12.1 seconds as 12.100 seconds in the time index. A one-millisecond error could hide a message at a window boundary.
+5. **Separate receiver events from observations.** The reader handles three-digit satellite counts, resumes at the next epoch after a short record and decimates relative to the previous retained sample. Receiver clock offsets follow those samples. A mid-file signal layout change raises an explicit error because applying the old column names would mislabel data. See [RINEX 3.05, Table A3](https://files.igs.org/pub/data/format/rinex305.pdf#page=59).
 
 ## Measurements and verification
 

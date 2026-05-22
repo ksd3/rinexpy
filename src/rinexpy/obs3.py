@@ -22,7 +22,7 @@ to within float tolerance.
 from __future__ import annotations
 
 import logging
-from collections.abc import Hashable, Mapping
+from collections.abc import Hashable, Iterable, Iterator, Mapping
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import IO, Any
@@ -112,6 +112,8 @@ def rinexobs3(
     ------
     TypeError
         If ``tlim`` is provided with non-``datetime`` bounds.
+    ValueError
+        If a special event redefines the observation columns mid-file.
     """
     interval = normalize_interval(interval)
 
@@ -122,12 +124,8 @@ def rinexobs3(
     if not meas or not meas[0].strip():
         meas = None
 
-    if tlim is not None and not isinstance(tlim[0], datetime):
+    if tlim is not None and not all(isinstance(t, datetime) for t in tlim):
         raise TypeError("time bounds must be datetime.datetime")
-
-    with opener(fn) as f:
-        hdr = obsheader3(f, use=use, meas=meas)
-        epochs, time_offsets = _walk_epochs(f, hdr, tlim=tlim, interval=interval, verbose=verbose)
 
     # Backend selection: native > jit > pure-Python.
     if use_native is None:
@@ -145,81 +143,129 @@ def rinexobs3(
         jit = _jit.is_enabled()
     else:
         jit = bool(use_jit) and _jit.is_available()
-    data = _assemble_obs3(
-        epochs, hdr, useindicators=useindicators, use_jit=jit, use_native=native
-    )
-    _attach_obs3_attrs(data, hdr, fn=fn, time_offsets=time_offsets)
+    with opener(fn) as f:
+        hdr = obsheader3(f, use=use, meas=meas)
+        epochs = _iter_obs3_epochs(f, hdr, tlim=tlim, interval=interval, verbose=verbose)
+        data = _assemble_obs3(
+            epochs, hdr, useindicators=useindicators, use_jit=jit, use_native=native
+        )
+    _attach_obs3_attrs(data, hdr, fn=fn)
     return data
 
 
-def _walk_epochs(
+# Timestamp (ns), SV names, fixed-width measurements, receiver clock (s),
+# optional sub-nanosecond remainder (ps).
+_Epoch = tuple[int, list[str], list[str], float | None, int | None]
+
+
+def _iter_obs3_epochs(
     f: IO[str],
     hdr: Mapping[Hashable, Any],
     *,
-    tlim: tuple[datetime, datetime] | None,
-    interval: timedelta | None,
-    verbose: bool,
-) -> tuple[list[tuple[int, list[str], list[str]]], list[float]]:
-    """Single-pass walk of the OBS3 data section.
+    tlim: tuple[datetime, datetime] | None = None,
+    interval: timedelta | None = None,
+    verbose: bool = False,
+) -> Iterator[_Epoch]:
+    """Yield the observation records shared by the bulk and streaming readers.
 
-    Returns a list of ``(epoch_ns, sv_labels, raw_lines)`` tuples - one per
-    epoch. ``epoch_ns`` is an integer number of nanoseconds since the Unix
-    epoch (``parse_obs3_epoch_ns``), which lets the assemble step build the
-    final ``datetime64[ns]`` coord via ``np.asarray(...).view('datetime64[ns]')``
-    in ~40x less time than ``np.array(list_of_datetime, dtype='datetime64[ns]')``.
+    Each epoch starts with '>'. This also gives us a way to resynchronize
+    after a broken record, without interpreting a comment or a cycle-slip
+    event as a measurement (RINEX 3.05, Table A3).
     """
-    epochs: list[tuple[int, list[str], list[str]]] = []
-    time_offsets: list[float] = []
-
-    # tlim and interval get coerced to integer-ns once, so the inner-loop
-    # comparisons are pure int arithmetic instead of datetime ordering.
-    tlim_ns = (datetime_to_ns(tlim[0]), datetime_to_ns(tlim[1])) if tlim is not None else None
-    interval_ns = int(interval.total_seconds() * 1_000_000_000) if interval is not None else None
-    last_epoch_ns: int | None = None
-
-    for line in f:
-        if not line.startswith(">"):
-            break
+    fields = hdr["fields"]
+    bounds = (datetime_to_ns(tlim[0]), datetime_to_ns(tlim[1])) if tlim else None
+    spacing = (interval // timedelta(microseconds=1)) * 1000 if interval else 0
+    last_kept: int | None = None
+    pending = ""
+    while line := pending or f.readline():
+        pending = ""
+        if line[0] != ">":
+            continue
+        try:
+            flag = line[31]
+            count = int(line[32:35])
+        except (IndexError, ValueError):
+            log.debug("invalid OBS3 epoch header: %r", line[:80])
+            continue
+        if count < 0:
+            log.debug("negative OBS3 record count: %r", line[:80])
+            continue
+        if flag not in ("0", "1"):
+            # Event records can have a blank timestamp. A new observation
+            # layout cannot safely be decoded with the original column map.
+            if flag in ("2", "3", "4", "5", "6"):
+                for _ in range(count):
+                    record = f.readline()
+                    if not record or record[0] == ">":
+                        pending = record
+                        break
+                    if "SYS / # / OBS TYPES" in record[60:80]:
+                        raise ValueError("mid-file changes to SYS / # / OBS TYPES are unsupported")
+            continue
 
         try:
             t_ns = parse_obs3_epoch_ns(line)
         except ValueError:
-            log.debug("garbage line in OBS3 file: %r", line[:80])
+            log.debug("invalid OBS3 epoch time: %r", line[:80])
             continue
 
-        try:
-            time_offsets.append(float(line[41:56]))
-        except ValueError:
-            pass
-
-        n_sv = int(line[33:35])
-        sv_list: list[str] = []
-        raw_lines: list[str] = []
-        for _ in range(n_sv):
-            sv_line = f.readline()
-            sv_list.append(sv_line[:3])
-            raw_lines.append(sv_line[3:])
-
-        if tlim_ns is not None:
-            if t_ns < tlim_ns[0]:
+        # For skipped epochs just scan to the next marker, without creating
+        # satellite strings, arrays or clock entries for the rejected rows.
+        if bounds is not None:
+            if t_ns < bounds[0]:
                 continue
-            if t_ns > tlim_ns[1]:
+            if t_ns > bounds[1]:
                 break
-
-        if interval_ns is not None:
-            if last_epoch_ns is None:
-                last_epoch_ns = t_ns
-            elif t_ns - last_epoch_ns < interval_ns:
-                continue
-            else:
-                last_epoch_ns += interval_ns
+        if spacing and last_kept is not None and t_ns - last_kept < spacing:
+            continue
+        last_kept = t_ns
 
         if verbose:
             print(t_ns, end="\r")
 
-        epochs.append((t_ns, sv_list, raw_lines))
+        offset = None
+        if len(line) > 40:
+            try:
+                # Some receivers start the optional F15.12 one column
+                # early after a two-character satellite count.
+                offset = float(line[40:56])
+            except ValueError:
+                pass
 
-    return epochs, time_offsets
+        svs: list[str] = []
+        raws: list[str] = []
+        for _ in range(count):
+            row = f.readline()
+            if not row or row[0] == ">":
+                log.warning("truncated OBS3 epoch: %r", line[:80])
+                pending = row
+                break
+            if row[0] in fields and len(row) >= 3:
+                svs.append(row[:3].replace(" ", "0"))
+                raws.append(row[3:])
+        yield t_ns, svs, raws, offset, None
+
+
+def _assemble_obs3(
+    epochs: Iterable[_Epoch],
+    hdr: Mapping[Hashable, Any],
+    *,
+    useindicators: bool = False,
+    use_jit: bool = False,
+    use_native: bool = False,
+) -> xr.Dataset:
+    """Assemble a whole file or a chunk of selected epochs."""
+    selected = []
+    offsets = []
+    for t_ns, svs, raws, offset, _ in epochs:
+        selected.append((t_ns, svs, raws))
+        offsets.append(offset)
+    data = _decode_epochs(
+        selected, hdr, useindicators=useindicators, use_jit=use_jit, use_native=use_native
+    )
+    if any(t is not None for t in offsets):
+        data.attrs["time_offset"] = [t if t is not None else np.nan for t in offsets]
+    return data
 
 
 def _decode_sv_line(raw: str, n_obs: int) -> np.ndarray:
@@ -293,9 +339,7 @@ def _batch_decode_jit(epochs: list[tuple[int, list[str], list[str]]], f_max: int
     return _jit.decode_obs_batch(flat, n_lines, f_max)
 
 
-def _batch_decode_native(
-    epochs: list[tuple[int, list[str], list[str]]], f_max: int
-) -> np.ndarray:
+def _batch_decode_native(epochs: list[tuple[int, list[str], list[str]]], f_max: int) -> np.ndarray:
     """Bulk-decode every SV line via the C++ extension.
 
     Same shape as :func:`_batch_decode_jit` but dispatches into the
@@ -309,7 +353,7 @@ def _batch_decode_native(
     return _native.decode_obs_batch(flat, n_lines, f_max)
 
 
-def _assemble_obs3(
+def _decode_epochs(
     epochs: list[tuple[int, list[str], list[str]]],
     hdr: Mapping[Hashable, Any],
     *,
@@ -335,8 +379,8 @@ def _assemble_obs3(
     fields_ind: dict[str, Any] = hdr["fields_ind"]
     f_max: int = hdr["Fmax"]
 
-    if not epochs or not fields:
-        return xr.Dataset(coords={"time": [], "sv": []})
+    if not epochs:
+        return xr.Dataset(coords={"time": np.empty(0, "datetime64[ns]"), "sv": []})
 
     # Epochs already carry int-ns; the .view here is the cheap part of the
     # whole assembly (~1 ms for 100k epochs vs ~60 ms for the old
@@ -460,7 +504,6 @@ def _attach_obs3_attrs(
     hdr: Mapping[Hashable, Any],
     *,
     fn: FileLike,
-    time_offsets: list[float],
 ) -> None:
     """Populate the OBS3 attribute keys (interval, position, time_system, ...)."""
     data.attrs["version"] = hdr.get("version", 0)
@@ -483,8 +526,6 @@ def _attach_obs3_attrs(
         data.attrs["position"] = hdr["position"]
         if "position_geodetic" in hdr:
             data.attrs["position_geodetic"] = hdr["position_geodetic"]
-    if time_offsets:
-        data.attrs["time_offset"] = time_offsets
     if "RCV CLOCK OFFS APPL" in hdr:
         try:
             data.attrs["receiver_clock_offset_applied"] = int(hdr["RCV CLOCK OFFS APPL"])
@@ -493,7 +534,7 @@ def _attach_obs3_attrs(
 
 
 def obstime3(fn: FileLike, *, verbose: bool = False) -> np.ndarray:
-    """Return all unique epoch timestamps in a RINEX-3 OBS file.
+    """Return observation timestamps, excluding special event records.
 
     Returns
     -------
@@ -503,7 +544,7 @@ def obstime3(fn: FileLike, *, verbose: bool = False) -> np.ndarray:
     times_ns: list[int] = []
     with opener(fn) as f:
         for line in f:
-            if line.startswith("> "):
+            if line.startswith("> ") and line[31:32] in ("0", "1"):
                 try:
                     times_ns.append(parse_obs3_epoch_ns(line))
                 except (ValueError, IndexError):
