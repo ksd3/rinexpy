@@ -146,10 +146,11 @@ def test_nav2_duplicate_epochs_do_not_erase_other_broadcasts():
     np.testing.assert_array_equal(ds.IODE.values, [[91, 92], [91, np.nan]])
 
 
-def test_nav2_omitted_fields_do_not_shift_next_line():
+@pytest.mark.parametrize("padding", [0, 4, 18, 19])
+def test_nav2_omitted_fields_do_not_shift_next_line(padding):
     lines = fixture("minimal2.10n").read_text().splitlines()
-    lines[3] = lines[3][:60]  # Missing M0.
-    lines[-1] = lines[-1][:22]  # Missing FitIntvl.
+    lines[3] = lines[3][:60].ljust(60 + padding)  # Missing M0.
+    lines[-1] = lines[-1][:22].ljust(22 + padding)  # Missing FitIntvl.
     nav = rp.load(StringIO("\n".join(lines).replace("D+", "d+").replace("D-", "d-")))
     assert np.isnan(nav.M0.item())
     assert nav.Cuc.item() == approx(4.84101474285e-06)

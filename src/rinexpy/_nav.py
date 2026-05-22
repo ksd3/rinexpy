@@ -37,9 +37,9 @@ def pack_nav(head: str, body: list[str], start: int) -> str:
     """Keep each field in place even when a receiver trims trailing blanks."""
     # The clock polynomial has three columns. Continuations have four.
     # NUL pads an omitted field in the fixed-width NumPy byte array.
-    raw = head[start + 19 : start + 76].rstrip("\r\n").ljust(57, "\0")
+    raw = head[start + 19 : start + 76].rstrip().ljust(57, "\0")
     for line in body:
-        raw += line[start : start + 76].rstrip("\r\n").ljust(76, "\0")
+        raw += line[start : start + 76].rstrip().ljust(76, "\0")
     return raw.replace("D", "E").replace("d", "e")
 
 
