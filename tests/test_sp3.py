@@ -6,6 +6,7 @@ from io import StringIO
 
 import numpy as np
 import pytest
+import xarray as xr
 
 from rinexpy.sp3 import load_sp3
 
@@ -108,3 +109,15 @@ def test_sp3_write(tmp_path):
     load_sp3(fixture("example1.sp3a"), outfn=out)
     assert out.is_file()
     assert out.stat().st_size > 1000
+
+
+def test_existing_netcdf_requires_overwrite(tmp_path):
+    pytest.importorskip("netCDF4")
+    out = tmp_path / "orbits.nc"
+    out.write_bytes(b"previous product")
+    with pytest.raises(ValueError, match="overwrite"):
+        load_sp3(fixture("minimal.sp3c"), out)
+    assert out.read_bytes() == b"previous product"
+    expected = load_sp3(fixture("minimal.sp3c"), out, overwrite=True)
+    with xr.open_dataset(out) as actual:
+        xr.testing.assert_identical(actual, expected)

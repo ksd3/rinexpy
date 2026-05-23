@@ -149,3 +149,18 @@ def test_load_obs4_dispatch_and_netcdf(tmp_path):
     rp.rinexobs(source, outfn=out)
     with rp.load(out) as restored:
         assert restored.equals(ds)
+
+
+def test_sp3_load_open_text_and_protect_existing_output(tmp_path):
+    import io
+
+    source = fixture("igs19362.sp3c")
+    stream = io.StringIO(source.read_text())
+    assert rp.load(stream).equals(rp.load_sp3(source))
+    pytest.importorskip("netCDF4")
+    path = tmp_path / "orbit.nc"
+    rp.load(stream, path)
+    with pytest.raises(ValueError, match="exists"):
+        rp.load(stream, path)
+    rp.load(stream, path, overwrite=True)
+    assert not stream.closed

@@ -107,7 +107,9 @@ def _decode_orbits(
     return position, clock, velocity, dclock
 
 
-def load_sp3(fn: FileLike, outfn: Path | None = None) -> xr.Dataset:
+def load_sp3(
+    fn: FileLike, outfn: Path | str | None = None, *, overwrite: bool = False
+) -> xr.Dataset:
     """Read an SP3-a/c/d file into an ``xarray.Dataset``.
 
     Parameters
@@ -117,6 +119,8 @@ def load_sp3(fn: FileLike, outfn: Path | None = None) -> xr.Dataset:
     outfn:
         Optional output path; if provided the dataset is also written to disk
         as NetCDF4 with light zlib compression.
+    overwrite:
+        Allow an existing NetCDF file to be replaced. Defaults to False.
 
     Returns
     -------
@@ -132,10 +136,16 @@ def load_sp3(fn: FileLike, outfn: Path | None = None) -> xr.Dataset:
     ------
     ValueError
         If the file's first line is not a valid SP3 header, the SV header
-        block is missing, or the file is otherwise badly malformed.
+        block is missing, the file is otherwise badly malformed, or the
+        NetCDF output already exists and ``overwrite=False``.
     """
     if isinstance(fn, (str, Path)):
         fn = Path(fn).expanduser()
+
+    if outfn is not None:
+        outfn = Path(outfn).expanduser()
+        if not overwrite and outfn.exists():
+            raise ValueError(f"{outfn} already exists; pass overwrite=True to replace")
 
     with opener(fn) as f:
         line = first_nonblank_line(f)
@@ -189,7 +199,6 @@ def load_sp3(fn: FileLike, outfn: Path | None = None) -> xr.Dataset:
     )
 
     if outfn is not None:
-        outfn = Path(outfn).expanduser()
         enc = {k: {"zlib": True, "complevel": 1, "fletcher32": True} for k in ds.data_vars}
         ds.to_netcdf(outfn, mode="w", encoding=enc, format="NETCDF4")
     return ds

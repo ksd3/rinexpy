@@ -29,6 +29,7 @@
 5. **Separate receiver events from observations.** The reader handles three-digit satellite counts, resumes at the next epoch after a short record and decimates relative to the previous retained sample. Receiver clock offsets follow those samples. A mid-file signal layout change raises an explicit error because applying the old column names would mislabel data. See [RINEX 3.05, Table A3](https://files.igs.org/pub/data/format/rinex305.pdf#page=59).
 6. **Accept partially padded navigation rows.** A receiver can leave just a few spaces after its last value. Stripping this padding before realigning the fixed-width cells prevents the numeric converter from treating the spaces as a number.
 7. **Reject invalid observation dates.** The fast calendar conversion checks month lengths and leap years. A record for February 30 can no longer appear silently in March.
+8. **Protect existing orbit outputs.** `load` and `load_sp3` now both accept open text handles and require `overwrite=True` to replace an existing NetCDF orbit file. This guards archived results during repeated conversions.
 
 ## Measurements and verification
 

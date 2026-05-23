@@ -96,8 +96,7 @@ def load(
             interval=interval,
         )
     if rinex_type == "sp3":
-        assert isinstance(rinexfn, Path)
-        return load_sp3(rinexfn, outfn)
+        return load_sp3(rinexfn, outfn, overwrite=overwrite)
 
     if isinstance(rinexfn, Path) and rinexfn.suffix == ".nc":
         return _load_nc(rinexfn)
