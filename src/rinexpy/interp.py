@@ -1,15 +1,8 @@
-"""SP3 satellite-position interpolation.
-
-Lagrange interpolation is the IGS-recommended method for SP3 ephemeris
-(typical 15-minute spacing). Order-9 or 10 are common (8 nearest-
-neighbor epochs around the target time, plus the target's two bracketing
-epochs). Higher orders are unstable near the file ends.
-"""
+"""Batched Lagrange interpolation of SP3 satellite coordinates."""
 
 from __future__ import annotations
 
 from datetime import datetime
-from typing import overload
 
 import numpy as np
 import xarray as xr
@@ -19,122 +12,139 @@ from . import _native
 
 def interpolate_sp3(
     sp3: xr.Dataset,
-    times: datetime | np.ndarray | xr.DataArray,
+    times: datetime | np.datetime64 | np.ndarray | xr.DataArray,
     *,
     order: int = 10,
+    extrapolate: bool = True,
+    max_gap: float | None = None,
 ) -> xr.Dataset:
-    """Interpolate SP3 satellite positions to arbitrary epoch(s).
+    """Interpolate SP3 satellite positions to arbitrary epochs.
 
     Parameters
     ----------
     sp3:
-        SP3 dataset as returned by :func:`rinexpy.load_sp3`. Must contain
-        a ``position`` data variable with dims ``(time, sv, ECEF)``.
+        Orbit dataset with strictly increasing epochs and a ``position``
+        variable on ``(time, sv, ECEF)``.
     times:
-        A single ``datetime`` (returns scalar interp), or any 1-D
-        ndarray-like of ``datetime64`` / ``datetime`` (returns batched).
+        One instant or a vector of queries in the product's time system.
     order:
-        Lagrange polynomial order. The function picks the ``order + 1``
-        nearest source epochs around each query. Default 10 (matches
-        IGS convention).
+        Lagrange polynomial order. A window of at most ``order + 1`` samples
+        is centred on the first source epoch at or after each query.
+    extrapolate:
+        Keep the historical extrapolation behaviour outside coverage.
+        Set to False for processing that requires measured orbit coverage.
+        High-order extrapolation can be unstable.
+    max_gap:
+        Optional maximum spacing, in seconds, between adjacent source
+        epochs anywhere in the interpolation window. Exact observations
+        are returned even next to a gap.
 
     Returns
     -------
     xarray.Dataset
-        Coords ``time`` and ``sv``. One data variable ``position`` with
-        dims ``(time, sv, ECEF)`` interpolated to the requested epochs.
+        Positions with the input units, satellite labels and component
+        order. Scalar queries omit the time dimension. NaT and unavailable
+        positions yield NaN.
+
+    Raises
+    ------
+    ValueError
+        For invalid dimensions, epochs, order or maximum gap.
     """
-    src_t = sp3.time.values.astype("datetime64[ns]").astype("int64")
-    if isinstance(times, datetime):
-        query = np.array([np.datetime64(times, "ns").astype("int64")])
-        scalar = True
-    elif isinstance(times, xr.DataArray):
-        query = times.values.astype("datetime64[ns]").astype("int64")
-        scalar = False
-    else:
-        query = np.asarray(times).astype("datetime64[ns]").astype("int64")
-        scalar = query.ndim == 0
-        if scalar:
-            query = query.reshape(1)
+    if isinstance(order, bool) or not isinstance(order, (int, np.integer)) or order < 0:
+        raise ValueError("order must be a nonnegative integer")
+    if max_gap is not None and (not np.isfinite(max_gap) or max_gap < 0):
+        raise ValueError("max_gap must be finite and nonnegative")
+    source = sp3["time"].values.astype("datetime64[ns]", copy=False)
+    if not source.size or np.isnat(source).any() or (source[1:] <= source[:-1]).any():
+        raise ValueError("SP3 epochs must be nonempty and strictly increasing")
+    queries = np.asarray(times, dtype="datetime64[ns]")
+    if queries.ndim > 1:
+        raise ValueError("times must be a scalar or one-dimensional")
+    scalar = queries.ndim == 0
+    queries = queries.reshape(-1)
+    position = sp3["position"]
+    if position.dims != ("time", "sv", "ECEF"):
+        position = position.transpose("time", "sv", "ECEF")
+    if position.shape[2] != 3:
+        raise ValueError("SP3 positions require three ECEF components")
+    values = position.values
+    span = min(int(order) + 1, source.size)
 
-    pos = sp3.position.values  # (n_t, n_sv, 3)
-    n_sv = pos.shape[1]
+    # Exact observations must survive missing neighbours. The interpolation
+    # sum otherwise includes 0 * NaN and loses a perfectly valid coordinate.
+    idx = np.searchsorted(source, queries)
+    exact = (idx < source.size) & (source[idx.clip(max=source.size - 1)] == queries)
+    pending = ~exact & ~np.isnat(queries)
+    if not extrapolate:
+        pending &= (queries >= source[0]) & (queries <= source[-1])
+    if max_gap is not None:
+        lo = (idx - span // 2).clip(0, source.size - span)
+        large_gap = np.diff(source) / np.timedelta64(1, "s") > max_gap
+        counts = np.r_[0, np.cumsum(large_gap)]
+        pending &= counts[lo + span - 1] == counts[lo]
 
-    span = order + 1
-    n_src = src_t.size
-    if span > n_src:
-        span = n_src
-
-    if _native.have_interpolate_sp3() and query.size > 0:
-        out = np.asarray(
-            _native.interpolate_sp3_lagrange(
-                np.ascontiguousarray(src_t, dtype=np.int64),
-                np.ascontiguousarray(pos, dtype=np.float64),
-                np.ascontiguousarray(query, dtype=np.int64),
-                span,
-            ),
-            dtype=float,
+    # Remove the large common offset *before* converting nanoseconds
+    # to double. At modern dates absolute ns lose ~8 bits in float64.
+    origin = source.view("i8")[0]
+    ticks = source.view("i8") - origin
+    if exact.all():
+        out = values[idx]
+    elif _native.have_interpolate_sp3() and pending.any() and values.shape[1]:
+        # Use the kernel's own output as the result. Set unused targets
+        # to an in-range epoch before calling it (including NaT queries).
+        target = np.where(pending, queries.view("i8"), origin) - origin
+        out = _native.interpolate_sp3_lagrange(
+            ticks, np.ascontiguousarray(values, dtype=np.float64), target, span
         )
+        out[~(pending | exact)] = np.nan
+        out[exact] = values[idx[exact]]
     else:
-        out = np.full((query.size, n_sv, 3), np.nan)
-        for q_idx, q in enumerate(query):
-            # Pick `span` source epochs centered around q.
-            idx = int(np.searchsorted(src_t, q))
-            lo = max(0, idx - span // 2)
-            hi = lo + span
-            if hi > n_src:
-                hi = n_src
-                lo = max(0, hi - span)
-            sub_t = src_t[lo:hi].astype(float)
-            sub_p = pos[lo:hi]  # (span, n_sv, 3)
-            out[q_idx] = _lagrange(sub_t, sub_p, float(q))
+        out = np.full((queries.size, *values.shape[1:]), np.nan)
+        out[exact] = values[idx[exact]]
+        if pending.any() and values.shape[1]:
+            starts = (idx[pending] - span // 2).clip(0, source.size - span)
+            target = queries.view("i8")[pending] - origin
+            _interpolate_blocks(ticks, values, starts, target, span, out, np.flatnonzero(pending))
 
-    times_arr = query.view("datetime64[ns]")
+    coords = {"sv": sp3["sv"], "ECEF": sp3["ECEF"]}
     if scalar:
-        result = xr.Dataset(
-            {"position": (("sv", "ECEF"), out[0])},
-            coords={"sv": sp3.sv, "ECEF": sp3.ECEF},
+        return xr.Dataset(
+            {"position": (("sv", "ECEF"), out[0], position.attrs)},
+            coords=coords,
+            attrs={"time": str(queries[0])},
         )
-        result.attrs["time"] = str(times_arr[0])
-    else:
-        result = xr.Dataset(
-            {"position": (("time", "sv", "ECEF"), out)},
-            coords={"time": times_arr, "sv": sp3.sv, "ECEF": sp3.ECEF},
-        )
-    return result
+    return xr.Dataset(
+        {"position": (("time", "sv", "ECEF"), out, position.attrs)},
+        coords={**coords, "time": queries},
+    )
 
 
-def _lagrange(xs: np.ndarray, ys: np.ndarray, x: float) -> np.ndarray:
-    """Evaluate Lagrange interpolation at ``x`` for nodes ``(xs, ys)``.
-
-    Parameters
-    ----------
-    xs:
-        Node times, ``(n,)`` float64.
-    ys:
-        Node values, ``(n, ...)`` of any trailing shape.
-    x:
-        Query time.
-
-    Returns
-    -------
-    ndarray
-        ``ys[...].sum(axis=0)`` weighted by Lagrange basis polynomials.
-    """
-    n = xs.size
-    # Compute weights w_i = prod_{j != i} (x - xs[j]) / (xs[i] - xs[j]).
-    weights = np.ones(n)
-    for i in range(n):
-        for j in range(n):
-            if i == j:
-                continue
-            weights[i] *= (x - xs[j]) / (xs[i] - xs[j])
-    # ys may have trailing shape; broadcast weights against the leading axis.
-    return np.tensordot(weights, ys, axes=(0, 0))
+def _interpolate_blocks(
+    ticks: np.ndarray,
+    positions: np.ndarray,
+    starts: np.ndarray,
+    target: np.ndarray,
+    span: int,
+    out: np.ndarray,
+    rows: np.ndarray,
+) -> None:
+    """Vectorize over queries, bounding the gathered position array to ~4 MiB."""
+    size = max(1, (4 * 1024**2) // (span * positions.shape[1] * 3 * 8))
+    offsets = np.arange(span)
+    for start in range(0, target.size, size):
+        block = slice(start, start + size)
+        indices = starts[block, None] + offsets
+        nodes = ticks[indices]
+        weights = np.ones(nodes.shape)
+        # At each step j, factor the entire column of the Lagrange
+        # product for all basis functions and all queries at once.
+        for j in range(span):
+            delta = nodes - nodes[:, j, None]
+            numerator = target[block] - nodes[:, j]
+            delta[:, j] = numerator  # diagonal factor equals one (no exact matches)
+            weights *= numerator[:, None] / delta
+        out[rows[block]] = np.einsum("ij,ijkl->ikl", weights, positions[indices])
 
 
 __all__ = ["interpolate_sp3"]
-
-
-# silence "unused" warnings on overload decorator for older mypy
-_ = overload
