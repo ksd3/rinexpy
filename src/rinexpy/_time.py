@@ -20,9 +20,12 @@ def _fraction_ns(digits: str) -> int:
     """Read the seven digits after the F11.7 decimal, allowing short fields."""
     if digits == "0000000":
         return 0
+    digits = digits.rstrip()
+    if digits and not digits.isdigit():
+        raise ValueError(f"invalid fractional seconds: {digits!r}")
     # Going through float seconds can turn 30.2 into 30.199999... and
     # move an epoch just outside a time window.
-    return int(digits.rstrip().ljust(7, "0")) * 100
+    return int(digits.ljust(7, "0")) * 100
 
 
 def parse_obs2_epoch(line: str) -> datetime:
@@ -100,21 +103,7 @@ def parse_obs3_epoch(line: str) -> datetime:
     )
 
 
-def _days_from_civil(y: int, m: int, d: int) -> int:
-    """Return integer days from 1970-01-01 to ``(y, m, d)``.
-
-    Implements Howard Hinnant's algorithm
-    (https://howardhinnant.github.io/date_algorithms.html). Faster than
-    constructing a Python ``date`` object when followed by an integer
-    arithmetic step that wants seconds-since-epoch.
-    """
-    if m <= 2:
-        y -= 1
-    era = y // 400
-    yoe = y - era * 400
-    doy = (153 * (m + (9 if m <= 2 else -3)) + 2) // 5 + d - 1
-    doe = yoe * 365 + yoe // 4 - yoe // 100 + doy
-    return era * 146097 + doe - 719468
+_UNIX_EPOCH_ORDINAL = datetime(1970, 1, 1).toordinal()
 
 
 def parse_obs3_epoch_ns(line: str) -> int:
@@ -139,7 +128,8 @@ def parse_obs3_epoch_ns(line: str) -> int:
     Raises
     ------
     ValueError
-        If the line does not start with ``"> "``.
+        For an invalid date, timestamp outside the ``datetime64[ns]`` range,
+        or a line without the ``"> "`` observation marker.
     """
     if not line.startswith("> "):
         raise ValueError("RINEX 3 epoch line must begin with '> '")
@@ -150,8 +140,16 @@ def parse_obs3_epoch_ns(line: str) -> int:
     mi = int(line[16:18])
     s = int(line[19:21])
     fraction = _fraction_ns(line[22:29])
-    days = _days_from_civil(y, mo, d)
-    return (days * 86400 + h * 3600 + mi * 60 + s) * 1_000_000_000 + fraction
+    # datetime validates the calendar date before the Unix conversion.
+    # Keep second 60 for UTC observations at a leap second, mapped to the
+    # following minute because NumPy has no distinct leap-second timestamp.
+    days = datetime(y, mo, d, h, mi).toordinal() - _UNIX_EPOCH_ORDINAL
+    if not 0 <= s <= 60:
+        raise ValueError(f"invalid observation second {s}")
+    ns = (days * 86400 + h * 3600 + mi * 60 + s) * 1_000_000_000 + fraction
+    if not -(1 << 63) < ns < (1 << 63):
+        raise ValueError("observation time outside datetime64[ns] range")
+    return ns
 
 
 def datetime_to_ns(dt: datetime) -> int:
@@ -161,7 +159,7 @@ def datetime_to_ns(dt: datetime) -> int:
     ``interval`` deltas into the integer space used by the int-based
     parser path.
     """
-    days = _days_from_civil(dt.year, dt.month, dt.day)
+    days = dt.toordinal() - _UNIX_EPOCH_ORDINAL
     return (
         days * 86400 + dt.hour * 3600 + dt.minute * 60 + dt.second
     ) * 1_000_000_000 + dt.microsecond * 1000

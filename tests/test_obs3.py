@@ -264,3 +264,12 @@ def test_obs4_reject_invalid_picosecond_field():
     )
     with pytest.raises(ValueError, match="picosecond"):
         rp.rinexobs3(stream)
+
+
+def test_obs3_skip_invalid_civil_date_without_rolling_to_march():
+    stream = _obs3_stream(
+        "> 2019 02 30 00 00 00.0000000  0  1\nG01         1.000\n"
+        "> 2019 03 01 00 00 00.0000000  0  1\nG01         2.000\n"
+    )
+    assert rp.load(stream).C1C.item() == 2
+    assert rp.gettime(stream).tolist() == [datetime(2019, 3, 1)]

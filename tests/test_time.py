@@ -166,3 +166,29 @@ def test_normalize_interval_negative():
 def test_normalize_interval_wrong_type():
     with pytest.raises(TypeError):
         normalize_interval("30")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "stamp",
+    [
+        "2024 02 30 00 00 00.0000000",
+        "2023 02 29 00 00 00.0000000",
+        "2023 01 01 24 00 00.0000000",
+        "2023 01 01 00 60 00.0000000",
+        "2023 01 01 00 00 61.0000000",
+        "2023 01 01 00 00 00.-100000",
+        "9999 01 01 00 00 00.0000000",
+    ],
+)
+def test_obs3_epoch_ns_rejects_invalid_dates(stamp):
+    from rinexpy._time import parse_obs3_epoch_ns
+
+    with pytest.raises(ValueError):
+        parse_obs3_epoch_ns(f"> {stamp}  0  1")
+
+
+def test_obs3_epoch_ns_accepts_leap_day():
+    from rinexpy._time import datetime_to_ns, parse_obs3_epoch_ns
+
+    ns = parse_obs3_epoch_ns("> 2024 02 29 00 00 00.0000000  0  1")
+    assert ns == datetime_to_ns(datetime(2024, 2, 29))
