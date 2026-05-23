@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from io import StringIO
+
 import numpy as np
 import pytest
 
@@ -18,6 +20,54 @@ def test_sp3a():
     assert ds.sv.size > 0
 
 
+def test_sparse_sp3a_preserves_satellite_ids_and_velocity():
+    # The real sample omits most of the satellites between PRNs 4 and 29.
+    ds = load_sp3(fixture("example2.sp3a"))
+    first = ds.isel(time=0)
+    assert first.position.sel(sv="5").isnull().all()
+    assert first.velocity.sel(sv="5").isnull().all()
+    np.testing.assert_array_equal(
+        first.position.sel(sv="29"), [-1638.431050, -24391.479200, 10455.312650]
+    )
+    np.testing.assert_array_equal(
+        first.velocity.sel(sv="31"), [3053.344058, -63.091750, 31910.454757]
+    )
+    assert first.dclock.sel(sv="31").item() == 0.033749
+    assert ds.position.attrs["units"] == "km"
+    assert ds.velocity.attrs["units"] == "dm/s"
+    assert ds.clock.attrs["units"] == "us"
+    assert ds.dclock.attrs["units"] == "1e-4 us/s"
+
+
+def test_reordered_sp3_records_and_short_clock():
+    lines = fixture("minimal.sp3c").read_text().splitlines(keepends=True)
+    original = load_sp3(fixture("minimal.sp3c"))
+    # Drop the clock field on G01, swap G01 and G02, and omit G03.
+    lines[5:8] = [lines[6], lines[5][:46] + "\n"]
+    ds = load_sp3(StringIO("".join(lines)))
+    for sv in ["G01", "G02", "G04", "G32"]:
+        np.testing.assert_array_equal(ds.position.sel(sv=sv), original.position.sel(sv=sv))
+    assert ds.clock.sel(sv="G01").isnull().all()
+    assert ds.position.sel(sv="G03").isnull().all()
+    assert ds.clock.sel(sv="G03").isnull().all()
+    assert ds.velocity.isnull().all()
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "reason"),
+    [
+        ("G01G02", "G01G01", "duplicate SP3 satellite"),
+        ("PG02", "PG01", "duplicate SP3 record"),
+        ("PG02", "PG99", "undeclared satellite"),
+        ("9950.635414", "9950.635xyz", "float"),
+    ],
+)
+def test_sp3_rejects_corrupt_data(old, new, reason):
+    raw = fixture("minimal.sp3c").read_text().replace(old, new, 1)
+    with pytest.raises(ValueError, match=reason):
+        load_sp3(StringIO(raw))
+
+
 def test_sp3a_gz():
     ds = load_sp3(fixture("example1.sp3a.gz"))
     plain = load_sp3(fixture("example1.sp3a"))
@@ -28,6 +78,9 @@ def test_sp3a_gz():
 def test_sp3c():
     ds = load_sp3(fixture("igs19362.sp3c"))
     assert ds.attrs["coord_sys"] == "IGS14"
+    assert ds.attrs["version"] == "c"
+    assert ds.attrs["rinextype"] == "sp3"
+    assert ds.time.size == 96  # Header incorrectly declares two.
     assert ds.sv.size == 32
     # All times should be on the same day.
     assert ds.time.values[0].astype("datetime64[D]") == np.datetime64("2017-02-14")

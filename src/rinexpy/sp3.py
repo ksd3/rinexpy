@@ -4,19 +4,19 @@ The SP3 format is a precise-orbit text format published by the IGS:
 
 - SP3-a / SP3-c / SP3-d: https://files.igs.org/pub/data/format/
 
-Each "epoch" header begins with ``*``; subsequent lines give satellite
-position (``P`` lines) and optional velocity (``V`` lines). This module
-preallocates one big ``(n_epochs, n_sv, 3)`` array per quantity and back-
-fills it as the parse proceeds, avoiding any list-of-arrays growth pattern.
+Each epoch starts with ``*`` and contains satellite positions (``P``) and
+optional velocities (``V``). Numeric fields are decoded in bulk. Complete
+epochs follow the satellite order in the header. For partial products,
+the record identifiers place each measurement on its own satellite.
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Hashable
+from collections.abc import Iterable, Iterator
 from datetime import datetime, timedelta
+from itertools import pairwise
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 import xarray as xr
@@ -26,6 +26,85 @@ from ._types import FileLike
 from ._version import first_nonblank_line
 
 log = logging.getLogger(__name__)
+
+# Only the first 60 columns are needed. Keeping the tag lets us verify
+# the satellite order without a Python string lookup for every record.
+_RECORD = np.dtype([("tag", "S4"), ("fields", "S14", 4)])
+
+
+def _orbit_records(
+    stream: Iterable[str], times: list[datetime], offsets: list[int]
+) -> Iterator[str]:
+    """Yield P/V records, tracking the start of each epoch in the packed array."""
+    count = 0
+    for line in stream:
+        head = line[0]
+        if head in ("P", "V"):
+            count += 1
+            yield line
+        elif head == "*":
+            times.append(_parse_sp3_dt(line))
+            offsets.append(count)
+        elif line.startswith("EOF"):
+            break
+        elif not line.startswith(("EP", "EV", "   *")) and line.strip():
+            log.info("unknown SP3 line: %r", line[:80])
+    offsets.append(count)
+
+
+def _decode_orbits(
+    rows: np.ndarray, offsets: list[int], svs: list[str], has_velocity: bool
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Decode F14.6 columns and assign position and velocity records by ID."""
+    n_time, n_sv = len(offsets) - 1, len(svs)
+    kinds = ("P", "V") if has_velocity else ("P",)
+    tags = np.asarray([f"{kind}{sv:>3}" for sv in svs for kind in kinds], dtype="S4")
+    try:
+        values = rows["fields"].astype(float)
+    except ValueError:
+        # A short record may end at the Z coordinate, leaving a blank clock.
+        # Keep malformed nonblank numbers as errors.
+        fields = rows["fields"]
+        fields[np.char.strip(fields) == b""] = b"nan"
+        values = fields.astype(float)
+
+    stride = tags.size
+    if offsets == list(range(0, (n_time + 1) * stride, stride)) and np.all(
+        rows["tag"].reshape(n_time, stride) == tags
+    ):
+        # IGS products already have exactly the desired order.
+        ordered = values.reshape(n_time, n_sv, len(kinds), 4)
+    else:
+        # A missing middle record must not move the remaining values to
+        # the wrong satellites. Some abbreviated SP3-a samples omit whole
+        # ranges of PRNs, and a truncated product can end partway through.
+        index = {sv: j for j, sv in enumerate(svs)}
+        has_velocity = has_velocity or any(tag.startswith(b"V") for tag in rows["tag"])
+        ordered = np.full((n_time, n_sv, 2 if has_velocity else 1, 4), np.nan)
+        for t, (start, stop) in enumerate(pairwise(offsets)):
+            seen: set[tuple[int, int]] = set()
+            for i in range(start, stop):
+                tag = rows["tag"][i].decode("ascii")
+                sv = tag[1:].replace(" ", "")
+                if sv not in index:
+                    raise ValueError(f"SP3 record for undeclared satellite {sv!r}")
+                j, k = index[sv], int(tag[0] == "V")
+                if (j, k) in seen:
+                    raise ValueError(f"duplicate SP3 record {tag!r} at epoch {t}")
+                seen.add((j, k))
+                ordered[t, j, k] = values[i]
+
+    # Keep the interpolation input contiguous even though the clock is
+    # interleaved on disk.
+    position = np.ascontiguousarray(ordered[:, :, 0, :3])
+    clock = np.ascontiguousarray(ordered[:, :, 0, 3])
+    if has_velocity:
+        velocity = np.ascontiguousarray(ordered[:, :, 1, :3])
+        dclock = np.ascontiguousarray(ordered[:, :, 1, 3])
+    else:
+        velocity = np.full_like(position, np.nan)
+        dclock = np.full_like(clock, np.nan)
+    return position, clock, velocity, dclock
 
 
 def load_sp3(fn: FileLike, outfn: Path | None = None) -> xr.Dataset:
@@ -45,6 +124,9 @@ def load_sp3(fn: FileLike, outfn: Path | None = None) -> xr.Dataset:
         Coords: ``time`` (datetime64), ``sv`` (string), ``ECEF`` (``["x","y","z"]``).
         Data variables: ``position``, ``velocity`` (both ``(time, sv, ECEF)``),
         ``clock``, ``dclock`` (both ``(time, sv)``), ``t0`` (scalar).
+        Each series carries its SP3 units. Positions are in km, velocities
+        in dm/s, clocks in microseconds, and rates in 1e-4 microseconds/s.
+        Absent records and blank fields are NaN.
 
     Raises
     ------
@@ -55,96 +137,56 @@ def load_sp3(fn: FileLike, outfn: Path | None = None) -> xr.Dataset:
     if isinstance(fn, (str, Path)):
         fn = Path(fn).expanduser()
 
-    attrs: dict[Hashable, Any] = {}
-
     with opener(fn) as f:
         line = first_nonblank_line(f)
-        if not line or line[0] != "#":
-            raise ValueError(f"{fn}: not an SP3 file (first byte != '#')")
+        if not line.startswith(("#a", "#c", "#d")) or line[2:3] not in {"P", "V"}:
+            raise ValueError(f"{fn}: invalid SP3 header")
+        has_velocity = line[2] == "V"
         t0 = _parse_sp3_dt(line)
-        attrs["Nepoch"] = int(line[32:39])
-        attrs["coord_sys"] = line[46:51]
-        attrs["orbit_type"] = line[52:55]
-        attrs["agency"] = line[56:60]
+        attrs = {
+            "rinextype": "sp3",
+            "version": line[1],
+            "Nepoch": int(line[32:39]),
+            "coord_sys": line[46:51],
+            "orbit_type": line[52:55],
+            "agency": line[56:60],
+        }
 
         f.readline()  # second header line (gpsweek/gpssec/...)
         line = f.readline()
-        if not line or line[0] != "+":
+        if not line.startswith("+ "):
             raise ValueError(f"{fn}: SV header block missing")
-
         n_sv = int(line[3:6])
         svs = _parse_sv_chunk(line, n_sv)
-        unread = n_sv - 17
-        while unread > 0:
-            svs += _parse_sv_chunk(f.readline(), unread)
-            unread -= 17
+        for unread in range(n_sv - 17, 0, -17):
+            svs.extend(_parse_sv_chunk(f.readline(), unread))
+        if n_sv < 1 or len(set(svs)) != n_sv or "" in svs or "0" in svs:
+            raise ValueError(f"{fn}: incomplete or duplicate SP3 satellite identifiers")
 
-        # Skip remaining ``+``/``%``/``//`` header lines until the first
-        # epoch marker.
         for line in f:
             if line.startswith("*"):
                 break
         else:
             raise ValueError(f"{fn}: no epoch lines found")
 
-        ecefs: list[np.ndarray] = []
-        clocks: list[np.ndarray] = []
-        vels: list[np.ndarray] = []
-        # Pre-fill with NaN: SVs absent from a particular epoch must read
-        # back as NaN, not whatever happened to be on the heap. (georinex
-        # forgot to fill these buffers and the resulting nondeterminism
-        # was a long-standing source of confusing test failures.)
-        ecef = np.full((n_sv, 3), np.nan)
-        clock = np.full((n_sv, 2), np.nan)
-        vel = np.full((n_sv, 3), np.nan)
-        i = 0
-        times: list[datetime] = [_parse_sp3_dt(line)]
+        # The header count can be wrong (igs19362.sp3c declares 2 epochs
+        # but contains 96). Grow one packed array from the actual records.
+        times = [_parse_sp3_dt(line)]
+        offsets = [0]
+        rows = np.fromiter(_orbit_records(f, times, offsets), dtype="S60").view(_RECORD)
 
-        for line in f:
-            if not line:
-                continue
-            head = line[0]
-            if head == "*":
-                times.append(_parse_sp3_dt(line))
-                ecefs.append(ecef)
-                clocks.append(clock)
-                vels.append(vel)
-                ecef = np.full((n_sv, 3), np.nan)
-                clock = np.full((n_sv, 2), np.nan)
-                vel = np.full((n_sv, 3), np.nan)
-                i = 0
-            elif head == "P":
-                ecef[i] = (float(line[4:18]), float(line[18:32]), float(line[32:46]))
-                clock[i, 0] = float(line[46:60])
-                i += 1
-            elif head == "V":
-                vel[i - 1] = (float(line[4:18]), float(line[18:32]), float(line[32:46]))
-                clock[i - 1, 1] = float(line[46:60])
-            elif line.startswith(("EP", "EV")) or (len(line) >= 4 and line[3] == "*"):
-                continue
-            elif line.startswith("EOF"):
-                break
-            elif not line.strip():
-                continue
-            else:
-                log.info("unknown SP3 line: %r", line[:80])
-
-    ecefs.append(ecef)
-    clocks.append(clock)
-    vels.append(vel)
-    aclock = np.asarray(clocks)
-
+    position, clock, velocity, dclock = _decode_orbits(rows, offsets, svs, has_velocity)
     ds = xr.Dataset(
         coords={"time": times, "sv": svs, "ECEF": ["x", "y", "z"]},
         data_vars={
-            "position": (("time", "sv", "ECEF"), np.asarray(ecefs)),
-            "clock": (("time", "sv"), aclock[:, :, 0]),
-            "velocity": (("time", "sv", "ECEF"), np.asarray(vels)),
-            "dclock": (("time", "sv"), aclock[:, :, 1]),
+            "position": (("time", "sv", "ECEF"), position, {"units": "km"}),
+            "clock": (("time", "sv"), clock, {"units": "us"}),
+            "velocity": (("time", "sv", "ECEF"), velocity, {"units": "dm/s"}),
+            "dclock": (("time", "sv"), dclock, {"units": "1e-4 us/s"}),
+            "t0": t0,
         },
+        attrs=attrs,
     )
-    ds["t0"] = t0
-    ds.attrs = attrs
 
     if outfn is not None:
         outfn = Path(outfn).expanduser()
@@ -188,11 +230,11 @@ def _parse_sp3_dt(line: str) -> datetime:
 
 def _parse_sv_chunk(line: str, n_sv: int) -> list[str]:
     """Parse up to 17 SV labels from a single ``+`` SP3 header line."""
-    if not line or line[0] != "+":
+    if not line.startswith("+ "):
         return []
     out: list[str] = []
     for i in range(min(n_sv, 17)):
-        out.append(line[9 + i * 3 : 12 + i * 3].replace(" ", ""))
+        out.append(line[9 + i * 3 : 12 + i * 3].strip().replace(" ", ""))
     return out
 
 
