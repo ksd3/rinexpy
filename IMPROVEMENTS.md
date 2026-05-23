@@ -30,6 +30,7 @@
 6. **Accept partially padded navigation rows.** A receiver can leave just a few spaces after its last value. Stripping this padding before realigning the fixed-width cells prevents the numeric converter from treating the spaces as a number.
 7. **Reject invalid observation dates.** The fast calendar conversion checks month lengths and leap years. A record for February 30 can no longer appear silently in March.
 8. **Protect existing orbit outputs.** `load` and `load_sp3` now both accept open text handles and require `overwrite=True` to replace an existing NetCDF orbit file. This guards archived results during repeated conversions.
+9. **Retain ten-nanosecond orbit timestamps.** SP3 epochs and the header start time keep all eight fractional digits. This prevents distinct times from collapsing to the same microsecond. The dataset also records the source time system and data type.
 
 ## Measurements and verification
 

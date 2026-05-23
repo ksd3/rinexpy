@@ -81,10 +81,35 @@ def test_sp3c():
     assert ds.attrs["coord_sys"] == "IGS14"
     assert ds.attrs["version"] == "c"
     assert ds.attrs["rinextype"] == "sp3"
+    assert ds.attrs["time_system"] == "GPS"
+    assert ds.attrs["data_used"] == "ORBIT"
     assert ds.time.size == 96  # Header incorrectly declares two.
     assert ds.sv.size == 32
     # All times should be on the same day.
     assert ds.time.values[0].astype("datetime64[D]") == np.datetime64("2017-02-14")
+
+
+def test_sp3_full_epoch_precision_and_rollovers():
+    raw = fixture("minimal.sp3c").read_text().replace(" 0.00000000", " 0.12345678")
+    raw += "\n*  2017  2 14  0  0  0.12345679\n*  2017  2 14 23 59 60.00000001\n"
+    ds = load_sp3(StringIO(raw))
+    expected = np.array(
+        [
+            "2017-02-14T00:00:00.123456780",
+            "2017-02-14T00:00:00.123456790",
+            "2017-02-15T00:00:00.000000010",
+        ],
+        dtype="datetime64[ns]",
+    )
+    assert ds["t0"].values == expected[0]
+    np.testing.assert_array_equal(ds.time, expected)
+
+
+@pytest.mark.parametrize("field", [" 0.123ab678", "61.00000000"])
+def test_sp3_invalid_seconds(field):
+    raw = fixture("minimal.sp3c").read_text().replace(" 0.00000000", field)
+    with pytest.raises(ValueError, match="invalid SP3"):
+        load_sp3(StringIO(raw))
 
 
 def test_sp3d():

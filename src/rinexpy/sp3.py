@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterable, Iterator
-from datetime import datetime, timedelta
+from datetime import date, datetime
 from itertools import pairwise
 from pathlib import Path
 
@@ -30,10 +30,11 @@ log = logging.getLogger(__name__)
 # Only the first 60 columns are needed. Keeping the tag lets us verify
 # the satellite order without a Python string lookup for every record.
 _RECORD = np.dtype([("tag", "S4"), ("fields", "S14", 4)])
+_UNIX_DAY = date(1970, 1, 1).toordinal()
 
 
 def _orbit_records(
-    stream: Iterable[str], times: list[datetime], offsets: list[int]
+    stream: Iterable[str], times: list[int], offsets: list[int]
 ) -> Iterator[str]:
     """Yield P/V records, tracking the start of each epoch in the packed array."""
     count = 0
@@ -43,7 +44,7 @@ def _orbit_records(
             count += 1
             yield line
         elif head == "*":
-            times.append(_parse_sp3_dt(line))
+            times.append(_parse_sp3_ns(line))
             offsets.append(count)
         elif line.startswith("EOF"):
             break
@@ -125,7 +126,9 @@ def load_sp3(
     Returns
     -------
     xarray.Dataset
-        Coords: ``time`` (datetime64), ``sv`` (string), ``ECEF`` (``["x","y","z"]``).
+        Coords: ``time`` (datetime64[ns]), ``sv`` (string), ``ECEF`` (``["x","y","z"]``).
+        Epochs retain all eight fractional digits and stay in the time
+        system of the file, available in ``attrs["time_system"]`` when given.
         Data variables: ``position``, ``velocity`` (both ``(time, sv, ECEF)``),
         ``clock``, ``dclock`` (both ``(time, sv)``), ``t0`` (scalar).
         Each series carries its SP3 units. Positions are in km, velocities
@@ -152,11 +155,12 @@ def load_sp3(
         if not line.startswith(("#a", "#c", "#d")) or line[2:3] not in {"P", "V"}:
             raise ValueError(f"{fn}: invalid SP3 header")
         has_velocity = line[2] == "V"
-        t0 = _parse_sp3_dt(line)
+        t0 = _parse_sp3_ns(line)
         attrs = {
             "rinextype": "sp3",
             "version": line[1],
             "Nepoch": int(line[32:39]),
+            "data_used": line[40:45],
             "coord_sys": line[46:51],
             "orbit_type": line[52:55],
             "agency": line[56:60],
@@ -176,24 +180,32 @@ def load_sp3(
         for line in f:
             if line.startswith("*"):
                 break
+            if line.startswith("%c") and "time_system" not in attrs:
+                time_system = line[9:12].strip()
+                if time_system and time_system.lower() != "ccc":
+                    attrs["time_system"] = time_system
         else:
             raise ValueError(f"{fn}: no epoch lines found")
 
         # The header count can be wrong (igs19362.sp3c declares 2 epochs
         # but contains 96). Grow one packed array from the actual records.
-        times = [_parse_sp3_dt(line)]
+        times = [_parse_sp3_ns(line)]
         offsets = [0]
         rows = np.fromiter(_orbit_records(f, times, offsets), dtype="S60").view(_RECORD)
 
     position, clock, velocity, dclock = _decode_orbits(rows, offsets, svs, has_velocity)
     ds = xr.Dataset(
-        coords={"time": times, "sv": svs, "ECEF": ["x", "y", "z"]},
+        coords={
+            "time": np.asarray(times, dtype="datetime64[ns]"),
+            "sv": svs,
+            "ECEF": ["x", "y", "z"],
+        },
         data_vars={
             "position": (("time", "sv", "ECEF"), position, {"units": "km"}),
             "clock": (("time", "sv"), clock, {"units": "us"}),
             "velocity": (("time", "sv", "ECEF"), velocity, {"units": "dm/s"}),
             "dclock": (("time", "sv"), dclock, {"units": "1e-4 us/s"}),
-            "t0": t0,
+            "t0": np.datetime64(t0, "ns"),
         },
         attrs=attrs,
     )
@@ -204,37 +216,25 @@ def load_sp3(
     return ds
 
 
-def _parse_sp3_dt(line: str) -> datetime:
-    """Parse an SP3 ``* YYYY MM DD HH MM SS.SSSSSSSS`` epoch line.
+def _parse_sp3_ns(line: str) -> int:
+    """Parse F11.8 seconds without rounding through a Python datetime.
 
-    Some receivers emit ``second=60`` / ``minute=60`` / ``hour=24`` to mean
-    "rolls over to the next minute/hour/day"; we honor that here.
+    A few products use hour 24, minute 60 or second 60 during a rollover.
+    Adding those fields as a duration preserves the carry.
     """
-    deltas: list[timedelta] = []
-    hour = int(line[14:16])
-    minute = int(line[17:19])
-    second = int(line[20:22])
-    if second == 60:
-        deltas.append(timedelta(minutes=1))
-        second = 0
-    if minute == 60:
-        deltas.append(timedelta(hours=1))
-        minute = 0
-    if hour == 24:
-        deltas.append(timedelta(days=1))
-        hour = 0
-    t = datetime(
-        int(line[3:7]),
-        int(line[8:10]),
-        int(line[11:13]),
-        hour,
-        minute,
-        second,
-        int(line[23:29]),
-    )
-    for d in deltas:
-        t += d
-    return t
+    day = date(int(line[3:7]), int(line[8:10]), int(line[11:13])).toordinal() - _UNIX_DAY
+    hour, minute = int(line[14:16]), int(line[17:19])
+    sec, _, fraction = line[20:31].strip().partition(".")
+    second = int(sec)
+    if not (0 <= hour <= 24 and 0 <= minute <= 60 and 0 <= second <= 60):
+        raise ValueError(f"invalid SP3 time: {line[3:31]!r}")
+    if fraction and (len(fraction) > 8 or not fraction.isdigit()):
+        raise ValueError(f"invalid SP3 seconds: {line[20:31]!r}")
+    seconds = day * 86400 + hour * 3600 + minute * 60 + second
+    ns = seconds * 1_000_000_000 + int(fraction.ljust(9, "0"))
+    if not -(1 << 63) < ns < (1 << 63):
+        raise ValueError(f"SP3 time outside datetime64[ns] range: {line[3:31]!r}")
+    return ns
 
 
 def _parse_sv_chunk(line: str, n_sv: int) -> list[str]:
