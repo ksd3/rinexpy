@@ -11,6 +11,7 @@
 1. **Read RINEX 4 observations through `load` and `rinexobs`.** [RINEX 4.02, Table A3](https://files.igs.org/pub/data/format/rinex_4.02.pdf#page=69) adds optional digits finer than a nanosecond. Read `time` together with the 0–999 picosecond remainder `time_residual_ps` when present. Clock offsets are time coordinates in 4.x, so they stay aligned when slicing or saving to NetCDF.
 2. **Interpolate a grid of clock biases.** `interpolate_clocks(clk, times, svs=labels, max_gap=300)` aligns satellite columns once and returns seconds. A missing neighbour no longer spoils an exact measurement. The optional maximum gap avoids filling outages, and unknown satellites remain NaN. For 200 epochs by 31 satellites on `igs20010.clk`, this took 0.43 ms compared with 474 ms for the original scalar loop.
 3. **Identify power interruptions.** Observation epochs flagged by the receiver now carry `epoch_flag(time)` when a power failure occurs. A time slice retains the flag, so phase processing can start a new tracking arc.
+4. **Read the fourth GLONASS navigation row.** [RINEX 3.05](https://files.igs.org/pub/data/format/rinex305.pdf#page=74) carries status flags, inter-frequency delay, accuracy and health here. The reader now exposes `StatusFlags`, `DeltaTauN`, `URAI` and `HealthFlags`. Missing fields stay NaN.
 
 ## Speedups and optimizations
 

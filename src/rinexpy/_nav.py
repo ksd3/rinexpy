@@ -52,6 +52,7 @@ class NavBatch:
 
     fields: list[str]
     zero_missing: bool = False
+    nullable: frozenset[str] = frozenset()
     times: list[datetime] = field(default_factory=list)
     svs: list[str] = field(default_factory=list)
     raws: list[str] = field(default_factory=list)
@@ -73,10 +74,13 @@ class NavBatch:
             raw[(raw == b"") | (raw == b" " * 19)] = b"nan"
             return raw.astype(float)
 
-        # NAV 3 fills present blanks and omitted required cells with zero,
-        # leaving only omitted spare fields unpopulated.
-        raw[raw == b" " * 19] = b"0"
-        defaults = np.array([b"nan" if f.startswith("spare") else b"0" for f in self.fields])
+        # NAV 3 fills required cells with zero. Preserve an unknown
+        # GLONASS status or health flag as NaN, distinct from a zero bitmask.
+        blanks = np.array([b"nan" if f in self.nullable else b"0" for f in self.fields])
+        np.copyto(raw, blanks, where=raw == b" " * 19)
+        defaults = np.array(
+            [b"nan" if f in self.nullable or f.startswith("spare") else b"0" for f in self.fields]
+        )
         np.copyto(raw, defaults, where=raw == b"")
         try:
             return raw.astype(float)

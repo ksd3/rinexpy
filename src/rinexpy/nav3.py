@@ -232,6 +232,17 @@ _FIELDS_BY_SYS: dict[str, list[str]] = {
 }
 
 
+# IGS RINEX 3.05 Table A10 adds a fourth GLONASS broadcast orbit line.
+_GLONASS_EXTRA = ["StatusFlags", "DeltaTauN", "URAI", "HealthFlags"]
+
+
+def _system_fields(system: str, version: float) -> list[str]:
+    fields = _FIELDS_BY_SYS[system]
+    if system == "R" and version >= 3.05:
+        return fields + _GLONASS_EXTRA
+    return fields
+
+
 def _skip(stream: IO[str], n: int) -> None:
     for _ in range(n):
         stream.readline()
@@ -266,6 +277,10 @@ def rinexnav3(
     -----
     Missing trailing fields (e.g. a missing GPS ``FitIntvl``) are interpreted
     as zero, per the RINEX 3.04 spec.
+
+    RINEX 3.05 adds GLONASS ``StatusFlags``, ``DeltaTauN`` (seconds),
+    ``URAI`` and ``HealthFlags``. Blank or absent extension fields are NaN.
+    Numerical unknown-value codes in the file are retained verbatim.
     """
     if isinstance(fn, (str, Path)):
         fn = Path(fn).expanduser()
@@ -310,8 +325,13 @@ def _read_ephemerides(
         if len(body) < n_lines:
             log.warning("skipping truncated NAV record at %s for %s", t, sv)
             continue
-        if len(body) > n_lines:
-            body = body[:n_lines]
+        if system not in batches:
+            fields = _system_fields(system, header["version"])
+            nullable = frozenset(_GLONASS_EXTRA) if system == "R" else frozenset()
+            batches[system] = NavBatch(fields, zero_missing=True, nullable=nullable)
+        batch = batches[system]
+        # Legacy three-line GLONASS blocks still occur in 3.05 files.
+        # Missing extension fields are handled by the batch decoder.
 
         # Some BeiDou writers omit the spare *before* BDTWeek as
         # well as the trailing one on line 5. Restore its column before
@@ -320,9 +340,7 @@ def _read_ephemerides(
             body[4] = body[4][:23] + "\0" * 19 + body[4][23:]
         raw = pack_nav(line, body, 4)
 
-        if system not in batches:
-            batches[system] = NavBatch(_FIELDS_BY_SYS[system], zero_missing=True)
-        batches[system].add(sv, t, raw)
+        batch.add(sv, t, raw)
         if not svtypes or svtypes[-1] != system:
             svtypes.append(system)
 

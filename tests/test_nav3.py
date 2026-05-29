@@ -211,3 +211,21 @@ def test_nav3_navic_week_and_broadcast_fields(pad):
     assert ds.health.item() == 1
     assert ds.TGD.item() == -4.2e-9
     assert ds.TransTime.item() == 172800
+
+
+@pytest.mark.parametrize("version", [3.04, 3.05])
+def test_nav3_extended_glonass_broadcasts(version):
+    core = [[10, -2, 3, 1], [-11, 5, -1, -5], [12, -3, 0, 1]]
+    extended = _orbit("R01", *core, [179, 8.38e-9, 2, 3])
+    blank = _orbit("R02", *core, [None, 999999999.999, 15, None])
+    legacy = _orbit("R03", *core)
+    ds = rp.load(_nav_text(extended, blank, legacy, version=version))
+    assert ds.sv.values.tolist() == ["R01", "R02", "R03"]
+    np.testing.assert_array_equal(ds.X.values, [[10_000] * 3])
+    if version == 3.04:
+        assert "StatusFlags" not in ds
+    else:
+        np.testing.assert_array_equal(ds.StatusFlags.values, [[179, np.nan, np.nan]])
+        np.testing.assert_array_equal(ds.DeltaTauN.values, [[8.38e-9, 999999999.999, np.nan]])
+        np.testing.assert_array_equal(ds.URAI.values, [[2, 15, np.nan]])
+        np.testing.assert_array_equal(ds.HealthFlags.values, [[3, np.nan, np.nan]])
