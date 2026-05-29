@@ -7,7 +7,7 @@ This module is the roadmap-named entry point for cm-level static PPP:
 It composes the existing building blocks:
 
 - :func:`rinexpy.interp.interpolate_sp3` for precise satellite positions.
-- :func:`rinexpy.clk.interpolate_clk` for precise satellite clocks.
+- :func:`rinexpy.clk.interpolate_clocks` for precise satellite clocks.
 - :func:`rinexpy.geodesy.saastamoinen` for the wet+dry tropospheric
   slant delay.
 - :class:`rinexpy.kalman.StaticPPPFilter` (a.k.a. ``GNSSFilter``) as
@@ -34,6 +34,7 @@ specific combination.
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
 from datetime import datetime
 from typing import Any
 
@@ -41,9 +42,9 @@ import numpy as np
 import xarray as xr
 
 from .antex import apply_antex_pcv
-from .clk import interpolate_clk
+from .clk import interpolate_clocks
 from .dcb import get_bias
-from .geodesy import ecef_to_lla, phase_wind_up_correction, saastamoinen, vmf1
+from .geodesy import azimuth_elevation, ecef_to_lla, phase_wind_up_correction, saastamoinen, vmf1
 from .gpt2w import gpt2w
 from .interp import interpolate_sp3
 from .kalman import StaticPPPFilter
@@ -89,6 +90,58 @@ def _iono_free_phase(phi1_m: np.ndarray, phi2_m: np.ndarray) -> np.ndarray:
     return _ALPHA_IF * phi1_m - _BETA_IF * phi2_m
 
 
+_PRODUCT_BLOCK = 1024
+
+
+def _aligned_products(
+    sp3: xr.Dataset,
+    clk: xr.Dataset | None,
+    times: np.ndarray,
+    labels: list[str],
+    scale: float,
+    ssr: Any | None,
+    max_clock_gap: float | None,
+    max_orbit_gap: float | None,
+) -> Iterator[tuple[int, datetime, np.ndarray, np.ndarray]]:
+    """Align product columns once, then interpolate in bounded time blocks."""
+    t = sp3["time"].values
+    selected = np.flatnonzero((times >= t[0]) & (times <= t[-1]))
+    orbit = sp3[["position"]].reindex(sv=labels)
+    # A zero position is SP3's missing-record marker. Mask it before
+    # interpolation so it cannot drag neighbouring orbits toward Earth.
+    xyz = orbit.position.transpose("time", "sv", "ECEF").values * scale
+    xyz[(xyz == 0).all(axis=2)] = np.nan
+    orbit["position"] = (("time", "sv", "ECEF"), xyz, {"units": "m"})
+    for start in range(0, selected.size, _PRODUCT_BLOCK):
+        indices = selected[start : start + _PRODUCT_BLOCK]
+        epochs = times[indices]
+        pos = interpolate_sp3(orbit, epochs, extrapolate=False, max_gap=max_orbit_gap).position.values
+        if clk is None:
+            clocks = np.full(pos.shape[:2], np.nan)
+        else:
+            clocks = interpolate_clocks(clk, epochs, svs=labels, max_gap=max_clock_gap).values
+
+        if ssr is not None:
+            # One-sided velocity differences at the end avoid extrapolation.
+            step = np.where(epochs + np.timedelta64(1, "s") <= t[-1], 1, -1)
+            adjacent = epochs + step.astype("timedelta64[s]")
+            shifted = interpolate_sp3(orbit, adjacent, extrapolate=False, max_gap=max_orbit_gap)
+            velocity = (shifted.position.values - pos) * step[:, None, None]
+
+        for i, k in enumerate(indices):
+            epoch = _as_datetime(epochs[i])
+            if ssr is not None:
+                sow = _epoch_seconds_of_week(epoch)
+                for j, sv in enumerate(labels):
+                    if not np.isfinite(pos[i, j]).all():
+                        continue
+                    if ssr.has_clock(sv):
+                        base = clocks[i, j] if clk is not None else 0.0
+                        clocks[i, j] = base - ssr.clock_correction_s(sv, sow)
+                    pos[i, j] -= ssr.orbit_correction_ecef(sv, pos[i, j], velocity[i, j], sow)
+            yield int(k), epoch, pos[i], clocks[i]
+
+
 def ppp_solve(
     obs: xr.Dataset,
     sp3: xr.Dataset,
@@ -100,6 +153,8 @@ def ppp_solve(
     sigma_phase: float = 0.005,
     elevation_mask_deg: float = 7.0,
     max_epochs: int | None = None,
+    max_clock_gap: float | None = None,
+    max_orbit_gap: float | None = None,
     apply_tropo: bool = True,
     antenna: dict[str, Any] | None = None,
     gpt2w_grid: dict[str, Any] | None = None,
@@ -141,6 +196,9 @@ def ppp_solve(
     max_epochs:
         Cap on number of obs epochs to process (debugging knob).
         Default None (= every epoch).
+    max_clock_gap, max_orbit_gap:
+        Reject interpolation across clock or orbit gaps exceeding these
+        limits in seconds. Exact samples are retained. Default unlimited.
     apply_tropo:
         Whether to apply the Saastamoinen tropospheric slant correction.
         Default True.
@@ -200,7 +258,7 @@ def ppp_solve(
         raise ValueError("PPP requires CLK or SSR clock corrections")
     if sp3.sizes["time"] == 0:
         raise ValueError("empty SP3 orbit time axis")
-    code1_name, code2_name, phase1_name, phase2_name = codes
+    code1_name, code2_name, _, _ = codes
 
     # Restrict to GPS SVs - the iono-free L1/L2 frequencies above are
     # GPS-specific. Multi-GNSS PPP is a separate module.
@@ -233,66 +291,24 @@ def ppp_solve(
         sigma_phase=sigma_phase,
     )
 
-    c1 = obs[code1_name].values[:, gps_indices]
-    c2 = obs[code2_name].values[:, gps_indices]
-    l1 = obs[phase1_name].values[:, gps_indices]
-    l2 = obs[phase2_name].values[:, gps_indices]
-
-    times = obs.time.values
-    if max_epochs is not None:
-        times = times[:max_epochs]
-
+    if max_epochs is not None and max_epochs <= 0:
+        raise ValueError("max_epochs must be positive")
+    subset = obs.isel(time=slice(max_epochs), sv=gps_indices)
+    c1, c2, l1, l2 = (subset[name].transpose("time", "sv").values for name in codes)
+    times = subset.time.values.astype("datetime64[ns]", copy=False)
+    if np.isnat(times).any() or (times[1:] < times[:-1]).any():
+        raise ValueError("observation times must be valid and in chronological order")
     trace: list[dict[str, Any]] = []
-    last_epoch: datetime | None = None
+    last_time: np.datetime64 | None = None
     wind_up_cycles: dict[int, float] = {}
-    for k, t64 in enumerate(times):
-        # Skip epochs outside SP3 / CLK coverage.
-        epoch = _as_datetime(t64)
-        if (
-            epoch < _as_datetime(sp3.time.values[0])
-            or epoch > _as_datetime(sp3.time.values[-1])
-        ):
-            continue
-
-        sp3_at = interpolate_sp3(sp3, epoch)
-        sv_pos_full = sp3_at.position.values * scale  # (n_sv_sp3, 3)
-        sp3_sv_labels = [str(s) for s in sp3_at.sv.values]
-        sp3_index = {s: i for i, s in enumerate(sp3_sv_labels)}
-
-        # SV velocities (only computed if SSR orbit corrections need
-        # the radial-along-cross frame).
-        sv_velocity_full: np.ndarray | None = None
-        if ssr is not None:
-            from datetime import timedelta as _td
-            sp3_dt = interpolate_sp3(sp3, epoch + _td(seconds=1))
-            sv_velocity_full = sp3_dt.position.values * scale - sv_pos_full
-
-        sv_ecef = np.full((n_sv, 3), np.nan)
-        sat_clock_s = np.full(n_sv, np.nan)
-        epoch_sow = _epoch_seconds_of_week(epoch)
-        for j, sv in enumerate(gps_svs):
-            if sv in sp3_index:
-                pos = sv_pos_full[sp3_index[sv]]
-                if ssr is not None and sv_velocity_full is not None:
-                    vel = sv_velocity_full[sp3_index[sv]]
-                    delta = ssr.orbit_correction_ecef(sv, pos, vel, epoch_sow)
-                    pos = pos - delta
-                sv_ecef[j] = pos
-                # Standalone SSR is referenced to a zero clock. A supplied
-                # CLK product must have a valid bias for each SV used.
-                if ssr is not None and ssr.has_clock(sv):
-                    base_clk = (
-                        interpolate_clk(clk, sv, epoch) if clk is not None else 0.0
-                    )
-                    sat_clock_s[j] = base_clk - ssr.clock_correction_s(sv, epoch_sow)
-                elif clk is not None:
-                    sat_clock_s[j] = interpolate_clk(clk, sv, epoch)
-
+    for k, epoch, sv_ecef, sat_clock_s in _aligned_products(
+        sp3, clk, times, gps_svs, scale, ssr, max_clock_gap, max_orbit_gap
+    ):
         # Per-band raw observations (m).
-        pr1 = c1[k].astype(float).copy()
-        pr2 = c2[k].astype(float).copy()
-        ph1_m = (l1[k] * LAMBDA_L1).astype(float).copy()
-        ph2_m = (l2[k] * LAMBDA_L2).astype(float).copy()
+        pr1 = c1[k].astype(float)
+        pr2 = c2[k].astype(float)
+        ph1_m = np.multiply(l1[k], LAMBDA_L1, dtype=float)
+        ph2_m = np.multiply(l2[k], LAMBDA_L2, dtype=float)
 
         # Geometry at the current iterate.
         rx_guess = np.array(flt.position)
@@ -300,8 +316,7 @@ def ppp_solve(
             lat, lon, alt = ecef_to_lla(*flt.position)
         except (ValueError, ZeroDivisionError):
             lat = lon = alt = 0.0
-        elev_deg = _elevation_deg(rx_guess, sv_ecef)
-        azi_deg = _azimuth_deg(rx_guess, sv_ecef)
+        azi_deg, elev_deg = azimuth_elevation(rx_guess, sv_ecef)
 
         # ANTEX PCV: subtract from each band's code and phase.
         if antenna is not None:
@@ -403,11 +418,11 @@ def ppp_solve(
         if not usable.any():
             continue
 
-        dt = 0.0 if last_epoch is None else max(0.0, (epoch - last_epoch).total_seconds())
+        dt = 0.0 if last_time is None else float((times[k] - last_time) / np.timedelta64(1, "s"))
         flt.predict(dt=dt)
         flt.update(sv_ecef, sat_clock_s, pr_if, ph_if, tropo_m=tropo_m)
 
-        last_epoch = epoch
+        last_time = times[k]
         trace.append({
             "epoch": epoch,
             "n_used": int(usable.sum()),
@@ -518,42 +533,6 @@ def _rx_antenna_axes(rx_ecef: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     east = np.array([-sg, cg, 0.0])
     north = np.array([-sl * cg, -sl * sg, cl])
     return east, north
-
-
-def _ecef_to_enu_rotation(rx_ecef: np.ndarray) -> np.ndarray | None:
-    try:
-        lat, lon, _ = ecef_to_lla(*rx_ecef)
-    except (ValueError, ZeroDivisionError):
-        return None
-    lr, gr = np.deg2rad(lat), np.deg2rad(lon)
-    sl, cl = np.sin(lr), np.cos(lr)
-    sg, cg = np.sin(gr), np.cos(gr)
-    return np.array([
-        [-sg, cg, 0.0],
-        [-sl * cg, -sl * sg, cl],
-        [cl * cg, cl * sg, sl],
-    ])
-
-
-def _elevation_deg(rx_ecef: np.ndarray, sv_ecef: np.ndarray) -> np.ndarray:
-    """Per-SV elevation in degrees from rx_ecef, vectorised over (n_sv, 3)."""
-    R = _ecef_to_enu_rotation(rx_ecef)
-    if R is None:
-        return np.full(sv_ecef.shape[0], np.nan)
-    enu = (sv_ecef - rx_ecef) @ R.T
-    horiz = np.linalg.norm(enu[:, :2], axis=1)
-    elev = np.degrees(np.arctan2(enu[:, 2], horiz))
-    elev[np.isnan(elev)] = -1.0
-    return elev
-
-
-def _azimuth_deg(rx_ecef: np.ndarray, sv_ecef: np.ndarray) -> np.ndarray:
-    """Per-SV azimuth in degrees (0 deg = North, clockwise)."""
-    R = _ecef_to_enu_rotation(rx_ecef)
-    if R is None:
-        return np.full(sv_ecef.shape[0], np.nan)
-    enu = (sv_ecef - rx_ecef) @ R.T
-    return np.degrees(np.arctan2(enu[:, 0], enu[:, 1])) % 360.0
 
 
 __all__ = ["ppp_solve"]

@@ -47,3 +47,28 @@ def test_missing_clocks_skip_measurements_and_empty_epochs():
     for field in obs.data_vars:
         obs[field].loc[{"sv": "G01"}] = np.nan
     np.testing.assert_allclose(ppp_solve(obs, sp3, clk)["position"], actual["position"], rtol=0)
+
+
+def test_product_blocks_align_reordered_satellites_and_do_not_mutate(monkeypatch):
+    from rinexpy import ppp
+
+    obs, sp3, clk, _ = _synth_session(n_epochs=20)
+    expected = ppp_solve(obs, sp3, clk)
+    monkeypatch.setattr(ppp, "_PRODUCT_BLOCK", 3)
+    clk = clk.isel(sv=slice(None, None, -1)).transpose("sv", "time")
+    sp3 = sp3.isel(sv=[6, 2, 7, 5, 0, 4, 3, 1])
+    saved = [ds.copy(deep=True) for ds in (obs, sp3, clk)]
+    actual = ppp_solve(obs.transpose("sv", "time"), sp3, clk)
+    for ds, untouched in zip((obs, sp3, clk), saved):
+        assert ds.identical(untouched)
+    assert actual["trace"] == expected["trace"]
+
+
+def test_ppp_clock_gap_and_epoch_cap():
+    obs, sp3, clk, _ = _synth_session(n_epochs=10)
+    clk = clk.sel(time=[obs.time.values[0], obs.time.values[7]])
+    result = ppp_solve(obs, sp3, clk, max_clock_gap=60)
+    assert result["n_epochs"] == 2
+    assert ppp_solve(obs, sp3, clk, max_epochs=4)["n_epochs"] == 4
+    with pytest.raises(ValueError, match="chronological"):
+        ppp_solve(obs.isel(time=[3, 1]), sp3, clk)
