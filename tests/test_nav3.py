@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from datetime import datetime
+from io import StringIO
 
+import numpy as np
 import pytest
 import xarray as xr
 from pytest import approx
@@ -129,3 +131,65 @@ def test_nav3_vs_reference_nc(rfn, ncfn):
         if v.startswith("spare") or v in skip:
             continue
         assert truth[v].equals(nav[v]), f"mismatch on {v}"
+
+
+def _nav_text(*records: str, version=3.04) -> StringIO:
+    header = (
+        f"{version:9.2f}           NAVIGATION DATA     M (MIXED)           RINEX VERSION / TYPE\n"
+        "                                                            END OF HEADER\n"
+    )
+    return StringIO(header + "\n".join(records))
+
+
+def _orbit(sv: str, *rows: list[float | None]) -> str:
+    def cells(values):
+        return "".join(" " * 19 if v is None else f"{v: .12E}" for v in values)
+
+    lines = [f"{sv} 2026 05 29 02 00 00" + cells([1, -2, 3])]
+    lines.extend("    " + cells(values) for values in rows)
+    return "\n".join(lines)
+
+
+@pytest.mark.parametrize("fifth", [[20, 655], [20, None, 655], [20, 0, 655, 0]])
+@pytest.mark.parametrize("seventh", [[40], [40, 41], [40, 41, 42, 43]])
+def test_nav3_beidou_spares_do_not_shift_biases(fifth, seventh):
+    record = _orbit("C07", *([[1, 2, 3, 4]] * 4), fifth, [2, 0, 32, -33], seventh)
+    nav = rp.load(_nav_text(record.replace("E+", "d+")))
+    assert nav.BDTWeek.item() == 655
+    assert nav.SVacc.item() == 2
+    assert nav.SatH1.item() == 0
+    assert nav.TGD1.item() == 32
+    assert nav.TGD2.item() == -33
+    assert nav.TransTime.item() == 40
+    assert nav.AODC.item() == (41 if len(seventh) > 1 else 0)
+
+
+def test_nav3_incomplete_record_does_not_swallow_following_satellite(caplog):
+    incomplete = _orbit("G01", [1, 2, 3, 4])
+    valid = _orbit("R01", [10, -2, 3, 1], [-11, 5, -1, -5], [12, -3, 0, 1])
+    ds = rp.load(_nav_text(incomplete, valid))
+    assert "truncated" in caplog.text
+    assert ds.sv.values.tolist() == ["R01"]
+    assert ds.X.item() == 10_000
+    assert ds.dY.item() == 5_000
+    assert ds.dY2.item() == -1_000
+    assert ds.FreqNum.item() == -5
+
+
+def test_nav3_batch_handles_partial_blanks_and_one_bad_cell(caplog):
+    valid = _orbit("G01", *([[1, 2, 3, 4]] * 6), [40])
+    bad = valid.replace("G01", "G02").replace("-2.000000000000E+00", "x" * 19)
+    bad = bad.replace(" 4.000000000000E+00\n", "      \n", 1)
+    ds = rp.load(_nav_text(valid, bad))
+    assert "invalid NAV numeric field" in caplog.text
+    np.testing.assert_array_equal(ds.SVclockDrift.values, [[-2, 0]])
+    np.testing.assert_array_equal(ds.M0.values, [[4, 0]])
+    np.testing.assert_array_equal(ds.Cuc.values, [[1, 1]])
+    np.testing.assert_array_equal(ds.FitIntvl.values, [[0, 0]])
+    assert np.isnan(ds.spare0.values).all()
+
+
+def test_nav3_empty_filter_preserves_datetime_coordinate():
+    ds = rp.load(fixture("demo_nav3.17n"), use="R")
+    assert ds.time.dtype == np.dtype("datetime64[ns]")
+    assert ds.sizes == {"time": 0, "sv": 0}

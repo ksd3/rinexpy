@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
 
 import numpy as np
 import xarray as xr
+
+log = logging.getLogger(__name__)
 
 # RINEX reports these GLONASS and SBAS components in km, km/s and km/s².
 KM_FIELDS = frozenset({"X", "Y", "Z", "dX", "dY", "dZ", "dX2", "dY2", "dZ2"})
@@ -48,6 +51,7 @@ class NavBatch:
     """One constellation's records, in the order they appeared in the file."""
 
     fields: list[str]
+    zero_missing: bool = False
     times: list[datetime] = field(default_factory=list)
     svs: list[str] = field(default_factory=list)
     raws: list[str] = field(default_factory=list)
@@ -65,8 +69,28 @@ class NavBatch:
         """Cast all D19.12 cells in a single pass, including adjacent signs."""
         width = len(self.fields)
         raw = np.asarray(self.raws, dtype=f"S{width * 19}").view("S19").reshape(-1, width)
-        raw[(raw == b"") | (raw == b" " * 19)] = b"nan"
-        return raw.astype(float)
+        if not self.zero_missing:
+            raw[(raw == b"") | (raw == b" " * 19)] = b"nan"
+            return raw.astype(float)
+
+        # NAV 3 fills present blanks and omitted required cells with zero,
+        # leaving only omitted spare fields unpopulated.
+        raw[raw == b" " * 19] = b"0"
+        defaults = np.array([b"nan" if f.startswith("spare") else b"0" for f in self.fields])
+        np.copyto(raw, defaults, where=raw == b"")
+        try:
+            return raw.astype(float)
+        except ValueError:
+            # Preserve NAV 3's tolerance for malformed numeric fields. Keep
+            # the scalar fallback off the common path for valid products.
+            log.warning("invalid NAV numeric field, substituting zero")
+            values = np.zeros(raw.shape)
+            for idx, cell in np.ndenumerate(raw):
+                try:
+                    values[idx] = float(cell)
+                except ValueError:
+                    pass
+            return values
 
 
 def nav_dataset(batches: dict[str, NavBatch]) -> xr.Dataset:
@@ -76,17 +100,14 @@ def nav_dataset(batches: dict[str, NavBatch]) -> xr.Dataset:
     time_index = {t: i for i, t in enumerate(epochs)}
     sv_index = {sv: i for i, sv in enumerate(labels)}
 
-    # Separate allocations let callers keep a subset of variables without
-    # pinning the full (often very sparse) mixed-constellation array.
-    shape = (len(epochs), len(labels))
-    data: dict[str, np.ndarray] = {}
+    fields = list(dict.fromkeys(f for system in sorted(batches) for f in batches[system].fields))
+    buffer = np.full((len(fields), len(epochs), len(labels)), np.nan)
+    data = dict(zip(fields, buffer, strict=True))
     for system in sorted(batches):
         batch = batches[system]
         it = np.fromiter(map(time_index.__getitem__, batch.times), np.intp)
         js = np.fromiter(map(sv_index.__getitem__, batch.svs), np.intp)
         for name, values in zip(batch.fields, batch.decode().T, strict=True):
-            if name not in data:
-                data[name] = np.full(shape, np.nan)
             if system in {"R", "S"} and name in KM_FIELDS:
                 values *= 1000.0
             data[name][it, js] = values
