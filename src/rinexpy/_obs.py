@@ -1,0 +1,152 @@
+"""Batched projection of fixed-width RINEX observations into dense arrays."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+import numpy as np
+import xarray as xr
+
+from . import _jit, _native
+
+# RINEX 2 and 3/4 share exactly the same on-disk cell layout. An OBS2
+# continuation line starts a fresh group of five cells.
+_CELL = np.dtype([("value", "S14"), ("lli", "u1"), ("ssi", "u1")])
+_INDICATOR = np.full(256, np.nan)
+_INDICATOR[ord("0") : ord("9") + 1] = np.arange(10)
+_BATCH_BYTES = 1 << 20
+
+
+def _numbers(cells: np.ndarray) -> np.ndarray:
+    """Parse measurement fields without treating blank cells as zero."""
+    values = cells["value"].copy()
+    values[values == b" " * 14] = b"nan"
+    try:
+        return values.astype(np.float64)
+    except ValueError:
+        # A damaged field must not invalidate all other satellites in the
+        # batch, or shift subsequent measurements to a different column.
+        out = np.full(values.shape, np.nan)
+        for i, value in enumerate(values.flat):
+            try:
+                out.flat[i] = float(value)
+            except ValueError:
+                pass
+        return out
+
+
+class ObservationRows:
+    """Collect only selected observations from a single signal layout.
+
+    Raw text is decoded in batches of about one MiB. Until the final
+    satellite list is known we retain *observed* rows only, including their
+    epoch and local satellite indices, with no per-system dense arrays.
+    """
+
+    def __init__(
+        self,
+        names: list[str],
+        indices: Sequence[int],
+        indicators: dict[str, int],
+        *,
+        use_native: bool,
+        use_jit: bool,
+    ) -> None:
+        self.names = [*names, *indicators]
+        self.satellites: dict[str, int] = {}
+        self._fields = len(names)
+        self._indicators = list(indicators.values())
+        self._decoder = (
+            _native.decode_obs_batch if use_native else _jit.decode_obs_batch if use_jit else None
+        )
+
+        # Decode a contiguous prefix/suffix selection without ever packing
+        # the rest of the line. For a sparse mask gather only chosen cells.
+        first = int(indices[0]) if len(indices) else 0
+        span = int(indices[-1]) + 1 - first if len(indices) else 0
+        self._start = first * _CELL.itemsize
+        self._width = span * _CELL.itemsize
+        self._select = None if span == len(indices) else np.asarray(indices, dtype=np.intp) - first
+        self._stop = self._start + self._width
+        # Limit row overhead as well as total text for narrow selections.
+        self._batch_size = min(8192, max(1, _BATCH_BYTES // max(self._width, 1)))
+        self._times: list[int] = []
+        self._svs: list[int] = []
+        self._lines: list[str] = []
+        self._batches: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+
+    def append(self, epoch: int, sv: str, raw: str) -> None:
+        """Record a row, retaining its SV even if no signal matched."""
+        index = self.satellites.setdefault(sv, len(self.satellites))
+        if not self._fields:
+            return
+        self._times.append(epoch)
+        self._svs.append(index)
+        self._lines.append(raw[self._start : self._stop])
+        if len(self._lines) >= self._batch_size:
+            self._flush()
+
+    def _decode(self) -> np.ndarray:
+        n = len(self._lines)
+        width = self._width
+        text = "".join(row.ljust(width) for row in self._lines)
+        # Receivers often omit trailing blanks. In particular, a line may
+        # end at a completely missing observation or between LLI and SSI.
+        flat = text.replace("\n", " ").replace("\r", " ").encode("ascii", errors="replace")
+        cells = np.frombuffer(flat, dtype=_CELL).reshape(n, -1)
+        if self._select is not None:
+            cells = cells.take(self._select, axis=1)
+
+        if self._decoder is not None:
+            decoded = self._decoder(cells.view(np.uint8).reshape(-1), n, self._fields)
+            # The optional kernels produce triples. Keep only the requested
+            # outputs so missing indicators don't triple the working set.
+            selected = [*range(0, self._fields * 3, 3), *self._indicators]
+            return decoded[:, selected]
+
+        values = _numbers(cells)
+        if not self._indicators:
+            return values
+        out = np.empty((n, len(self.names)))
+        out[:, : self._fields] = values
+        for j, col in enumerate(self._indicators, start=self._fields):
+            field, indicator = divmod(col, 3)
+            key = "lli" if indicator == 1 else "ssi"
+            out[:, j] = _INDICATOR[cells[key][:, field]]
+        return out
+
+    def _flush(self) -> None:
+        if self._lines:
+            self._batches.append((np.asarray(self._times), np.asarray(self._svs), self._decode()))
+            self._times.clear()
+            self._svs.clear()
+            self._lines.clear()
+
+    def write(self, indices: dict[str, int], variables: dict[str, np.ndarray]) -> None:
+        """Project batches directly into the final time-by-SV arrays."""
+        self._flush()
+        to_global = np.asarray([indices[sv] for sv in self.satellites])
+        for times, svs, values in self._batches:
+            positions = times * len(indices) + to_global[svs]
+            for name, column in zip(self.names, values.T):
+                variables[name].ravel()[positions] = column
+        self._batches.clear()
+
+
+def assemble_observations(
+    groups: Sequence[ObservationRows],
+    times: list[int],
+    names: Sequence[str],
+) -> xr.Dataset:
+    """Allocate each output variable once, even across shared signal codes."""
+    svs = sorted({sv for group in groups for sv in group.satellites})
+    coords = {"sv": svs, "time": np.asarray(times, dtype=np.int64).view("datetime64[ns]")}
+    if not svs or not times:
+        return xr.Dataset(coords=coords)
+    indices = {sv: j for j, sv in enumerate(svs)}
+    variables = {name: np.full((len(times), len(svs)), np.nan) for name in dict.fromkeys(names)}
+    for group in groups:
+        group.write(indices, variables)
+    return xr.Dataset(
+        {name: (("time", "sv"), array) for name, array in variables.items()}, coords=coords
+    )

@@ -23,6 +23,7 @@
 6. **Parse navigation blocks by constellation.** RINEX 3 files repeat times and satellite-specific column layouts. Sharing parsed epochs and decoding aligned 19-character cells together avoids repeated column searches. On 15 warm runs, mixed ELKO reads fell from 28.3 to 11.6 ms and VILL from 46.9 to 24.1 ms.
 7. **Index distinct navigation timestamps once.** Reused clock fields avoid repeatedly parsing the same epoch for different satellites. The time-only scan on `brdc2800.15n` fell from 0.66 to 0.30 ms and the VILL scan from 9.36 to 7.77 ms over 15 warm runs.
 8. **Align precise products before the filter loop.** Orbit and clock columns are matched to the observation satellites once. The solver interpolates up to 1,024 epochs together and reuses azimuth and elevation calculations. In five warm runs of the 2,880-epoch, ten-satellite synthetic test, the median dropped from 3.79 s to 0.26 s. Both solutions ended 0.76 mm from the simulated station. Use `max_clock_gap` or `max_orbit_gap` in seconds to restrict interpolation.
+9. **Only decode requested observation columns.** Per-system batches share final arrays and limit the raw text held for conversion. On the expanded 2,880-epoch CEBR file, five warm NumPy runs went from 535 to 141 ms for all observations and from 610 to 47.6 ms for `C1C` and `L1C`. The latter filter now avoids paying for discarded signals. Run `uv run python benchmarks/bench_observations.py` to compare the workloads.
 
 ## Correctness and interoperability
 
