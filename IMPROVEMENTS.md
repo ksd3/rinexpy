@@ -37,6 +37,7 @@
 9. **Retain ten-nanosecond orbit timestamps.** SP3 epochs and the header start time keep all eight fractional digits. This prevents distinct times from collapsing to the same microsecond. The dataset also records the source time system and data type.
 10. **Place NavIC parameters in the right columns.** Restoring `IDOT` aligns the week, health, time delay and transmission fields with [RINEX 3.05, Tables A18–A19](https://files.igs.org/pub/data/format/rinex305.pdf#page=83). Use `IRNWeek` for NavIC. `BDTWeek` remains the BeiDou field.
 11. **Use the right orbit units and reject empty positioning solutions.** `ppp_solve` converts labelled kilometres to metres, accepts array-valued station coordinates and excludes missing clocks. A synthetic test previously left the station 22.9 m away at its starting position. With corrected units it recovers the station within 0.1 m. Unlabelled custom positions still mean metres. PPP now needs CLK or SSR clocks, skips epochs without measurements, reports satellite counts as `n_used` and raises when no usable coverage remains.
+12. **Export complete SP3 satellite lists and times.** The writer now handles all 17 identifiers per continuation line and the longer SP3-d lists. It derives time fields from the selected epochs. GeoRinex read back 32- and 116-satellite samples with the right IDs, times, coordinates and clocks. Formatting `igs19362.sp3c` took 1.84 ms instead of 7.28 ms in a pinned-core test.
 
 ## Measurements and verification
 

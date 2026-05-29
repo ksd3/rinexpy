@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterable, Iterator
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from itertools import pairwise
 from pathlib import Path
 
@@ -31,11 +31,12 @@ log = logging.getLogger(__name__)
 # the satellite order without a Python string lookup for every record.
 _RECORD = np.dtype([("tag", "S4"), ("fields", "S14", 4)])
 _UNIX_DAY = date(1970, 1, 1).toordinal()
+_GPS_DAY = date(1980, 1, 6).toordinal() - _UNIX_DAY
+_TICKS_PER_SECOND = 100_000_000  # SP3 F11.8 timestamps
+_MISSING_CLOCK = 999999.999999
 
 
-def _orbit_records(
-    stream: Iterable[str], times: list[int], offsets: list[int]
-) -> Iterator[str]:
+def _orbit_records(stream: Iterable[str], times: list[int], offsets: list[int]) -> Iterator[str]:
     """Yield P/V records, tracking the start of each epoch in the packed array."""
     count = 0
     for line in stream:
@@ -166,7 +167,12 @@ def load_sp3(
             "agency": line[56:60],
         }
 
-        f.readline()  # second header line (gpsweek/gpssec/...)
+        interval = f.readline()[24:38].strip()
+        if interval:
+            try:
+                attrs["interval"] = float(interval)
+            except ValueError:
+                log.debug("invalid SP3 interval: %r", interval)
         line = f.readline()
         if not line.startswith("+ "):
             raise ValueError(f"{fn}: SV header block missing")
@@ -247,78 +253,167 @@ def _parse_sv_chunk(line: str, n_sv: int) -> list[str]:
     return out
 
 
-def write_sp3(ds: xr.Dataset, outpath, *, version: str = "c") -> Path:
-    """Write an SP3 dataset back to disk in SP3-c or SP3-d format.
+def _format_time(ticks: int) -> str:
+    """Format one 10 ns epoch without losing time to floating-point rounding."""
+    sec, fraction = divmod(ticks, _TICKS_PER_SECOND)
+    t = datetime(1970, 1, 1) + timedelta(seconds=sec)
+    return (
+        f"{t.year:4d} {t.month:2d} {t.day:2d} {t.hour:2d} {t.minute:2d} "
+        f"{t.second:2d}.{fraction:08d}"
+    )
 
-    Round-trip companion to :func:`load_sp3`. The output mimics IGS
-    conventions: a 22-line header followed by per-epoch ``*`` time
-    lines and per-SV ``P`` records.
+
+def _satellite_id(label: str) -> str:
+    """SP3-c/d identifiers require a constellation and two PRN digits."""
+    sv = label.strip()
+    if sv.isdigit():  # Numeric SP3-a IDs identify GPS satellites.
+        sv = "G" + sv
+    if (
+        not 2 <= len(sv) <= 3
+        or not sv.isascii()
+        or not sv[0].isalpha()
+        or not sv[1:].isdigit()
+        or int(sv[1:]) == 0
+    ):
+        raise ValueError(f"invalid SP3 satellite ID: {label!r}")
+    return sv[0].upper() + sv[1:].zfill(2)
+
+
+def _format_header(ds: xr.Dataset, version: str, svs: list[str], ticks: list[int]) -> str:
+    """Build the SP3-c/d header from the actual output axes."""
+    # Compute the Gregorian date, week and MJD in the same time system.
+    days, day_fraction = divmod(ticks[0], 86400 * _TICKS_PER_SECOND)
+    week, weekday = divmod(days - _GPS_DAY, 7)
+    sow = weekday * 86400 + day_fraction / _TICKS_PER_SECOND
+    mjd = 44244 + days - _GPS_DAY
+    fraction = day_fraction / (86400 * _TICKS_PER_SECOND)
+    if len(ticks) > 1:
+        interval = (ticks[1] - ticks[0]) / _TICKS_PER_SECOND
+    else:
+        interval = float(ds.attrs.get("interval", 0.0))
+    if not (0 <= interval < 100000 and 0 <= week <= 9999 and mjd <= 99999):
+        raise ValueError("SP3 epoch or interval does not fit the header")
+
+    def field(key: str, default: str, width: int) -> str:
+        value = str(ds.attrs.get(key, default))
+        if len(value) > width or not value.isascii() or not value.isprintable():
+            raise ValueError(f"invalid SP3 {key}: {value!r}")
+        return value.rjust(width)
+
+    data_used = field("data_used", "ORBIT", 5)
+    coord_sys = field("coord_sys", "IGS14", 5)
+    orbit_type = field("orbit_type", "FIT", 3)
+    agency = field("agency", "IGS", 4)
+    time_system = field("time_system", "GPS", 3)
+    systems = {sv[0] for sv in svs}
+    system = systems.pop() if len(systems) == 1 else "M"
+    lines = [
+        f"#{version}P{_format_time(ticks[0])} {len(ticks):7d} "
+        f"{data_used} {coord_sys} {orbit_type} {agency}\n",
+        f"## {week:4d} {sow:15.8f} {interval:14.8f} {mjd:5d} {fraction:15.13f}\n",
+    ]
+
+    # The first identifier on every line begins in column 10. SP3-d
+    # extends both blocks beyond five lines for more than 85 satellites.
+    n_lines = max(5, (len(svs) + 16) // 17)
+    padded = svs + ["  0"] * (n_lines * 17 - len(svs))
+    for start in range(0, len(padded), 17):
+        prefix = f"+  {len(svs):3d}   " if start == 0 else "+        "
+        lines.append(prefix + "".join(padded[start : start + 17]) + "\n")
+    lines.extend(["++       " + "  0" * 17 + "\n"] * n_lines)
+    lines.extend(
+        [
+            f"%c {system}  cc {time_system} ccc cccc cccc cccc cccc ccccc ccccc ccccc ccccc\n",
+            "%c cc cc ccc ccc cccc cccc cccc cccc ccccc ccccc ccccc ccccc\n",
+            "%f  1.2500000  1.025000000  0.00000000000  0.000000000000000\n",
+            "%f  0.0000000  0.000000000  0.00000000000  0.000000000000000\n",
+            "%i    0    0    0    0      0      0      0      0         0\n" * 2,
+            "/* Generated by rinexpy\n",
+            "/* \n" * 3,
+        ]
+    )
+    return "".join(lines)
+
+
+def write_sp3(ds: xr.Dataset, outpath: Path | str, *, version: str = "c") -> Path:
+    """Write an SP3-c or SP3-d orbit product.
+
+    Parameters
+    ----------
+    ds:
+        Dataset with time and satellite coordinates and position vectors
+        in km, as returned by :func:`load_sp3`. Clocks are in microseconds.
+        Time tags are rounded to the nearest 10 ns. Numeric SP3-a labels
+        are written with the GPS prefix. The header preserves the frame,
+        orbit type, agency and time system (GPS when unspecified).
+    outpath:
+        Text file to create or replace.
+    version:
+        Use ``"c"`` for up to 85 satellites or ``"d"`` for up to 999.
+
+    Returns
+    -------
+    pathlib.Path
+        The path written.
+
+    Raises
+    ------
+    ValueError
+        For invalid or duplicate identifiers, unsupported versions,
+        non-increasing times or values too large for the SP3 fields.
     """
+    if version not in {"c", "d"}:
+        raise ValueError(f"unsupported SP3 version {version!r}")
+    limit = 85 if version == "c" else 999
+    if not 1 <= ds.sizes.get("sv", 0) <= limit:
+        raise ValueError(f"SP3-{version} requires 1 to {limit} satellites")
+    if not 1 <= ds.sizes.get("time", 0) <= 9_999_999:
+        raise ValueError("SP3 requires 1 to 9999999 epochs")
+    if "position" not in ds or ds.sizes.get("ECEF") != 3:
+        raise ValueError("SP3 requires three position components per satellite and epoch")
+    svs = [_satellite_id(str(sv)) for sv in ds.sv.values]
+    if len(set(svs)) != len(svs):
+        raise ValueError("duplicate SP3 satellite IDs")
+    times = ds.time.values
+    if times.dtype.kind != "M" or np.isnat(times).any():
+        raise ValueError("SP3 requires finite datetime epochs")
+    ns_times = times.astype("datetime64[ns]", copy=False)
+    if times.dtype != ns_times.dtype and not np.array_equal(ns_times.astype(times.dtype), times):
+        raise ValueError("SP3 time outside datetime64[ns] range")
+    ns = ns_times.view(np.int64)
+    ticks = ns // 10 + (ns % 10 >= 5)
+    if np.any(np.diff(ticks) <= 0):
+        raise ValueError("SP3 epochs must be strictly increasing at 10 ns precision")
+    tick_list = ticks.tolist()
+    header = _format_header(ds, version, svs, tick_list)
+
+    if "ECEF" in ds.coords:
+        axes = [str(axis).lower() for axis in ds.ECEF.values]
+        if axes != list("xyz"):
+            if set(axes) != set("xyz"):
+                raise ValueError("SP3 requires x, y and z coordinates")
+            ds = ds.isel(ECEF=[axes.index(axis) for axis in "xyz"])
+    records = np.empty((len(ticks), len(svs), 4))
+    xyz = records[:, :, :3]
+    xyz[:] = ds.position.transpose("time", "sv", "ECEF").values
+    xyz[~np.isfinite(xyz).all(axis=-1)] = 0.0
+    clocks = records[:, :, 3]
+    if "clock" in ds:
+        clocks[:] = ds.clock.transpose("time", "sv").values
+        clocks[~np.isfinite(clocks)] = _MISSING_CLOCK
+    else:
+        clocks.fill(_MISSING_CLOCK)
+    if any(len(f"{value:.6f}") > 14 for value in (records.min(), records.max())):
+        raise ValueError("SP3 value exceeds F14.6 field width, check position and clock units")
+
+    # Format and write one epoch at a time. All IDs have been validated.
+    pattern = "".join(f"P{sv}" + "%14.6f" * 4 + "\n" for sv in svs)
     out = Path(outpath).expanduser()
-    times = ds.time.values.astype("datetime64[us]")
-    n_t = times.size
-    sv_list = list(ds.sv.values)
-    n_sv = len(sv_list)
-    pos = ds.position.values
-    clock = (ds["clock"].values if "clock" in ds.data_vars
-             else np.full((n_t, n_sv), 999999.999999))
-
-    t0 = times[0].astype("datetime64[us]").tolist()
-    if t0.tzinfo is not None:
-        t0 = t0.replace(tzinfo=None)
-    gps_epoch = datetime(1980, 1, 6)
-    total_sec = (t0 - gps_epoch).total_seconds()
-    gps_week = int(total_sec // (7 * 86400))
-    sow = total_sec - gps_week * 7 * 86400
-
-    with out.open("w") as f:
-        f.write(
-            f"#{version}P{t0.year:4d} {t0.month:2d} {t0.day:2d} "
-            f"{t0.hour:2d} {t0.minute:2d} {t0.second + t0.microsecond*1e-6:11.8f}"
-            f" {n_t:7d} ORBIT IGS14 FIT  IGS\n"
-        )
-        f.write(
-            f"## {gps_week:4d} {sow:15.8f} {0:14.8f} {0:5d} {0:15.13f}\n"
-        )
-        sv_ids_per_line = 17
-        for li in range(5):
-            start = li * sv_ids_per_line
-            chunk = sv_list[start:start + sv_ids_per_line]
-            ids = "".join(str(s).rjust(3) for s in chunk)
-            ids = ids.ljust(sv_ids_per_line * 3)
-            prefix = f"+   {n_sv:2d}   " if li == 0 else "+         "
-            f.write(f"{prefix}{ids}\n")
-        for li in range(5):
-            ids = "".join(" 00" for _ in range(sv_ids_per_line))
-            f.write(f"++         {ids}\n")
-        f.write("%c G  cc GPS ccc cccc cccc cccc cccc ccccc ccccc ccccc ccccc\n")
-        f.write("%c cc cc ccc ccc cccc cccc cccc cccc ccccc ccccc ccccc ccccc\n")
-        f.write("%f  1.2500000  1.025000000  0.00000000000  0.000000000000000\n")
-        f.write("%f  0.0000000  0.000000000  0.00000000000  0.000000000000000\n")
-        f.write("%i    0    0    0    0      0      0      0      0         0\n")
-        f.write("%i    0    0    0    0      0      0      0      0         0\n")
-        for _ in range(4):
-            f.write("/* Generated by rinexpy.sp3.write_sp3\n")
-        for ti in range(n_t):
-            t = times[ti].astype("datetime64[us]").tolist()
-            if t.tzinfo is not None:
-                t = t.replace(tzinfo=None)
-            f.write(
-                f"*  {t.year:4d} {t.month:2d} {t.day:2d} "
-                f"{t.hour:2d} {t.minute:2d} "
-                f"{t.second + t.microsecond * 1e-6:11.8f}\n"
-            )
-            for si, sv in enumerate(sv_list):
-                px, py, pz = pos[ti, si]
-                if not np.isfinite(px):
-                    px = py = pz = 0.0
-                clk = clock[ti, si] if clock is not None else 999999.999999
-                if not np.isfinite(clk):
-                    clk = 999999.999999
-                f.write(
-                    f"P{str(sv):>3s}{px:14.6f}{py:14.6f}{pz:14.6f}"
-                    f"{clk:14.6f}\n"
-                )
+    with out.open("w", encoding="ascii") as f:
+        f.write(header)
+        for tick, block in zip(tick_list, records):
+            f.write(f"*  {_format_time(tick)}\n")
+            f.write(pattern % tuple(block.ravel().tolist()))
         f.write("EOF\n")
     return out
 
@@ -362,4 +457,4 @@ def stitch_sp3(*paths) -> xr.Dataset:
     return combined
 
 
-__all__ = ["load_sp3", "stitch_sp3"]
+__all__ = ["load_sp3", "stitch_sp3", "write_sp3"]
