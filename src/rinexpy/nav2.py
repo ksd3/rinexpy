@@ -5,14 +5,13 @@ from __future__ import annotations
 import logging
 from datetime import datetime
 from pathlib import Path
-from typing import IO
 
 import numpy as np
 import xarray as xr
 
 from ._common import fortran_float
 from ._io import opener
-from ._nav import NavBatch, nav_blocks, nav_dataset, pack_nav
+from ._nav import NavBatch, nav_blocks, nav_dataset, nav_times, pack_nav
 from ._time import parse_nav2_epoch
 from ._types import FileLike
 from .headers import navheader2
@@ -108,12 +107,6 @@ _FIELDS_BY_SYS: dict[str, list[str]] = {
 _FILETYPE_TO_SYS: dict[str, str] = {"N": "G", "G": "R", "E": "E"}
 
 
-def _skip(stream: IO[str], n: int) -> None:
-    """Advance ``stream`` past ``n`` lines."""
-    for _ in range(n):
-        stream.readline()
-
-
 def rinexnav2(
     fn: FileLike,
     *,
@@ -160,11 +153,16 @@ def rinexnav2(
         batch = NavBatch(_FIELDS_BY_SYS[sv_letter])
         nl_extra = _NL_BY_SYS[sv_letter]
 
+        epoch_cache: dict[str, datetime] = {}
         for line, body in nav_blocks(f):
-            try:
-                t = parse_nav2_epoch(line)
-            except ValueError:
-                continue
+            key = line[2:22]
+            t = epoch_cache.get(key)
+            if t is None:
+                try:
+                    t = parse_nav2_epoch(line)
+                except ValueError:
+                    continue
+                epoch_cache[key] = t
 
             # NAV files can be ordered by satellite or transmission time,
             # so an epoch beyond the window does not end the search.
@@ -213,7 +211,6 @@ def navtime2(fn: FileLike) -> np.ndarray:
     numpy.ndarray
         Sorted, unique ``datetime64[ms]`` array of epoch times.
     """
-    times: list[datetime] = []
     with opener(fn) as f:
         header = navheader2(f)
         try:
@@ -224,17 +221,8 @@ def navtime2(fn: FileLike) -> np.ndarray:
             ) from e
         nl_extra = _NL_BY_SYS[sv_letter]
 
-        while True:
-            line = f.readline()
-            if not line:
-                break
-            try:
-                times.append(parse_nav2_epoch(line))
-            except ValueError:
-                continue
-            _skip(f, nl_extra)
-
-    return np.unique(np.asarray(times, dtype="datetime64[ms]"))
+        heads = (line for line, body in nav_blocks(f) if len(body) >= nl_extra)
+        return nav_times(heads, version=2)
 
 
 __all__ = ["navtime2", "rinexnav2"]

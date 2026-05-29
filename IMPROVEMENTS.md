@@ -21,6 +21,7 @@
 4. **Read precise orbits in blocks while checking satellite IDs.** In a sparse epoch, a missing line could shift every following position to the wrong satellite. The decoder checks the record order, places partial epochs by ID and labels the [SP3 units](https://files.igs.org/pub/data/format/sp3d.pdf). Direct reads of `igs19362.sp3c` fell from 2.46 to 1.41 ms in a pinned-core run.
 5. **Interpolate orbits in bounded NumPy blocks.** Computing Lagrange weights for many queries together reduced 2,880 interpolations on `igs19362.sp3c` from 82.0 to 2.2 ms without the extension. Native timing stayed around 1.5 ms. Both paths subtract the origin before floating-point arithmetic, preserve exact samples next to gaps, retain units and support `max_gap` and `extrapolate=False`. Extrapolation stays enabled by default for compatibility.
 6. **Parse navigation blocks by constellation.** RINEX 3 files repeat times and satellite-specific column layouts. Sharing parsed epochs and decoding aligned 19-character cells together avoids repeated column searches. On 15 warm runs, mixed ELKO reads fell from 28.3 to 11.6 ms and VILL from 46.9 to 24.1 ms.
+7. **Index distinct navigation timestamps once.** Reused clock fields avoid repeatedly parsing the same epoch for different satellites. The time-only scan on `brdc2800.15n` fell from 0.66 to 0.30 ms and the VILL scan from 9.36 to 7.77 ms over 15 warm runs.
 
 ## Correctness and interoperability
 

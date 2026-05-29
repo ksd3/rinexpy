@@ -10,6 +10,8 @@ from datetime import datetime
 import numpy as np
 import xarray as xr
 
+from ._time import datetime_to_ns, parse_nav2_epoch, parse_nav3_epoch
+
 log = logging.getLogger(__name__)
 
 # RINEX reports these GLONASS and SBAS components in km, km/s and km/s².
@@ -34,6 +36,24 @@ def nav_blocks(stream: Iterable[str]) -> Iterator[tuple[str, list[str]]]:
             body = []
     if head:
         yield head, body
+
+
+def nav_times(headers: Iterable[str], *, version: int) -> np.ndarray:
+    """Parse each distinct clock field once, even across many satellites."""
+    parser = parse_nav2_epoch if version == 2 else parse_nav3_epoch
+    # Version 2 uses a two-character PRN and versions 3/4 use three.
+    start = 2 if version == 2 else 3
+    stamps = {line[start : start + 20] for line in headers}
+    prefix = " " * start
+    times: set[int] = set()
+    for stamp in stamps:
+        try:
+            epoch = parser(prefix + stamp)
+        except ValueError:
+            continue
+        # Distinct padding choices can represent the same epoch.
+        times.add(datetime_to_ns(epoch) // 1_000_000)
+    return np.asarray(sorted(times), dtype="datetime64[ms]")
 
 
 def pack_nav(head: str, body: list[str], start: int) -> str:

@@ -11,13 +11,13 @@ import logging
 from collections.abc import Hashable, Iterable
 from datetime import datetime
 from pathlib import Path
-from typing import IO, Any
+from typing import Any
 
 import numpy as np
 import xarray as xr
 
 from ._io import opener
-from ._nav import NavBatch, nav_blocks, nav_dataset, pack_nav
+from ._nav import NavBatch, nav_blocks, nav_dataset, nav_times, pack_nav
 from ._time import parse_nav3_epoch
 from ._types import FileLike
 from .headers import navheader3
@@ -243,11 +243,6 @@ def _system_fields(system: str, version: float) -> list[str]:
     return fields
 
 
-def _skip(stream: IO[str], n: int) -> None:
-    for _ in range(n):
-        stream.readline()
-
-
 def rinexnav3(
     fn: FileLike,
     *,
@@ -370,18 +365,14 @@ def _read_ephemerides(
 
 def navtime3(fn: FileLike) -> np.ndarray:
     """Return all unique epoch timestamps in a RINEX-3 NAV file."""
-    times: list[datetime] = []
     with opener(fn) as f:
         navheader3(f)
-        for line in f:
-            try:
-                times.append(parse_nav3_epoch(line))
-            except ValueError:
-                continue
-            n_lines = _NL_BY_SYS.get(line[0])
-            if n_lines is not None:
-                _skip(f, n_lines)
-    return np.unique(np.asarray(times, dtype="datetime64[ms]"))
+        heads = (
+            line
+            for line, body in nav_blocks(f)
+            if line[0] in _NL_BY_SYS and len(body) >= _NL_BY_SYS[line[0]]
+        )
+        return nav_times(heads, version=3)
 
 
 __all__ = ["navtime3", "rinexnav3"]

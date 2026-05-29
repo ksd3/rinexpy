@@ -229,3 +229,14 @@ def test_nav3_extended_glonass_broadcasts(version):
         np.testing.assert_array_equal(ds.DeltaTauN.values, [[8.38e-9, 999999999.999, np.nan]])
         np.testing.assert_array_equal(ds.URAI.values, [[2, 15, np.nan]])
         np.testing.assert_array_equal(ds.HealthFlags.values, [[3, np.nan, np.nan]])
+
+
+def test_navtime3_matches_filtered_truncated_records():
+    first = _orbit("R01", *([[1, 2, 3, -1]] * 3))
+    duplicate = first.replace("R01", "R02").replace("05 29 02", " 5 29  2")
+    truncated = _orbit("G09", [1, 2, 3, 4]).replace("02 00 00", "03 00 00")
+    later = first.replace("02 00 00", "04 00 00")
+    text = _nav_text(later, truncated, first, duplicate)
+    times = rp.gettime(text)
+    assert times.dtype == np.dtype("datetime64[ms]")
+    np.testing.assert_array_equal(times, rp.load(text).time.values)

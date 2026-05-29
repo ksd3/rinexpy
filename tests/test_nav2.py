@@ -171,3 +171,14 @@ def test_nav2_resumes_at_next_prn_after_truncated_record(caplog):
     assert "truncated" in caplog.text
     assert nav.sv.values.tolist() == ["G06"]
     assert nav.TransTime.item() == 406800
+
+
+def test_navtime2_skips_incomplete_and_merges_padded_dates():
+    lines = fixture("minimal2.10n").read_text().splitlines()
+    valid = "\n".join(lines[2:])
+    padded = valid.replace("99  9  2", "99 09 02")
+    truncated = "\n".join(lines[2:4]).replace("19  0", "20  0")
+    text = "\n".join([*lines[:2], valid, truncated, padded])
+    times = rp.gettime(StringIO(text))
+    assert times.dtype == np.dtype("datetime64[ms]")
+    np.testing.assert_array_equal(times, rp.load(StringIO(text)).time.values)
