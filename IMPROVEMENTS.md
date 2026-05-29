@@ -34,6 +34,7 @@
 8. **Protect existing orbit outputs.** `load` and `load_sp3` now both accept open text handles and require `overwrite=True` to replace an existing NetCDF orbit file. This guards archived results during repeated conversions.
 9. **Retain ten-nanosecond orbit timestamps.** SP3 epochs and the header start time keep all eight fractional digits. This prevents distinct times from collapsing to the same microsecond. The dataset also records the source time system and data type.
 10. **Place NavIC parameters in the right columns.** Restoring `IDOT` aligns the week, health, time delay and transmission fields with [RINEX 3.05, Tables A18–A19](https://files.igs.org/pub/data/format/rinex305.pdf#page=83). Use `IRNWeek` for NavIC. `BDTWeek` remains the BeiDou field.
+11. **Use the right orbit units and reject empty positioning solutions.** `ppp_solve` converts labelled kilometres to metres, accepts array-valued station coordinates and excludes missing clocks. A synthetic test previously left the station 22.9 m away at its starting position. With corrected units it recovers the station within 0.1 m. Unlabelled custom positions still mean metres. PPP now needs CLK or SSR clocks, skips epochs without measurements, reports satellite counts as `n_used` and raises when no usable coverage remains.
 
 ## Measurements and verification
 

@@ -118,7 +118,9 @@ def ppp_solve(
         at least one ``(code-L1, code-L2, phase-L1, phase-L2)``
         quadruple of GPS observation variables.
     sp3:
-        SP3 xarray Dataset spanning the obs epochs.
+        SP3 dataset spanning the observation epochs. The loader marks
+        coordinates in kilometres. For compatibility, unlabelled custom
+        datasets are assumed to supply metres.
     clk:
         CLK xarray Dataset spanning the obs epochs. May be ``None`` if
         an SSR correction set is supplied that includes clock messages -
@@ -179,7 +181,9 @@ def ppp_solve(
         "clock_bias_s": float, "position_sigma_m": (sx, sy, sz),
         "n_epochs": int, "trace": list[dict] | None,
         "obs_codes": tuple, "filter": StaticPPPFilter}``. Each entry
-        of ``trace`` is one epoch's ``{epoch, position, clock_bias_s}``.
+        of ``trace`` contains ``epoch``, ``position``, ``clock_bias_s`` and
+        ``n_used`` (satellites contributing measurements). Epochs without
+        any usable measurements are omitted.
 
     Raises
     ------
@@ -192,6 +196,10 @@ def ppp_solve(
         raise ValueError(
             "No usable L1/L2 obs-code quadruple in the dataset; supply obs_codes=..."
         )
+    if clk is None and ssr is None:
+        raise ValueError("PPP requires CLK or SSR clock corrections")
+    if sp3.sizes["time"] == 0:
+        raise ValueError("empty SP3 orbit time axis")
     code1_name, code2_name, phase1_name, phase2_name = codes
 
     # Restrict to GPS SVs - the iono-free L1/L2 frequencies above are
@@ -205,11 +213,18 @@ def ppp_solve(
     n_sv = gps_indices.size
 
     if initial_position_ecef is None:
-        approx = obs.attrs.get("position") or obs.attrs.get("approx_position")
+        approx = obs.attrs.get("position")
+        if approx is None:
+            approx = obs.attrs.get("approx_position")
         if approx is not None and len(approx) == 3:
             initial_position_ecef = tuple(float(x) for x in approx)
         else:
             initial_position_ecef = (0.0, 0.0, 0.0)
+
+    units = sp3["position"].attrs.get("units", "m")
+    if units not in ("m", "km"):
+        raise ValueError(f"unsupported SP3 position units: {units!r}")
+    scale = 1000.0 if units == "km" else 1.0
 
     flt = StaticPPPFilter(
         n_sv=n_sv,
@@ -240,7 +255,7 @@ def ppp_solve(
             continue
 
         sp3_at = interpolate_sp3(sp3, epoch)
-        sv_pos_full = sp3_at.position.values  # (n_sv_sp3, 3)
+        sv_pos_full = sp3_at.position.values * scale  # (n_sv_sp3, 3)
         sp3_sv_labels = [str(s) for s in sp3_at.sv.values]
         sp3_index = {s: i for i, s in enumerate(sp3_sv_labels)}
 
@@ -250,7 +265,7 @@ def ppp_solve(
         if ssr is not None:
             from datetime import timedelta as _td
             sp3_dt = interpolate_sp3(sp3, epoch + _td(seconds=1))
-            sv_velocity_full = sp3_dt.position.values - sv_pos_full
+            sv_velocity_full = sp3_dt.position.values * scale - sv_pos_full
 
         sv_ecef = np.full((n_sv, 3), np.nan)
         sat_clock_s = np.full(n_sv, np.nan)
@@ -263,19 +278,15 @@ def ppp_solve(
                     delta = ssr.orbit_correction_ecef(sv, pos, vel, epoch_sow)
                     pos = pos - delta
                 sv_ecef[j] = pos
-                # Clock: SSR overrides CLK when present; otherwise CLK
-                # if available; else fall back to 0 (no correction).
+                # Standalone SSR is referenced to a zero clock. A supplied
+                # CLK product must have a valid bias for each SV used.
                 if ssr is not None and ssr.has_clock(sv):
                     base_clk = (
                         interpolate_clk(clk, sv, epoch) if clk is not None else 0.0
                     )
-                    if not np.isfinite(base_clk):
-                        base_clk = 0.0
                     sat_clock_s[j] = base_clk - ssr.clock_correction_s(sv, epoch_sow)
                 elif clk is not None:
                     sat_clock_s[j] = interpolate_clk(clk, sv, epoch)
-                else:
-                    sat_clock_s[j] = 0.0
 
         # Per-band raw observations (m).
         pr1 = c1[k].astype(float).copy()
@@ -378,25 +389,34 @@ def ppp_solve(
                         continue
                     tropo_m[j] = saastamoinen(float(elev_deg[j]), alt)
 
-        masked = ~np.isfinite(elev_deg) | (elev_deg < elevation_mask_deg)
+        masked = (
+            ~np.isfinite(elev_deg)
+            | (elev_deg < elevation_mask_deg)
+            | ~np.isfinite(sat_clock_s)
+            | ~np.isfinite(sv_ecef).all(axis=1)
+            | (sv_ecef == 0).all(axis=1)
+        )
         pr_if[masked] = np.nan
         ph_if[masked] = np.nan
 
+        usable = np.isfinite(pr_if) | np.isfinite(ph_if)
+        if not usable.any():
+            continue
+
         dt = 0.0 if last_epoch is None else max(0.0, (epoch - last_epoch).total_seconds())
         flt.predict(dt=dt)
-        # Replace NaN sat positions with origin so the filter's
-        # NaN-skip logic kicks in on the pr/ph side.
-        sv_ecef_safe = np.where(np.isnan(sv_ecef), 0.0, sv_ecef)
-        sat_clock_safe = np.where(np.isnan(sat_clock_s), 0.0, sat_clock_s)
-        flt.update(sv_ecef_safe, sat_clock_safe, pr_if, ph_if, tropo_m=tropo_m)
+        flt.update(sv_ecef, sat_clock_s, pr_if, ph_if, tropo_m=tropo_m)
 
         last_epoch = epoch
         trace.append({
             "epoch": epoch,
+            "n_used": int(usable.sum()),
             "position": flt.position,
             "clock_bias_s": flt.clock_bias_s,
         })
 
+    if not trace:
+        raise ValueError("no usable observations with overlapping SP3 orbit and CLK or SSR clock")
     pos = flt.position
     sigma = flt.position_sigma
     try:

@@ -1,0 +1,49 @@
+"""Integration checks for the orbit and clock inputs to the PPP filter."""
+
+import numpy as np
+import pytest
+
+from rinexpy.ppp import ppp_solve
+
+from .test_ppp_driver import _synth_session
+
+
+def test_kilometres_and_metres_give_the_same_solution_with_an_array_prior():
+    obs, sp3, clk, truth = _synth_session()
+    obs.attrs["position"] = truth + [20, -10, 5]
+    reference = ppp_solve(obs, sp3, clk, elevation_mask_deg=5)
+    sp3["position"] = sp3.position / 1000
+    sp3.position.attrs["units"] = "km"
+    actual = ppp_solve(obs, sp3, clk, elevation_mask_deg=5)
+    np.testing.assert_allclose(actual["position"], reference["position"], atol=1e-5, rtol=0)
+    assert np.linalg.norm(actual["position"] - truth) < 0.1
+    sp3.position.attrs["units"] = "feet"
+    with pytest.raises(ValueError, match="units"):
+        ppp_solve(obs, sp3, clk)
+
+
+def test_no_orbit_or_clock_coverage_is_not_a_position_fix():
+    obs, sp3, clk, _ = _synth_session(n_epochs=5)
+    day = np.timedelta64(1, "D")
+    with pytest.raises(ValueError, match="SP3"):
+        ppp_solve(obs, sp3.assign_coords(time=sp3.time + day), clk)
+    with pytest.raises(ValueError, match="CLK"):
+        ppp_solve(obs, sp3, clk.assign_coords(time=clk.time + day))
+    with pytest.raises(ValueError, match="CLK"):
+        ppp_solve(obs, sp3)
+    with pytest.raises(ValueError, match="SP3"):
+        ppp_solve(obs, sp3.isel(time=[]), clk)
+
+
+def test_missing_clocks_skip_measurements_and_empty_epochs():
+    obs, sp3, clk, _ = _synth_session(n_epochs=10)
+    clk.bias.loc[{"time": obs.time[1]}] = np.nan
+    clk.bias.loc[{"sv": "G01"}] = np.nan
+    actual = ppp_solve(obs, sp3, clk)
+    assert actual["n_epochs"] == 9
+    assert actual["trace"][1]["epoch"] == obs.time.values[2].astype("datetime64[us]").item()
+    assert all(0 < row["n_used"] < obs.sizes["sv"] for row in actual["trace"])
+    # Removing a satellite with an unavailable clock has no further effect.
+    for field in obs.data_vars:
+        obs[field].loc[{"sv": "G01"}] = np.nan
+    np.testing.assert_allclose(ppp_solve(obs, sp3, clk)["position"], actual["position"], rtol=0)
