@@ -193,3 +193,21 @@ def test_nav3_empty_filter_preserves_datetime_coordinate():
     ds = rp.load(fixture("demo_nav3.17n"), use="R")
     assert ds.time.dtype == np.dtype("datetime64[ns]")
     assert ds.sizes == {"time": 0, "sv": 0}
+
+
+@pytest.mark.parametrize("pad", [False, True])
+def test_nav3_navic_week_and_broadcast_fields(pad):
+    # RINEX 3.05 Tables A18/A19. Orbit rows 5 and 6 both end in a spare.
+    record = _orbit(
+        "I01", *([[1, 2, 3, 4]] * 4), [-4.8e-10, None, 1786], [11.3, 1, -4.2e-9], [172800]
+    )
+    if pad:
+        record = "\n".join(line.ljust(80) for line in record.splitlines())
+    ds = rp.load(_nav_text(record, version=3.05))
+    assert ds.IDOT.item() == -4.8e-10
+    assert ds.IRNWeek.item() == 1786
+    assert "BDTWeek" not in ds
+    assert ds.URA.item() == 11.3
+    assert ds.health.item() == 1
+    assert ds.TGD.item() == -4.2e-9
+    assert ds.TransTime.item() == 172800

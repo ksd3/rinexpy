@@ -32,6 +32,7 @@
 7. **Reject invalid observation dates.** The fast calendar conversion checks month lengths and leap years. A record for February 30 can no longer appear silently in March.
 8. **Protect existing orbit outputs.** `load` and `load_sp3` now both accept open text handles and require `overwrite=True` to replace an existing NetCDF orbit file. This guards archived results during repeated conversions.
 9. **Retain ten-nanosecond orbit timestamps.** SP3 epochs and the header start time keep all eight fractional digits. This prevents distinct times from collapsing to the same microsecond. The dataset also records the source time system and data type.
+10. **Place NavIC parameters in the right columns.** Restoring `IDOT` aligns the week, health, time delay and transmission fields with [RINEX 3.05, Tables A18–A19](https://files.igs.org/pub/data/format/rinex305.pdf#page=83). Use `IRNWeek` for NavIC. `BDTWeek` remains the BeiDou field.
 
 ## Measurements and verification
 
