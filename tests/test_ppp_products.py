@@ -72,3 +72,33 @@ def test_ppp_clock_gap_and_epoch_cap():
     assert ppp_solve(obs, sp3, clk, max_epochs=4)["n_epochs"] == 4
     with pytest.raises(ValueError, match="chronological"):
         ppp_solve(obs.isel(time=[3, 1]), sp3, clk)
+
+
+def test_ambiguities_reset_on_gaps_receiver_events_and_loss_of_lock():
+    obs, sp3, clk, _ = _synth_session(n_epochs=12)
+    for name in ("L1C", "L2W"):
+        obs[name + "lli"] = (("time", "sv"), np.zeros_like(obs[name].values))
+    obs["L2Wlli"].values[1, :] = 5  # loss of lock plus another flag
+    obs["L1Clli"].values[2, :] = 4  # no loss of lock
+    obs["L1C"].values[3, :] = np.nan
+    obs.coords["epoch_flag"] = ("time", [0] * 6 + [1] + [0] * 5)
+    trace = ppp_solve(obs, sp3, clk)["trace"]
+    assert trace[1]["ambiguity_resets"]
+    assert not trace[2]["ambiguity_resets"]
+    assert trace[3]["ambiguity_resets"]
+    assert trace[6]["ambiguity_resets"]
+    short = obs.isel(time=[0, 7, 8, 9])
+    assert ppp_solve(short, sp3, clk, max_phase_gap=60)["trace"][1]["ambiguity_resets"]
+    with pytest.raises(ValueError, match="max_phase_gap"):
+        ppp_solve(obs, sp3, clk, max_phase_gap=-1)
+
+
+def test_reset_absorbs_persistent_integer_phase_jump():
+    obs, sp3, clk, _ = _synth_session(n_epochs=16)
+    flags = np.zeros_like(obs["L1C"].values)
+    flags[8] = 1
+    obs["L1Clli"] = (("time", "sv"), flags)
+    clean = ppp_solve(obs, sp3, clk)["position"]
+    obs["L1C"].values[8:] += np.arange(obs.sizes["sv"]) * 100
+    shifted = ppp_solve(obs, sp3, clk)["position"]
+    np.testing.assert_allclose(shifted, clean, rtol=0, atol=1e-5)

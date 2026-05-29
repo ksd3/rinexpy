@@ -155,6 +155,7 @@ def ppp_solve(
     max_epochs: int | None = None,
     max_clock_gap: float | None = None,
     max_orbit_gap: float | None = None,
+    max_phase_gap: float | None = None,
     apply_tropo: bool = True,
     antenna: dict[str, Any] | None = None,
     gpt2w_grid: dict[str, Any] | None = None,
@@ -199,6 +200,12 @@ def ppp_solve(
     max_clock_gap, max_orbit_gap:
         Reject interpolation across clock or orbit gaps exceeding these
         limits in seconds. Exact samples are retained. Default unlimited.
+    max_phase_gap:
+        Maximum permitted time between carrier updates in seconds. Defaults
+        to 1.5 times the median positive sample spacing. A missing phase,
+        a receiver power failure or bit 0 of either phase lock indicator
+        also resets the affected ambiguity. Read with ``useindicators=True``
+        to include the lock indicators.
     apply_tropo:
         Whether to apply the Saastamoinen tropospheric slant correction.
         Default True.
@@ -240,7 +247,8 @@ def ppp_solve(
         "n_epochs": int, "trace": list[dict] | None,
         "obs_codes": tuple, "filter": StaticPPPFilter}``. Each entry
         of ``trace`` contains ``epoch``, ``position``, ``clock_bias_s`` and
-        ``n_used`` (satellites contributing measurements). Epochs without
+        ``n_used`` (satellites contributing measurements), plus
+        ``ambiguity_resets`` listing interrupted tracks. Epochs without
         any usable measurements are omitted.
 
     Raises
@@ -298,6 +306,22 @@ def ppp_solve(
     times = subset.time.values.astype("datetime64[ns]", copy=False)
     if np.isnat(times).any() or (times[1:] < times[:-1]).any():
         raise ValueError("observation times must be valid and in chronological order")
+    if max_phase_gap is None:
+        steps = np.diff(times) / np.timedelta64(1, "s")
+        steps = steps[steps > 0]
+        max_phase_gap = float(1.5 * np.median(steps)) if steps.size else np.inf
+    elif max_phase_gap <= 0 or not np.isfinite(max_phase_gap):
+        raise ValueError("max_phase_gap must be positive and finite")
+
+    slips = np.zeros((times.size, n_sv), dtype=bool)
+    if "epoch_flag" in subset:
+        slips[subset["epoch_flag"].values == 1] = True
+    for phase in codes[2:]:
+        if phase + "lli" in subset:
+            lli = subset[phase + "lli"].transpose("time", "sv").values
+            slips |= np.isfinite(lli) & (lli % 2 == 1)
+    tracking = np.zeros(n_sv, dtype=bool)
+    last_index = -1
     trace: list[dict[str, Any]] = []
     last_time: np.datetime64 | None = None
     wind_up_cycles: dict[int, float] = {}
@@ -419,6 +443,17 @@ def ppp_solve(
             continue
 
         dt = 0.0 if last_time is None else float((times[k] - last_time) / np.timedelta64(1, "s"))
+        # A phase ambiguity only remains valid on one continuous arc.
+        # Reset at the first missing phase as well as on an explicit slip.
+        active_phase = np.isfinite(ph_if)
+        if dt > max_phase_gap or k > last_index + 1:
+            reset = np.flatnonzero(tracking)
+        else:
+            reset = np.flatnonzero(tracking & (slips[k] | ~active_phase))
+        if reset.size:
+            flt.reset_ambiguities(reset)
+        tracking = active_phase
+        last_index = k
         flt.predict(dt=dt)
         flt.update(sv_ecef, sat_clock_s, pr_if, ph_if, tropo_m=tropo_m)
 
@@ -426,6 +461,7 @@ def ppp_solve(
         trace.append({
             "epoch": epoch,
             "n_used": int(usable.sum()),
+            "ambiguity_resets": [gps_svs[j] for j in reset],
             "position": flt.position,
             "clock_bias_s": flt.clock_bias_s,
         })
