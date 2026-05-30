@@ -9,6 +9,7 @@ import xarray as xr
 from pytest import approx
 
 import rinexpy as rp
+from rinexpy.obs2 import _iter_obs2_chunks
 
 from .conftest import fixture
 
@@ -305,3 +306,47 @@ def test_obs2_loss_of_lock_on_additional_phase_bands():
     assert ds.L7lli.item() == 3
     assert ds.L8lli.item() == 1
     assert ds.L8ssi.item() == 7
+
+
+@pytest.mark.parametrize(
+    ("filename", "kwargs"),
+    [
+        ("demo.10o", {}),
+        ("ab430140.18o.zip", {"interval": 45, "useindicators": True}),
+        ("ab430140.18o.zip", {"meas": ["C1", "L1", "S2"], "use": "R"}),
+        ("14601736.18o", {"meas": "C1", "tlim": ("2018-06-22T06:17:40", "2018-06-22T06:18:00")}),
+    ],
+)
+def test_obs2_chunks_match_single_pass(filename, kwargs):
+    from rinexpy._time import normalize_tlim
+
+    path = fixture(filename)
+    full = rp.load(path, **kwargs)
+    inputs = dict(kwargs)
+    inputs["tlim"] = normalize_tlim(kwargs.get("tlim"))
+    chunks = list(_iter_obs2_chunks(path, chunk_size=1, **inputs))
+    assert all(chunk.sizes["time"] == 1 for chunk in chunks)
+    joined = xr.concat(chunks, dim="time", join="outer").sortby("sv")
+    xr.testing.assert_equal(joined, full)
+
+
+def test_obs2_chunks_are_lazy_and_skip_empty_batches():
+
+    stream = _obs2_stream(
+        " 19  7 19  0  0  0.0000000  0  1G01\n         1.000\n"
+        " 19  7 19  0  0  1.0000000  0  1R01\n         2.000\n"
+        " 19  7 19  0  0  2.0000000  0  1G01\n         3.000\n"
+        " 19  7 19  0  0  3.0000000  0  1Gxx\n"
+    )
+    chunks = _iter_obs2_chunks(stream, chunk_size=1, use="G")
+    assert next(chunks).C1.item() == 1
+    assert next(chunks).C1.item() == 3
+    with pytest.raises(ValueError, match="satellite"):
+        next(chunks)
+
+
+@pytest.mark.parametrize("chunk_size", [0, -1, False, 1.5])
+def test_obs2_chunks_validate_size(chunk_size):
+
+    with pytest.raises(ValueError, match="chunk_size"):
+        next(_iter_obs2_chunks(fixture("demo.10o"), chunk_size=chunk_size))

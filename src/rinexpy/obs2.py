@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Hashable, Iterator
 from datetime import datetime, timedelta
+from itertools import islice
 from pathlib import Path
 from typing import IO, Any
 
@@ -65,6 +66,41 @@ def rinexobs2(
         If a satellite list is malformed or if a special event redefines
         the observation columns mid-file.
     """
+    (observations,) = _iter_obs2_chunks(
+        fn,
+        use=use,
+        tlim=tlim,
+        useindicators=useindicators,
+        meas=meas,
+        verbose=verbose,
+        fast=fast,
+        interval=interval,
+    )
+    return observations
+
+
+def _iter_obs2_chunks(
+    fn: FileLike,
+    *,
+    chunk_size: int | None = None,
+    use: SystemSelection = None,
+    tlim: tuple[datetime, datetime] | None = None,
+    useindicators: bool = False,
+    meas: MeasSelection = None,
+    verbose: bool = False,
+    fast: bool = True,
+    interval: float | int | timedelta | None = None,
+) -> Iterator[xr.Dataset]:
+    """Read selected OBS2 epochs in bounded batches or one bulk dataset.
+
+    Keep a single epoch iterator across all chunks. Decimation, event
+    handling and midnight crossings therefore do not reset at boundaries.
+    Empty batches are omitted except in bulk mode (``chunk_size=None``).
+    """
+    if chunk_size is not None and (
+        isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size <= 0
+    ):
+        raise ValueError("chunk_size must be a positive integer")
     if tlim is not None and not all(isinstance(t, datetime) for t in tlim):
         raise TypeError("time bounds must be datetime.datetime")
     spacing = normalize_interval(interval)
@@ -74,7 +110,9 @@ def rinexobs2(
         if hdr["systems"] != "M":
             systems = systems.intersection({hdr["systems"]})
         if not systems:
-            return _empty_observations([])
+            if chunk_size is None:
+                yield _empty_observations([])
+            return
 
         fields = hdr["fields"]
         columns = _build_field_list(fields, useindicators)
@@ -93,19 +131,21 @@ def rinexobs2(
         trailing = nl_sv - stop
         needed = stop - leading
         native = _native.is_enabled()
-        group = ObservationRows(
-            fields,
-            indices - leading * 5,
-            indicators,
-            use_native=native,
-            use_jit=not native and _jit.is_enabled(),
-        )
-        times: list[int] = []
-        offsets: list[float] = []
-        flags: list[int] = []
         readline = f.readline
-        if fields:
-            for t_ns, line, count in _epoch_headers(f, nl_sv, tlim, spacing):
+        epochs = _epoch_headers(f, nl_sv, tlim, spacing) if fields else iter(())
+        while True:
+            batch = epochs if chunk_size is None else islice(epochs, chunk_size)
+            group = ObservationRows(
+                fields,
+                indices - leading * 5,
+                indicators,
+                use_native=native,
+                use_jit=not native and _jit.is_enabled(),
+            )
+            times: list[int] = []
+            offsets: list[float] = []
+            flags: list[int] = []
+            for t_ns, line, count in batch:
                 if verbose:
                     print(np.datetime64(t_ns, "ns"), end="\r")
                 svs = _read_sv_list(f, line, count)
@@ -138,6 +178,26 @@ def rinexobs2(
                     offsets.append(float(clock) if clock else np.nan)
                 except ValueError:
                     offsets.append(np.nan)
+
+            if not times and chunk_size is not None:
+                return
+            obs = _assemble_obs2(group, times, names, offsets, flags, fn)
+            if chunk_size is None or obs.sizes["time"]:
+                _attach_obs_attrs(obs, hdr, fast=fast, fn=fn)
+                yield obs
+            if chunk_size is None or len(times) < chunk_size:
+                return
+
+
+def _assemble_obs2(
+    group: ObservationRows,
+    times: list[int],
+    names: list[str],
+    offsets: list[float],
+    flags: list[int],
+    fn: FileLike,
+) -> xr.Dataset:
+    """Assemble one block and align receiver metadata after pruning it."""
     if group.satellites:
         check_ram(len(names) * len(times) * len(group.satellites) * 8, source=fn)
         obs = assemble_observations([group], times, names)
@@ -160,7 +220,6 @@ def rinexobs2(
             obs.coords["epoch_flag"] = ("time", kept_flags)
     else:
         obs = _empty_observations(names)
-    _attach_obs_attrs(obs, hdr, fast=fast, fn=fn)
     return obs
 
 

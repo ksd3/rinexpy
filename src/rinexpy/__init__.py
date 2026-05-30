@@ -70,7 +70,7 @@ from .obs3 import obstime3, rinexobs3
 from .positioning import spp_solve
 from .ppp import ppp_solve
 from .sp3 import load_sp3, stitch_sp3, write_sp3
-from .streaming import iter_obs3_epochs
+from .streaming import iter_obs3_epochs, iter_obs_chunks
 from .writer import to_rinex_obs
 
 __all__ = [
@@ -87,6 +87,7 @@ __all__ = [
     "interpolate_clocks",
     "interpolate_sp3",
     "iter_obs3_epochs",
+    "iter_obs_chunks",
     "keplerian2ecef",
     "lambda_dual_freq",
     "lambda_resolve",
