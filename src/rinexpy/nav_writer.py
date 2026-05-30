@@ -1,170 +1,160 @@
-"""RINEX 3 NAV writer — round-trip a fitted broadcast ephemeris back
-to RINEX 3 NAV format. Companion to :mod:`rinexpy.nav3`.
-
-Scope: GPS (G), Galileo (E), BeiDou (C), QZSS (J) Keplerian
-ephemerides. GLONASS (R) and SBAS (S) use a different layout (ECEF
-position / velocity / acceleration) and are emitted via a parallel
-path below.
-"""
+"""Write RINEX 3 broadcast ephemerides from a dense or compact dataset."""
 
 from __future__ import annotations
 
+import re
+from collections.abc import Iterator
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import numpy as np
 import xarray as xr
 
+from ._nav import KM_FIELDS
+from .nav3 import _FIELDS_BY_SYS, _GLONASS_EXTRA, _system_fields
 
-def _format_d_exp(value: float) -> str:
-    """Format a float in RINEX D-style scientific notation, e.g.
-    ``"-1.234567890123D+12"`` (19 chars wide)."""
-    if not np.isfinite(value):
-        return " 0.000000000000D+00"
-    sign = "-" if value < 0 else " "
-    a = abs(value)
-    if a == 0.0:
-        return f"{sign}0.000000000000D+00"
-    exp = int(np.floor(np.log10(a)))
-    mantissa = a / (10.0 ** exp)
-    if mantissa >= 10.0:
-        mantissa /= 10.0
-        exp += 1
-    elif mantissa < 1.0:
-        mantissa *= 10.0
-        exp -= 1
-    return f"{sign}{mantissa:.12f}D{exp:+03d}"
+_SV = re.compile(r"([A-Z][0-9]{2})(?:_([1-9][0-9]*))?")
+_BLANK = " " * 19
+_FORMAT = "% 19.12E"
+_TIME_SEPARATORS = str.maketrans("-T:", "   ")
 
 
-def _write_keplerian_block(
-    f, sv: str, sv_ds: xr.Dataset, time_idx: int
-) -> None:
-    """Write one 8-line Keplerian record for a single SV at one time."""
-    t = sv_ds.time.values[time_idx]
-    t_py = t.astype("datetime64[us]").tolist()
-    # Line 1: PRN + epoch + clock polynomial.
-    af0 = float(sv_ds["SVclockBias"].values[time_idx]) if "SVclockBias" in sv_ds else 0.0
-    af1 = float(sv_ds["SVclockDrift"].values[time_idx]) if "SVclockDrift" in sv_ds else 0.0
-    af2 = (
-        float(sv_ds["SVclockDriftRate"].values[time_idx])
-        if "SVclockDriftRate" in sv_ds else 0.0
-    )
-    f.write(
-        f"{sv:3s} {t_py.year:4d} {t_py.month:2d} {t_py.day:2d} "
-        f"{t_py.hour:2d} {t_py.minute:2d} {t_py.second:2d}"
-        f"{_format_d_exp(af0)}{_format_d_exp(af1)}{_format_d_exp(af2)}\n"
-    )
-    # Helper: pull field, default zero.
-    def _g(name):
-        return (
-            float(sv_ds[name].values[time_idx])
-            if name in sv_ds else 0.0
-        )
-    # Each subsequent broadcast line is 4 fields × 19 chars per
-    # line, right-justified. The 4-space indent corresponds to the
-    # SV id column.
-    pad = "    "
-    # Line 2: IODE, Crs, DeltaN, M0.
-    f.write(
-        pad
-        + _format_d_exp(_g("IODE"))
-        + _format_d_exp(_g("Crs"))
-        + _format_d_exp(_g("DeltaN"))
-        + _format_d_exp(_g("M0"))
-        + "\n"
-    )
-    # Line 3: Cuc, e, Cus, sqrtA.
-    f.write(
-        pad
-        + _format_d_exp(_g("Cuc"))
-        + _format_d_exp(_g("Eccentricity"))
-        + _format_d_exp(_g("Cus"))
-        + _format_d_exp(_g("sqrtA"))
-        + "\n"
-    )
-    # Line 4: Toe, Cic, Omega0, Cis.
-    f.write(
-        pad
-        + _format_d_exp(_g("Toe"))
-        + _format_d_exp(_g("Cic"))
-        + _format_d_exp(_g("Omega0"))
-        + _format_d_exp(_g("Cis"))
-        + "\n"
-    )
-    # Line 5: i0, Crc, omega, OmegaDot.
-    f.write(
-        pad
-        + _format_d_exp(_g("Io"))
-        + _format_d_exp(_g("Crc"))
-        + _format_d_exp(_g("omega"))
-        + _format_d_exp(_g("OmegaDot"))
-        + "\n"
-    )
-    # Line 6: IDOT, codes, GPS Week, L2P data flag.
-    f.write(
-        pad
-        + _format_d_exp(_g("IDOT"))
-        + _format_d_exp(_g("CodesL2"))
-        + _format_d_exp(_g("GPSWeek"))
-        + _format_d_exp(_g("L2Pflag"))
-        + "\n"
-    )
-    # Line 7: SV accuracy, SV health, TGD, IODC.
-    f.write(
-        pad
-        + _format_d_exp(_g("SVacc"))
-        + _format_d_exp(_g("health"))
-        + _format_d_exp(_g("TGD"))
-        + _format_d_exp(_g("IODC"))
-        + "\n"
-    )
-    # Line 8: transmission time, fit interval, spare, spare.
-    f.write(
-        pad
-        + _format_d_exp(_g("TransTime"))
-        + _format_d_exp(_g("FitIntvl"))
-        + _format_d_exp(0.0)
-        + _format_d_exp(0.0)
-        + "\n"
-    )
+def _prn(label: str) -> tuple[str, int]:
+    """Return the physical PRN and numeric duplicate number."""
+    match = _SV.fullmatch(label)
+    if not match or label[0] not in _FIELDS_BY_SYS:
+        raise ValueError(f"unsupported NAV satellite label {label!r}")
+    return match[1], int(match[2] or 0)
 
 
-def write_nav3(ds: xr.Dataset, outpath) -> Path:
-    """Write a RINEX 3 NAV dataset to disk.
+def _rows(
+    compact: bool,
+    labels: list[str],
+    stamps: list[str],
+    present: np.ndarray,
+) -> Iterator[tuple[str, str, int | tuple[int, int]]]:
+    """Yield only occupied grid slots, or compact records in original order."""
+    if compact:
+        for index in np.flatnonzero(present):
+            i = int(index)
+            yield _prn(labels[i])[0], stamps[i], i
+    else:
+        # Sort _10 after _9 so reading the emitted PRNs regenerates the
+        # original duplicate suffixes, even on a reordered dataset.
+        prns = [_prn(label) for label in labels]
+        for j in sorted(range(len(labels)), key=prns.__getitem__):
+            for index in np.flatnonzero(present[:, j]):
+                i = int(index)
+                yield prns[j][0], stamps[i], (i, j)
 
-    Companion to :func:`rinexpy.nav3.rinexnav3`. The dataset shape
-    expected matches what the reader emits: a ``time`` × ``sv``
-    structure with each broadcast field as its own data variable.
 
-    Scope today: Keplerian ephemerides (GPS / Galileo / BeiDou / QZSS).
-    GLONASS and SBAS round-tripping is a TODO; their records use the
-    ECEF position+velocity+acceleration form and need a separate
-    write path.
+def _blocks(ds: xr.Dataset, version: float) -> Iterator[str]:
+    compact = "record" in ds.dims
+    dims = ("record",) if compact else ("time", "sv")
+    if "time" not in ds.coords or "sv" not in ds.coords:
+        raise ValueError("NAV datasets require time and sv coordinates")
+    if ds.time.dims != dims[:1] or ds.sv.dims != dims[-1:]:
+        raise ValueError("expected (time, sv) or (record,) NAV layout")
+
+    times = ds.time.values
+    if times.dtype.kind != "M" or not np.array_equal(times, times.astype("datetime64[s]")):
+        raise ValueError("NAV epochs must be valid whole-second datetimes")
+    stamps = [
+        t.translate(_TIME_SEPARATORS) for t in np.datetime_as_string(times, unit="s").tolist()
+    ]
+    labels = ds.sv.values.astype(str).tolist()
+    shape = tuple(ds.sizes[dim] for dim in dims)
+    if "SVclockBias" in ds:
+        present = ~np.isnan(ds.SVclockBias.transpose(*dims).values)
+    else:
+        present = np.ones(shape, dtype=bool)
+
+    # Resolve each xarray variable and field layout once. Missing ordinary
+    # values have historically defaulted to zero. Leave spare cells and
+    # unknown GLONASS extension fields blank.
+    layouts = {}
+    zero = np.broadcast_to(0.0, shape)
+    blank = np.broadcast_to(np.nan, shape)
+    for system in {label[0] for label in labels if label}:
+        if system not in _FIELDS_BY_SYS:
+            raise ValueError(f"unsupported NAV satellite system {system!r}")
+        fields = _system_fields(system, version)
+        columns = []
+        for name in fields:
+            if name in ds.data_vars:
+                values = ds.variables[name].transpose(*dims).values
+            else:
+                values = blank if name.startswith("spare") or name in _GLONASS_EXTRA else zero
+            scale = 0.001 if system in {"R", "S"} and name in KM_FIELDS else 1.0
+            columns.append((values, scale))
+        n_lines = (len(fields) - 3) // 4
+        template = _FORMAT * 3 + ("\n    " + _FORMAT * 4) * n_lines
+        layouts[system] = template, 57 + n_lines * 81, columns
+
+    for sv, stamp, index in _rows(compact, labels, stamps, present):
+        template, width, columns = layouts[sv[0]]
+        data = template % tuple(float(values[index]) * scale for values, scale in columns)
+        # A three-digit exponent would push the following field out of
+        # alignment. Reject it even if rounding caused the overflow.
+        if len(data) != width or "INF" in data:
+            raise ValueError(f"{sv} {stamp} contains a value outside the RINEX D19.12 range")
+        data = data.replace("E", "D").replace("                NAN", _BLANK)
+        yield f"{sv} {stamp}{data}\n"
+
+
+def write_nav3(ds: xr.Dataset, outpath: Path | str) -> Path:
+    """Write RINEX 3 broadcast records for all seven supported systems.
+
+    Parameters
+    ----------
+    ds:
+        The dense ``(time, sv)`` or compact ``(record,)`` layout from
+        :func:`rinexpy.nav3.rinexnav3`. GLONASS and SBAS coordinates use SI
+        units in memory. Slots with a NaN clock bias are skipped. Duplicate
+        satellite suffixes are converted back to repeated PRNs.
+    outpath:
+        Destination for the uncompressed ASCII file. Only replaced after
+        the complete file has been formatted successfully.
+
+    Returns
+    -------
+    pathlib.Path
+        The output path. The writer emits RINEX 3.05 if GLONASS extension
+        fields are present or the source is 3.05 or newer, otherwise 3.04.
+
+    Raises
+    ------
+    ValueError
+        For invalid labels or dimensions, incomplete or fractional epochs,
+        infinity, or values wider than a D19.12 field.
+
+    Notes
+    -----
+    This writes a minimal header. Use the compact layout to preserve file
+    order. Dense datasets are written in satellite order.
     """
     out = Path(outpath).expanduser()
-    sv_letter = (ds.attrs.get("svtype") or "M")
-    with out.open("w") as f:
-        # Minimal header.
-        f.write(
-            "     3.04           NAVIGATION DATA     M (MIXED)           "
-            "RINEX VERSION / TYPE\n"
-        )
-        f.write(
-            "rinexpy.nav_writer                                          "
-            "PGM / RUN BY / DATE\n"
-        )
-        f.write(
-            "                                                            "
-            "END OF HEADER\n"
-        )
-        for sv in ds.sv.values:
-            sv_ds = ds.sel(sv=sv)
-            n_t = sv_ds.time.size
-            for ti in range(n_t):
-                # Skip rows where the clock-bias field is NaN -- those
-                # are sparse-by-sv slots from the reader's fill pass.
-                if "SVclockBias" in sv_ds and np.isnan(sv_ds["SVclockBias"].values[ti]):
-                    continue
-                _write_keplerian_block(f, str(sv), sv_ds, ti)
+    extended = float(ds.attrs.get("version", 3.04)) >= 3.05 or any(
+        name in ds.data_vars for name in _GLONASS_EXTRA
+    )
+    version = 3.05 if extended else 3.04
+    tmp = None
+    try:
+        with NamedTemporaryFile(
+            mode="w", encoding="ascii", newline="\n", dir=out.parent, delete=False
+        ) as temp:
+            tmp = Path(temp.name)
+            temp.write(
+                f"{version:9.2f}           NAVIGATION DATA     M (MIXED)           "
+                "RINEX VERSION / TYPE\n"
+                f"{'rinexpy.nav_writer':60s}PGM / RUN BY / DATE\n"
+                f"{'':60s}END OF HEADER\n"
+            )
+            temp.writelines(_blocks(ds, version))
+        tmp.replace(out)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
     return out
 
 

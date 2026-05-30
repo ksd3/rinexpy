@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import statistics
+import tempfile
 import time
 import tracemalloc
 from collections.abc import Callable
@@ -19,6 +20,7 @@ import numpy as np
 import xarray as xr
 
 import rinexpy as rp
+from rinexpy.nav_writer import write_nav3
 
 DATA = Path(__file__).resolve().parents[1] / "tests" / "data"
 FILES = [
@@ -71,10 +73,23 @@ def _assert_equivalent(dense: xr.Dataset, rows: xr.Dataset) -> None:
         np.testing.assert_array_equal(rows[name].values, matched[name].values)
 
 
+def _measure_writer(source: Path, repeat: int) -> None:
+    # GPS makes a comparable benchmark with the original GPS-only writer.
+    gps = rp.rinexnav3(source, use={"G"})
+    fields = [f for f in gps if not str(f).startswith("spare")]
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "gps.rnx"
+        elapsed = _median_ms(lambda target: write_nav3(gps, target), path, repeat)
+        actual = rp.rinexnav3(path)
+        xr.testing.assert_allclose(gps[fields], actual[fields], rtol=2e-12, atol=0)
+    print(f"   write {elapsed:9.3f} ms for GPS broadcasts")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repeat", type=int, default=15)
     parser.add_argument("--dense-only", action="store_true", help="For older checkouts")
+    parser.add_argument("--writer", action="store_true", help="Also time NAV 3 GPS writes")
     args = parser.parse_args()
     if args.repeat < 1:
         parser.error("--repeat must be positive")
@@ -94,6 +109,8 @@ def main() -> None:
             print(
                 f"  {rows.sizes['record']:,} broadcasts verified across {len(rows.data_vars)} fields"
             )
+        if args.writer and reader is rp.rinexnav3:
+            _measure_writer(path, args.repeat)
         del dense
 
 

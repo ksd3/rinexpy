@@ -64,11 +64,12 @@ from .met import load_met
 from .multifreq import lambda_dual_freq
 from .nav2 import navtime2, rinexnav2
 from .nav3 import navtime3, rinexnav3
+from .nav_writer import write_nav3
 from .obs2 import obstime2, rinexobs2
 from .obs3 import obstime3, rinexobs3
 from .positioning import spp_solve
 from .ppp import ppp_solve
-from .sp3 import load_sp3, stitch_sp3
+from .sp3 import load_sp3, stitch_sp3, write_sp3
 from .streaming import iter_obs3_epochs
 from .writer import to_rinex_obs
 
@@ -97,7 +98,6 @@ __all__ = [
     "load_ionex",
     "load_met",
     "load_sp3",
-    "stitch_sp3",
     "navheader2",
     "navheader3",
     "navtime2",
@@ -118,6 +118,9 @@ __all__ = [
     "rinexobs3",
     "slant_tec",
     "spp_solve",
+    "stitch_sp3",
     "to_datetime",
     "to_rinex_obs",
+    "write_nav3",
+    "write_sp3",
 ]
