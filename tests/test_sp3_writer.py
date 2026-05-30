@@ -81,3 +81,30 @@ def test_sp3d_maximum_satellite_count(tmp_path):
         write_sp3(ds, tmp_path / "too_many.sp3", version="d")
     out = write_sp3(ds.isel(sv=slice(999)), tmp_path / "all.sp3", version="d")
     np.testing.assert_array_equal(load_sp3(out).sv, labels[:999])
+
+
+def test_write_velocity_and_missing_measurements(tmp_path):
+    ds = load_sp3(fixture("example2.sp3a"))
+    out = write_sp3(ds, tmp_path / "velocity.sp3", version="d")
+    lines = out.read_text().splitlines()
+    assert lines[0].startswith("#dV")
+    assert lines[23].startswith("PG01")
+    assert lines[24].startswith("VG01")
+    assert lines[25].startswith("PG02")
+    actual = load_sp3(out, mask_missing=True)
+    np.testing.assert_array_equal(actual.sv, [f"G{int(sv):02d}" for sv in ds.sv.values])
+    for key in ("position", "clock", "velocity", "dclock"):
+        np.testing.assert_array_equal(actual[key], ds[key])
+    # Writing sentinels must not alter the caller's NaN-filled inputs.
+    assert ds.velocity.sel(sv="5").isnull().all()
+    assert ds.dclock.sel(sv="5").isnull().all()
+
+
+def test_write_clock_rates_only(tmp_path):
+    ds = load_sp3(fixture("minimal.sp3c")).drop_vars(["clock", "velocity"])
+    ds["dclock"].values[0, 0] = -0.015
+    out = write_sp3(ds, tmp_path / "clock-rate.sp3")
+    actual = load_sp3(out, mask_missing=True)
+    assert actual.clock.isnull().all()
+    assert actual.velocity.isnull().all()
+    np.testing.assert_array_equal(actual.dclock, ds.dclock)

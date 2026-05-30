@@ -169,6 +169,7 @@ def load_sp3(
         attrs = {
             "rinextype": "sp3",
             "version": line[1],
+            "position_velocity_flag": line[2],
             "Nepoch": int(line[32:39]),
             "data_used": line[40:45],
             "coord_sys": line[46:51],
@@ -296,7 +297,9 @@ def _satellite_id(label: str) -> str:
     return sv[0].upper() + sv[1:].zfill(2)
 
 
-def _format_header(ds: xr.Dataset, version: str, svs: list[str], ticks: list[int]) -> str:
+def _format_header(
+    ds: xr.Dataset, version: str, mode: str, svs: list[str], ticks: list[int]
+) -> str:
     """Build the SP3-c/d header from the actual output axes."""
     # Compute the Gregorian date, week and MJD in the same time system.
     days, day_fraction = divmod(ticks[0], 86400 * _TICKS_PER_SECOND)
@@ -325,7 +328,7 @@ def _format_header(ds: xr.Dataset, version: str, svs: list[str], ticks: list[int
     systems = {sv[0] for sv in svs}
     system = systems.pop() if len(systems) == 1 else "M"
     lines = [
-        f"#{version}P{_format_time(ticks[0])} {len(ticks):7d} "
+        f"#{version}{mode}{_format_time(ticks[0])} {len(ticks):7d} "
         f"{data_used} {coord_sys} {orbit_type} {agency}\n",
         f"## {week:4d} {sow:15.8f} {interval:14.8f} {mjd:5d} {fraction:15.13f}\n",
     ]
@@ -352,6 +355,40 @@ def _format_header(ds: xr.Dataset, version: str, svs: list[str], ticks: list[int
     return "".join(lines)
 
 
+def _pack_records(ds: xr.Dataset) -> np.ndarray:
+    """Pack P and optional V records in satellite-major order."""
+    if "ECEF" in ds.coords:
+        axes = [str(axis).lower() for axis in ds.ECEF.values]
+        if axes != list("xyz"):
+            if set(axes) != set("xyz"):
+                raise ValueError("SP3 requires x, y and z coordinates")
+            ds = ds.isel(ECEF=[axes.index(axis) for axis in "xyz"])
+    pairs = [("position", "clock")]
+    if any(
+        name in ds
+        and (ds.attrs.get("position_velocity_flag") == "V" or np.isfinite(ds[name].values).any())
+        for name in ("velocity", "dclock")
+    ):
+        pairs.append(("velocity", "dclock"))
+    records = np.empty((ds.sizes["time"], ds.sizes["sv"], len(pairs), 4))
+    for i, (vector, series) in enumerate(pairs):
+        xyz = records[:, :, i, :3]
+        if vector in ds:
+            xyz[:] = ds[vector].transpose("time", "sv", "ECEF").values
+            xyz[~np.isfinite(xyz).all(axis=-1)] = 0.0
+        else:
+            xyz.fill(0.0)
+        clocks = records[:, :, i, 3]
+        if series in ds:
+            clocks[:] = ds[series].transpose("time", "sv").values
+            clocks[~np.isfinite(clocks)] = _MISSING_CLOCK
+        else:
+            clocks.fill(_MISSING_CLOCK)
+    if any(len(f"{value:.6f}") > 14 for value in (records.min(), records.max())):
+        raise ValueError("SP3 value exceeds F14.6 field width, check orbit and clock units")
+    return records
+
+
 def write_sp3(ds: xr.Dataset, outpath: Path | str, *, version: str = "c") -> Path:
     """Write an SP3-c or SP3-d orbit product.
 
@@ -360,6 +397,9 @@ def write_sp3(ds: xr.Dataset, outpath: Path | str, *, version: str = "c") -> Pat
     ds:
         Dataset with time and satellite coordinates and position vectors
         in km, as returned by :func:`load_sp3`. Clocks are in microseconds.
+        Optional velocity vectors are in dm/s and clock rates in 1e-4
+        microseconds/s. Missing vectors are encoded as all zeroes and
+        missing clocks or rates as 999999.999999.
         Time tags are rounded to the nearest 10 ns. Numeric SP3-a labels
         are written with the GPS prefix. The header preserves the frame,
         orbit type, agency and time system (GPS when unspecified).
@@ -402,29 +442,12 @@ def write_sp3(ds: xr.Dataset, outpath: Path | str, *, version: str = "c") -> Pat
     if np.any(np.diff(ticks) <= 0):
         raise ValueError("SP3 epochs must be strictly increasing at 10 ns precision")
     tick_list = ticks.tolist()
-    header = _format_header(ds, version, svs, tick_list)
-
-    if "ECEF" in ds.coords:
-        axes = [str(axis).lower() for axis in ds.ECEF.values]
-        if axes != list("xyz"):
-            if set(axes) != set("xyz"):
-                raise ValueError("SP3 requires x, y and z coordinates")
-            ds = ds.isel(ECEF=[axes.index(axis) for axis in "xyz"])
-    records = np.empty((len(ticks), len(svs), 4))
-    xyz = records[:, :, :3]
-    xyz[:] = ds.position.transpose("time", "sv", "ECEF").values
-    xyz[~np.isfinite(xyz).all(axis=-1)] = 0.0
-    clocks = records[:, :, 3]
-    if "clock" in ds:
-        clocks[:] = ds.clock.transpose("time", "sv").values
-        clocks[~np.isfinite(clocks)] = _MISSING_CLOCK
-    else:
-        clocks.fill(_MISSING_CLOCK)
-    if any(len(f"{value:.6f}") > 14 for value in (records.min(), records.max())):
-        raise ValueError("SP3 value exceeds F14.6 field width, check position and clock units")
+    records = _pack_records(ds)
+    kinds = "PV" if records.shape[2] == 2 else "P"
+    header = _format_header(ds, version, kinds[-1], svs, tick_list)
 
     # Format and write one epoch at a time. All IDs have been validated.
-    pattern = "".join(f"P{sv}" + "%14.6f" * 4 + "\n" for sv in svs)
+    pattern = "".join(f"{kind}{sv}" + "%14.6f" * 4 + "\n" for sv in svs for kind in kinds)
     out = Path(outpath).expanduser()
     with out.open("w", encoding="ascii") as f:
         f.write(header)

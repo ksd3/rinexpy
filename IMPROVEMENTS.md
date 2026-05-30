@@ -43,6 +43,7 @@
 12. **Export complete SP3 satellite lists and times.** The writer now handles all 17 identifiers per continuation line and the longer SP3-d lists. It derives time fields from the selected epochs. GeoRinex read back 32- and 116-satellite samples with the right IDs, times, coordinates and clocks. Formatting `igs19362.sp3c` took 1.84 ms instead of 7.28 ms in a pinned-core test.
 13. **Restart phase tracking at a break.** The PPP filter now resets ambiguities after missing carrier data, an epoch interruption, a receiver power failure or the loss-of-lock bit on either carrier. Read with `useindicators=True` to include those bits. `max_phase_gap` sets the time limit and `ambiguity_resets` records the affected satellites. The two usable ABMF epochs then ended 62.8 m from the header marker, down from 131.9 m before signal travel corrections.
 14. **Recover legacy GPS observations.** Empty system codes now default to GPS, and correcting an inaccurate signal count also updates the number of lines read for each satellite. This keeps the following satellite aligned when the count crosses a multiple of five.
+15. **Keep velocity and clock drift when rewriting SP3.** Export includes the velocity records when present. Sparse SP3-a files can be converted to SP3-c or SP3-d without losing their GPS identities or rates.
 
 ## Measurements and verification
 
