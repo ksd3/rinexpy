@@ -6,6 +6,7 @@ import logging
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import Any
 
 import numpy as np
 import xarray as xr
@@ -76,13 +77,21 @@ class NavBatch:
     times: list[datetime] = field(default_factory=list)
     svs: list[str] = field(default_factory=list)
     raws: list[str] = field(default_factory=list)
+    positions: list[int] = field(default_factory=list)
     _counts: dict[tuple[str, datetime], int] = field(default_factory=dict)
 
-    def add(self, sv: str, epoch: datetime, raw: str) -> None:
-        key = (sv, epoch)
-        count = self._counts.get(key, 0)
-        self._counts[key] = count + 1
-        self.svs.append(f"{sv}_{count}" if count else sv)
+    def add(self, sv: str, epoch: datetime, raw: str, *, record: int | None) -> None:
+        if record is None:
+            # Dense grids need distinct satellite labels for simultaneous
+            # broadcasts. A record axis can keep the physical PRN unaltered.
+            key = (sv, epoch)
+            count = self._counts.get(key, 0)
+            self._counts[key] = count + 1
+            if count:
+                sv = f"{sv}_{count}"
+        else:
+            self.positions.append(record)
+        self.svs.append(sv)
         self.times.append(epoch)
         self.raws.append(raw)
 
@@ -117,26 +126,49 @@ class NavBatch:
             return values
 
 
-def nav_dataset(batches: dict[str, NavBatch]) -> xr.Dataset:
-    """Scatter each batch onto a common time and satellite grid."""
-    epochs = sorted({t for batch in batches.values() for t in batch.times})
-    labels = sorted({sv for batch in batches.values() for sv in batch.svs})
-    time_index = {t: i for i, t in enumerate(epochs)}
-    sv_index = {sv: i for i, sv in enumerate(labels)}
+def _datetime64(times: list[datetime]) -> np.ndarray:
+    ns = np.fromiter(map(datetime_to_ns, times), np.int64, count=len(times))
+    return ns.view("datetime64[ns]")
+
+
+def nav_dataset(batches: dict[str, NavBatch], *, records: bool) -> xr.Dataset:
+    """Scatter each batch onto a time/satellite grid or a compact record axis."""
+    dims: tuple[str, ...]
+    shape: tuple[int, ...]
+    coords: dict[str, Any]
+    indices: dict[str, tuple[np.ndarray, ...]] = {}
+    if records:
+        n = sum(len(batch.times) for batch in batches.values())
+        dims = ("record",)
+        shape = (n,)
+        epoch_coord = np.empty(n, dtype="datetime64[ns]")
+        sv_coord = np.empty(n, dtype="U3")
+        for system, batch in batches.items():
+            idx = np.asarray(batch.positions, dtype=np.intp)
+            indices[system] = (idx,)
+            epoch_coord[idx] = _datetime64(batch.times)
+            sv_coord[idx] = batch.svs
+        coords = {"time": ("record", epoch_coord), "sv": ("record", sv_coord)}
+    else:
+        epochs = sorted({t for batch in batches.values() for t in batch.times})
+        labels = sorted({sv for batch in batches.values() for sv in batch.svs})
+        dims = ("time", "sv")
+        shape = (len(epochs), len(labels))
+        time_index = {t: i for i, t in enumerate(epochs)}
+        sv_index = {sv: i for i, sv in enumerate(labels)}
+        for system, batch in batches.items():
+            it = np.fromiter(map(time_index.__getitem__, batch.times), np.intp)
+            js = np.fromiter(map(sv_index.__getitem__, batch.svs), np.intp)
+            indices[system] = it, js
+        coords = {"time": _datetime64(epochs), "sv": labels}
 
     fields = list(dict.fromkeys(f for system in sorted(batches) for f in batches[system].fields))
-    buffer = np.full((len(fields), len(epochs), len(labels)), np.nan)
+    buffer = np.full((len(fields), *shape), np.nan)
     data = dict(zip(fields, buffer, strict=True))
-    for system in sorted(batches):
-        batch = batches[system]
-        it = np.fromiter(map(time_index.__getitem__, batch.times), np.intp)
-        js = np.fromiter(map(sv_index.__getitem__, batch.svs), np.intp)
+    for system, batch in batches.items():
         for name, values in zip(batch.fields, batch.decode().T, strict=True):
             if system in {"R", "S"} and name in KM_FIELDS:
                 values *= 1000.0
-            data[name][it, js] = values
+            data[name][indices[system]] = values
 
-    return xr.Dataset(
-        {name: (("time", "sv"), values) for name, values in data.items()},
-        coords={"time": np.asarray(epochs, dtype="datetime64[ns]"), "sv": labels},
-    )
+    return xr.Dataset({name: (dims, values) for name, values in data.items()}, coords=coords)

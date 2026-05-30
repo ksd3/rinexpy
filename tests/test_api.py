@@ -164,3 +164,17 @@ def test_sp3_load_open_text_and_protect_existing_output(tmp_path):
         rp.load(stream, path)
     rp.load(stream, path, overwrite=True)
     assert not stream.closed
+
+
+@pytest.mark.parametrize("file", ["demo.10n", "demo_nav3.17n"])
+def test_load_compact_navigation(file):
+    path = fixture(file)
+    ds = rp.load(path, records=True)
+    assert list(ds.dims) == ["record"]
+    assert ds.equals(rp.rinexnav(path, records=True))
+    assert ds.sizes["record"] == rp.load(path).SVclockBias.count().item()
+
+
+def test_load_rejects_record_layout_for_observations():
+    with pytest.raises(ValueError, match="navigation"):
+        rp.load(fixture("demo.10o"), records=True)

@@ -248,6 +248,7 @@ def rinexnav3(
     *,
     use: set[str] | None = None,
     tlim: tuple[datetime, datetime] | None = None,
+    records: bool = False,
 ) -> xr.Dataset:
     """Read a RINEX-3 navigation file into an ``xarray.Dataset``.
 
@@ -261,10 +262,17 @@ def rinexnav3(
     tlim:
         Optional ``(start, stop)`` datetime bounds.
 
+    records:
+        If True, return one row per broadcast in file order. Both
+        ``time`` and ``sv`` are coordinates on the ``record`` dimension.
+        Repeated PRNs keep their original labels. Use e.g.
+        ``nav.where(nav.sv == "G01", drop=True)`` to select a satellite.
+        Keep the default False for solvers that expect a (time, sv) grid.
+
     Returns
     -------
     xarray.Dataset
-        Dataset with ``time`` and ``sv`` coords. Duplicate SV records at the
+        Dataset with ``time`` and ``sv`` coords. By default, duplicate SV records at the
         same epoch are split into ``Sxx``, ``Sxx_1``, ``Sxx_2`` etc. (matching
         georinex's behavior).
 
@@ -285,7 +293,7 @@ def rinexnav3(
 
     with opener(fn) as f:
         header = navheader3(f)
-        return _read_ephemerides(nav_blocks(f), header, fn, use=use, tlim=tlim)
+        return _read_ephemerides(nav_blocks(f), header, fn, use=use, tlim=tlim, records=records)
 
 
 def _read_ephemerides(
@@ -295,12 +303,14 @@ def _read_ephemerides(
     *,
     use: set[str] | None,
     tlim: tuple[datetime, datetime] | None,
+    records: bool,
 ) -> xr.Dataset:
     """Read NAV 3 ephemerides and layout-compatible NAV 4 messages."""
     batches: dict[str, NavBatch] = {}
     svtypes: list[str] = []
     epoch_cache: dict[str, datetime] = {}
 
+    n_records = 0
     for line, body in blocks:
         system = line[0]
         if system not in _NL_BY_SYS or (use is not None and system not in use):
@@ -335,11 +345,12 @@ def _read_ephemerides(
             body[4] = body[4][:23] + "\0" * 19 + body[4][23:]
         raw = pack_nav(line, body, 4)
 
-        batch.add(sv, t, raw)
+        batch.add(sv, t, raw, record=n_records if records else None)
+        n_records += 1
         if not svtypes or svtypes[-1] != system:
             svtypes.append(system)
 
-    nav = nav_dataset(batches)
+    nav = nav_dataset(batches, records=records)
 
     if "IONOSPHERIC CORR" in header:
         corr = header["IONOSPHERIC CORR"]

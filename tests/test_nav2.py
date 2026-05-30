@@ -182,3 +182,25 @@ def test_navtime2_skips_incomplete_and_merges_padded_dates():
     times = rp.gettime(StringIO(text))
     assert times.dtype == np.dtype("datetime64[ms]")
     np.testing.assert_array_equal(times, rp.load(StringIO(text)).time.values)
+
+
+def test_nav2_compact_preserves_repeated_original_prn():
+    data = fixture("minimal2.10n").read_text().splitlines()
+    header = "\n".join(data[:2])
+    record = "\n".join(data[2:])
+    other = record.replace("910000000000D+02", "920000000000D+02")
+    raw = StringIO("\n".join([header, record, other]))
+    nav = rp.rinexnav2(raw, records=True)
+    assert nav.sizes == {"record": 2}
+    assert nav.sv.values.tolist() == ["G06", "G06"]
+    assert nav.IODE.values.tolist() == [91, 92]
+    assert nav.time.values[0] == nav.time.values[1]
+
+
+def test_nav2_compact_filtered_empty():
+    nav = rp.rinexnav2(
+        fixture("p1462100.18g"), records=True, tlim=(datetime(1980, 1, 1), datetime(1980, 1, 2))
+    )
+    assert nav.sizes == {"record": 0}
+    assert nav.X.dims == ("record",)
+    assert nav.time.dtype == np.dtype("datetime64[ns]")

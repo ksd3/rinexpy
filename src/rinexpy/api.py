@@ -39,6 +39,7 @@ def load(
     overwrite: bool = False,
     fast: bool = True,
     interval: float | int | timedelta | None = None,
+    records: bool = False,
 ):
     """Auto-detect the type of ``rinexfn`` and dispatch to the right reader.
 
@@ -57,6 +58,9 @@ def load(
         Forwarded to the underlying readers; see their docstrings.
     overwrite:
         If True, allow ``out`` to be overwritten.
+    records:
+        For text navigation products, return one row per broadcast in
+        file order. See :func:`rinexnav` for the compact layout.
 
     Returns
     -------
@@ -81,7 +85,9 @@ def load(
     rinex_type = info["rinextype"]
 
     if rinex_type == "nav":
-        return rinexnav(rinexfn, outfn, use=use, tlim=tlim, overwrite=overwrite)
+        return rinexnav(rinexfn, outfn, use=use, tlim=tlim, overwrite=overwrite, records=records)
+    if records:
+        raise ValueError("records=True requires a RINEX navigation file")
     if rinex_type == "obs":
         return rinexobs(
             rinexfn,
@@ -112,6 +118,7 @@ def rinexnav(
     group: str = "NAV",
     tlim: TimeLimit = None,
     overwrite: bool = False,
+    records: bool = False,
 ) -> xr.Dataset:
     """Read any RINEX-2 or RINEX-3 NAV file (or open a ``.nc`` group).
 
@@ -127,6 +134,11 @@ def rinexnav(
     group:
         HDF5 group to read from when given a ``.nc`` file. Default ``"NAV"``.
     tlim, overwrite: see :func:`load`.
+    records:
+        For text inputs, keep a single ``record`` dimension with ``time``
+        and ``sv`` coordinates. This preserves repeated broadcasts and
+        their original PRNs. Select e.g. ``nav.where(nav.sv == "E04", drop=True)``.
+        The default dense grid is suitable for positioning solvers.
 
     Returns
     -------
@@ -136,6 +148,8 @@ def rinexnav(
     if isinstance(fn, (str, Path)):
         fn = Path(fn).expanduser()
         if fn.suffix == ".nc":
+            if records:
+                raise ValueError("records=True requires a RINEX navigation file")
             try:
                 return xr.open_dataset(fn, group=group)
             except OSError as e:
@@ -144,9 +158,9 @@ def rinexnav(
     info = rinexinfo(fn)
     version = int(info["version"])
     if version == 2:
-        nav = rinexnav2(fn, tlim=tlim)
+        nav = rinexnav2(fn, tlim=tlim, records=records)
     elif version == 3:
-        nav = rinexnav3(fn, use=_normalize_use(use), tlim=tlim)
+        nav = rinexnav3(fn, use=_normalize_use(use), tlim=tlim, records=records)
     else:
         raise LookupError(f"unsupported RINEX version: {info}")
 

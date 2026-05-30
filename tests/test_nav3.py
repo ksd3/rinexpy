@@ -240,3 +240,47 @@ def test_navtime3_matches_filtered_truncated_records():
     times = rp.gettime(text)
     assert times.dtype == np.dtype("datetime64[ms]")
     np.testing.assert_array_equal(times, rp.load(text).time.values)
+
+
+def test_nav3_compact_mixed_file_order_and_filtering():
+    glo = _orbit("R01", [10, 2, 3, 0], [14, 5, 6, -5], [17, 8, 9, 0])
+    gal = _orbit("E12", *([[1, 2, 3, 4]] * 6), [121])
+    second = gal.replace("1.210000000000E+02", "1.220000000000E+02")
+    later = glo.replace("02 00 00", "03 00 00")
+    text = _nav_text(later, gal, glo, second)
+
+    nav = rp.rinexnav3(text, records=True)
+    assert nav.sizes == {"record": 4}
+    assert nav.sv.values.tolist() == ["R01", "E12", "R01", "E12"]
+    assert nav.time.values[0] > nav.time.values[1]
+    np.testing.assert_array_equal(nav.TransTime.values, [np.nan, 121, np.nan, 122])
+    np.testing.assert_array_equal(nav.X.values, [10_000, np.nan, 10_000, np.nan])
+    epoch = datetime(2026, 5, 29, 2)
+    selected = rp.rinexnav3(text, records=True, use={"E"}, tlim=(epoch, epoch))
+    assert selected.TransTime.values.tolist() == [121, 122]
+    assert "X" not in selected
+    empty = rp.rinexnav3(text, records=True, use={"J"})
+    assert empty.sizes == {"record": 0}
+
+
+def test_nav3_compact_matches_dense_for_every_elko_field():
+    fn = fixture("ELKO00USA_R_20182100000_01D_MN.rnx.gz")
+    dense = rp.rinexnav3(fn)
+    compact = rp.rinexnav3(fn, records=True)
+    assert compact.sizes == {"record": 2118}
+    assert compact.nbytes < dense.nbytes / 8
+    assert set(compact.data_vars) == set(dense.data_vars)
+
+    # Recreate the dense layout's duplicate labels in file order.
+    counts = {}
+    labels = []
+    for t, sv in zip(compact.time.values, compact.sv.values, strict=True):
+        n = counts.get((sv, t), 0)
+        labels.append(f"{sv}_{n}" if n else sv)
+        counts[sv, t] = n + 1
+    matched = dense.sel(
+        time=xr.DataArray(compact.time.values, dims="record"),
+        sv=xr.DataArray(labels, dims="record"),
+    )
+    for field in compact.data_vars:
+        np.testing.assert_array_equal(compact[field].values, matched[field].values)

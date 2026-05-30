@@ -111,6 +111,7 @@ def rinexnav2(
     fn: FileLike,
     *,
     tlim: tuple[datetime, datetime] | None = None,
+    records: bool = False,
 ) -> xr.Dataset:
     """Read a RINEX-2 navigation file into an ``xarray.Dataset``.
 
@@ -123,13 +124,20 @@ def rinexnav2(
         Optional ``(start, stop)`` datetime bounds; SV records outside the
         bounds are skipped without parsing.
 
+    records:
+        If True, return one row per broadcast in file order. Both
+        ``time`` and ``sv`` are coordinates on the ``record`` dimension.
+        Repeated PRNs keep their original labels. Use e.g.
+        ``nav.where(nav.sv == "G01", drop=True)`` to select a satellite.
+        Keep the default False for solvers that expect a (time, sv) grid.
+
     Returns
     -------
     xarray.Dataset
         Coords ``time`` (``datetime64[ns]``) and ``sv`` (string). One data
         variable per Keplerian/orbital field for the file's system. GLONASS
         positions/velocities/accelerations are converted to meters.
-        Duplicate broadcasts for one satellite and epoch are assigned
+        In the default layout, duplicate broadcasts for one satellite and epoch are assigned
         suffixes (e.g. ``G06_1``, ``G06_2``) in file order, as in NAV 3.
 
     Raises
@@ -178,9 +186,9 @@ def rinexnav2(
                 # Discard a padded fourth slot on broadcast line 5.
                 raw = raw[: 22 * 19] + raw[23 * 19 :]
             sv = sv_letter + line[:2].replace(" ", "0")
-            batch.add(sv, t, raw)
+            batch.add(sv, t, raw, record=len(batch.times) if records else None)
 
-    nav = nav_dataset({sv_letter: batch})
+    nav = nav_dataset({sv_letter: batch}, records=records)
 
     nav.attrs["version"] = header["version"]
     nav.attrs["svtype"] = [sv_letter]
