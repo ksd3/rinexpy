@@ -137,6 +137,8 @@ def assemble_observations(
     groups: Sequence[ObservationRows],
     times: list[int],
     names: Sequence[str],
+    *,
+    systems: dict[str, str] | None = None,
 ) -> xr.Dataset:
     """Allocate each output variable once, even across shared signal codes."""
     svs = sorted({sv for group in groups for sv in group.satellites})
@@ -147,6 +149,8 @@ def assemble_observations(
     variables = {name: np.full((len(times), len(svs)), np.nan) for name in dict.fromkeys(names)}
     for group in groups:
         group.write(indices, variables)
-    return xr.Dataset(
-        {name: (("time", "sv"), array) for name, array in variables.items()}, coords=coords
-    )
+    data_vars = {}
+    for name, array in variables.items():
+        attrs = {"systems": systems[name]} if systems is not None else {}
+        data_vars[name] = (("time", "sv"), array, attrs)
+    return xr.Dataset(data_vars, coords=coords)

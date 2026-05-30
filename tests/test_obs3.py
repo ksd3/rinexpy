@@ -273,3 +273,27 @@ def test_obs3_skip_invalid_civil_date_without_rolling_to_march():
     )
     assert rp.load(stream).C1C.item() == 2
     assert rp.gettime(stream).tolist() == [datetime(2019, 3, 1)]
+
+
+def test_obs3_preserves_system_declarations_for_shared_and_missing_signals():
+    stream = _obs3_stream("> 2019 07 19 00 00 00.0000000  0  1\nG01         1.000\n")
+    ds = rp.load(stream, useindicators=True)
+    # No GLONASS row is present, yet the header declares R C1C.
+    assert ds.sv.item() == "G01"
+    assert ds.C1C.attrs["systems"] == "GR"
+    assert ds.C1Cssi.attrs["systems"] == "GR"
+    assert rp.load(stream, use="G").C1C.attrs["systems"] == "G"
+
+    ds = rp.load(fixture("obs3.01gage.10o"), useindicators=True)
+    assert ds.L1C.attrs["systems"] == ds.L1Clli.attrs["systems"] == "GRS"
+    assert ds.L2P.attrs["systems"] == "G"
+    assert ds.S1C.attrs["systems"] == "RS"
+
+
+def test_obs3_system_declarations_survive_netcdf(tmp_path):
+    pytest.importorskip("netCDF4")
+    path = tmp_path / "systems.nc"
+    rp.load(fixture("obs3.01gage.10o"), out=path)
+    with rp.load(path) as ds:
+        assert ds.C1C.attrs["systems"] == "GRS"
+        assert ds.C2P.attrs["systems"] == "G"

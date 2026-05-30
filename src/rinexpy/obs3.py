@@ -95,7 +95,9 @@ def rinexobs3(
         are split into a ``datetime64[ns]`` time and a ``time_residual_ps``
         coordinate giving the remaining 0 to 999 picoseconds. Optional
         RINEX 4 receiver clock offsets are also coordinates, in seconds.
-        When a power failure was reported, ``epoch_flag`` is 1 at the
+        Each variable's ``systems`` attribute lists the constellations
+        declaring that signal, including signals missing in the selected
+        time range. When a power failure was reported, ``epoch_flag`` is 1 at the
         first affected epoch and 0 at the other epochs.
 
     Raises
@@ -260,6 +262,7 @@ def _assemble_obs3(
 ) -> xr.Dataset:
     """Assemble a whole file or a chunk of selected epochs."""
     systems: dict[str, ObservationRows] = {}
+    declared_by: dict[str, str] = {}
     measurements: list[str] = []
     lli: list[str] = []
     ssi: list[str] = []
@@ -278,6 +281,10 @@ def _assemble_obs3(
         systems[system] = ObservationRows(
             labels, indices, indicators, use_native=use_native, use_jit=use_jit
         )
+        # A variable can be shared by several constellations. Inferring
+        # this from finite values loses signals in short or sparse slices.
+        for name in dict.fromkeys(systems[system].names):
+            declared_by[name] = declared_by.get(name, "") + system
 
     times = []
     offsets = []
@@ -290,7 +297,9 @@ def _assemble_obs3(
         flags.append(flag)
         for sv, raw in zip(svs, raws):
             systems[sv[0]].append(i, sv, raw)
-    data = assemble_observations(list(systems.values()), times, measurements + lli + ssi)
+    data = assemble_observations(
+        list(systems.values()), times, measurements + lli + ssi, systems=declared_by
+    )
     if any(t is not None for t in offsets):
         data.attrs["time_offset"] = [t if t is not None else np.nan for t in offsets]
         if hdr["version"] >= 4:
