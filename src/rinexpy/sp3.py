@@ -27,9 +27,16 @@ from ._version import first_nonblank_line
 
 log = logging.getLogger(__name__)
 
-# Only the first 60 columns are needed. Keeping the tag lets us verify
-# the satellite order without a Python string lookup for every record.
+# Keeping the tag lets us check satellite order even when data are missing.
 _RECORD = np.dtype([("tag", "S4"), ("fields", "S14", 4)])
+_FLAGGED_RECORD = np.dtype([*_RECORD.descr, ("accuracy", "S14"), ("flags", "S1", 6)])
+# Positions relative to column 75 in the six-byte flag suffix (IGS SP3-d, p. 16).
+_FLAGS = {
+    "clock_event": (0, b"E"),
+    "clock_predicted": (1, b"P"),
+    "orbit_maneuver": (4, b"M"),
+    "orbit_predicted": (5, b"P"),
+}
 _UNIX_DAY = date(1970, 1, 1).toordinal()
 _GPS_DAY = date(1980, 1, 6).toordinal() - _UNIX_DAY
 _TICKS_PER_SECOND = 100_000_000  # SP3 F11.8 timestamps
@@ -54,13 +61,44 @@ def _orbit_records(stream: Iterable[str], times: list[int], offsets: list[int]) 
     offsets.append(count)
 
 
-def _decode_orbits(
+def _order_records(
     rows: np.ndarray, offsets: list[int], svs: list[str], has_velocity: bool
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Decode F14.6 columns and assign position and velocity records by ID."""
+) -> np.ndarray:
+    """Assign position and velocity records by ID, including the flag columns."""
     n_time, n_sv = len(offsets) - 1, len(svs)
     kinds = ("P", "V") if has_velocity else ("P",)
     tags = np.asarray([f"{kind}{sv:>3}" for sv in svs for kind in kinds], dtype="S4")
+    stride = tags.size
+    if offsets == list(range(0, (n_time + 1) * stride, stride)) and np.all(
+        rows["tag"].reshape(n_time, stride) == tags
+    ):
+        # IGS products already have exactly the desired order.
+        return rows.reshape(n_time, n_sv, len(kinds))
+
+    # A missing middle record must not move the remaining values to
+    # the wrong satellites. Some abbreviated SP3-a samples omit whole
+    # ranges of PRNs, and a truncated product can end partway through.
+    index = {sv: j for j, sv in enumerate(svs)}
+    has_velocity = has_velocity or any(tag.startswith(b"V") for tag in rows["tag"])
+    ordered = np.zeros((n_time, n_sv, 2 if has_velocity else 1), dtype=rows.dtype)
+    ordered["fields"].fill(b"nan")
+    for t, (start, stop) in enumerate(pairwise(offsets)):
+        seen: set[tuple[int, int]] = set()
+        for i in range(start, stop):
+            tag = rows["tag"][i].decode("ascii")
+            sv = tag[1:].replace(" ", "")
+            if sv not in index:
+                raise ValueError(f"SP3 record for undeclared satellite {sv!r}")
+            j, k = index[sv], int(tag[0] == "V")
+            if (j, k) in seen:
+                raise ValueError(f"duplicate SP3 record {tag!r} at epoch {t}")
+            seen.add((j, k))
+            ordered[t, j, k] = rows[i]
+    return ordered
+
+
+def _decode_orbits(rows: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Decode the four F14.6 columns of each record."""
     try:
         values = rows["fields"].astype(float)
     except ValueError:
@@ -70,39 +108,13 @@ def _decode_orbits(
         fields[np.char.strip(fields) == b""] = b"nan"
         values = fields.astype(float)
 
-    stride = tags.size
-    if offsets == list(range(0, (n_time + 1) * stride, stride)) and np.all(
-        rows["tag"].reshape(n_time, stride) == tags
-    ):
-        # IGS products already have exactly the desired order.
-        ordered = values.reshape(n_time, n_sv, len(kinds), 4)
-    else:
-        # A missing middle record must not move the remaining values to
-        # the wrong satellites. Some abbreviated SP3-a samples omit whole
-        # ranges of PRNs, and a truncated product can end partway through.
-        index = {sv: j for j, sv in enumerate(svs)}
-        has_velocity = has_velocity or any(tag.startswith(b"V") for tag in rows["tag"])
-        ordered = np.full((n_time, n_sv, 2 if has_velocity else 1, 4), np.nan)
-        for t, (start, stop) in enumerate(pairwise(offsets)):
-            seen: set[tuple[int, int]] = set()
-            for i in range(start, stop):
-                tag = rows["tag"][i].decode("ascii")
-                sv = tag[1:].replace(" ", "")
-                if sv not in index:
-                    raise ValueError(f"SP3 record for undeclared satellite {sv!r}")
-                j, k = index[sv], int(tag[0] == "V")
-                if (j, k) in seen:
-                    raise ValueError(f"duplicate SP3 record {tag!r} at epoch {t}")
-                seen.add((j, k))
-                ordered[t, j, k] = values[i]
-
     # Keep the interpolation input contiguous even though the clock is
     # interleaved on disk.
-    position = np.ascontiguousarray(ordered[:, :, 0, :3])
-    clock = np.ascontiguousarray(ordered[:, :, 0, 3])
-    if has_velocity:
-        velocity = np.ascontiguousarray(ordered[:, :, 1, :3])
-        dclock = np.ascontiguousarray(ordered[:, :, 1, 3])
+    position = np.ascontiguousarray(values[:, :, 0, :3])
+    clock = np.ascontiguousarray(values[:, :, 0, 3])
+    if rows.shape[2] == 2:
+        velocity = np.ascontiguousarray(values[:, :, 1, :3])
+        dclock = np.ascontiguousarray(values[:, :, 1, 3])
     else:
         velocity = np.full_like(position, np.nan)
         dclock = np.full_like(clock, np.nan)
@@ -115,6 +127,7 @@ def load_sp3(
     *,
     overwrite: bool = False,
     mask_missing: bool = False,
+    include_flags: bool = False,
 ) -> xr.Dataset:
     """Read an SP3-a/c/d file into an ``xarray.Dataset``.
 
@@ -132,6 +145,11 @@ def load_sp3(
         position and velocity vectors, plus clock and clock-rate values
         whose integer part is 999999. The default preserves raw values
         for compatibility with GeoRinex.
+    include_flags:
+        Include boolean ``clock_event``, ``clock_predicted``,
+        ``orbit_maneuver`` and ``orbit_predicted`` arrays of shape
+        ``(time, sv)``. True marks an explicit flag on the P record.
+        False includes blank flags and missing records.
 
     Returns
     -------
@@ -207,9 +225,13 @@ def load_sp3(
         # but contains 96). Grow one packed array from the actual records.
         times = [_parse_sp3_ns(line)]
         offsets = [0]
-        rows = np.fromiter(_orbit_records(f, times, offsets), dtype="S60").view(_RECORD)
+        record = _FLAGGED_RECORD if include_flags else _RECORD
+        rows = np.fromiter(_orbit_records(f, times, offsets), dtype=f"S{record.itemsize}").view(
+            record
+        )
 
-    position, clock, velocity, dclock = _decode_orbits(rows, offsets, svs, has_velocity)
+    rows = _order_records(rows, offsets, svs, has_velocity)
+    position, clock, velocity, dclock = _decode_orbits(rows)
     if mask_missing:
         # A single zero coordinate is valid, for example at an equator
         # crossing. SP3-d, pp. 16-18, uses the zero vector for missing data.
@@ -233,6 +255,10 @@ def load_sp3(
         },
         attrs=attrs,
     )
+    if include_flags:
+        flags = rows["flags"][:, :, 0]
+        for name, (offset, marker) in _FLAGS.items():
+            ds[name] = (("time", "sv"), flags[:, :, offset] == marker)
 
     if outfn is not None:
         enc = {k: {"zlib": True, "complevel": 1, "fletcher32": True} for k in ds.data_vars}
@@ -389,6 +415,20 @@ def _pack_records(ds: xr.Dataset) -> np.ndarray:
     return records
 
 
+def _pack_flags(ds: xr.Dataset) -> np.ndarray | None:
+    """Encode marked P records only, allowing ordinary files to skip this work."""
+    if not any(name in ds for name in _FLAGS):
+        return None
+    suffix = np.full((ds.sizes["time"], ds.sizes["sv"], 6), b" ", dtype="S1")
+    for name, (offset, marker) in _FLAGS.items():
+        if name in ds:
+            values = ds[name].transpose("time", "sv").values
+            if values.dtype.kind != "b":
+                raise ValueError(f"SP3 flag {name} must be boolean")
+            suffix[:, :, offset][values] = marker
+    return suffix.view("S6")[:, :, 0]
+
+
 def write_sp3(ds: xr.Dataset, outpath: Path | str, *, version: str = "c") -> Path:
     """Write an SP3-c or SP3-d orbit product.
 
@@ -400,6 +440,8 @@ def write_sp3(ds: xr.Dataset, outpath: Path | str, *, version: str = "c") -> Pat
         Optional velocity vectors are in dm/s and clock rates in 1e-4
         microseconds/s. Missing vectors are encoded as all zeroes and
         missing clocks or rates as 999999.999999.
+        Boolean event and prediction flags from ``include_flags=True``
+        are preserved when present.
         Time tags are rounded to the nearest 10 ns. Numeric SP3-a labels
         are written with the GPS prefix. The header preserves the frame,
         orbit type, agency and time system (GPS when unspecified).
@@ -443,6 +485,7 @@ def write_sp3(ds: xr.Dataset, outpath: Path | str, *, version: str = "c") -> Pat
         raise ValueError("SP3 epochs must be strictly increasing at 10 ns precision")
     tick_list = ticks.tolist()
     records = _pack_records(ds)
+    flags = _pack_flags(ds)
     kinds = "PV" if records.shape[2] == 2 else "P"
     header = _format_header(ds, version, kinds[-1], svs, tick_list)
 
@@ -451,14 +494,24 @@ def write_sp3(ds: xr.Dataset, outpath: Path | str, *, version: str = "c") -> Pat
     out = Path(outpath).expanduser()
     with out.open("w", encoding="ascii") as f:
         f.write(header)
-        for tick, block in zip(tick_list, records):
+        for i, (tick, block) in enumerate(zip(tick_list, records)):
             f.write(f"*  {_format_time(tick)}\n")
-            f.write(pattern % tuple(block.ravel().tolist()))
+            text = pattern % tuple(block.ravel().tolist())
+            if flags is not None:
+                flagged = np.flatnonzero(flags[i] != b"      ")
+                if flagged.size:
+                    lines = text.splitlines()
+                    for j in flagged:
+                        lines[len(kinds) * j] += " " * 14 + flags[i, j].decode("ascii")
+                    text = "\n".join(lines) + "\n"
+            f.write(text)
         f.write("EOF\n")
     return out
 
 
-def stitch_sp3(*paths: FileLike, mask_missing: bool = False) -> xr.Dataset:
+def stitch_sp3(
+    *paths: FileLike, mask_missing: bool = False, include_flags: bool = False
+) -> xr.Dataset:
     """Load and concatenate consecutive daily SP3 files along time.
 
     IGS daily SP3 products include the first epoch of the next day for
@@ -471,7 +524,7 @@ def stitch_sp3(*paths: FileLike, mask_missing: bool = False) -> xr.Dataset:
     ----------
     *paths:
         One or more SP3 files, in order of precedence for overlaps.
-    mask_missing:
+    mask_missing, include_flags:
         Forwarded to :func:`load_sp3` for each product.
 
     Returns
@@ -488,7 +541,7 @@ def stitch_sp3(*paths: FileLike, mask_missing: bool = False) -> xr.Dataset:
     """
     if not paths:
         raise ValueError("stitch_sp3 needs at least one path")
-    parts = [load_sp3(p, mask_missing=mask_missing) for p in paths]
+    parts = [load_sp3(p, mask_missing=mask_missing, include_flags=include_flags) for p in paths]
     for key in ("time_system", "coord_sys"):
         labels = {part.attrs.get(key, "").strip() for part in parts} - {""}
         if len(labels) > 1:
@@ -507,6 +560,7 @@ def stitch_sp3(*paths: FileLike, mask_missing: bool = False) -> xr.Dataset:
             coords="minimal",
             compat="override",
             combine_attrs="drop_conflicts",
+            fill_value=dict.fromkeys(_FLAGS, False),
         )
     )
     del parts

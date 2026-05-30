@@ -17,6 +17,7 @@
 7. **Correct signal flight in GPS PPP.** File-backed orbits now account for [satellite motion and Earth rotation](https://gssc.esa.int/navipedia/index.php?title=Satellite_Coordinates_Computation) and the [periodic clock correction](https://gssc.esa.int/navipedia/index.php/Relativistic_Clock_Correction). Three orbit evaluations provide a local quadratic for all satellites. Tests compare it with independent per-satellite iterations to 1 mm. The two switches `apply_light_time` and `apply_relativity` default on for tagged SP3 products and off for untagged custom arrays. Clock products are still sampled at reception time.
 8. **Keep clock and power metadata from RINEX 2.** The reader records receiver offsets in seconds with NaN for absent values and retains the power flag on the affected epoch. This lets timing and phase analyses distinguish a receiver restart from an ordinary observation.
 9. **Record which systems declared each observation code.** The `systems` attribute of each RINEX 3 or 4 signal and indicator lists its constellations. Slicing to a short interval no longer makes a missing signal indistinguishable from an undeclared one.
+10. **Inspect orbit quality flags.** `include_flags=True` on `load_sp3` and `stitch_sp3` exposes [clock events, maneuvers and predictions](https://files.igs.org/pub/data/format/sp3d.pdf#page=16). The SP3 writer preserves these flags so users can exclude a predicted arc from a precision analysis.
 
 ## Speedups and optimizations
 

@@ -108,3 +108,22 @@ def test_write_clock_rates_only(tmp_path):
     assert actual.clock.isnull().all()
     assert actual.velocity.isnull().all()
     np.testing.assert_array_equal(actual.dclock, ds.dclock)
+
+
+def test_write_flags_on_position_records_only(tmp_path):
+    ds = load_sp3(fixture("example2.sp3a"), include_flags=True)
+    ds["clock_event"].values[0, 0] = True
+    ds["orbit_predicted"].values[0, 1] = True
+    ds["clock_predicted"].values[0, 1] = True
+    ds["orbit_maneuver"].values[2, -1] = True
+    out = write_sp3(ds, tmp_path / "flagged.sp3")
+    lines = out.read_text().splitlines()
+    assert lines[23][74:80] == "E     "
+    assert lines[25][74:80] == " P   P"
+    assert lines[-3][74:80] == "    M "
+    assert all(len(line) == 60 for line in lines if line.startswith("V"))
+    actual = load_sp3(out, include_flags=True)
+    for key in ("clock_event", "clock_predicted", "orbit_maneuver", "orbit_predicted"):
+        np.testing.assert_array_equal(actual[key], ds[key])
+    with pytest.raises(ValueError, match="boolean"):
+        write_sp3(ds.assign(clock_event=ds["clock"]), out)

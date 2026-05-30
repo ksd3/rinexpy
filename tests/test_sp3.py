@@ -126,6 +126,28 @@ def test_missing_clock_mask_is_opt_in():
     np.testing.assert_array_equal(masked.position, raw.position)
 
 
+def test_read_flags_on_sparse_records():
+    lines = fixture("minimal.sp3c").read_text().splitlines()
+    # Reorder satellites and intersperse an optional correlation record.
+    lines[5:8] = [lines[7][:60] + " " * 14 + "EP  MP", "EP", lines[5], lines[6]]
+    raw = StringIO("\n".join(lines))
+    assert "clock_predicted" not in load_sp3(raw)
+    ds = load_sp3(raw, include_flags=True)
+    for key in ("clock_event", "clock_predicted", "orbit_maneuver", "orbit_predicted"):
+        assert ds[key].dtype == bool
+        assert ds[key].dims == ("time", "sv")
+        assert ds[key].sum().item() == 1
+        assert ds[key].sel(sv="G03").item()
+
+
+def test_flagged_orbits_round_trip_netcdf(tmp_path):
+    pytest.importorskip("netCDF4")
+    path = tmp_path / "flagged.nc"
+    expected = load_sp3(fixture("minimal.sp3c"), path, include_flags=True)
+    with xr.open_dataset(path) as actual:
+        xr.testing.assert_identical(actual, expected)
+
+
 def test_masks_zero_vectors_and_short_clock_sentinel():
     # The fractional nines in a missing clock or drift field are optional.
     source = (

@@ -53,14 +53,15 @@ def test_stitch_rejects_empty():
 
 
 def test_stitch_overlapping_epochs_with_changed_satellites(tmp_path):
-    ds = rp.load_sp3("tests/data/igs19362.sp3c")
+    ds = rp.load_sp3("tests/data/igs19362.sp3c", include_flags=True)
     early = ds.isel(time=slice(2), sv=slice(2))
     late = ds.isel(time=slice(1, 3), sv=slice(1, 3)).copy(deep=True)
     late["clock"].values[0, 0] += 1.0
+    late["orbit_predicted"].values[0, 1] = True
     early_path = write_sp3(early, tmp_path / "early.sp3")
     late_path = write_sp3(late, tmp_path / "late.sp3")
     for files, preferred in [([early_path, late_path], early), ([late_path, early_path], late)]:
-        result = stitch_sp3(*files)
+        result = stitch_sp3(*files, include_flags=True)
         assert result["t0"].ndim == 0
         assert result["t0"].values == early.time.values[0]
         assert result.attrs["Nepoch"] == 3
@@ -70,6 +71,9 @@ def test_stitch_overlapping_epochs_with_changed_satellites(tmp_path):
         assert result.clock[1, 1] == preferred.clock.sel(sv="G02", time=ds.time.values[1])
         assert result.position[0, 2].isnull().all()
         assert result.position[2, 0].isnull().all()
+        assert result.orbit_predicted.dtype == bool
+        assert result.orbit_predicted[1, 2]
+        assert not result.orbit_predicted[0, 2]
 
 
 @pytest.mark.parametrize(("key", "value"), [("time_system", "UTC"), ("coord_sys", "WGS84")])
