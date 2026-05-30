@@ -197,3 +197,19 @@ def test_ppp_recovers_abmf_marker_xyz_to_within_a_few_meters(igs_products):
         f"PPP recovered {sol['position']} vs marker {tuple(truth_rx)}; "
         f"err = {err:.2f} m"
     )
+
+
+def test_ppp_driver_on_interrupted_abmf_observations(igs_products):
+    """Use real products and an offset prior so returning the prior cannot pass."""
+    from rinexpy.ppp import ppp_solve
+
+    sp3_path, clk_path = igs_products
+    obs = rp.load(_ABMF_FIXTURE, use="G", useindicators=True)
+    marker = np.asarray(obs.attrs["position"])
+    result = ppp_solve(
+        obs, rp.load_sp3(sp3_path), rp.load_clk(clk_path),
+        initial_position_ecef=tuple(marker + [10, -15, 20]),
+    )
+    assert result["n_epochs"] == 2  # the middle epoch is missing GPS
+    assert result["trace"][1]["ambiguity_resets"]
+    assert np.linalg.norm(result["position"] - marker) < 10

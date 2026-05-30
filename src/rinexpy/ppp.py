@@ -49,6 +49,7 @@ from .gpt2w import gpt2w
 from .interp import interpolate_sp3
 from .kalman import StaticPPPFilter
 from .multifreq import F1, F2, LAMBDA_L1, LAMBDA_L2
+from .positioning import _OMEGA_EARTH
 
 log = logging.getLogger(__name__)
 
@@ -93,6 +94,34 @@ def _iono_free_phase(phi1_m: np.ndarray, phi2_m: np.ndarray) -> np.ndarray:
 _PRODUCT_BLOCK = 1024
 
 
+def _transmit_positions(
+    rx: np.ndarray,
+    position: np.ndarray,
+    velocity: np.ndarray,
+    acceleration: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Move each orbit back by its own flight time and rotate to receive ECEF.
+
+    A local quadratic suffices for the sub-0.1 s GPS flight time. Three
+    fixed-point steps update the geometric range, independent of receiver
+    clock bias. Return satellite coordinates in m and the eccentricity
+    correction to the GPS clock in seconds.
+    """
+    corrected = position
+    for _ in range(3):
+        dt = np.linalg.norm(corrected - rx, axis=1) / _C
+        delta = dt[:, None]
+        transmit = position - delta * (velocity - 0.5 * delta * acceleration)
+        angle = _OMEGA_EARTH * dt
+        c, s = np.cos(angle), np.sin(angle)
+        x, y, z = transmit.T
+        corrected = np.column_stack((c * x + s * y, c * y - s * x, z))
+    # The Earth's spin term vanishes in the dot product. Both vectors
+    # must refer to the same instant and frame, prior to the above rotation.
+    relativity = (-2.0 / _C**2) * np.einsum("ij,ij->i", transmit, velocity - delta * acceleration)
+    return corrected, relativity
+
+
 def _aligned_products(
     sp3: xr.Dataset,
     clk: xr.Dataset | None,
@@ -102,6 +131,10 @@ def _aligned_products(
     ssr: Any | None,
     max_clock_gap: float | None,
     max_orbit_gap: float | None,
+    *,
+    receiver: StaticPPPFilter,
+    light_time: bool,
+    relativity: bool,
 ) -> Iterator[tuple[int, datetime, np.ndarray, np.ndarray]]:
     """Align product columns once, then interpolate in bounded time blocks."""
     t = sp3["time"].values
@@ -121,12 +154,20 @@ def _aligned_products(
         else:
             clocks = interpolate_clocks(clk, epochs, svs=labels, max_gap=max_clock_gap).values
 
-        if ssr is not None:
-            # One-sided velocity differences at the end avoid extrapolation.
-            step = np.where(epochs + np.timedelta64(1, "s") <= t[-1], 1, -1)
-            adjacent = epochs + step.astype("timedelta64[s]")
-            shifted = interpolate_sp3(orbit, adjacent, extrapolate=False, max_gap=max_orbit_gap)
-            velocity = (shifted.position.values - pos) * step[:, None, None]
+        if ssr is not None or light_time or relativity:
+            # Three orbit evaluations per epoch for *all* satellites,
+            # instead of repeatedly interpolating every satellite per SV.
+            # Prefer a backwards stencil as signal emission precedes arrival.
+            direction = np.where(epochs - np.timedelta64(1, "s") >= t[0], -1, 1)
+            step = (direction * 500).astype("timedelta64[ms]")
+            half = interpolate_sp3(
+                orbit, epochs + step, extrapolate=False, max_gap=max_orbit_gap
+            ).position.values
+            full = interpolate_sp3(
+                orbit, epochs + 2 * step, extrapolate=False, max_gap=max_orbit_gap
+            ).position.values
+            velocity = (4 * (half - pos) - (full - pos)) * direction[:, None, None]
+            acceleration = 4 * ((full - half) - (half - pos))
 
         for i, k in enumerate(indices):
             epoch = _as_datetime(epochs[i])
@@ -139,7 +180,16 @@ def _aligned_products(
                         base = clocks[i, j] if clk is not None else 0.0
                         clocks[i, j] = base - ssr.clock_correction_s(sv, sow)
                     pos[i, j] -= ssr.orbit_correction_ecef(sv, pos[i, j], velocity[i, j], sow)
-            yield int(k), epoch, pos[i], clocks[i]
+            coordinates = pos[i]
+            if light_time:
+                coordinates, rel = _transmit_positions(
+                    np.asarray(receiver.position), coordinates, velocity[i], acceleration[i]
+                )
+                if relativity:
+                    clocks[i] += rel
+            elif relativity:
+                clocks[i] -= (2 / _C**2) * np.einsum("ij,ij->i", coordinates, velocity[i])
+            yield int(k), epoch, coordinates, clocks[i]
 
 
 def ppp_solve(
@@ -156,6 +206,8 @@ def ppp_solve(
     max_clock_gap: float | None = None,
     max_orbit_gap: float | None = None,
     max_phase_gap: float | None = None,
+    apply_light_time: bool | None = None,
+    apply_relativity: bool | None = None,
     apply_tropo: bool = True,
     antenna: dict[str, Any] | None = None,
     gpt2w_grid: dict[str, Any] | None = None,
@@ -206,6 +258,14 @@ def ppp_solve(
         a receiver power failure or bit 0 of either phase lock indicator
         also resets the affected ambiguity. Read with ``useindicators=True``
         to include the lock indicators.
+    apply_light_time, apply_relativity:
+        Correct satellite motion and Earth rotation during signal flight,
+        and add the GPS orbit eccentricity term to satellite clock biases.
+        Each defaults on for products tagged ``rinextype="sp3"`` by
+        :func:`rinexpy.load_sp3` and off for untagged custom arrays.
+        Disable corrections already applied to a product. These options
+        need an orbit spanning at least one second. Clock biases are
+        interpolated at reception time.
     apply_tropo:
         Whether to apply the Saastamoinen tropospheric slant correction.
         Default True.
@@ -291,6 +351,15 @@ def ppp_solve(
     if units not in ("m", "km"):
         raise ValueError(f"unsupported SP3 position units: {units!r}")
     scale = 1000.0 if units == "km" else 1.0
+    tagged = sp3.attrs.get("rinextype") == "sp3"
+    if apply_light_time is None:
+        apply_light_time = tagged
+    if apply_relativity is None:
+        apply_relativity = tagged
+    if (apply_light_time or apply_relativity) and (
+        sp3.time.values[-1] - sp3.time.values[0] < np.timedelta64(1, "s")
+    ):
+        raise ValueError("signal corrections require at least one second of SP3 orbit coverage")
 
     flt = StaticPPPFilter(
         n_sv=n_sv,
@@ -326,7 +395,8 @@ def ppp_solve(
     last_time: np.datetime64 | None = None
     wind_up_cycles: dict[int, float] = {}
     for k, epoch, sv_ecef, sat_clock_s in _aligned_products(
-        sp3, clk, times, gps_svs, scale, ssr, max_clock_gap, max_orbit_gap
+        sp3, clk, times, gps_svs, scale, ssr, max_clock_gap, max_orbit_gap,
+        receiver=flt, light_time=apply_light_time, relativity=apply_relativity,
     ):
         # Per-band raw observations (m).
         pr1 = c1[k].astype(float)

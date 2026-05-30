@@ -102,3 +102,47 @@ def test_reset_absorbs_persistent_integer_phase_jump():
     obs["L1C"].values[8:] += np.arange(obs.sizes["sv"]) * 100
     shifted = ppp_solve(obs, sp3, clk)["position"]
     np.testing.assert_allclose(shifted, clean, rtol=0, atol=1e-5)
+
+
+def test_batched_flight_time_agrees_with_per_satellite_interpolation():
+    import rinexpy as rp
+    from rinexpy.kalman import StaticPPPFilter
+    from rinexpy.positioning import apply_light_time_and_earth_rotation
+    from rinexpy.ppp import _aligned_products
+
+    sp3 = rp.load_sp3("tests/data/igs19362.sp3c")
+    rx = (2919786.448, -5383745.178, 1774604.734)
+    svs = ["G01", "G03", "G07"]
+    times = sp3.time.values[[0, 30, 56, -1]].astype("datetime64[ns]")
+    times[2] += np.timedelta64(141, "s")
+    receiver = StaticPPPFilter(len(svs), rx)
+    for k, _, positions, _ in _aligned_products(
+        sp3,
+        None,
+        times,
+        svs,
+        1000,
+        None,
+        None,
+        None,
+        receiver=receiver,
+        light_time=True,
+        relativity=False,
+    ):
+        expected = [apply_light_time_and_earth_rotation(sp3, times[k], rx, label) for label in svs]
+        np.testing.assert_allclose(positions, expected, rtol=0, atol=0.001)
+
+
+def test_flight_time_and_eccentricity_for_a_radial_orbit():
+    from rinexpy.ppp import _transmit_positions
+
+    # Closed-form flight time on the spin axis, zero acceleration.
+    c = 299_792_458
+    rx = np.array([0, 0, 6_350_000])
+    r, speed = 26_000_000, 100.0
+    xyz = np.array([[0.0, 0.0, r]])
+    velocity = np.array([[0.0, 0.0, speed]])
+    corrected, rel = _transmit_positions(rx, xyz, velocity, np.zeros_like(xyz))
+    expected_z = r - speed * (r - rx[2]) / (c + speed)
+    assert corrected[0, 2] == pytest.approx(expected_z, abs=1e-7)
+    assert rel[0] == pytest.approx(-2 * expected_z * speed / c**2, rel=1e-12, abs=0)
