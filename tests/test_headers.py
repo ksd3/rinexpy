@@ -62,6 +62,18 @@ def test_obsheader2_meas_filter():
     assert hdr["fields"] == ["C1"]
 
 
+def test_obsheader2_infer_line_count_from_codes_for_legacy_gps():
+    header = StringIO(
+        "     2.11           OBSERVATION DATA                        RINEX VERSION / TYPE\n"
+        f"{'     5    C1    L1    L2    P1    P2    S1':60s}# / TYPES OF OBSERV\n"
+        f"{'':60s}END OF HEADER\n"
+    )
+    hdr = obsheader2(header)
+    assert hdr["systems"] == "G"
+    assert hdr["Nobs"] == 6
+    assert hdr["Nl_sv"] == 2
+
+
 def test_obsheader3_per_system_fields():
     hdr = obsheader3(fixture("obs3.01gage.10o"))
     assert "G" in hdr["fields"]

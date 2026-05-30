@@ -187,6 +187,9 @@ def obsheader2(
         hdr["systems"] = hdr["RINEX VERSION / TYPE"][40]
     except (KeyError, IndexError):
         pass
+    if not hdr["systems"].strip():
+        # A blank satellite system in a RINEX 2 observation file means GPS.
+        hdr["systems"] = "G"
 
     hdr["Nobs"] = n_obs
     hdr["Nl_sv"] = ceil(n_obs / 5)
@@ -207,6 +210,7 @@ def obsheader2(
                 len(fields),
             )
             hdr["Nobs"] = len(fields)
+            hdr["Nl_sv"] = ceil(len(fields) / 5)
 
         if isinstance(meas, (tuple, list, np.ndarray)):
             mask = np.zeros(len(fields), dtype=bool)
