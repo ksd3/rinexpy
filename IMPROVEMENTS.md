@@ -49,6 +49,7 @@
 13. **Restart phase tracking at a break.** The PPP filter now resets ambiguities after missing carrier data, an epoch interruption, a receiver power failure or the loss-of-lock bit on either carrier. Read with `useindicators=True` to include those bits. `max_phase_gap` sets the time limit and `ambiguity_resets` records the affected satellites. The two usable ABMF epochs then ended 62.8 m from the header marker, down from 131.9 m before signal travel corrections.
 14. **Recover legacy GPS observations.** Empty system codes now default to GPS, and correcting an inaccurate signal count also updates the number of lines read for each satellite. This keeps the following satellite aligned when the count crosses a multiple of five.
 15. **Keep velocity and clock drift when rewriting SP3.** Export includes the velocity records when present. Sparse SP3-a files can be converted to SP3-c or SP3-d without losing their GPS identities or rates.
+16. **Join SP3 products at midnight by satellite.** `stitch_sp3` retains the first available record for each satellite at duplicate epochs, including satellites introduced by the second file. It recomputes the start time and count and rejects incompatible frames and time systems.
 
 ## Measurements and verification
 

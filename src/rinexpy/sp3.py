@@ -458,21 +458,21 @@ def write_sp3(ds: xr.Dataset, outpath: Path | str, *, version: str = "c") -> Pat
     return out
 
 
-def stitch_sp3(*paths) -> xr.Dataset:
+def stitch_sp3(*paths: FileLike, mask_missing: bool = False) -> xr.Dataset:
     """Load and concatenate consecutive daily SP3 files along time.
 
     IGS daily SP3 products include the first epoch of the next day for
     interpolation continuity, so naive concatenation produces duplicate
-    time stamps at every day boundary. This helper concatenates with
-    ``xarray.concat`` and then drops duplicate epochs, keeping the
-    first occurrence. The SV axis is the union across all inputs (an
-    SV missing on one day shows up as NaN there).
+    time stamps at every day boundary. At a shared epoch the first
+    available record for each satellite wins. The SV axis is the union
+    across all inputs, with NaN for satellites missing on one day.
 
     Parameters
     ----------
     *paths:
-        One or more SP3 file paths. Order doesn't matter; epochs are
-        sorted before duplicate removal.
+        One or more SP3 files, in order of precedence for overlaps.
+    mask_missing:
+        Forwarded to :func:`load_sp3` for each product.
 
     Returns
     -------
@@ -483,17 +483,55 @@ def stitch_sp3(*paths) -> xr.Dataset:
     Raises
     ------
     ValueError
-        If no paths are provided.
+        If no paths are provided, or the products specify conflicting
+        time systems or coordinate frames.
     """
     if not paths:
         raise ValueError("stitch_sp3 needs at least one path")
-    parts = [load_sp3(p) for p in paths]
-    if len(parts) == 1:
-        return parts[0]
-    combined = xr.concat(parts, dim="time", join="outer", data_vars="all")
-    combined = combined.sortby("time")
-    _, unique_idx = np.unique(combined.time.values, return_index=True)
-    combined = combined.isel(time=np.sort(unique_idx))
+    parts = [load_sp3(p, mask_missing=mask_missing) for p in paths]
+    for key in ("time_system", "coord_sys"):
+        labels = {part.attrs.get(key, "").strip() for part in parts} - {""}
+        if len(labels) > 1:
+            raise ValueError(f"incompatible SP3 {key}: {sorted(labels)}")
+
+    # Keep the scalar t0 off the concatenation axis and use only one
+    # indexing pass for sorting and deduplication.
+    combined = (
+        parts[0]
+        if len(parts) == 1
+        else xr.concat(
+            parts,
+            dim="time",
+            join="outer",
+            data_vars="minimal",
+            coords="minimal",
+            compat="override",
+            combine_attrs="drop_conflicts",
+        )
+    )
+    del parts
+    times = combined.time.values
+    if not np.all(times[1:] > times[:-1]):
+        unique, first, inverse = np.unique(times, return_index=True, return_inverse=True)
+        if unique.size < times.size:
+            # A later file can add satellites at midnight. Fill only
+            # entirely absent records so orbits and clocks stay paired.
+            arrays = {k: v.values for k, v in combined.data_vars.items() if "time" in v.dims}
+            primary = first[inverse]
+            for i in np.flatnonzero(primary != np.arange(times.size)):
+                dest = primary[i]
+                missing = np.isnan(arrays["position"][dest]).all(axis=1)
+                if not missing.any():
+                    continue
+                missing &= np.isnan(arrays["clock"][dest]) & np.isnan(arrays["dclock"][dest])
+                missing &= np.isnan(arrays["velocity"][dest]).all(axis=1)
+                if missing.any():
+                    for values in arrays.values():
+                        values[dest, missing] = values[i, missing]
+        combined = combined.isel(time=first)
+
+    combined["t0"] = combined.time.values[0]
+    combined.attrs["Nepoch"] = combined.sizes["time"]
     return combined
 
 
