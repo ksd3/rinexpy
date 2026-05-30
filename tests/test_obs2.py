@@ -159,3 +159,115 @@ def test_obs2_wrong_header_count():
     obs = rp.load(fixture("wrong_obs2_count.10o"))
     s2 = obs["S2"].dropna(dim="sv", how="all")
     assert s2.sel(sv="G31").item() == approx(63.0)
+
+
+def _obs2_stream(body, *, system="M", codes="C1"):
+    from io import StringIO
+
+    fields = codes.split()
+    names = f"{len(fields):6d}" + "".join(f"{name:>6s}" for name in fields)
+    return StringIO(
+        f"     2.11           OBSERVATION DATA    {system}                   RINEX VERSION / TYPE\n"
+        f"{names:60s}# / TYPES OF OBSERV\n"
+        "  2019     7    19     0     0    0.0000000     GPS         TIME OF FIRST OBS\n"
+        f"{'':60s}END OF HEADER\n" + body
+    )
+
+
+@pytest.mark.parametrize("fast", [True, False])
+def test_obs2_decimated_samples_keep_their_real_times_after_gaps(fast):
+    import numpy as np
+
+    stream = _obs2_stream(
+        "".join(
+            f" 19  7 19  0  0 {sec:2d}.0000003  0  1G01\n{sec:14.3f}\n"
+            for sec in [0, 1, 2, 3, 15, 16, 17]
+        )
+    )
+    ds = rp.load(stream, interval=2, fast=fast)
+    assert ds.C1.values[:, 0].tolist() == [0, 2, 15, 17]
+    expected = np.datetime64("2019-07-19T00:00:00.000000300") + np.array(
+        [0, 2, 15, 17], dtype="timedelta64[s]"
+    )
+    np.testing.assert_equal(ds.time.values, expected)
+
+
+def test_obs2_reads_high_prns_and_legacy_blank_gps():
+    ds = rp.load(
+        _obs2_stream(
+            " 19  7 19  0  0  0.0000000  0  4  7C61S38I09\n"
+            "         1.000\n         2.000\n         3.000\n         4.000\n"
+        )
+    )
+    assert ds.sv.values.tolist() == ["C61", "G07", "I09", "S38"]
+    assert ds.C1.values[0].tolist() == [2, 1, 4, 3]
+    gps = rp.load(_obs2_stream(" 19  7 19  0  0  0.0000000  0  1  7\n         1.000\n", system=" "))
+    assert gps.sv.item() == "G07"
+    assert gps.attrs["time_system"] == "GPS"
+
+
+def test_obs2_many_one_satellite_epochs_with_full_width_rows():
+    # File-size estimates based on a minimum of six SVs undercount this case.
+    stream = _obs2_stream(
+        "".join(
+            f" 19  7 19  0  0 {sec:2d}.0000000  0  1G01\n{sec:14.3f}{'':66s}\n" for sec in range(60)
+        )
+    )
+    ds = rp.load(stream, fast=True)
+    assert ds.C1.values[:, 0].tolist() == list(range(60))
+
+
+def test_obs2_zero_measurement_epochs_removed_with_their_satellites():
+    stream = _obs2_stream(
+        " 19  7 19  0  0  0.0000000  0  1G01\n         1.000\n"
+        " 19  7 19  0  0  1.0000000  0  1R02\n\n"
+        " 19  7 19  0  0  2.0000000  0  1G01\n         3.000\n"
+    )
+    ds = rp.load(stream)
+    assert ds.sv.values.tolist() == ["G01"]
+    assert ds.C1.values[:, 0].tolist() == [1, 3]
+
+
+def test_obs2_event_and_cycle_slip_records_do_not_desynchronize_reader():
+    stream = _obs2_stream(
+        " 19  7 19  0  0  0.0000000  0  1G01\n         1.000\n"
+        " 19  7 19  0  0  1.0000000  5  1\nexternal event\n"
+        " 19  7 19  0  0  2.0000000  6  1G01\n       999.000\n"
+        " 19  7 19  0  0  3.0000000  0  1G01\n         3.000\n"
+    )
+    ds = rp.load(stream)
+    assert ds.C1.values[:, 0].tolist() == [1, 3]
+    assert rp.gettime(stream).tolist() == [datetime(2019, 7, 19, 0, 0, i) for i in (0, 3)]
+
+
+def test_obs2_malformed_satellite_list():
+    stream = _obs2_stream(" 19  7 19  0  0  0.0000000  0  1Gxx\n")
+    with pytest.raises(ValueError, match="satellite"):
+        rp.load(stream)
+
+
+@pytest.mark.parametrize("backend", ["numpy", "native", "jit"])
+def test_obs2_selected_measurements_across_continuation_lines(monkeypatch, backend):
+    if backend == "native":
+        pytest.importorskip("rinexpy_native")
+    if backend == "jit":
+        pytest.importorskip("numba")
+    monkeypatch.setenv("RINEXPY_USE_NATIVE", str(int(backend == "native")))
+    monkeypatch.setenv("RINEXPY_USE_JIT", str(int(backend == "jit")))
+    stream = _obs2_stream(
+        " 19  7 19  0  0  0.0000000  0  1G01\n         1.000 2\n         4.50016\n",
+        codes="C1 C2 P1 P2 D1 L1",
+    )
+    ds = rp.load(stream, meas=["C1", "L1"], useindicators=True)
+    assert ds.C1.item() == 1
+    assert ds.C1ssi.item() == 2
+    assert ds.L1.item() == 4.5
+    assert ds.L1lli.item() == 1
+    assert ds.L1ssi.item() == 6
+
+
+@pytest.mark.parametrize("meas", [["L5"], ["C6", "S6"], ["L1", "S8"]])
+def test_obs2_mask_entire_continuation_records(meas):
+    path = fixture("ab430140.18o.zip")
+    expected = rp.load(path)[meas].dropna(dim="sv", how="all").dropna(dim="time", how="all")
+    xr.testing.assert_equal(rp.load(path, meas=meas), expected)

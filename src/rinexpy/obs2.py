@@ -1,44 +1,30 @@
-"""RINEX-2 observation file reader.
+"""Single-pass RINEX 2 observation reader.
 
-Architecture mirrors georinex's ``rinexsystem2`` (preallocated NumPy buffer,
-fill in a single pass, build the ``xarray.Dataset`` at the end), but with
-several measured speedups:
-
-- ``parse_obs2_epoch`` is positional, not keyword-arg-based.
-- ``Nsvsys`` is computed from the actual SV list rather than hard-coded to 36.
-- The per-character ``v[:-2].strip()`` Python loop in the inner block has
-  been replaced with a single tight ``str.split``-free fixed-width slice.
-- ``fast`` mode preallocates from a single header peek; ``fast=False`` uses
-  the (correct but slower) double-pass behavior.
+All constellations share the OBS2 header's measurement list. Collect one
+row per selected satellite and form the sorted time-by-SV arrays once,
+without predicting file length or placing bounds on satellite numbers.
 """
 
 from __future__ import annotations
 
-import io
-import logging
-from collections.abc import Hashable
+from collections.abc import Hashable, Iterator
 from datetime import datetime, timedelta
-from math import ceil
 from pathlib import Path
 from typing import IO, Any
 
 import numpy as np
 import xarray as xr
 
+from . import _jit, _native
 from ._common import check_ram, check_unique_times, determine_time_system
 from ._io import opener
-from ._time import normalize_interval, parse_obs2_epoch
+from ._obs import ObservationRows, assemble_observations
+from ._time import datetime_to_ns, normalize_interval, parse_obs2_epoch
 from ._types import FileLike, MeasSelection, SystemSelection
 from .headers import obsheader2
 
-log = logging.getLogger(__name__)
-
-#: Width of one OBS2 numeric field (14 cols + 1 LLI + 1 SSI = 16).
-_FIELD_WIDTH = 14
-_LINE_WIDTH = 16  # value + LLI + SSI
-
 # All single-letter satellite-system codes we recognize for SV labels.
-_DEFAULT_SYSTEMS: frozenset[str] = frozenset({"C", "E", "G", "J", "R", "S"})
+_DEFAULT_SYSTEMS: frozenset[str] = frozenset({"C", "E", "G", "I", "J", "R", "S"})
 
 
 def rinexobs2(
@@ -68,41 +54,103 @@ def rinexobs2(
     -------
     xarray.Dataset
         Combined dataset with ``time`` and ``sv`` coords, one data variable
-        per observation type (plus optional ``LLIxxx`` / ``SSIxxx`` columns
+        per observation type (plus optional ``L1lli`` / ``C1ssi`` columns
         when ``useindicators`` is set).
-    """
-    if isinstance(use, str):
-        use = {use}
-    if use is None:
-        use = _DEFAULT_SYSTEMS
-    else:
-        use = frozenset(use)
 
-    obs = xr.Dataset(
-        {},
-        coords={
-            "time": np.array([], dtype="datetime64[ns]"),
-            "sv": np.array([], dtype="<U3"),
-        },
-    )
-    attrs: dict[Hashable, Any] = {}
-    for sys_letter in use:
-        ds = rinexsystem2(
-            fn,
-            system=sys_letter,
-            tlim=tlim,
-            useindicators=useindicators,
-            meas=meas,
-            verbose=verbose,
-            fast=fast,
-            interval=interval,
+    Raises
+    ------
+    ValueError
+        If a satellite list is malformed or if a special event redefines
+        the observation columns mid-file.
+    """
+    if tlim is not None and not all(isinstance(t, datetime) for t in tlim):
+        raise TypeError("time bounds must be datetime.datetime")
+    spacing = normalize_interval(interval)
+    systems = _DEFAULT_SYSTEMS if use is None else frozenset([use] if isinstance(use, str) else use)
+    with opener(fn) as f:
+        hdr = obsheader2(f, useindicators=useindicators, meas=meas)
+        if hdr["systems"] != "M":
+            systems = systems.intersection({hdr["systems"]})
+        if not systems:
+            return _empty_observations([])
+
+        fields = hdr["fields"]
+        columns = _build_field_list(fields, useindicators)
+        names = [name for name in columns if name is not None]
+        indicators = (
+            {name: i for i, name in enumerate(columns) if name is not None and i % 3}
+            if useindicators
+            else {}
         )
-        if len(ds.variables) > 0:
-            attrs = ds.attrs
-            # explicit join/compat to silence xarray FutureWarnings.
-            obs = xr.merge((obs, ds), join="outer", compat="no_conflicts")
-    obs.attrs = attrs
+        # A filtered signal can occur entirely on a continuation line.
+        # Avoid padding and joining records outside the requested span.
+        nl_sv = hdr["Nl_sv"]
+        indices = hdr["fields_ind"]
+        leading = int(indices[0]) // 5 if fields else 0
+        stop = int(indices[-1]) // 5 + 1 if fields else 0
+        trailing = nl_sv - stop
+        needed = stop - leading
+        native = _native.is_enabled()
+        group = ObservationRows(
+            fields,
+            indices - leading * 5,
+            indicators,
+            use_native=native,
+            use_jit=not native and _jit.is_enabled(),
+        )
+        times: list[int] = []
+        readline = f.readline
+        if fields:
+            for t_ns, line, count in _epoch_headers(f, nl_sv, tlim, spacing):
+                if verbose:
+                    print(np.datetime64(t_ns, "ns"), end="\r")
+                svs = _read_sv_list(f, line, count)
+                for sv in svs:
+                    if sv[0] not in systems:
+                        for _ in range(nl_sv):
+                            readline()
+                        continue
+                    if leading:
+                        for _ in range(leading):
+                            readline()
+                    # Pad each record separately. Using readline(80) would
+                    # leave the newline or trailing spaces for the next SV.
+                    if needed == 1:
+                        raw = readline()
+                    elif needed == 2:
+                        raw = readline()[:80].ljust(80) + readline()
+                    elif needed == 3:
+                        raw = readline()[:80].ljust(80) + readline()[:80].ljust(80) + readline()
+                    else:
+                        raw = "".join(readline()[:80].ljust(80) for _ in range(needed))
+                    group.append(len(times), sv, raw)
+                    if trailing:
+                        for _ in range(trailing):
+                            readline()
+                times.append(t_ns)
+    if group.satellites:
+        check_ram(len(names) * len(times) * len(group.satellites) * 8, source=fn)
+        obs = assemble_observations([group], times, names)
+        # Only keep epochs and satellites containing a selected value.
+        # In particular, a narrow signal mask can remove a constellation.
+        seen = np.zeros((len(times), len(group.satellites)), dtype=bool)
+        for variable in obs.data_vars.values():
+            seen |= ~np.isnan(variable.values)
+        keep_time = seen.any(axis=1)
+        keep_sv = seen.any(axis=0)
+        if not keep_time.all() or not keep_sv.all():
+            obs = obs.isel(time=keep_time, sv=keep_sv)
+    else:
+        obs = _empty_observations(names)
+    _attach_obs_attrs(obs, hdr, fast=fast, fn=fn)
     return obs
+
+
+def _empty_observations(names: list[str]) -> xr.Dataset:
+    return xr.Dataset(
+        {name: (("time", "sv"), np.empty((0, 0))) for name in names},
+        coords={"time": np.empty(0, "datetime64[ns]"), "sv": np.empty(0, "<U3")},
+    )
 
 
 def rinexsystem2(
@@ -135,9 +183,8 @@ def rinexsystem2(
     verbose:
         If True, print progress to stderr.
     fast:
-        If True, estimate the epoch count from the file size and preallocate
-        a single NumPy buffer (one pass through the file). If False, the file
-        is scanned twice — slower but exact for files with mixed-length lines.
+        Retained for API and metadata compatibility. Both modes read the
+        file once and size the arrays from observed epochs and SVs.
     interval:
         Optional decimation: only keep epochs whose spacing is at least this
         far from the previous kept epoch.
@@ -148,164 +195,16 @@ def rinexsystem2(
     """
     if not isinstance(system, str):
         raise TypeError("`system` must be a single-letter str")
-    if tlim is not None and not isinstance(tlim[0], datetime):
-        raise TypeError("time bounds must be datetime.datetime")
-
-    interval = normalize_interval(interval)
-
-    hdr = obsheader2(fn, useindicators=useindicators, meas=meas)
-    if hdr["systems"] != "M" and system != hdr["systems"]:
-        log.debug("system %s in %s was not present", system, fn)
-        return xr.Dataset({})
-
-    if fast:
-        n_extra = _fast_alloc(fn, hdr["Nl_sv"])
-        fast = n_extra > 0
-        if verbose and not fast:
-            log.info("fast mode disabled, falling back to two-pass")
-    else:
-        n_extra = 0
-
-    times = _num_times(fn, n_extra, tlim, verbose)
-    n_t = times.size
-    n_pages = hdr["Nobsused"] * 3 if useindicators else hdr["Nobsused"]
-
-    # NSV-per-system upper bound. Beidou ~35, Galileo ~36 today, GPS ~32.
-    # We size to 36 to match georinex.
-    n_sv_sys = 36
-    needed = n_pages * n_t * n_sv_sys * 8
-    check_ram(needed, source=fn)
-    data = np.full((n_pages, n_t, n_sv_sys), np.nan, dtype=float)
-
-    with opener(fn) as f:
-        _skip_header(f)
-        j = -1
-        last_epoch = None
-        for line in f:
-            try:
-                t = parse_obs2_epoch(line)
-            except ValueError:
-                continue
-
-            if tlim is not None:
-                if t < tlim[0]:
-                    _skip_block(f, line, hdr["Nl_sv"])
-                    continue
-                if t > tlim[1]:
-                    break
-
-            if interval is not None:
-                if last_epoch is None:
-                    last_epoch = t
-                else:
-                    if t - last_epoch < interval:
-                        _skip_block(f, line, hdr["Nl_sv"])
-                        continue
-                    last_epoch += interval
-
-            j += 1
-            if verbose:
-                print(t, end="\r")
-
-            if fast:
-                if j >= times.size:
-                    raise IndexError("fast-mode preallocation undersized; rerun with fast=False")
-                times[j] = t
-
-            try:
-                sv = _read_sv_list(f, line)
-            except ValueError as e:
-                log.debug("%s", e)
-                continue
-
-            iuse = [i for i, s in enumerate(sv) if s[0] == system]
-            if not iuse:
-                _skip_block(f, line, hdr["Nl_sv"], sv)
-                continue
-            gsv = np.array(sv)[iuse]
-
-            # Read each SV's block; skip non-system blocks.
-            blocks: list[str] = []
-            for s in sv:
-                if s[0] != system:
-                    for _ in range(hdr["Nl_sv"]):
-                        f.readline()
-                    continue
-                # Pad each line to 80 chars and concatenate. The raw read uses
-                # readline()[:80] (NOT readline(80) — see OBS2 quirk where some
-                # files have trailing whitespace beyond column 80).
-                raws = [f"{f.readline()[:80]:80s}" for _ in range(hdr["Nl_sv"])]
-                blocks.append("".join(raws))
-
-            darr = _decode_obs2_block(blocks, hdr["Nobs"], useindicators)
-            isv = [int(s[1:]) - 1 for s in gsv]
-
-            for i, k in enumerate(hdr["fields_ind"]):
-                if useindicators:
-                    data[i * 3, j, isv] = darr[:, k * 3]
-                    field = hdr["fields"][i if meas is not None else k]
-                    if not field.startswith("S"):
-                        if field.startswith("L"):
-                            data[i * 3 + 1, j, isv] = darr[:, k * 3 + 1]
-                        data[i * 3 + 2, j, isv] = darr[:, k * 3 + 2]
-                else:
-                    data[i, j, isv] = darr[:, k]
-
-    data = data[:, : times.size, :]
-    fields = _build_field_list(hdr["fields"], useindicators)
-
-    obs = xr.Dataset(
-        coords={
-            "time": times,
-            "sv": [f"{system}{i:02d}" for i in range(1, n_sv_sys + 1)],
-        }
+    return rinexobs2(
+        fn,
+        use=system,
+        tlim=tlim,
+        useindicators=useindicators,
+        meas=meas,
+        verbose=verbose,
+        fast=fast,
+        interval=interval,
     )
-    for i, k in enumerate(fields):
-        if k is None:
-            continue
-        obs[k] = (("time", "sv"), data[i])
-
-    obs = obs.dropna(dim="sv", how="all")
-    obs = obs.dropna(dim="time", how="all")
-    _attach_obs_attrs(obs, hdr, fast=fast, fn=fn)
-    return obs
-
-
-def _decode_obs2_block(blocks: list[str], n_obs: int, useindicators: bool) -> np.ndarray:
-    """Decode N concatenated 80*Nl_sv-byte SV blocks into a 2-D float array.
-
-    Parameters
-    ----------
-    blocks:
-        One string per satellite, each ``80 * Nl_sv`` characters wide.
-    n_obs:
-        Number of observation types declared in the header.
-    useindicators:
-        Whether to also decode the LLI/SSI columns into separate output
-        cells (multiplies the column count by 3).
-
-    Returns
-    -------
-    numpy.ndarray
-        2-D ``float`` array of shape ``(len(blocks), n_obs * 3)`` if
-        indicators are enabled, otherwise ``(len(blocks), n_obs)``.
-    """
-    n_cols = n_obs * 3 if useindicators else n_obs
-    out = np.full((len(blocks), n_cols), np.nan, dtype=float)
-    for i, raw in enumerate(blocks):
-        for k in range(n_obs):
-            chunk = raw[k * _LINE_WIDTH : (k + 1) * _LINE_WIDTH]
-            value_part = chunk[:-2]
-            if useindicators:
-                if value_part.strip():
-                    out[i, k * 3] = float(value_part)
-                if chunk[-2].strip():
-                    out[i, k * 3 + 1] = float(chunk[-2])
-                if chunk[-1].strip():
-                    out[i, k * 3 + 2] = float(chunk[-1])
-            elif value_part.strip():
-                out[i, k] = float(value_part)
-    return out
 
 
 def _build_field_list(fields: list[str], useindicators: bool) -> list[str | None]:
@@ -353,125 +252,87 @@ def _attach_obs_attrs(
         obs.attrs["position_geodetic"] = hdr["position_geodetic"]
 
 
-def _read_sv_list(f: IO[str], line: str) -> list[str]:
-    """Read the SV list at the start of an OBS2 epoch.
-
-    The SV list begins on the epoch header line and may overflow into one or
-    more continuation lines, each holding up to 12 SVs in three-char fields
-    starting at column 32.
-    """
-    if len(line) < 32:
-        raise ValueError(f"satellite-list header truncated: {line!r}")
-    n_sv = int(line[29:32])
-    sv = _parse_sv_chunk(line, min(12, n_sv), [])
-    remaining = n_sv - 12
-    while remaining > 0:
-        sv = _parse_sv_chunk(f.readline(), min(12, remaining), sv)
-        remaining -= 12
-    if n_sv != len(sv):
-        raise ValueError("satellite list read incorrectly")
-    return sv
+def _read_sv_list(f: IO[str], line: str, count: int) -> list[str]:
+    """Read up to twelve satellite labels per epoch header line."""
+    svs = []
+    for start in range(0, count, 12):
+        if start:
+            line = f.readline()
+        for i in range(32, 32 + 3 * min(count - start, 12), 3):
+            label = line[i : i + 3]
+            number = label[1:].strip()
+            if len(label) < 3 or not number.isdigit():
+                raise ValueError(f"invalid OBS2 satellite label {label!r}")
+            # Blank system and space-padded identifiers are both common.
+            if label[0] == " " or len(number) < 2:
+                label = ("G" if label[0] == " " else label[0]) + number.zfill(2)
+            svs.append(label)
+    return svs
 
 
-def _parse_sv_chunk(line: str, n: int, sv: list[str]) -> list[str]:
-    """Append up to ``n`` 3-char SV labels parsed from ``line[32:]`` onto ``sv``."""
-    sv.extend([line[32 + i * 3 : 35 + i * 3] for i in range(n)])
-    # Early-RINEX SV list quirk: missing system letter implies GPS.
-    for i, s in enumerate(sv):
-        if s and s[0] == " ":
-            sv[i] = "G" + s[1:3]
-    return sv
-
-
-def _skip_header(f: IO[str]) -> None:
-    """Advance ``f`` past the ``END OF HEADER`` line."""
-    for line in f:
-        if "END OF HEADER" in line:
-            return
-
-
-def _skip_block(f: IO[str], line: str, nl_sv: int, sv: list[str] | None = None) -> None:
-    """Skip an entire epoch's SV data block."""
-    if sv is None:
-        sv = _read_sv_list(f, line)
-    for _ in range(len(sv) * nl_sv):
+def _skip_block(f: IO[str], count: int, nl_sv: int) -> None:
+    """Skip satellite-list continuations, then satellite observations."""
+    extra = (count - 1) // 12 if count else 0
+    for _ in range(extra + count * nl_sv):
         f.readline()
 
 
-def _num_times(
-    fn: FileLike,
-    n_extra: int,
-    tlim: tuple[datetime, datetime] | None,
-    verbose: bool,
-) -> np.ndarray:
-    """Estimate (or measure) the number of epochs to preallocate for."""
-    if n_extra:
-        # Estimate from file size assuming ≥ 6 SVs per epoch (poles, GPS-only,
-        # 20 deg cutoff).
-        n_sv_min = 6
-        with opener(fn) as f:
-            f.seek(0, io.SEEK_END)
-            file_size = f.tell()
-            f.seek(0, io.SEEK_SET)
-        n_t = ceil(file_size / 80 / (n_sv_min * n_extra))
-        return np.empty(n_t, dtype="datetime64[us]")
-
-    # Strict: do a full pre-scan of timestamps.
-    t = obstime2(fn, verbose=verbose)
-    if tlim is not None:
-        return t[(tlim[0] <= t) & (t <= tlim[1])]
-    return t
-
-
-def _fast_alloc(fn: FileLike, nl_sv: int) -> int:
-    """Estimate how many extra observation lines per SV the file actually has.
-
-    Returns the count of "useful" extra lines, or 0 if the file's first SV
-    block looks too short to make a confident estimate. A return value of 0
-    forces the caller to fall back to the two-pass scan.
-    """
-    if isinstance(fn, Path):
-        if not fn.is_file():
-            return 0
-    elif isinstance(fn, io.StringIO):
-        fn.seek(0)
-
-    line = ""
-    with opener(fn) as f:
-        _skip_header(f)
-        # Find the first epoch line.
-        for line in f:
-            try:
-                _ = parse_obs2_epoch(line)
-                break
-            except ValueError:
-                continue
+def _epoch_headers(
+    f: IO[str],
+    nl_sv: int,
+    tlim: tuple[datetime, datetime] | None = None,
+    interval: timedelta | None = None,
+) -> Iterator[tuple[int, str, int]]:
+    """Yield selected headers. The caller consumes each corresponding block."""
+    bounds = (datetime_to_ns(tlim[0]), datetime_to_ns(tlim[1])) if tlim else None
+    spacing = (interval // timedelta(microseconds=1)) * 1000 if interval else 0
+    last_kept: int | None = None
+    for line in f:
+        if len(line) < 32 or line[3] != " " or line[6] != " " or line[9] != " ":
+            continue
         try:
-            _read_sv_list(f, line)
+            count = int(line[29:32])
         except ValueError:
-            return 0
-        raws = [f.readline() for _ in range(nl_sv)]
-
-    lengths = [len(r) for r in raws]
-    if not lengths or max(lengths) < 79:
-        return 0
-    shorts = sum(line_len < 79 for line_len in lengths)
-    return len(lengths) - shorts
+            continue
+        if count < 0:
+            continue
+        # Special events have a record count in place of the number of
+        # satellites. Flag 6 uses the observation layout for cycle slips.
+        if line[28] in "2345":
+            for _ in range(count):
+                if "# / TYPES OF OBSERV" in f.readline()[60:80]:
+                    raise ValueError("mid-file changes to # / TYPES OF OBSERV are unsupported")
+            continue
+        if line[28] == "6":
+            _skip_block(f, count, nl_sv)
+            continue
+        try:
+            t = parse_obs2_epoch(line)
+        except ValueError:
+            continue
+        # datetime truncates an F11.7 timestamp to microseconds. Restore
+        # the 100 ns digit before window selection and decimation.
+        t_ns = datetime_to_ns(t) + (int(line[25]) * 100 if line[25].isdigit() else 0)
+        if bounds is not None and t_ns > bounds[1]:
+            break
+        if (bounds is not None and t_ns < bounds[0]) or (
+            spacing and last_kept is not None and t_ns - last_kept < spacing
+        ):
+            _skip_block(f, count, nl_sv)
+            continue
+        last_kept = t_ns
+        yield t_ns, line, count
 
 
 def obstime2(fn: FileLike, *, verbose: bool = False) -> np.ndarray:
-    """Return all unique epoch timestamps in a RINEX-2 OBS file."""
-    times: list[datetime] = []
+    """Return observation timestamps in file order, at microsecond precision."""
+    times: list[int] = []
     with opener(fn) as f:
         hdr = obsheader2(f)
-        for line in f:
-            try:
-                times.append(parse_obs2_epoch(line))
-            except ValueError:
-                continue
-            _skip_block(f, line, hdr["Nl_sv"])
-
-    arr = np.asarray(times, dtype="datetime64[us]")
+        for t_ns, _, count in _epoch_headers(f, hdr["Nl_sv"]):
+            times.append(t_ns)
+            _skip_block(f, count, hdr["Nl_sv"])
+    arr = np.asarray(times, dtype=np.int64).view("datetime64[ns]").astype("datetime64[us]")
     check_unique_times(arr)
     return arr
 
