@@ -294,3 +294,14 @@ def test_obs2_receiver_clock_offsets_and_power_flag_follow_retained_epochs():
 def test_obs2_receiver_clock_and_satellite_continuations():
     ds = rp.load(fixture("demo.10o"))
     assert ds.attrs["time_offset"] == [-0.12345, -0.12345]
+
+
+def test_obs2_loss_of_lock_on_additional_phase_bands():
+    stream = _obs2_stream(
+        f" 19  7 19  0  0  0.0000000  0  1E01\n{7.0:14.3f}36{8.0:14.3f}17\n",
+        codes="L7 L8",
+    )
+    ds = rp.load(stream, useindicators=True)
+    assert ds.L7lli.item() == 3
+    assert ds.L8lli.item() == 1
+    assert ds.L8ssi.item() == 7

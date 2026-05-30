@@ -30,11 +30,6 @@ log = logging.getLogger(__name__)
 _FIELD_WIDTH = 14
 _CELL_WIDTH = 16  # value + LLI + SSI
 
-# Measurement-label prefixes that get a paired ``Llli`` (loss-of-lock indicator)
-# column in the output when ``useindicators=True``. SSI is emitted for every
-# measurement; LLI only for L1/L2 carrier-phase observables.
-_LLI_PREFIXES: frozenset[str] = frozenset({"L1", "L2"})
-
 
 def rinexobs3(
     fn: FileLike,
@@ -273,7 +268,7 @@ def _assemble_obs3(
         measurements.extend(labels)
         if useindicators:
             for i, label in enumerate(labels):
-                if label[:2] in _LLI_PREFIXES:
+                if label.startswith("L"):
                     lli.append(f"{label}lli")
                     indicators[f"{label}lli"] = i * 3 + 1
                 ssi.append(f"{label}ssi")

@@ -18,6 +18,7 @@
 8. **Keep clock and power metadata from RINEX 2.** The reader records receiver offsets in seconds with NaN for absent values and retains the power flag on the affected epoch. This lets timing and phase analyses distinguish a receiver restart from an ordinary observation.
 9. **Record which systems declared each observation code.** The `systems` attribute of each RINEX 3 or 4 signal and indicator lists its constellations. Slicing to a short interval no longer makes a missing signal indistinguishable from an undeclared one.
 10. **Inspect orbit quality flags.** `include_flags=True` on `load_sp3` and `stitch_sp3` exposes [clock events, maneuvers and predictions](https://files.igs.org/pub/data/format/sp3d.pdf#page=16). The SP3 writer preserves these flags so users can exclude a predicted arc from a precision analysis.
+11. **Check carrier lock beyond L1 and L2.** With `useindicators=True`, the reader keeps loss-of-lock indicators for each carrier band. This allows a check on L5 or another band when the common dual-frequency pair is missing. See [RINEX 3.05, section 6.7.1](https://files.igs.org/pub/data/format/rinex305.pdf#page=43).
 
 ## Speedups and optimizations
 

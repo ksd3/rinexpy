@@ -235,7 +235,7 @@ def _build_field_list(fields: list[str], useindicators: bool) -> list[str | None
         if field in {"S1", "S2", "S5"}:
             out.extend([None, None])
             continue
-        if field in {"L1", "L2", "L5"}:
+        if field.startswith("L"):
             out.append(f"{field}lli")
         else:
             out.append(None)

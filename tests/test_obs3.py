@@ -297,3 +297,21 @@ def test_obs3_system_declarations_survive_netcdf(tmp_path):
     with rp.load(path) as ds:
         assert ds.C1C.attrs["systems"] == "GRS"
         assert ds.C2P.attrs["systems"] == "G"
+
+
+def test_obs3_loss_of_lock_on_every_carrier_band():
+    from io import StringIO
+
+    stream = StringIO(
+        "     3.05           OBSERVATION DATA    E                   RINEX VERSION / TYPE\n"
+        f"{'E    4 L5Q C5Q L7Q L8Q':60s}SYS / # / OBS TYPES\n"
+        f"{'':60s}END OF HEADER\n"
+        "> 2019 07 19 00 00 00.0000000  0  1\n"
+        f"E01{50.0:14.3f}16{5.0:14.3f} 6{70.0:14.3f}07{80.0:14.3f}37\n"
+    )
+    ds = rp.load(stream, useindicators=True)
+    assert ds.L5Qlli.item() == 1
+    assert ds.L7Qlli.item() == 0
+    assert ds.L8Qlli.item() == 3
+    assert "C5Qlli" not in ds
+    assert "L8Qlli" not in rp.load(stream)
