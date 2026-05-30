@@ -110,7 +110,11 @@ def _decode_orbits(
 
 
 def load_sp3(
-    fn: FileLike, outfn: Path | str | None = None, *, overwrite: bool = False
+    fn: FileLike,
+    outfn: Path | str | None = None,
+    *,
+    overwrite: bool = False,
+    mask_missing: bool = False,
 ) -> xr.Dataset:
     """Read an SP3-a/c/d file into an ``xarray.Dataset``.
 
@@ -123,6 +127,11 @@ def load_sp3(
         as NetCDF4 with light zlib compression.
     overwrite:
         Allow an existing NetCDF file to be replaced. Defaults to False.
+    mask_missing:
+        Convert SP3 missing-value codes to NaN. This masks all-zero
+        position and velocity vectors, plus clock and clock-rate values
+        whose integer part is 999999. The default preserves raw values
+        for compatibility with GeoRinex.
 
     Returns
     -------
@@ -200,6 +209,14 @@ def load_sp3(
         rows = np.fromiter(_orbit_records(f, times, offsets), dtype="S60").view(_RECORD)
 
     position, clock, velocity, dclock = _decode_orbits(rows, offsets, svs, has_velocity)
+    if mask_missing:
+        # A single zero coordinate is valid, for example at an equator
+        # crossing. SP3-d, pp. 16-18, uses the zero vector for missing data.
+        for vector in (position, velocity):
+            vector[(vector == 0).all(axis=-1)] = np.nan
+        for series in (clock, dclock):
+            series[(series >= 999999) & (series < 1000000)] = np.nan
+
     ds = xr.Dataset(
         coords={
             "time": np.asarray(times, dtype="datetime64[ns]"),

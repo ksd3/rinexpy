@@ -117,6 +117,39 @@ def test_sp3d():
     assert ds.sv.size > 0
 
 
+def test_missing_clock_mask_is_opt_in():
+    raw = load_sp3(fixture("igs19362.sp3c"))
+    masked = load_sp3(fixture("igs19362.sp3c"), mask_missing=True)
+    assert (raw.clock.sel(sv="G04") == 999999.999999).all()
+    assert masked.clock.sel(sv="G04").isnull().all()
+    np.testing.assert_array_equal(masked.clock.sel(sv="G03"), raw.clock.sel(sv="G03"))
+    np.testing.assert_array_equal(masked.position, raw.position)
+
+
+def test_masks_zero_vectors_and_short_clock_sentinel():
+    # The fractional nines in a missing clock or drift field are optional.
+    source = (
+        "#dV2024  1  1  0  0  0.00000000       1 ORBIT IGS14 FIT TEST\n"
+        "## 2295  86400.00000000   900.00000000 60310 0.0000000000000\n"
+        "+    2   G01G02\n"
+        "*  2024  1  1  0  0  0.00000000\n"
+        + "PG01"
+        + f"{0:14.6f}" * 3
+        + " 999999\n"
+        + "VG01"
+        + f"{0:14.6f}" * 3
+        + " 999999.999\n"
+        + "PG02"
+        + f"{0:14.6f}{1:14.6f}{2:14.6f}{0:14.6f}\n"
+        + "VG02"
+        + f"{0:14.6f}{2:14.6f}{3:14.6f}{0:14.6f}\n"
+    )
+    ds = load_sp3(StringIO(source), mask_missing=True)
+    for var in ("position", "velocity", "clock", "dclock"):
+        assert ds[var].sel(sv="G01").isnull().all()
+        assert ds[var].sel(sv="G02").notnull().all()
+
+
 def test_sp3_missing_first_line():
     with pytest.raises(ValueError):
         load_sp3(fixture("blank.sp3"))
