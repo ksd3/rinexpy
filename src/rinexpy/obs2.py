@@ -55,7 +55,9 @@ def rinexobs2(
     xarray.Dataset
         Combined dataset with ``time`` and ``sv`` coords, one data variable
         per observation type (plus optional ``L1lli`` / ``C1ssi`` columns
-        when ``useindicators`` is set).
+        when ``useindicators`` is set). Receiver clock offsets, if present,
+        are stored in ``attrs["time_offset"]`` in seconds. The optional
+        ``epoch_flag`` coordinate marks power failures with 1.
 
     Raises
     ------
@@ -99,6 +101,8 @@ def rinexobs2(
             use_jit=not native and _jit.is_enabled(),
         )
         times: list[int] = []
+        offsets: list[float] = []
+        flags: list[int] = []
         readline = f.readline
         if fields:
             for t_ns, line, count in _epoch_headers(f, nl_sv, tlim, spacing):
@@ -128,6 +132,12 @@ def rinexobs2(
                         for _ in range(trailing):
                             readline()
                 times.append(t_ns)
+                flags.append(int(line[28]))
+                clock = line[68:80].strip()
+                try:
+                    offsets.append(float(clock) if clock else np.nan)
+                except ValueError:
+                    offsets.append(np.nan)
     if group.satellites:
         check_ram(len(names) * len(times) * len(group.satellites) * 8, source=fn)
         obs = assemble_observations([group], times, names)
@@ -140,6 +150,14 @@ def rinexobs2(
         keep_sv = seen.any(axis=0)
         if not keep_time.all() or not keep_sv.all():
             obs = obs.isel(time=keep_time, sv=keep_sv)
+        # Keep receiver metadata aligned with the actual output times,
+        # including when a measurement filter removed whole epochs.
+        kept_offsets = np.asarray(offsets)[keep_time]
+        if np.isfinite(kept_offsets).any():
+            obs.attrs["time_offset"] = kept_offsets.tolist()
+        kept_flags = np.asarray(flags, dtype=np.int8)[keep_time]
+        if kept_flags.any():
+            obs.coords["epoch_flag"] = ("time", kept_flags)
     else:
         obs = _empty_observations(names)
     _attach_obs_attrs(obs, hdr, fast=fast, fn=fn)
@@ -242,6 +260,11 @@ def _attach_obs_attrs(
     obs.attrs["rinextype"] = "obs"
     obs.attrs["fast_processing"] = int(fast)
     obs.attrs["time_system"] = determine_time_system(hdr)
+    if "RCV CLOCK OFFS APPL" in hdr:
+        try:
+            obs.attrs["receiver_clock_offset_applied"] = int(hdr["RCV CLOCK OFFS APPL"])
+        except ValueError:
+            pass
     if isinstance(fn, Path):
         obs.attrs["filename"] = fn.name
     if "rxmodel" in hdr:

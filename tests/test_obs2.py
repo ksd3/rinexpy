@@ -271,3 +271,26 @@ def test_obs2_mask_entire_continuation_records(meas):
     path = fixture("ab430140.18o.zip")
     expected = rp.load(path)[meas].dropna(dim="sv", how="all").dropna(dim="time", how="all")
     xr.testing.assert_equal(rp.load(path, meas=meas), expected)
+
+
+def test_obs2_receiver_clock_offsets_and_power_flag_follow_retained_epochs():
+    import numpy as np
+
+    body = ""
+    for i, (value, offset, flag) in enumerate(
+        [(1, 0.000000002, 0), (None, 0.000000003, 0), (3, -0.000000004, 1), (4, None, 0)]
+    ):
+        line = f" 19  7 19  0  0 {i:2d}.0000000  {flag}  1G01"
+        body += line.ljust(68)
+        body += f"{offset:12.9f}\n" if offset is not None else "\n"
+        body += f"{value:14.3f}\n" if value is not None else "\n"
+
+    ds = rp.load(_obs2_stream(body))
+    assert ds.epoch_flag.values.tolist() == [0, 1, 0]
+    np.testing.assert_equal(ds.attrs["time_offset"], [2e-9, -4e-9, np.nan])
+    assert rp.load(fixture("14601736.18o")).attrs["receiver_clock_offset_applied"] == 0
+
+
+def test_obs2_receiver_clock_and_satellite_continuations():
+    ds = rp.load(fixture("demo.10o"))
+    assert ds.attrs["time_offset"] == [-0.12345, -0.12345]
