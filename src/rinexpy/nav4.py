@@ -213,6 +213,51 @@ def _decode(header: _Header, lines: list[str]) -> dict[str, Any]:
     return result
 
 
+def iter_nav4_records(
+    fn: FileLike, *, kinds: Iterable[str] | None = None
+) -> Iterator[dict[str, Any]]:
+    """Stream RINEX 4 messages in their original order.
+
+    Parameters
+    ----------
+    fn:
+        A RINEX 4 navigation path or an open text stream.
+    kinds:
+        A message class or iterable drawn from EPH, STO, EOP and ION.
+        By default all four classes are included. Filtering to system
+        messages avoids allocating or decoding the ephemeris bodies.
+
+    Yields
+    ------
+    dict
+        Each record has ``type``, ``system``, ``sv``, ``message_type``, and
+        ``epoch``. A constellation-wide message has ``sv=None``. If present,
+        the RINEX 4.02 subtype is in ``message_subtype``. Malformed records
+        are logged and skipped at the next header.
+
+    Raises
+    ------
+    ValueError
+        If an unsupported message class is requested.
+    """
+    if isinstance(kinds, str):
+        kinds = [kinds]
+    wanted = frozenset(_KINDS if kinds is None else kinds)
+    if not wanted.issubset(_KINDS):
+        raise ValueError(f"unknown NAV 4 message class: {wanted.difference(_KINDS)}")
+    with opener(fn) as f:
+        for line in f:
+            if "END OF HEADER" in line:
+                break
+        for header, lines in _blocks(f, wanted):
+            try:
+                record = _decode(header, lines)
+            except (OverflowError, ValueError) as exc:
+                log.warning("skipping invalid %s %s: %s", header.kind, header.source, exc)
+                continue
+            yield record
+
+
 def load_nav4(fn: FileLike) -> dict[str, list[dict[str, Any]]]:
     """Group RINEX 4 EPH, STO, EOP and ION navigation records.
 
@@ -229,22 +274,13 @@ def load_nav4(fn: FileLike) -> dict[str, list[dict[str, Any]]]:
         and UTC proxy (``utc_id``) from transmission time and polynomial
         coefficients. EOP returns polar motion in arcseconds and dUT1 in
         seconds, with derivatives per day. ION identifies the model from
-        the constellation and message type. A constellation-wide message
-        has ``sv=None``. Malformed records are logged and skipped.
+        the constellation and message type. See :func:`iter_nav4_records`
+        for the common fields.
     """
     out: dict[str, list[dict[str, Any]]] = {kind: [] for kind in _KINDS}
-    with opener(fn) as f:
-        for line in f:
-            if "END OF HEADER" in line:
-                break
-        for header, lines in _blocks(f, frozenset(_KINDS)):
-            try:
-                record = _decode(header, lines)
-            except (OverflowError, ValueError) as exc:
-                log.warning("skipping invalid %s %s: %s", header.kind, header.source, exc)
-                continue
-            out[record["type"]].append(record)
+    for record in iter_nav4_records(fn):
+        out[record["type"]].append(record)
     return out
 
 
-__all__ = ["load_nav4"]
+__all__ = ["iter_nav4_records", "load_nav4"]

@@ -5,7 +5,9 @@ from __future__ import annotations
 from datetime import datetime
 from io import StringIO
 
-from rinexpy.nav4 import load_nav4
+import pytest
+
+from rinexpy.nav4 import iter_nav4_records, load_nav4
 
 _HEADER = (
     "     4.02           NAVIGATION DATA     M                   RINEX VERSION / TYPE\n"
@@ -119,3 +121,15 @@ def test_record_boundary_recovery(caplog):
     assert not out["STO"]
     assert "skipping invalid" in caplog.text
     assert "inconsistent satellite" in caplog.text
+
+
+def test_stream_original_order_and_filter_before_decoding(caplog):
+    valid = "> ION E02 IFNV\n" + _row(1, 2, 3, prefix=_EPOCH) + _row(1)
+    text = _file(valid, _eph("G01", "LNAV", 3), _eph("S01", "SBAS", 4), valid)
+    assert [rec["sv"] for rec in iter_nav4_records(text, kinds="ION")] == ["E02", "E02"]
+    assert "skipping invalid" not in caplog.text
+    assert [rec["type"] for rec in iter_nav4_records(text)] == ["ION", "EPH", "ION"]
+    assert "skipping invalid" in caplog.text
+    assert list(iter_nav4_records(text, kinds=[])) == []
+    with pytest.raises(ValueError, match="unknown NAV 4"):
+        list(iter_nav4_records(text, kinds={"NAV"}))
