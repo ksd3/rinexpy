@@ -1,260 +1,249 @@
-"""RINEX 4 NAV reader for STO / EOP / ION records.
+"""Read RINEX 4 navigation records delimited by ``>`` message headers.
 
-RINEX 4 introduces a structured per-record header so a single NAV file
-can carry several message classes alongside the broadcast ephemeris:
+The source in a record header can identify a constellation or a particular
+satellite. The epoch of a system message (STO, EOP or ION) starts in
+column 5. EPH records repeat the PRN on the epoch line.
 
-    > EPH G LNAV
-    G01 2022 06 25 00 00 00 ...  (7-line ephemeris record)
-    > STO G UTC(USNO)
-    G01 2022 06 25 00 00 00 GPUT
-        A0      A1      T_t     W_t
-    > EOP G LNAV
-    G01 2022 06 25 00 00 00
-        PM_X    PM_X_dot   PM_X_acc   <reserved>
-        PM_Y    PM_Y_dot   PM_Y_acc   <reserved>
-        T_EOP   dUT1       dUT1_dot   dUT1_acc
-    > ION G LNAV
-    G01 2022 06 25 00 00 00 KLOB
-        alpha0  alpha1  alpha2  alpha3
-        beta0   beta1   beta2   beta3
-        region
-
-This module reads STO, EOP, and ION records into typed Python dicts.
-EPH records can already be consumed by :func:`rinexpy.nav3.rinexnav3`
-after stripping the ``>`` header line, so they are returned as the raw
-continuation block here (callers who want a typed ephemeris view should
-use :func:`rinexnav4` which separates the EPH stream out for nav3).
-
-Reference: RINEX 4.01 §5 + Annex A.2.
+References
+----------
+IGS/RTCM RINEX 4.02, sections 5.4, 8.3 and 8.4, especially Tables A33-A41.
+https://files.igs.org/pub/data/format/rinex_4.02.pdf
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable
-from datetime import datetime
-from pathlib import Path
-from typing import Any
+import logging
+from collections.abc import Iterable, Iterator
+from typing import Any, NamedTuple
 
 from ._io import opener
 from ._time import parse_nav3_epoch
 from ._types import FileLike
 
-_FIELD_WIDTH = 19
+log = logging.getLogger(__name__)
+_KINDS = ("EPH", "STO", "EOP", "ION")
+# Number of data lines including the clock epoch, excluding the > header.
+_EPH_LINES = {
+    "LNAV": 8,
+    "INAV": 8,
+    "FNAV": 8,
+    "D1": 8,
+    "D2": 8,
+    "FDMA": 5,
+    "SBAS": 4,
+    "CNAV": 9,
+    "CNV1": 10,
+    "CNV2": 10,
+    "CNV3": 9,
+    "L1NV": 9,
+    "L1OC": 9,
+    "L3OC": 9,
+}
 
 
-def _fortran_float(s: str) -> float:
-    """Convert a Fortran ``D``/``E`` numeric field to float; empty -> 0."""
-    s = s.strip().replace("D", "E").replace("d", "E")
-    return float(s) if s else 0.0
+class _Header(NamedTuple):
+    kind: str
+    source: str
+    message: str
+    subtype: str
 
 
-def _split_fields(line: str, n: int, *, start: int = 4) -> list[float]:
-    """Split a RINEX numeric continuation line into ``n`` 19-char fields."""
-    out: list[float] = []
-    line = line.rstrip("\n")
-    for i in range(n):
-        a = start + i * _FIELD_WIDTH
-        b = a + _FIELD_WIDTH
-        out.append(_fortran_float(line[a:b]))
-    return out
+def _blocks(stream: Iterable[str], kinds: frozenset[str]) -> Iterator[tuple[_Header, list[str]]]:
+    """Never consume the next message to complete a truncated one."""
+    header = None
+    lines: list[str] = []
+    for line in stream:
+        if line.startswith(">"):
+            if header is not None:
+                yield header, lines
+            header = None
+            parts = line[1:].split(maxsplit=3)
+            if len(parts) < 3 or parts[0] not in kinds:
+                continue
+            source = parts[1]
+            if len(source) != 1 and (len(source) != 3 or not source[1:].isdigit()):
+                continue
+            header = _Header(parts[0], source, parts[2], parts[3].strip() if len(parts) > 3 else "")
+            lines = []
+        elif header is not None and line[0] not in "\r\n":
+            lines.append(line.rstrip("\r\n"))
+    if header is not None:
+        yield header, lines
 
 
-def _parse_header_line(line: str) -> tuple[str, str, str]:
-    """Parse a ``> RECORD_TYPE SYS MSG_TYPE`` header line.
-
-    Returns ``(record_type, system_letter, message_type)``.
-    """
-    parts = line[1:].split()
-    if len(parts) < 3:
-        raise ValueError(f"malformed RINEX 4 record header: {line!r}")
-    return parts[0], parts[1], " ".join(parts[2:])
-
-
-def _parse_epoch_prefix(line: str) -> tuple[str, datetime, str]:
-    """Read the standard 'PRN YYYY MM DD HH MM SS  <suffix>' line and
-    return ``(sv, epoch, suffix)``.
-
-    ``suffix`` is whatever follows the time stamp (e.g. ``GPUT`` for
-    STO, ``KLOB`` for ION). Empty if absent.
-    """
+def _sv(header: _Header, line: str) -> str | None:
+    """Resolve a PRN and check the repeated identifier on EPH records."""
+    src = header.source
+    if not line[:3].strip():
+        if header.kind == "EPH":
+            raise ValueError("missing EPH satellite identifier")
+        return src if len(src) == 3 else None
     sv = line[:3].replace(" ", "0")
-    epoch = parse_nav3_epoch(line)
-    # Epoch occupies columns 4..23 (3 + 1 + 4 + 5*3 = ...); the suffix
-    # starts after that, often with leading spaces.
-    suffix = line[23:].strip() if len(line) > 23 else ""
-    # Strip any numeric tail (some readers include leading values on the
-    # same line - keep only alphanumeric+parens leading token).
-    if suffix:
-        suffix = suffix.split()[0]
-    return sv, epoch, suffix
+    if not sv.startswith(src) or not sv[1:].isdigit():
+        raise ValueError(f"inconsistent satellite identifiers {src!r}, {sv!r}")
+    return sv
 
 
-def _parse_sto_record(stream, header: tuple[str, str, str]) -> dict[str, Any]:
-    """Read one STO record (header + epoch line + one 4-field data line)."""
-    record_type, sys_letter, msg_type = header
-    epoch_line = stream.readline()
-    sv, epoch, ut_id = _parse_epoch_prefix(epoch_line)
-    data = _split_fields(stream.readline(), 4)
-    return {
-        "type": "STO",
-        "sv": sv,
-        "system": sys_letter,
-        "message_type": msg_type,
-        "epoch": epoch,
-        "utc_id": ut_id,
-        "A0_s": data[0],
-        "A1_s_per_s": data[1],
-        "T_t_s": data[2],
-        "W_t_weeks": int(data[3]),
-    }
+def _check_size(lines: list[str], expected: int) -> None:
+    if len(lines) != expected:
+        raise ValueError(f"expected {expected} lines, received {len(lines)}")
 
 
-def _parse_eop_record(stream, header: tuple[str, str, str]) -> dict[str, Any]:
-    """Read one EOP record (header + epoch line + three 4-field data lines)."""
-    record_type, sys_letter, msg_type = header
-    sv, epoch, _ = _parse_epoch_prefix(stream.readline())
-    row_x = _split_fields(stream.readline(), 4)
-    row_y = _split_fields(stream.readline(), 4)
-    row_ut1 = _split_fields(stream.readline(), 4)
-    return {
-        "type": "EOP",
-        "sv": sv,
-        "system": sys_letter,
-        "message_type": msg_type,
-        "epoch": epoch,
-        "PM_X_arcsec": row_x[0],
-        "PM_X_dot_arcsec_per_day": row_x[1],
-        "PM_X_acc_arcsec_per_day2": row_x[2],
-        "PM_Y_arcsec": row_y[0],
-        "PM_Y_dot_arcsec_per_day": row_y[1],
-        "PM_Y_acc_arcsec_per_day2": row_y[2],
-        "T_EOP_s": row_ut1[0],
-        "dUT1_s": row_ut1[1],
-        "dUT1_dot_s_per_day": row_ut1[2],
-        "dUT1_acc_s_per_day2": row_ut1[3],
-    }
+def _fields(line: str, count: int, *, start: int = 4) -> list[float]:
+    """Read numeric fields using column offsets, including adjacent signs."""
+    if not line[start:].strip():
+        raise ValueError("missing numeric fields")
+    raw = line.replace("D", "E").replace("d", "e")
+    return [float(raw[i : i + 19].strip() or "0") for i in range(start, start + 19 * count, 19)]
 
 
-def _parse_ion_record(stream, header: tuple[str, str, str]) -> dict[str, Any]:
-    """Read one ION record. Supports Klobuchar (8 + 1 fields), NeQuick-G
-    (3 + region, single data line), and BDGIM (9 alpha-i, two data lines).
-    The model type comes from either the message-type or the epoch-line
-    suffix."""
-    record_type, sys_letter, msg_type = header
-    sv, epoch, suffix = _parse_epoch_prefix(stream.readline())
-    model = (suffix or msg_type).upper()
-
-    common = {
-        "type": "ION",
-        "sv": sv,
-        "system": sys_letter,
-        "message_type": msg_type,
-        "epoch": epoch,
-        "model": model,
-    }
-
-    if model.startswith("KLOB"):
-        alpha = _split_fields(stream.readline(), 4)
-        beta = _split_fields(stream.readline(), 4)
-        region_line = stream.readline()
-        region = _split_fields(region_line, 4)[0] if region_line.strip() else 0.0
-        return {**common, "alpha": alpha, "beta": beta, "region_code": int(region)}
-
-    if model.startswith("NEQG") or model.startswith("NEQ"):
-        row = _split_fields(stream.readline(), 4)
+def _sto(lines: list[str], legacy: bool) -> dict[str, Any]:
+    _check_size(lines, 2)
+    epoch = lines[0]
+    row = _fields(lines[1], 4)
+    if legacy:
+        # Older rinexpy examples used an explicit PRN on the epoch line
+        # and wrote an A0, A1, reference time, week quartet.
         return {
-            **common,
-            "a_i0": row[0],
-            "a_i1": row[1],
-            "a_i2": row[2],
-            "region_code": int(row[3]),
+            "utc_id": epoch[23:].strip(),
+            "A0_s": row[0],
+            "A1_s_per_s": row[1],
+            "T_t_s": row[2],
+            "W_t_weeks": int(row[3]),
         }
-
-    if model.startswith("BDGIM"):
-        a1 = _split_fields(stream.readline(), 4)
-        a2 = _split_fields(stream.readline(), 4)
-        a3 = _split_fields(stream.readline(), 4)
-        return {**common, "alpha": a1 + a2 + a3[:1]}
-
-    # Unknown model — return raw 4-field rows for the caller to interpret.
-    rows = [_split_fields(stream.readline(), 4) for _ in range(2)]
-    return {**common, "raw_rows": rows}
-
-
-def _parse_eph_record(
-    stream, header: tuple[str, str, str], n_data_lines: int
-) -> dict[str, Any]:
-    """Read one EPH record. Returns the message type plus the raw
-    continuation text so it can be fed through :mod:`rinexpy.nav3`'s
-    ephemeris parser unchanged."""
-    record_type, sys_letter, msg_type = header
-    epoch_line = stream.readline()
-    sv, epoch, _ = _parse_epoch_prefix(epoch_line)
-    raw = epoch_line[23:].rstrip("\n")
-    for _ in range(n_data_lines):
-        raw += stream.readline()[4:].rstrip("\n")
     return {
-        "type": "EPH",
-        "sv": sv,
-        "system": sys_letter,
-        "message_type": msg_type,
-        "epoch": epoch,
-        "raw_data": raw.replace("D", "E"),
+        "offset_type": epoch[24:42].strip(),
+        "sbas_id": epoch[43:61].strip(),
+        "utc_id": epoch[62:80].strip(),
+        "transmission_time_s": row[0],
+        "A0_s": row[1],
+        "A1_s_per_s": row[2],
+        "A2_s_per_s2": row[3],
     }
 
 
-_EPH_DATA_LINES_BY_SYS = {"G": 7, "E": 7, "C": 7, "J": 7, "I": 7, "R": 3, "S": 3}
+def _eop(lines: list[str], legacy: bool) -> dict[str, Any]:
+    _check_size(lines, 4 if legacy else 3)
+    if legacy:
+        x, y = _fields(lines[1], 3), _fields(lines[2], 3)
+    else:
+        # The Y row has an unused 19-character first column.
+        x, y = _fields(lines[0], 3, start=23), _fields(lines[1], 3, start=23)
+    ut1 = _fields(lines[-1], 4)
+    return {
+        "PM_X_arcsec": x[0],
+        "PM_X_dot_arcsec_per_day": x[1],
+        "PM_X_acc_arcsec_per_day2": x[2],
+        "PM_Y_arcsec": y[0],
+        "PM_Y_dot_arcsec_per_day": y[1],
+        "PM_Y_acc_arcsec_per_day2": y[2],
+        "T_EOP_s" if legacy else "transmission_time_s": ut1[0],
+        "dUT1_s": ut1[1],
+        "dUT1_dot_s_per_day": ut1[2],
+        "dUT1_acc_s_per_day2": ut1[3],
+    }
+
+
+def _legacy_ion(header: _Header, lines: list[str]) -> dict[str, Any]:
+    """Retain the original PRN-prefixed, explicit model-name input format."""
+    model = (lines[0][23:].strip() or header.message).upper()
+    rows = [_fields(line, 4) for line in lines[1:]]
+    if model.startswith("KLOB"):
+        _check_size(lines, 4)
+        return {"model": model, "alpha": rows[0], "beta": rows[1], "region_code": int(rows[2][0])}
+    if model.startswith("NEQ"):
+        _check_size(lines, 2)
+        a0, a1, a2, region = rows[0]
+        return {"model": model, "a_i0": a0, "a_i1": a1, "a_i2": a2, "region_code": int(region)}
+    if model.startswith("BDGIM"):
+        _check_size(lines, 4)
+        return {"model": model, "alpha": rows[0] + rows[1] + rows[2][:1]}
+    return {"model": model, "raw_rows": rows}
+
+
+def _ion(header: _Header, lines: list[str]) -> dict[str, Any]:
+    system = header.source[0]
+    msg = header.message
+    first = _fields(lines[0], 3, start=23)
+    if (system in {"G", "J", "I"} and msg in {"LNAV", "CNVX"}) or (system == "C" and msg == "D1D2"):
+        _check_size(lines, 3)
+        row = _fields(lines[1], 4)
+        return {"model": "KLOB", "alpha": first + row[:1], "beta": row[1:] + _fields(lines[2], 1)}
+    if system == "E" and msg in {"IFNV", "LEG"}:
+        _check_size(lines, 2)
+        return {
+            "model": "NEQG",
+            "a_i0": first[0],
+            "a_i1": first[1],
+            "a_i2": first[2],
+            "disturbance_flags": int(_fields(lines[1], 1)[0]),
+        }
+    if system == "C" and msg == "CNVX":
+        _check_size(lines, 3)
+        return {"model": "BDGIM", "alpha": first + _fields(lines[1], 4) + _fields(lines[2], 2)}
+    return {"model": msg, "raw_rows": [first] + [_fields(row, 4) for row in lines[1:]]}
+
+
+def _decode(header: _Header, lines: list[str]) -> dict[str, Any]:
+    if not lines:
+        raise ValueError("missing epoch")
+    head = lines[0]
+    result: dict[str, Any] = {
+        "type": header.kind,
+        "system": header.source[0],
+        "sv": _sv(header, head),
+        "message_type": header.message,
+        "epoch": parse_nav3_epoch(head),
+    }
+    if header.subtype:
+        result["message_subtype"] = header.subtype
+    legacy = bool(head[:3].strip())
+    if header.kind == "EPH":
+        expected = _EPH_LINES.get(header.message)
+        if expected is not None:
+            _check_size(lines, expected)
+        raw = head[23:] + "".join(line[4:] for line in lines[1:])
+        result["raw_data"] = raw.replace("D", "E").replace("d", "e")
+    elif header.kind == "STO":
+        result.update(_sto(lines, legacy))
+    elif header.kind == "EOP":
+        result.update(_eop(lines, legacy))
+    elif header.kind == "ION":
+        result.update(_legacy_ion(header, lines) if legacy else _ion(header, lines))
+    return result
 
 
 def load_nav4(fn: FileLike) -> dict[str, list[dict[str, Any]]]:
-    """Read a RINEX 4 NAV file and return its records grouped by class.
+    """Group RINEX 4 EPH, STO, EOP and ION navigation records.
 
-    Returns a dict with keys ``"EPH"``, ``"STO"``, ``"EOP"``, ``"ION"``
-    (any of which may be missing if the file has no such records). Each
-    value is a list of typed Python dicts; see the per-record helpers
-    in this module for the field set.
+    Parameters
+    ----------
+    fn:
+        A RINEX 4 navigation path or an open text stream.
 
-    The file header is skipped silently. Unknown record types or
-    malformed records are skipped rather than raising.
+    Returns
+    -------
+    dict
+        Lists by record class. EPH retains all clock and orbit fields in
+        ``raw_data``. STO separates the time-system pair (``offset_type``)
+        and UTC proxy (``utc_id``) from transmission time and polynomial
+        coefficients. EOP returns polar motion in arcseconds and dUT1 in
+        seconds, with derivatives per day. ION identifies the model from
+        the constellation and message type. A constellation-wide message
+        has ``sv=None``. Malformed records are logged and skipped.
     """
-    if isinstance(fn, (str, Path)):
-        fn = Path(fn).expanduser()
-    out: dict[str, list[dict[str, Any]]] = {
-        "EPH": [], "STO": [], "EOP": [], "ION": [],
-    }
+    out: dict[str, list[dict[str, Any]]] = {kind: [] for kind in _KINDS}
     with opener(fn) as f:
-        # Skip header to END OF HEADER using readline() throughout, to
-        # avoid mixing iterator readahead with the per-record readline()
-        # calls in the helpers below.
-        while True:
-            line = f.readline()
-            if not line or "END OF HEADER" in line:
+        for line in f:
+            if "END OF HEADER" in line:
                 break
-        while True:
-            line = f.readline()
-            if not line:
-                break
-            if not line.startswith(">"):
-                continue
+        for header, lines in _blocks(f, frozenset(_KINDS)):
             try:
-                header = _parse_header_line(line)
-            except ValueError:
+                record = _decode(header, lines)
+            except (OverflowError, ValueError) as exc:
+                log.warning("skipping invalid %s %s: %s", header.kind, header.source, exc)
                 continue
-            rt, sys_letter, _ = header
-            try:
-                if rt == "STO":
-                    out["STO"].append(_parse_sto_record(f, header))
-                elif rt == "EOP":
-                    out["EOP"].append(_parse_eop_record(f, header))
-                elif rt == "ION":
-                    out["ION"].append(_parse_ion_record(f, header))
-                elif rt == "EPH":
-                    n = _EPH_DATA_LINES_BY_SYS.get(sys_letter, 7)
-                    out["EPH"].append(_parse_eph_record(f, header, n))
-                else:
-                    continue
-            except (StopIteration, ValueError):
-                continue
+            out[record["type"]].append(record)
     return out
 
 

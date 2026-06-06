@@ -1,0 +1,121 @@
+"""Standard RINEX 4 record headers and offsets from IGS Tables A33-A41."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from io import StringIO
+
+from rinexpy.nav4 import load_nav4
+
+_HEADER = (
+    "     4.02           NAVIGATION DATA     M                   RINEX VERSION / TYPE\n"
+    "                                                            END OF HEADER\n"
+)
+_EPOCH = "    2024 04 09 02 03 04"
+
+
+def _file(*blocks: str) -> StringIO:
+    return StringIO(_HEADER + "".join(blocks))
+
+
+def _row(*values: float, prefix: str = "    ") -> str:
+    return prefix + "".join(f"{v: .12e}" for v in values) + "\n"
+
+
+def _eph(sv: str, msg: str, n_lines: int, *, timestamp: str = _EPOCH) -> str:
+    return (
+        f"> EPH {sv} {msg}\n"
+        + _row(1, -2, 3, prefix=sv + timestamp[3:])
+        + "".join(_row(i, i + 1, i + 2, i + 3) for i in range(4, 4 * n_lines, 4))
+    )
+
+
+def test_sto_transmission_time_and_offset_polynomial():
+    # The epoch line carries a constellation-wide source and three A18 fields.
+    text = _file(
+        "> STO S   SBAS\n"
+        f"{_EPOCH} {'SBUT':18s} {'WAAS':18s} UTC(USNO)\n" + _row(-15, 2.3e-8, -4e-15, 3e-19)
+    )
+    sto = load_nav4(text)["STO"][0]
+    assert sto["system"] == "S"
+    assert sto["sv"] is None
+    assert sto["epoch"] == datetime(2024, 4, 9, 2, 3, 4)
+    assert sto["offset_type"] == "SBUT"
+    assert sto["sbas_id"] == "WAAS"
+    assert sto["utc_id"] == "UTC(USNO)"
+    assert sto["transmission_time_s"] == -15
+    assert sto["A0_s"] == 2.3e-8
+    assert sto["A1_s_per_s"] == -4e-15
+    assert sto["A2_s_per_s2"] == 3e-19
+
+
+def test_eop_epoch_and_y_share_the_same_numeric_start_column():
+    record = (
+        "> EOP G24 CNVX\n"
+        + _row(-0.12, 1e-4, -2e-6, prefix=_EPOCH)
+        + _row(0.3, 2e-4, 3e-6, prefix=" " * 23)
+        + _row(604810, -0.12, 1e-4, -2e-6)
+    )
+    eop = load_nav4(_file(record))["EOP"][0]
+    assert eop["sv"] == "G24"
+    assert eop["system"] == "G"
+    assert eop["PM_X_arcsec"] == -0.12
+    assert eop["PM_X_acc_arcsec_per_day2"] == -2e-6
+    assert eop["PM_Y_arcsec"] == 0.3
+    assert eop["PM_Y_dot_arcsec_per_day"] == 2e-4
+    assert eop["PM_Y_acc_arcsec_per_day2"] == 3e-6
+    assert eop["transmission_time_s"] == 604810
+    assert eop["dUT1_s"] == -0.12
+
+
+def test_ion_models_are_selected_by_source_and_message():
+    first = _row(1, -2, 3, prefix=_EPOCH)
+    second = _row(-4, 5, 6, -7)
+    text = _file(
+        "> ION J01 CNVX JAPN\n" + first + second + _row(8),
+        "> ION E03 IFNV\n" + first + _row(12),
+        "> ION C19 CNVX\n" + first + second + _row(8, 9),
+        "> ION C09 D1D2\n" + first + second + _row(8),
+    )
+    klob, gal, bdgim, d1d2 = load_nav4(text)["ION"]
+    assert klob["model"] == d1d2["model"] == "KLOB"
+    assert klob["message_subtype"] == "JAPN"
+    assert klob["alpha"] == d1d2["alpha"] == [1, -2, 3, -4]
+    assert klob["beta"] == d1d2["beta"] == [5, 6, -7, 8]
+    assert gal["model"] == "NEQG"
+    assert [gal["a_i0"], gal["a_i1"], gal["a_i2"]] == [1, -2, 3]
+    assert gal["disturbance_flags"] == 12
+    assert bdgim["model"] == "BDGIM"
+    assert bdgim["alpha"] == [1, -2, 3, -4, 5, 6, -7, 8, 9]
+
+
+def test_ephemeris_true_message_lengths_and_prns():
+    records = [("S01", "SBAS", 4), ("R02", "FDMA", 5), ("G03", "CNAV", 9), ("C07", "CNV2", 10)]
+    text = _file(*(_eph(*args) for args in records))
+    out = load_nav4(text)["EPH"]
+    assert len(out) == len(records)
+    for record, (sv, msg, count) in zip(out, records, strict=True):
+        assert record["system"] == sv[0]
+        assert record["sv"] == sv
+        assert record["message_type"] == msg
+        assert len(record["raw_data"]) == (count * 4 - 1) * 19
+        assert float(record["raw_data"][-19:]) == count * 4 - 1
+
+
+def test_record_boundary_recovery(caplog):
+    valid = "> ION E02 IFNV\n" + _row(1, 2, 3, prefix=_EPOCH) + _row(1)
+    text = _file(
+        _eph("G01", "LNAV", 3),
+        valid,
+        f"> STO E   IFNV\n{_EPOCH} GAUT\n",  # missing second line
+        _eph("R03", "FDMA", 5).replace("R03 2024", "R04 2024"),
+        _eph("S01", "SBAS", 4),
+        "> BAD X01 FUTR\nignored\n",
+        valid,
+    )
+    out = load_nav4(text)
+    assert [record["sv"] for record in out["ION"]] == ["E02", "E02"]
+    assert [record["sv"] for record in out["EPH"]] == ["S01"]
+    assert not out["STO"]
+    assert "skipping invalid" in caplog.text
+    assert "inconsistent satellite" in caplog.text

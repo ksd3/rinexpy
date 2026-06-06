@@ -53,6 +53,7 @@
 14. **Recover legacy GPS observations.** Empty system codes now default to GPS, and correcting an inaccurate signal count also updates the number of lines read for each satellite. This keeps the following satellite aligned when the count crosses a multiple of five.
 15. **Keep velocity and clock drift when rewriting SP3.** Export includes the velocity records when present. Sparse SP3-a files can be converted to SP3-c or SP3-d without losing their GPS identities or rates.
 16. **Join SP3 products at midnight by satellite.** `stitch_sp3` retains the first available record for each satellite at duplicate epochs, including satellites introduced by the second file. It recomputes the start time and count and rejects incompatible frames and time systems.
+17. **Read RINEX 4 messages through the next marker.** On the [DLR navigation product](https://doi.org/10.57677/BRD400DLR) for 2024 day 100, the old grouped reader lost 5,392 ephemerides and all 34 Earth orientation messages. The corrected parser recovered the 20,574 ephemerides, 186 time offsets, 34 Earth orientation records and 128 ionosphere messages indicated by the file markers. It separates time offset coefficients from transmission time per [RINEX 4.02](https://files.igs.org/pub/data/format/rinex_4.02.pdf#page=115). Decoding all records increased the grouped read from about 69 to 91 ms.
 
 ## Measurements and verification
 
