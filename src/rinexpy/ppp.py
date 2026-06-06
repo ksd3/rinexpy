@@ -257,7 +257,9 @@ def ppp_solve(
         to 1.5 times the median positive sample spacing. A missing phase,
         a receiver power failure or bit 0 of either phase lock indicator
         also resets the affected ambiguity. Read with ``useindicators=True``
-        to include the lock indicators.
+        to include the lock indicators. Observations flagged with
+        unresolved half cycles are omitted. Zero code and phase values
+        are treated as missing, as permitted by RINEX.
     apply_light_time, apply_relativity:
         Correct satellite motion and Earth rotation during signal flight,
         and add the GPS orbit eccentricity term to satellite clock biases.
@@ -385,10 +387,13 @@ def ppp_solve(
     slips = np.zeros((times.size, n_sv), dtype=bool)
     if "epoch_flag" in subset:
         slips[subset["epoch_flag"].values == 1] = True
+    half_cycle = np.zeros_like(slips)
     for phase in codes[2:]:
         if phase + "lli" in subset:
             lli = subset[phase + "lli"].transpose("time", "sv").values
-            slips |= np.isfinite(lli) & (lli % 2 == 1)
+            bits = np.where(np.isfinite(lli), lli, 0).astype(np.uint8)
+            slips |= (bits & 1) != 0
+            half_cycle |= (bits & 2) != 0
     tracking = np.zeros(n_sv, dtype=bool)
     last_index = -1
     trace: list[dict[str, Any]] = []
@@ -403,6 +408,13 @@ def ppp_solve(
         pr2 = c2[k].astype(float)
         ph1_m = np.multiply(l1[k], LAMBDA_L1, dtype=float)
         ph2_m = np.multiply(l2[k], LAMBDA_L2, dtype=float)
+
+        # RINEX 3.05/4.02 section 6.7 permits zeros for missing
+        # observations. Exclude them before biases turn them nonzero.
+        pr1[pr1 <= 0] = np.nan
+        pr2[pr2 <= 0] = np.nan
+        ph1_m[(ph1_m == 0) | half_cycle[k]] = np.nan
+        ph2_m[ph2_m == 0] = np.nan
 
         # Geometry at the current iterate.
         rx_guess = np.array(flt.position)

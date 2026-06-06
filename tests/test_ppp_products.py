@@ -146,3 +146,27 @@ def test_flight_time_and_eccentricity_for_a_radial_orbit():
     expected_z = r - speed * (r - rx[2]) / (c + speed)
     assert corrected[0, 2] == pytest.approx(expected_z, abs=1e-7)
     assert rel[0] == pytest.approx(-2 * expected_z * speed / c**2, rel=1e-12, abs=0)
+
+
+@pytest.mark.parametrize("code", ["C1C", "C2W", "L1C", "L2W"])
+def test_zero_placeholder_is_equivalent_to_a_missing_observation(code):
+    obs, sp3, clk, _ = _synth_session(n_epochs=20)
+    obs[code].values[5, 4] = np.nan
+    expected = ppp_solve(obs, sp3, clk)
+    obs[code].values[5, 4] = 0
+    actual = ppp_solve(obs, sp3, clk)
+    assert actual["trace"] == expected["trace"]
+    assert obs[code].values[5, 4] == 0
+
+
+def test_half_cycle_flags_exclude_only_the_affected_phase():
+    obs, sp3, clk, _ = _synth_session(n_epochs=20)
+    lli = np.zeros_like(obs["L2W"].values)
+    lli[3, :] = 2
+    obs["L2Wlli"] = (("time", "sv"), lli)
+    obs["L2W"].values[3] += 0.5
+    actual = ppp_solve(obs, sp3, clk)
+    obs["L2W"].values[3] = np.nan
+    expected = ppp_solve(obs.drop_vars("L2Wlli"), sp3, clk)
+    assert actual["trace"] == expected["trace"]
+    assert actual["trace"][3]["ambiguity_resets"]
