@@ -20,7 +20,13 @@ from . import _jit, _native
 from ._common import check_ram, check_unique_times, determine_time_system
 from ._io import opener
 from ._obs import ObservationRows, assemble_observations, attach_station_attrs
-from ._time import datetime_to_ns, normalize_interval, normalize_tlim, parse_obs2_epoch
+from ._time import (
+    datetime_to_ns,
+    normalize_interval,
+    normalize_tlim,
+    observation_bounds,
+    parse_obs2_epoch,
+)
 from ._types import FileLike, MeasSelection, SystemSelection, TimeLimit
 from .headers import obsheader2
 
@@ -49,9 +55,10 @@ def rinexobs2(
         Optional set/iterable of single-letter system codes to keep
         (e.g. ``{"G", "R"}`` for GPS+GLONASS only). ``None`` means all.
     tlim:
-        Inclusive datetimes or ISO strings in the file's time system.
-        Explicit offsets convert to UTC clock readings without applying
-        any GPS/UTC leap-second correction.
+        Inclusive datetimes, NumPy datetime64 values or ISO strings
+        in the file's time system. ISO bounds preserve all seven OBS2
+        fractional digits. Explicit offsets convert to UTC clock
+        readings without applying any GPS/UTC leap-second correction.
     useindicators, meas, verbose, fast, interval:
         Same semantics as in georinex; see :func:`rinexsystem2` for details.
 
@@ -369,7 +376,7 @@ def _epoch_headers(
     interval: timedelta | None = None,
 ) -> Iterator[tuple[int, str, int]]:
     """Yield selected headers. The caller consumes each corresponding block."""
-    bounds = (datetime_to_ns(tlim[0]), datetime_to_ns(tlim[1])) if tlim else None
+    bounds = observation_bounds(tlim, resolution_ps=1000)
     spacing = (interval // timedelta(microseconds=1)) * 1000 if interval else 0
     last_kept: int | None = None
     for line in f:

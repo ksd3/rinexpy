@@ -8,12 +8,14 @@ slower than positional calls inside CPython's ``datetime``).
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime, timedelta
 
+import numpy as np
 import xarray as xr
 from dateutil.parser import parse as _date_parse
 
-from ._types import TimeLimit
+from ._types import TimeBound, TimeLimit
 
 
 def _fraction_ns(digits: str) -> int:
@@ -257,19 +259,48 @@ def parse_header_epoch(field: str) -> datetime:
     )
 
 
-def _bound_datetime(value: str | datetime) -> datetime:
-    """Express an explicitly zoned time as a naive UTC clock reading."""
+_PRECISE_SECONDS = re.compile(r"[Tt ]\d{2}:?\d{2}:?\d{2}[.,](\d{7,})")
+
+
+class _PreciseBounds(tuple[datetime, datetime]):
+    """Inclusive datetime limits for CLK/NAV plus exact OBS limits.
+
+    A range is normalized before the file type is known. Rounding the
+    lower limit up and the upper limit down selects exactly the possible
+    microsecond epochs. Preserve the original picoseconds for OBS readers
+    even if the interval contains no whole microseconds.
+    """
+
+    picoseconds: tuple[int, int]
+
+
+def _bound_datetime(value: TimeBound) -> tuple[datetime, int]:
+    """Parse a bound into a naive datetime and sub-microsecond picoseconds."""
+    if isinstance(value, np.datetime64):
+        if np.isnat(value):
+            raise ValueError("time bounds cannot contain NaT")
+        value = str(np.datetime_as_string(value, unit="auto"))
+    elif isinstance(value, datetime) and getattr(value, "nanosecond", False):
+        # pandas.Timestamp is a datetime subclass with three extra digits.
+        value = value.isoformat()
+    remainder = 0
     if isinstance(value, str):
+        match = _PRECISE_SECONDS.search(value)
+        if match:
+            digits = match[1].rstrip("0")
+            if len(digits) > 12:
+                raise ValueError("time bounds support at most 12 fractional digits")
+            remainder = int(digits[6:].ljust(6, "0"))
         try:
             value = datetime.fromisoformat(value)
         except ValueError:
             # Keep accepting partial dates supported by older releases.
             value = _date_parse(value)
     if not isinstance(value, datetime):
-        raise TypeError("time bounds must be datetime objects or ISO strings")
+        raise TypeError("time bounds must be datetime, numpy.datetime64 or ISO strings")
     if value.utcoffset() is not None:
         value = value.astimezone(UTC).replace(tzinfo=None)
-    return value
+    return value, remainder
 
 
 def normalize_tlim(tlim: TimeLimit) -> tuple[datetime, datetime] | None:
@@ -278,33 +309,56 @@ def normalize_tlim(tlim: TimeLimit) -> tuple[datetime, datetime] | None:
     Parameters
     ----------
     tlim:
-        Inclusive limits as datetimes or ISO strings. Naive values use
-        the product's time system. Explicit offsets are converted to UTC
-        and the resulting clock reading is compared directly to the file.
+        Inclusive limits as datetimes, NumPy datetime64 values or ISO
+        strings with up to twelve decimal places. Naive values use the
+        product's time system. Explicit offsets are converted to UTC and
+        the resulting clock reading is compared directly to the file.
         No GPS/UTC leap-second conversion is applied.
 
     Returns
     -------
     tuple[datetime, datetime] | None
-        Normalized bounds, or ``None`` if the input was ``None``.
+        Bounds for datetime-based readers. Use :func:`observation_bounds`
+        to access the exact limits for higher-resolution products.
 
     Raises
     ------
     ValueError
         If the bounds are out of order, or the input has the wrong shape.
     TypeError
-        If either bound is neither a datetime nor a string.
+        If a bound has an unsupported type.
     """
     if tlim is None:
         return None
+    if isinstance(tlim, _PreciseBounds):
+        return tlim
     if len(tlim) != 2:
         raise ValueError(f"time bounds must be a 2-tuple, got length {len(tlim)}")
 
-    a, b = map(_bound_datetime, tlim)
+    (a, a_ps), (b, b_ps) = map(_bound_datetime, tlim)
 
-    if b < a:
+    if (b, b_ps) < (a, a_ps):
         raise ValueError("stop time must be ≥ start time")
-    return a, b
+    if not (a_ps or b_ps):
+        return a, b
+
+    start = a + timedelta(microseconds=1) if a_ps else a
+    bounds = _PreciseBounds((start, b))
+    bounds.picoseconds = (datetime_to_ns(a) * 1000 + a_ps, datetime_to_ns(b) * 1000 + b_ps)
+    return bounds
+
+
+def observation_bounds(
+    tlim: tuple[datetime, datetime] | None, *, resolution_ps: int
+) -> tuple[int, int] | None:
+    """Project normalized limits onto the reader's integer timestamp grid."""
+    if tlim is None:
+        return None
+    if isinstance(tlim, _PreciseBounds):
+        lo, hi = tlim.picoseconds
+    else:
+        lo, hi = datetime_to_ns(tlim[0]) * 1000, datetime_to_ns(tlim[1]) * 1000
+    return (lo + resolution_ps - 1) // resolution_ps, hi // resolution_ps
 
 
 def normalize_interval(interval: float | int | timedelta | None) -> timedelta | None:
@@ -367,6 +421,7 @@ __all__ = [
     "datetime_to_ns",
     "normalize_interval",
     "normalize_tlim",
+    "observation_bounds",
     "parse_header_epoch",
     "parse_nav2_epoch",
     "parse_nav3_epoch",

@@ -50,3 +50,81 @@ def test_clock_and_nav_offset_boundaries():
     bounds = (stamp.astimezone(timezone(-timedelta(hours=8))).isoformat(), stamp)
     reload = rp.load(fixture("demo.10n"), tlim=bounds)
     np.testing.assert_equal(reload.time.values, nav.time.values[:1])
+
+
+@pytest.mark.parametrize("version", ["2.11", "3.05"])
+@pytest.mark.parametrize(
+    "instant",
+    [
+        "2019-07-19T00:00:01.0000002",
+        "2019-07-18T19:00:01.0000002-05:00",
+        "20190719T000001.000000200Z",
+        np.datetime64("2019-07-19T00:00:01.000000200"),
+    ],
+)
+def test_exact_100ns_limits_survive_dispatch(version, instant):
+    if version == "2.11":
+        stream = _obs2_stream(
+            "".join(f" 19  7 19  0  0  1.000000{i}  0  1G01\n{i:14.3f}\n" for i in [0, 2, 5, 9])
+        )
+        reader = rp.rinexobs2
+    else:
+        stream = _obs3_stream(
+            "".join(f"> 2019 07 19 00 00 01.000000{i}  0  1\nG01{i:14.3f}\n" for i in [0, 2, 5, 9])
+        )
+        reader = rp.rinexobs3
+    bounds = (instant, instant)
+    (chunk,) = rp.iter_obs_chunks(stream, chunk_size=1, tlim=bounds)
+    for obs in (reader(stream, tlim=bounds), rp.load(stream, tlim=bounds), chunk):
+        assert obs.time.size == 1
+        assert obs.time.values[0] == np.datetime64("2019-07-19T00:00:01.000000200")
+    # No epoch lies strictly between 200 ns and 500 ns.
+    between = ("2019-07-19T00:00:01.000000200001", "2019-07-19T00:00:01.000000499999")
+    assert rp.load(stream, tlim=between).time.size == 0
+
+
+def test_exact_picosecond_selection_and_rollover():
+    stream = _obs3_stream(
+        "".join(
+            f"> 2019 07 19 00 00 01.9999999  0  1                      {i:05}\nG07{i:14.3f}\n"
+            for i in [0, 99997, 99998, 99999]
+        )
+        + "> 2019 07 19 00 00 02.0000000  0  1\nG07         2.000\n",
+        version="4.02",
+    )
+    instant = "2019-07-19T00:00:01.999999999998Z"
+    bounds = (instant, instant)
+    (chunk,) = rp.iter_obs_chunks(stream, tlim=bounds)
+    for obs in (rp.load(stream, tlim=bounds), rp.rinexobs3(stream, tlim=bounds), chunk):
+        assert obs.C1C.item() == 99998
+        assert obs.time_residual_ps.item() == 998
+    end = datetime(2019, 7, 19, 0, 0, 2)
+    window = rp.load(stream, tlim=(instant, end))
+    assert window.C1C.values[:, 0].tolist() == [99998, 99999, 2]
+    assert window.time_residual_ps.values.tolist() == [998, 999, 0]
+    with pytest.raises(ValueError, match="stop time"):
+        rp.load(stream, tlim=("2019-07-19T00:00:01.999999999999", instant))
+
+
+def test_clock_and_nav_exclude_samples_before_precise_lower_limit():
+    # A closed sub-microsecond window can have no whole-microsecond samples.
+    bounds = ("2024-03-14T00:00:00.000000000001", "2024-03-14T00:00:00.000000999999")
+    assert rp.load_clk(StringIO(_SAMPLE), tlim=bounds).time.size == 0
+    stamp = str(rp.load(fixture("demo.10n")).time.values[0]) + "001"
+    assert rp.load(fixture("demo.10n"), tlim=(stamp, stamp)).time.size == 0
+
+
+def test_high_precision_limits_validation_and_process_transfer():
+    import pickle
+
+    from rinexpy._time import observation_bounds
+
+    instant = "1969-12-31T23:59:59.999999999999"
+    norm = normalize_tlim((instant, instant))
+    sent = pickle.loads(pickle.dumps(norm))
+    assert observation_bounds(normalize_tlim(sent), resolution_ps=1) == (-1, -1)
+    assert observation_bounds(normalize_tlim(sent), resolution_ps=1000) == (0, -1)
+    with pytest.raises(ValueError, match="fractional"):
+        normalize_tlim((instant, instant + "1"))
+    with pytest.raises(ValueError, match="NaT"):
+        normalize_tlim((np.datetime64("NaT"), instant))

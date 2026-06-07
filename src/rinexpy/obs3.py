@@ -20,7 +20,7 @@ from . import _jit, _native
 from ._common import determine_time_system
 from ._io import opener
 from ._obs import ObservationRows, assemble_observations, attach_station_attrs
-from ._time import datetime_to_ns, normalize_interval, normalize_tlim, parse_obs3_epoch_ns
+from ._time import normalize_interval, normalize_tlim, observation_bounds, parse_obs3_epoch_ns
 from ._types import FileLike, MeasSelection, SystemSelection, TimeLimit
 from .headers import obsheader3
 
@@ -53,9 +53,11 @@ def rinexobs3(
     use:
         Optional set of single-letter system codes to keep.
     tlim:
-        Inclusive datetimes or ISO strings in the file's time system.
-        Explicit offsets convert to UTC clock readings without applying
-        any GPS/UTC leap-second correction.
+        Inclusive datetimes, NumPy datetime64 values or ISO strings in
+        the file's time system. ISO strings preserve up to twelve
+        fractional digits including RINEX 4.02 picoseconds. Explicit
+        offsets convert to UTC clock readings without applying any
+        GPS/UTC leap-second correction.
     useindicators:
         If True, emit ``Lxxxlli`` and ``Xxxxssi`` indicator columns alongside
         the measurement values.
@@ -163,7 +165,7 @@ def _iter_obs3_epochs(
     """
     fields = hdr["fields"]
     has_ps = hdr["version"] >= 4.02
-    bounds = (datetime_to_ns(tlim[0]) * 1000, datetime_to_ns(tlim[1]) * 1000) if tlim else None
+    bounds = observation_bounds(tlim, resolution_ps=1)
     spacing = (interval // timedelta(microseconds=1)) * 1_000_000 if interval else 0
     last_kept: int | None = None
     pending = ""

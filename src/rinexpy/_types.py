@@ -14,6 +14,8 @@ from io import StringIO, TextIOWrapper
 from pathlib import Path
 from typing import IO, TypeAlias
 
+import numpy as np
+
 #: Anything we accept as an input "RINEX file": a filesystem path (string or
 #: ``pathlib.Path``) or an in-memory text stream. ``IO[str]`` is the protocol
 #: from ``typing`` that covers both ``StringIO`` and ``TextIOWrapper``.
@@ -21,7 +23,8 @@ FileLike: TypeAlias = str | Path | StringIO | TextIOWrapper | IO[str]
 
 #: Inclusive time bounds in the product's time system. Explicit offsets
 #: are converted to UTC clock readings by :func:`rinexpy._time.normalize_tlim`.
-TimeLimit: TypeAlias = tuple[datetime | str, datetime | str] | None
+TimeBound: TypeAlias = datetime | np.datetime64 | str
+TimeLimit: TypeAlias = tuple[TimeBound, TimeBound] | None
 
 #: A choice of GNSS systems to keep, expressed as a set of single-letter codes
 #: (``G``, ``R``, ``E``, ``C``, ``J``, ``S``, ``I``). ``None`` means "all".
@@ -36,5 +39,6 @@ __all__ = [
     "FileLike",
     "MeasSelection",
     "SystemSelection",
+    "TimeBound",
     "TimeLimit",
 ]
