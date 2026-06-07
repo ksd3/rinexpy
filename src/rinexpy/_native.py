@@ -5,11 +5,9 @@ This module is wholly optional. If ``rinexpy_native`` is not installed
 still safe — the public functions fall back to ``False`` /
 ``ImportError`` so callers can feature-test before dispatching.
 
-The C++ extension provides exactly one kernel — ``decode_obs_batch``
-— with the same signature and numerical contract as the numba kernel
-in :mod:`rinexpy._jit`. It is the fastest of the three OBS3 decoder
-back-ends (~3x over the JIT path, ~18x over pure Python on the inner
-loop).
+The observation kernels decode fixed-width values with or without
+the paired signal quality flags. Other kernels below accelerate the
+positioning, interpolation and correction layers.
 
 The fast path is **off by default** (the `rinexpy` install is
 intentionally pure-Python). Opt in by either:
@@ -30,6 +28,12 @@ try:
 except ImportError:  # pragma: no cover
     _HAVE_NATIVE = False
     _decode_obs_batch = None  # type: ignore[assignment]
+
+try:
+    from rinexpy_native import decode_obs_values as _decode_obs_values
+except ImportError:  # pragma: no cover
+    _decode_obs_values = None
+
 
 # Re-export the CRINEX kernels (small stateful classes) so the in-tree
 # crinex.py decoder can use them via the canonical `_native` module.
@@ -154,6 +158,13 @@ def decode_obs_batch(flat, n_lines: int, n_obs: int):
             "from the rinexpy checkout run `uv sync --extra native`."
         )
     return _decode_obs_batch(flat, n_lines, n_obs)
+
+
+def decode_obs_values(flat, n_lines: int, n_obs: int):
+    """Decode values only, also supporting older wheels that return triples."""
+    if _decode_obs_values is None:
+        return decode_obs_batch(flat, n_lines, n_obs)[:, ::3].copy()
+    return _decode_obs_values(flat, n_lines, n_obs)
 
 
 def have_crc24q() -> bool:
@@ -414,6 +425,7 @@ __all__ = [
     "crc24q",
     "decode_msm",
     "decode_obs_batch",
+    "decode_obs_values",
     "have_crc24q",
     "have_decode_msm",
     "have_interpolate_sp3",

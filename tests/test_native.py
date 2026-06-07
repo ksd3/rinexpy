@@ -94,3 +94,53 @@ def test_native_kernel_round_trip():
 # fine to leave RINEXPY_USE_NATIVE unset for the rest of the suite.
 def teardown_module():
     os.environ.pop("RINEXPY_USE_NATIVE", None)
+
+
+@pytest.mark.skipif(_native._decode_obs_values is None, reason="requires the new decimal parser")
+def test_native_decimals_and_signed_zero_match_python():
+    import numpy as np
+
+    cases = [
+        "  +1234567.890",
+        "9999999999.999",
+        "-999999999.999",
+        "        -0.000",
+        "       +.00001",
+        "   123 456.789",
+        "      12.3.456",
+        "       123.45 ",
+        "            42",
+        "              ",
+    ]
+    raw = "".join(field + "06" for field in cases).encode()
+    flat = np.frombuffer(raw, dtype=np.uint8)
+    actual = _native.decode_obs_values(flat, 2, 5)
+    expected = np.array(
+        [
+            [1234567.89, 9999999999.999, -999999999.999, -0.0, 0.00001],
+            [np.nan, np.nan, 123.45, 42.0, np.nan],
+        ]
+    )
+    np.testing.assert_array_equal(actual, expected)
+    assert np.signbit(actual[0, 3])
+    triples = _native.decode_obs_batch(flat, 2, 5)
+    np.testing.assert_array_equal(triples[:, ::3], expected)
+    np.testing.assert_array_equal(triples[:, 1::3], 0)
+    np.testing.assert_array_equal(triples[:, 2::3], 6)
+
+
+def test_native_value_only_wrapper_supports_previous_wheels(monkeypatch):
+    import numpy as np
+
+    monkeypatch.setattr(_native, "_decode_obs_values", None)
+    values = _native.decode_obs_values(np.frombuffer(b"        11.12315", np.uint8), 1, 1)
+    assert values.shape == (1, 1)
+    assert values.item() == 11.123
+    assert values.base is None
+
+
+def test_native_rejects_short_value_buffer():
+    import numpy as np
+
+    with pytest.raises(ValueError, match="too small"):
+        _native.decode_obs_values(np.zeros(15, np.uint8), 1, 1)

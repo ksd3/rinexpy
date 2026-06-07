@@ -37,6 +37,7 @@
 9. **Only decode requested observation columns.** Per-system batches share final arrays and limit the raw text held for conversion. On the expanded 2,880-epoch CEBR file, five warm NumPy runs went from 535 to 141 ms for all observations and from 610 to 47.6 ms for `C1C` and `L1C`. The latter filter now avoids paying for discarded signals. Run `uv run python benchmarks/bench_observations.py` to compare the workloads.
 10. **Read all RINEX 2 systems in one pass.** The reader sizes arrays from satellites actually seen and avoids reopening the file for each system. GPS C1 alone on expanded YORK fell from 74.0 to 17.8 ms, the full day with indicators from 213 to 38.6 ms and compressed AB43 from 45.0 to 1.85 ms. It accepts IDs above 36 and retains 100 ns timestamps. Both `fast` settings now use the same single pass.
 11. **Write mixed navigation products from cached arrays.** `write_nav3` handles compact and dense broadcasts, restoring the constellation layout and converting GLONASS and SBAS state vectors back to kilometres. The GPS subset of ELKO went from 54.0 to 2.1 ms in seven warm runs. `write_nav3` and `write_sp3` are available from the package root.
+12. **Decode only the numbers callers ask for in the optional native reader.** Fixed-width decimals use integer arithmetic and one division. A values-only path avoids allocating and discarding two indicator planes, and releases the Python lock while decoding. Older installed extensions still work.
 
 ## Correctness and interoperability
 

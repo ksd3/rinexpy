@@ -38,4 +38,10 @@ void decode_obs_batch(const std::uint8_t* flat,
                       std::size_t n_obs,
                       double* out) noexcept;
 
+// Value-only variant. The output has n_lines * n_obs doubles.
+void decode_obs_values(const std::uint8_t* flat,
+                       std::size_t n_lines,
+                       std::size_t n_obs,
+                       double* out) noexcept;
+
 }  // namespace rinexpy_native

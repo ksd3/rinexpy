@@ -2,7 +2,8 @@
 
 The compiled extension currently exposes:
 
-- :func:`decode_obs_batch` — the OBS3 fixed-width decoder.
+- :func:`decode_obs_batch` — fixed-width values with LLI and SSI.
+- :func:`decode_obs_values` — fixed-width values only.
 - :func:`crc24q` — the RTCM3 CRC-24Q checksum.
 - :func:`read_bits` — MSB-first bit-cursor extraction (RTCM3 / SSR / MSM).
 - :func:`lambda_ils` — LAMBDA branch-and-bound integer least squares.
@@ -37,21 +38,25 @@ from ._ext import (
     decode_msm,
     decode_obs_batch,
     gpt2w_eval_cell,
-    hatch_filter as hatch_filter_native,
     interpolate_sp3_lagrange,
     kalman_scalar_update_sparse,
     lambda_ils,
     read_bits,
+)
+from ._ext import (
+    hatch_filter as hatch_filter_native,
+)
+from ._ext import (
     spp_solve as spp_solve_native,
 )
 
 __version__ = "0.1.0"
 
 __all__ = [
-    "__version__",
     "CrinexChannel",
     "CrinexSVDecoder",
     "TextDiffState",
+    "__version__",
     "apply_ssr_clock_correction",
     "apply_ssr_orbit_correction",
     "crc24q",
@@ -68,3 +73,11 @@ __all__ = [
     "read_bits",
     "spp_solve_native",
 ]
+
+# An editable checkout may still have the previous extension until rebuilt.
+try:
+    from ._ext import decode_obs_values as decode_obs_values
+except ImportError:
+    pass
+else:
+    __all__.append("decode_obs_values")

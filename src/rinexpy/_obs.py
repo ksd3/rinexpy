@@ -56,9 +56,8 @@ class ObservationRows:
         self.satellites: dict[str, int] = {}
         self._fields = len(names)
         self._indicators = list(indicators.values())
-        self._decoder = (
-            _native.decode_obs_batch if use_native else _jit.decode_obs_batch if use_jit else None
-        )
+        self._use_native = use_native
+        self._use_jit = use_jit
 
         # Decode a contiguous prefix/suffix selection without ever packing
         # the rest of the line. For a sparse mask gather only chosen cells.
@@ -97,8 +96,12 @@ class ObservationRows:
         if self._select is not None:
             cells = cells.take(self._select, axis=1)
 
-        if self._decoder is not None:
-            decoded = self._decoder(cells.view(np.uint8).reshape(-1), n, self._fields)
+        if self._use_native or self._use_jit:
+            packed = cells.view(np.uint8).reshape(-1)
+            if self._use_native and not self._indicators:
+                return _native.decode_obs_values(packed, n, self._fields)
+            backend = _native if self._use_native else _jit
+            decoded = backend.decode_obs_batch(packed, n, self._fields)
             # The optional kernels produce triples. Keep only the requested
             # outputs so missing indicators don't triple the working set.
             selected = [*range(0, self._fields * 3, 3), *self._indicators]

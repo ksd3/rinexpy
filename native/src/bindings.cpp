@@ -1,9 +1,6 @@
 // nanobind glue: expose the C++ OBS3 decoder to Python.
 //
-// The single function exposed is `decode_obs_batch(flat, n_lines, n_obs)`
-// returning a numpy float64 array of shape (n_lines, n_obs * 3).
-// Signature matches rinexpy._jit.decode_obs_batch so the dispatch code
-// in rinexpy.obs3 can swap implementations transparently.
+// Observation kernels match the NumPy and optional numba backends.
 
 #include "bit_cursor.hpp"
 #include "crc24q.hpp"
@@ -29,6 +26,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -42,21 +40,33 @@ using BytesArray = nb::ndarray<const std::uint8_t,
                                nb::c_contig,
                                nb::device::cpu>;
 
+template <bool Indicators>
 nb::ndarray<nb::numpy, double, nb::ndim<2>, nb::device::cpu>
 decode_obs_batch_py(BytesArray flat, std::size_t n_lines, std::size_t n_obs) {
-    const std::size_t expected = n_lines * n_obs * rinexpy_native::CELL_WIDTH;
-    if (flat.size() < expected) {
+    // Check with division before multiplying dimensions. A caller can
+    // supply arbitrary sizes independently of the actual byte buffer.
+    constexpr std::size_t fields = Indicators ? 3 : 1;
+    constexpr auto max_size = std::numeric_limits<std::ptrdiff_t>::max();
+    if (n_lines > max_size || n_obs > max_size / sizeof(double) / fields ||
+        (n_lines && n_obs > flat.size() / rinexpy_native::CELL_WIDTH / n_lines)) {
         throw std::invalid_argument(
             "flat buffer too small for n_lines * n_obs * 16 cells");
     }
 
-    // Allocate the (n_lines, n_obs * 3) result. nanobind's
-    // capsule-managed array transfers ownership to numpy.
-    const std::size_t cols = n_obs * 3;
+    const std::size_t cols = n_obs * fields;
+    if (cols && n_lines > max_size / sizeof(double) / cols) {
+        throw std::invalid_argument("observation output too large");
+    }
     std::size_t shape[2] = {n_lines, cols};
     double* data = new double[n_lines * cols];
-
-    rinexpy_native::decode_obs_batch(flat.data(), n_lines, n_obs, data);
+    {
+        nb::gil_scoped_release release;
+        if constexpr (Indicators) {
+            rinexpy_native::decode_obs_batch(flat.data(), n_lines, n_obs, data);
+        } else {
+            rinexpy_native::decode_obs_values(flat.data(), n_lines, n_obs, data);
+        }
+    }
 
     // Build the ndarray with a deleter capsule so numpy frees it later.
     nb::capsule owner(data, [](void* p) noexcept {
@@ -560,7 +570,7 @@ NB_MODULE(_ext, m) {
 
     m.def(
         "decode_obs_batch",
-        &decode_obs_batch_py,
+        &decode_obs_batch_py<true>,
         nb::arg("flat"),
         nb::arg("n_lines"),
         nb::arg("n_obs"),
@@ -569,6 +579,14 @@ NB_MODULE(_ext, m) {
         "Drop-in replacement for rinexpy._jit.decode_obs_batch with the "
         "same numerical contract: each cell is (value, LLI, SSI); empty "
         "cells become NaN.");
+
+    m.def(
+        "decode_obs_values",
+        &decode_obs_batch_py<false>,
+        nb::arg("flat"),
+        nb::arg("n_lines"),
+        nb::arg("n_obs"),
+        "Decode fixed-width observation values into a (N, n_obs) float64 array.");
 
     m.def(
         "crc24q",
