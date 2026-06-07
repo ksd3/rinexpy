@@ -69,3 +69,30 @@ def test_obs3_filtered_system_with_no_matching_signals_still_has_satellites():
     full = rp.load(path)
     filtered = rp.load(path, meas=["S1C"])
     xr.testing.assert_identical(filtered, full[["S1C"]])
+
+
+@pytest.mark.parametrize("filename", ["demo.10o", "obs3.01gage.10o"])
+def test_observation_station_metadata_keeps_fixed_width_fields(filename):
+    ds = rp.load(fixture(filename))
+    assert ds.attrs["marker_name"] == "MRKR"
+    assert ds.attrs["marker_number"] == "9080.1.34"
+    assert (
+        ds.attrs["observer_agency"] == "gAGE                UPC: Technical University of Catalonia"
+    )
+    assert ds.attrs["receiver"] == "IR2200716006        ASHTECH UZ-12       CQ00"
+    assert ds.attrs["antenna"] == "482                 AOAD/M_T        NONE"
+    assert ds.attrs["antenna_delta_hen"] == "         0.9030         0.0000         0.0000"
+    if filename == "demo.10o":
+        assert "marker_type" not in ds.attrs
+    else:
+        assert ds.attrs["marker_type"] == "GEODETIC"
+
+
+def test_observation_metadata_omits_blanks_without_shifting_equipment_type():
+    ds = rp.load(fixture("14601736.18o"))
+    assert ds.attrs["antenna"] == " " * 20 + "UNKNOWN EXT"
+    content = fixture("minimal3.10o").read_text().splitlines(keepends=True)
+    content.insert(1, f"{'':60s}MARKER NAME\n")
+    ds = rp.load(StringIO("".join(content)))
+    assert "marker_name" not in ds.attrs
+    assert "receiver" not in ds.attrs

@@ -23,6 +23,7 @@
 13. **Stream selected RINEX 4 message types.** `iter_nav4_records(path, kinds={"STO", "EOP", "ION"})` skips unneeded ephemerides before parsing. The 348 corrections from the DLR sample took 43.8 ms and 0.61 MB of traced peak memory versus 91.3 ms and 19.94 MB for `load_nav4` with all message groups retained.
 14. **Inspect regional ionosphere parameters.** The grouped RINEX 4 reader now decodes NavIC L1NV regional Klobuchar, three-zone NeQuick-N and GLONASS LXOC records. The [official examples](https://files.igs.org/pub/data/format/rinex_4.02.pdf#page=120) include 14 time offset, five Earth orientation and seven ionosphere messages, all recovered.
 15. **Start PPP without surveyed station coordinates.** A missing or all-zero position now triggers a preliminary code solution using at least four satellites with independent geometry and valid clocks. The filter then starts from that position, where elevation masks make sense. Removing the ABMF marker before solving left a 4.47 m difference from that marker.
+16. **Carry station and equipment details through filtering.** Readers now keep the marker name, number and type, observer and agency, receiver, antenna and antenna offsets. These identify equipment changes and tie observations to a survey point.
 
 ## Speedups and optimizations
 

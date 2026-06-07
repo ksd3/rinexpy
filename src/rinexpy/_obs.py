@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Hashable, Mapping, Sequence
+from typing import Any
 
 import numpy as np
 import xarray as xr
@@ -15,6 +16,24 @@ _CELL = np.dtype([("value", "S14"), ("lli", "u1"), ("ssi", "u1")])
 _INDICATOR = np.full(256, np.nan)
 _INDICATOR[ord("0") : ord("9") + 1] = np.arange(10)
 _BATCH_BYTES = 1 << 20
+
+_STATION_FIELDS = {
+    "MARKER NAME": "marker_name",
+    "MARKER NUMBER": "marker_number",
+    "MARKER TYPE": "marker_type",
+    "OBSERVER / AGENCY": "observer_agency",
+    "REC # / TYPE / VERS": "receiver",
+    "ANT # / TYPE": "antenna",
+    "ANTENNA: DELTA H/E/N": "antenna_delta_hen",
+}
+
+
+def attach_station_attrs(data: xr.Dataset, header: Mapping[Hashable, Any]) -> None:
+    """Keep fixed-width station metadata, including significant leading blanks."""
+    for label, key in _STATION_FIELDS.items():
+        value = header.get(label, "")[:60].rstrip()
+        if value:
+            data.attrs[key] = value
 
 
 def _numbers(cells: np.ndarray) -> np.ndarray:

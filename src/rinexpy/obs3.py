@@ -19,7 +19,7 @@ import xarray as xr
 from . import _jit, _native
 from ._common import determine_time_system
 from ._io import opener
-from ._obs import ObservationRows, assemble_observations
+from ._obs import ObservationRows, assemble_observations, attach_station_attrs
 from ._time import datetime_to_ns, normalize_interval, parse_obs3_epoch_ns
 from ._types import FileLike, MeasSelection, SystemSelection
 from .headers import obsheader3
@@ -353,6 +353,7 @@ def _attach_obs3_attrs(
     fn: FileLike,
 ) -> None:
     """Populate the OBS3 attribute keys (interval, position, time_system, ...)."""
+    attach_station_attrs(data, hdr)
     data.attrs["version"] = hdr.get("version", 0)
     if "interval" in hdr:
         data.attrs["interval"] = hdr["interval"]

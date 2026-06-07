@@ -19,7 +19,7 @@ import xarray as xr
 from . import _jit, _native
 from ._common import check_ram, check_unique_times, determine_time_system
 from ._io import opener
-from ._obs import ObservationRows, assemble_observations
+from ._obs import ObservationRows, assemble_observations, attach_station_attrs
 from ._time import datetime_to_ns, normalize_interval, parse_obs2_epoch
 from ._types import FileLike, MeasSelection, SystemSelection
 from .headers import obsheader2
@@ -306,6 +306,7 @@ def _attach_obs_attrs(
     obs: xr.Dataset, hdr: dict[Hashable, Any], *, fast: bool, fn: FileLike
 ) -> None:
     """Attach OBS attribute keys (version, interval, position, ...)."""
+    attach_station_attrs(obs, hdr)
     obs.attrs["version"] = hdr["version"]
     if "interval" in hdr:
         obs.attrs["interval"] = hdr["interval"]
