@@ -19,10 +19,9 @@ from typing import IO, TypeAlias
 #: from ``typing`` that covers both ``StringIO`` and ``TextIOWrapper``.
 FileLike: TypeAlias = str | Path | StringIO | TextIOWrapper | IO[str]
 
-#: A pair ``(start, stop)`` of inclusive datetime bounds, or ``None`` for "no
-#: limit". The pair may be passed as ISO 8601 strings; the API normalizes them
-#: to ``datetime`` objects via :func:`rinexpy._time.normalize_tlim`.
-TimeLimit: TypeAlias = tuple[datetime, datetime] | tuple[str, str] | None
+#: Inclusive time bounds in the product's time system. Explicit offsets
+#: are converted to UTC clock readings by :func:`rinexpy._time.normalize_tlim`.
+TimeLimit: TypeAlias = tuple[datetime | str, datetime | str] | None
 
 #: A choice of GNSS systems to keep, expressed as a set of single-letter codes
 #: (``G``, ``R``, ``E``, ``C``, ``J``, ``S``, ``I``). ``None`` means "all".

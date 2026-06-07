@@ -20,8 +20,8 @@ from . import _jit, _native
 from ._common import check_ram, check_unique_times, determine_time_system
 from ._io import opener
 from ._obs import ObservationRows, assemble_observations, attach_station_attrs
-from ._time import datetime_to_ns, normalize_interval, parse_obs2_epoch
-from ._types import FileLike, MeasSelection, SystemSelection
+from ._time import datetime_to_ns, normalize_interval, normalize_tlim, parse_obs2_epoch
+from ._types import FileLike, MeasSelection, SystemSelection, TimeLimit
 from .headers import obsheader2
 
 # All single-letter satellite-system codes we recognize for SV labels.
@@ -32,7 +32,7 @@ def rinexobs2(
     fn: FileLike,
     use: SystemSelection = None,
     *,
-    tlim: tuple[datetime, datetime] | None = None,
+    tlim: TimeLimit = None,
     useindicators: bool = False,
     meas: MeasSelection = None,
     verbose: bool = False,
@@ -48,7 +48,11 @@ def rinexobs2(
     use:
         Optional set/iterable of single-letter system codes to keep
         (e.g. ``{"G", "R"}`` for GPS+GLONASS only). ``None`` means all.
-    tlim, useindicators, meas, verbose, fast, interval:
+    tlim:
+        Inclusive datetimes or ISO strings in the file's time system.
+        Explicit offsets convert to UTC clock readings without applying
+        any GPS/UTC leap-second correction.
+    useindicators, meas, verbose, fast, interval:
         Same semantics as in georinex; see :func:`rinexsystem2` for details.
 
     Returns
@@ -84,7 +88,7 @@ def _iter_obs2_chunks(
     *,
     chunk_size: int | None = None,
     use: SystemSelection = None,
-    tlim: tuple[datetime, datetime] | None = None,
+    tlim: TimeLimit = None,
     useindicators: bool = False,
     meas: MeasSelection = None,
     verbose: bool = False,
@@ -101,8 +105,7 @@ def _iter_obs2_chunks(
         isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size <= 0
     ):
         raise ValueError("chunk_size must be a positive integer")
-    if tlim is not None and not all(isinstance(t, datetime) for t in tlim):
-        raise TypeError("time bounds must be datetime.datetime")
+    tlim = normalize_tlim(tlim)
     spacing = normalize_interval(interval)
     systems = _DEFAULT_SYSTEMS if use is None else frozenset([use] if isinstance(use, str) else use)
     with opener(fn) as f:
@@ -234,7 +237,7 @@ def rinexsystem2(
     fn: FileLike,
     system: str,
     *,
-    tlim: tuple[datetime, datetime] | None = None,
+    tlim: TimeLimit = None,
     useindicators: bool = False,
     meas: MeasSelection = None,
     verbose: bool = False,
@@ -250,8 +253,7 @@ def rinexsystem2(
     system:
         Single-letter system code (``G``, ``R``, ``E``, ``C``, ``J``, ``S``, ``I``).
     tlim:
-        Optional ``(start, stop)`` datetime bounds; epochs outside the bounds
-        are skipped without parsing.
+        Inclusive datetime or ISO bounds, as for :func:`rinexobs2`.
     useindicators:
         If True, include LLI and SSI indicator columns in the output.
     meas:

@@ -65,6 +65,7 @@
 18. **Keep placeholder zeros out of positioning.** A single missing carrier entered as zero could displace a synthetic solution by more than a million metres. The filter now treats zero code and carrier measurements like blanks before adding corrections. It also omits phases flagged with an unresolved half-cycle ambiguity when indicators are loaded. This follows [RINEX 4.02, section 6.7](https://files.igs.org/pub/data/format/rinex_4.02.pdf#page=49). Raw observations remain available unchanged.
 19. **Keep explicit observation time systems intact.** A shifted header in `obs3.05gage.19o` produced `GP` instead of `GPS`. The parser now reads the whole code after the time, honours an explicit code over constellation defaults and leaves unlabelled mixed times unspecified.
 20. **Read both header endpoints to microsecond precision.** Fractional seconds no longer drift down by a microsecond in `TIME OF FIRST OBS`. RINEX 3 and 4 header inspection now returns `t1` when the final observation time is supplied.
+21. **Use zone offsets consistently in time windows.** Offset-aware inputs are converted to UTC wall-clock readings before comparison with the file timestamps. No automatic conversion between GPS and UTC time scales is implied.
 
 ## Measurements and verification
 

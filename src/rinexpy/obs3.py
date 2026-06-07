@@ -20,8 +20,8 @@ from . import _jit, _native
 from ._common import determine_time_system
 from ._io import opener
 from ._obs import ObservationRows, assemble_observations, attach_station_attrs
-from ._time import datetime_to_ns, normalize_interval, parse_obs3_epoch_ns
-from ._types import FileLike, MeasSelection, SystemSelection
+from ._time import datetime_to_ns, normalize_interval, normalize_tlim, parse_obs3_epoch_ns
+from ._types import FileLike, MeasSelection, SystemSelection, TimeLimit
 from .headers import obsheader3
 
 log = logging.getLogger(__name__)
@@ -35,7 +35,7 @@ def rinexobs3(
     fn: FileLike,
     use: SystemSelection = None,
     *,
-    tlim: tuple[datetime, datetime] | None = None,
+    tlim: TimeLimit = None,
     useindicators: bool = False,
     meas: MeasSelection = None,
     verbose: bool = False,
@@ -53,7 +53,9 @@ def rinexobs3(
     use:
         Optional set of single-letter system codes to keep.
     tlim:
-        Optional ``(start, stop)`` datetime bounds.
+        Inclusive datetimes or ISO strings in the file's time system.
+        Explicit offsets convert to UTC clock readings without applying
+        any GPS/UTC leap-second correction.
     useindicators:
         If True, emit ``Lxxxlli`` and ``Xxxxssi`` indicator columns alongside
         the measurement values.
@@ -98,7 +100,7 @@ def rinexobs3(
     Raises
     ------
     TypeError
-        If ``tlim`` is provided with non-``datetime`` bounds.
+        If ``tlim`` contains an unsupported type.
     ValueError
         If a special event redefines the observation columns mid-file,
         or if a RINEX 4.02 timestamp extension is malformed.
@@ -112,8 +114,7 @@ def rinexobs3(
     if not meas or not meas[0].strip():
         meas = None
 
-    if tlim is not None and not all(isinstance(t, datetime) for t in tlim):
-        raise TypeError("time bounds must be datetime.datetime")
+    tlim = normalize_tlim(tlim)
 
     # Backend selection: native > jit > pure-Python.
     if use_native is None:

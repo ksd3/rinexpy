@@ -8,7 +8,7 @@ slower than positional calls inside CPython's ``datetime``).
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 import xarray as xr
 from dateutil.parser import parse as _date_parse
@@ -257,14 +257,31 @@ def parse_header_epoch(field: str) -> datetime:
     )
 
 
+def _bound_datetime(value: str | datetime) -> datetime:
+    """Express an explicitly zoned time as a naive UTC clock reading."""
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError:
+            # Keep accepting partial dates supported by older releases.
+            value = _date_parse(value)
+    if not isinstance(value, datetime):
+        raise TypeError("time bounds must be datetime objects or ISO strings")
+    if value.utcoffset() is not None:
+        value = value.astimezone(UTC).replace(tzinfo=None)
+    return value
+
+
 def normalize_tlim(tlim: TimeLimit) -> tuple[datetime, datetime] | None:
     """Coerce a ``tlim`` argument into ``(datetime, datetime)`` or ``None``.
 
     Parameters
     ----------
     tlim:
-        Either ``None``, a 2-tuple of ``datetime`` instances, or a 2-tuple of
-        ISO-8601 strings.
+        Inclusive limits as datetimes or ISO strings. Naive values use
+        the product's time system. Explicit offsets are converted to UTC
+        and the resulting clock reading is compared directly to the file.
+        No GPS/UTC leap-second conversion is applied.
 
     Returns
     -------
@@ -275,18 +292,15 @@ def normalize_tlim(tlim: TimeLimit) -> tuple[datetime, datetime] | None:
     ------
     ValueError
         If the bounds are out of order, or the input has the wrong shape.
+    TypeError
+        If either bound is neither a datetime nor a string.
     """
     if tlim is None:
         return None
     if len(tlim) != 2:
         raise ValueError(f"time bounds must be a 2-tuple, got length {len(tlim)}")
 
-    a, b = tlim
-    if isinstance(a, str):
-        a = _date_parse(a)
-    if isinstance(b, str):
-        b = _date_parse(b)
-    assert isinstance(a, datetime) and isinstance(b, datetime)
+    a, b = map(_bound_datetime, tlim)
 
     if b < a:
         raise ValueError("stop time must be ≥ start time")
