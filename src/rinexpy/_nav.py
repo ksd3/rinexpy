@@ -69,7 +69,7 @@ def pack_nav(head: str, body: list[str], start: int) -> str:
 
 @dataclass
 class NavBatch:
-    """One constellation's records, in the order they appeared in the file."""
+    """One message layout's records, in the order they appeared in the file."""
 
     fields: list[str]
     zero_missing: bool = False
@@ -78,15 +78,17 @@ class NavBatch:
     svs: list[str] = field(default_factory=list)
     raws: list[str] = field(default_factory=list)
     positions: list[int] = field(default_factory=list)
-    _counts: dict[tuple[str, datetime], int] = field(default_factory=dict)
+    # Shared across layouts in NAV 4, where the same PRN can transmit
+    # distinct message types for the same clock epoch.
+    counts: dict[tuple[str, datetime], int] = field(default_factory=dict)
 
     def add(self, sv: str, epoch: datetime, raw: str, *, record: int | None) -> None:
         if record is None:
             # Dense grids need distinct satellite labels for simultaneous
             # broadcasts. A record axis can keep the physical PRN unaltered.
             key = (sv, epoch)
-            count = self._counts.get(key, 0)
-            self._counts[key] = count + 1
+            count = self.counts.get(key, 0)
+            self.counts[key] = count + 1
             if count:
                 sv = f"{sv}_{count}"
         else:
@@ -131,8 +133,13 @@ def _datetime64(times: list[datetime]) -> np.ndarray:
     return ns.view("datetime64[ns]")
 
 
-def nav_dataset(batches: dict[str, NavBatch], *, records: bool) -> xr.Dataset:
-    """Scatter each batch onto a time/satellite grid or a compact record axis."""
+def nav_dataset(
+    batches: dict[str, NavBatch],
+    *,
+    records: bool,
+    message_types: bool = False,
+) -> xr.Dataset:
+    """Scatter batches by system (plus message type for NAV 4)."""
     dims: tuple[str, ...]
     shape: tuple[int, ...]
     coords: dict[str, Any]
@@ -165,10 +172,17 @@ def nav_dataset(batches: dict[str, NavBatch], *, records: bool) -> xr.Dataset:
     fields = list(dict.fromkeys(f for system in sorted(batches) for f in batches[system].fields))
     buffer = np.full((len(fields), *shape), np.nan)
     data = dict(zip(fields, buffer, strict=True))
-    for system, batch in batches.items():
+    if message_types:
+        # A dense grid can be mostly empty. Each object is a reference to
+        # one of a small number of shared strings, including the empty one.
+        messages = np.full(shape, "", dtype=object)
+        coords["message_type"] = (dims, messages)
+    for key, batch in batches.items():
+        if message_types:
+            messages[indices[key]] = key[1:]
         for name, values in zip(batch.fields, batch.decode().T, strict=True):
-            if system in {"R", "S"} and name in KM_FIELDS:
+            if key[0] in {"R", "S"} and name in KM_FIELDS:
                 values *= 1000.0
-            data[name][indices[system]] = values
+            data[name][indices[key]] = values
 
     return xr.Dataset({name: (dims, values) for name, values in data.items()}, coords=coords)

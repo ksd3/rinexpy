@@ -5,9 +5,14 @@ from __future__ import annotations
 from datetime import datetime
 from io import StringIO
 
+import numpy as np
 import pytest
+import xarray as xr
 
-from rinexpy.nav4 import iter_nav4_records, load_nav4
+from rinexpy.nav3 import navtime3, rinexnav3
+from rinexpy.nav4 import iter_nav4_records, load_nav4, navtime4, rinexnav4
+
+from .conftest import fixture
 
 _HEADER = (
     "     4.02           NAVIGATION DATA     M                   RINEX VERSION / TYPE\n"
@@ -169,3 +174,88 @@ def test_glonass_lxoc_and_short_navic_record():
     record = records[0]
     assert record["model"] == "LXOC"
     assert (record["c_A"], record["c_F10_7"], record["c_Ap"]) == (1, 141, 5)
+
+
+def test_ephemeris_dense_and_record_views():
+    examples = [
+        ("G03", "LNAV", 8),
+        ("E12", "INAV", 8),
+        ("E12", "FNAV", 8),
+        ("S10", "SBAS", 4),
+        ("R09", "FDMA", 5),
+        ("I03", "LNAV", 8),
+        ("C07", "D1", 8),
+        ("C09", "D2", 8),
+        ("J01", "LNAV", 8),
+    ]
+    text = _file(*(_eph(*example) for example in examples))
+    dense = rinexnav4(text)
+    assert dense.sizes == {"sv": len(examples), "time": 1}
+    assert dense.attrs["version"] == 4.02
+    assert dense.message_type.sel(sv="E12").item() == "INAV"
+    assert dense.message_type.sel(sv="E12_1").item() == "FNAV"
+    assert dense.IODE.sel(sv="G03").item() == 4
+    assert dense.IODnav.sel(sv="E12").item() == 4
+    assert dense.X.sel(sv="S10").item() == 4_000
+    assert dense.dZ2.sel(sv="R09").item() == 14_000
+    assert dense.HealthFlags.sel(sv="R09").item() == 19
+    assert dense.IRNWeek.sel(sv="I03").item() == 22
+    assert dense.BDTWeek.sel(sv="C07").item() == 22
+    assert dense.AODC.sel(sv="C09").item() == 29
+    assert dense.GPSWeek.sel(sv="J01").item() == 22
+    assert np.isnan(dense.X.sel(sv="G03").item())
+    compact = rinexnav4(text, records=True)
+    assert compact.sizes == {"record": len(examples)}
+    assert compact.sv.values.tolist() == [sv for sv, _, _ in examples]
+    assert compact.message_type.values.tolist() == [msg for _, msg, _ in examples]
+    xr.testing.assert_identical(rinexnav3(text), dense)
+
+
+def test_nav4_filters_exclude_system_messages_and_unsupported_data(caplog):
+    later = _EPOCH.replace("02 03 04", "02 04 04")
+    text = _file(
+        _eph("G03", "LNAV", 8, timestamp=later),
+        _eph("E01", "FNAV", 8),
+        _eph("E01", "INAV", 8),
+        _eph("G03", "FUTR", 9, timestamp=later.replace("02 04", "04 04")),
+        "> STO G01 LNAV\n    2026 01 01 00 00 00 GPUT\n" + _row(1, 2, 3, 4),
+    )
+    epoch = datetime(2024, 4, 9, 2, 3, 4)
+    filtered = rinexnav4(text, use={"E"}, message_types="INAV", tlim=(epoch, epoch))
+    assert filtered.sv.values.tolist() == ["E01"]
+    assert filtered.message_type.item() == "INAV"
+    assert "no dataset layout" not in caplog.text
+    dense = rinexnav4(text)
+    assert dense.message_type.isel(time=0).sel(sv="G03").item() == ""
+    assert "no dataset layout" in caplog.text
+    assert navtime4(text).dtype == np.dtype("datetime64[ms]")
+    np.testing.assert_array_equal(navtime4(text), dense.time.values)
+    np.testing.assert_array_equal(navtime3(text), dense.time.values)
+    assert len(load_nav4(text)["EPH"]) == 4
+    assert rinexnav4(text, use={"J"}).sizes == {"time": 0, "sv": 0}
+    assert rinexnav4(text, records=True, use={"J"}).sizes == {"record": 0}
+
+
+def test_nav4_dataset_rejects_invalid_inputs():
+    with pytest.raises(ValueError, match="RINEX 4 navigation"):
+        rinexnav4(fixture("demo_nav3.17n"))
+    with pytest.raises(ValueError, match="RINEX 4 navigation"):
+        navtime4(fixture("demo_nav3.17n"))
+    with pytest.raises(ValueError, match="unknown EPH message"):
+        rinexnav4(_file(), message_types="INVA")
+
+
+@pytest.mark.needs_netcdf
+@pytest.mark.parametrize("records", [True, False])
+def test_nav4_message_type_netcdf(tmp_path, records):
+    pytest.importorskip("netCDF4")
+    text = _file(
+        _eph("E12", "FNAV", 8),
+        _eph("E12", "INAV", 8),
+        _eph("R01", "FDMA", 5, timestamp=_EPOCH.replace("02 03", "02 04")),
+    )
+    nav = rinexnav4(text, records=records)
+    out = tmp_path / "mixed.nc"
+    nav.to_netcdf(out, group="NAV")
+    with xr.open_dataset(out, group="NAV") as disk:
+        xr.testing.assert_equal(disk, nav)

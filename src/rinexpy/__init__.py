@@ -1,4 +1,4 @@
-"""rinexpy - modern, fast RINEX 2/3 / CRINEX / SP3 reader for Python.
+"""rinexpy - modern, fast RINEX 2/3/4 / CRINEX / SP3 reader for Python.
 
 Public API:
 
@@ -64,7 +64,7 @@ from .met import load_met
 from .multifreq import lambda_dual_freq
 from .nav2 import navtime2, rinexnav2
 from .nav3 import navtime3, rinexnav3
-from .nav4 import iter_nav4_records, load_nav4
+from .nav4 import iter_nav4_records, load_nav4, navtime4, rinexnav4
 from .nav_writer import write_nav3
 from .obs2 import obstime2, rinexobs2
 from .obs3 import obstime3, rinexobs3
@@ -106,6 +106,7 @@ __all__ = [
     "navheader3",
     "navtime2",
     "navtime3",
+    "navtime4",
     "obsheader2",
     "obsheader3",
     "obstime2",
@@ -117,6 +118,7 @@ __all__ = [
     "rinexnav",
     "rinexnav2",
     "rinexnav3",
+    "rinexnav4",
     "rinexobs",
     "rinexobs2",
     "rinexobs3",

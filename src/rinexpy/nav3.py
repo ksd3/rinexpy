@@ -293,6 +293,12 @@ def rinexnav3(
 
     with opener(fn) as f:
         header = navheader3(f)
+        if int(header["version"]) == 4:
+            # Older documentation recommended passing NAV 4 files here.
+            # Read their record headers before selecting the field layout.
+            from .nav4 import _read_nav4
+
+            return _read_nav4(f, header, fn, use=use, tlim=tlim, records=records)
         return _read_ephemerides(nav_blocks(f), header, fn, use=use, tlim=tlim, records=records)
 
 
@@ -305,7 +311,7 @@ def _read_ephemerides(
     tlim: tuple[datetime, datetime] | None,
     records: bool,
 ) -> xr.Dataset:
-    """Read NAV 3 ephemerides and layout-compatible NAV 4 messages."""
+    """Read NAV 3 broadcast ephemerides."""
     batches: dict[str, NavBatch] = {}
     svtypes: list[str] = []
     epoch_cache: dict[str, datetime] = {}
@@ -335,9 +341,6 @@ def _read_ephemerides(
             nullable = frozenset(_GLONASS_EXTRA) if system == "R" else frozenset()
             batches[system] = NavBatch(fields, zero_missing=True, nullable=nullable)
         batch = batches[system]
-        # Legacy three-line GLONASS blocks still occur in 3.05 files.
-        # Missing extension fields are handled by the batch decoder.
-
         # Some BeiDou writers omit the spare *before* BDTWeek as
         # well as the trailing one on line 5. Restore its column before
         # parsing, independently of how many fields are present on line 7.
@@ -377,7 +380,11 @@ def _read_ephemerides(
 def navtime3(fn: FileLike) -> np.ndarray:
     """Return all unique epoch timestamps in a RINEX-3 NAV file."""
     with opener(fn) as f:
-        navheader3(f)
+        header = navheader3(f)
+        if int(header["version"]) == 4:
+            from .nav4 import _navtime4
+
+            return _navtime4(f)
         heads = (
             line
             for line, body in nav_blocks(f)

@@ -473,7 +473,7 @@ def rinexheader(fn: FileLike) -> dict[Hashable, Any]:
     elif version in {3, 4}:
         if rinex_type == "obs":
             return obsheader3(fn)
-        if version == 3 and rinex_type == "nav":
+        if rinex_type == "nav":
             return navheader3(fn)
 
     raise ValueError(f"no header parser for {info}")

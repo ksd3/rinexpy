@@ -8,6 +8,7 @@ and dispatch to the right version-specific reader, mirroring
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable
 from datetime import timedelta
 from pathlib import Path
 
@@ -19,6 +20,7 @@ from ._types import FileLike, MeasSelection, SystemSelection, TimeLimit
 from .headers import rinexinfo
 from .nav2 import rinexnav2
 from .nav3 import rinexnav3
+from .nav4 import rinexnav4
 from .netcdf import write_dataset
 from .obs2 import rinexobs2
 from .obs3 import rinexobs3
@@ -40,10 +42,11 @@ def load(
     fast: bool = True,
     interval: float | int | timedelta | None = None,
     records: bool = False,
+    message_types: Iterable[str] | None = None,
 ):
     """Auto-detect the type of ``rinexfn`` and dispatch to the right reader.
 
-    Supports RINEX 2/3 NAV and RINEX 2/3/4 OBS, SP3-a/c/d, and pre-converted ``.nc``
+    Supports RINEX 2/3/4 NAV and OBS, SP3-a/c/d, and pre-converted ``.nc``
     files. For ``.nc`` files containing both ``NAV`` and ``OBS`` groups, a
     ``{"nav": ..., "obs": ...}`` dict is returned.
 
@@ -61,6 +64,9 @@ def load(
     records:
         For text navigation products, return one row per broadcast in
         file order. See :func:`rinexnav` for the compact layout.
+    message_types:
+        RINEX 4 navigation message types to retain, e.g. ``"INAV"`` or
+        ``["LNAV", "FDMA"]``. Use :func:`load_nav4` for non-ephemeris messages.
 
     Returns
     -------
@@ -85,7 +91,17 @@ def load(
     rinex_type = info["rinextype"]
 
     if rinex_type == "nav":
-        return rinexnav(rinexfn, outfn, use=use, tlim=tlim, overwrite=overwrite, records=records)
+        return rinexnav(
+            rinexfn,
+            outfn,
+            use=use,
+            tlim=tlim,
+            overwrite=overwrite,
+            records=records,
+            message_types=message_types,
+        )
+    if message_types is not None:
+        raise ValueError("message_types requires a RINEX 4 navigation file")
     if records:
         raise ValueError("records=True requires a RINEX navigation file")
     if rinex_type == "obs":
@@ -119,8 +135,9 @@ def rinexnav(
     tlim: TimeLimit = None,
     overwrite: bool = False,
     records: bool = False,
+    message_types: Iterable[str] | None = None,
 ) -> xr.Dataset:
-    """Read any RINEX-2 or RINEX-3 NAV file (or open a ``.nc`` group).
+    """Read a RINEX 2, 3 or 4 NAV file (or open a ``.nc`` group).
 
     Parameters
     ----------
@@ -129,7 +146,7 @@ def rinexnav(
     outfn:
         Optional ``.nc`` path to also write to.
     use:
-        Optional system-letter set passed through to the RINEX-3 reader
+        Optional system-letter set passed to the RINEX 3 or 4 reader
         (RINEX-2 NAV is single-system per file, so this is ignored there).
     group:
         HDF5 group to read from when given a ``.nc`` file. Default ``"NAV"``.
@@ -139,6 +156,9 @@ def rinexnav(
         and ``sv`` coordinates. This preserves repeated broadcasts and
         their original PRNs. Select e.g. ``nav.where(nav.sv == "E04", drop=True)``.
         The default dense grid is suitable for positioning solvers.
+    message_types:
+        Select RINEX 4 broadcast message types, e.g. ``"FNAV"`` or
+        ``["INAV", "FNAV"]``.
 
     Returns
     -------
@@ -148,6 +168,8 @@ def rinexnav(
     if isinstance(fn, (str, Path)):
         fn = Path(fn).expanduser()
         if fn.suffix == ".nc":
+            if message_types is not None:
+                raise ValueError("message_types requires a RINEX 4 navigation file")
             if records:
                 raise ValueError("records=True requires a RINEX navigation file")
             try:
@@ -157,10 +179,16 @@ def rinexnav(
 
     info = rinexinfo(fn)
     version = int(info["version"])
+    if version != 4 and message_types is not None:
+        raise ValueError("message_types requires a RINEX 4 navigation file")
     if version == 2:
         nav = rinexnav2(fn, tlim=tlim, records=records)
     elif version == 3:
         nav = rinexnav3(fn, use=_normalize_use(use), tlim=tlim, records=records)
+    elif version == 4:
+        nav = rinexnav4(
+            fn, use=_normalize_use(use), tlim=tlim, records=records, message_types=message_types
+        )
     else:
         raise LookupError(f"unsupported RINEX version: {info}")
 
@@ -248,6 +276,7 @@ def gettime(fn: FileLike):
     """
     from .nav2 import navtime2
     from .nav3 import navtime3
+    from .nav4 import navtime4
     from .obs2 import obstime2
     from .obs3 import obstime3
 
@@ -257,6 +286,8 @@ def gettime(fn: FileLike):
     if rinex_type == "obs":
         return obstime2(fn) if version in {1, 2} else obstime3(fn)
     if rinex_type == "nav":
+        if version == 4:
+            return navtime4(fn)
         return navtime2(fn) if version in {1, 2} else navtime3(fn)
     raise ValueError(f"per-epoch times not defined for {info}")
 

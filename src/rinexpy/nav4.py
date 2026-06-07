@@ -13,12 +13,20 @@ https://files.igs.org/pub/data/format/rinex_4.02.pdf
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable, Iterator
+from collections.abc import Hashable, Iterable, Iterator
+from datetime import datetime
+from pathlib import Path
 from typing import Any, NamedTuple
 
+import numpy as np
+import xarray as xr
+
 from ._io import opener
+from ._nav import NavBatch, nav_dataset, nav_times, pack_nav
 from ._time import parse_nav3_epoch
 from ._types import FileLike
+from .headers import navheader3
+from .nav3 import _GLONASS_EXTRA, _system_fields
 
 log = logging.getLogger(__name__)
 _KINDS = ("EPH", "STO", "EOP", "ION")
@@ -321,4 +329,186 @@ def load_nav4(fn: FileLike) -> dict[str, list[dict[str, Any]]]:
     return out
 
 
-__all__ = ["iter_nav4_records", "load_nav4"]
+# Keys contain the constellation followed by the message type. A single
+# constellation can have multiple independent field layouts in NAV 4.
+_LEGACY = {
+    "G": ("LNAV",),
+    "E": ("INAV", "FNAV"),
+    "R": ("FDMA",),
+    "C": ("D1", "D2"),
+    "J": ("LNAV",),
+    "I": ("LNAV",),
+    "S": ("SBAS",),
+}
+_LAYOUTS = {
+    system + message: _system_fields(system, 4.0)
+    for system, messages in _LEGACY.items()
+    for message in messages
+}
+
+
+def _ephemerides(
+    stream: Iterable[str],
+    use: set[str] | None = None,
+    message_types: frozenset[str] | None = None,
+) -> Iterator[tuple[str, str, list[str]]]:
+    """Select ephemerides with known layouts and consistent identifiers."""
+    skipped = set()
+    for hdr, lines in _blocks(stream, frozenset({"EPH"})):
+        system = hdr.source[0]
+        if use is not None and system not in use:
+            continue
+        if message_types is not None and hdr.message not in message_types:
+            continue
+        key = system + hdr.message
+        if key not in _LAYOUTS:
+            if key not in skipped:
+                log.warning(
+                    "no dataset layout for %s %s, use load_nav4 for raw records",
+                    system,
+                    hdr.message,
+                )
+                skipped.add(key)
+            continue
+        try:
+            _check_size(lines, _EPH_LINES[hdr.message])
+            sv = _sv(hdr, lines[0])
+        except ValueError as exc:
+            log.warning("skipping invalid EPH %s: %s", hdr.source, exc)
+            continue
+        assert sv is not None  # EPH records always name a satellite.
+        yield key, sv, lines
+
+
+def _read_nav4(
+    stream: Iterable[str],
+    header: dict[Hashable, Any],
+    fn: FileLike,
+    *,
+    use: set[str] | None,
+    tlim: tuple[datetime, datetime] | None,
+    records: bool,
+    message_types: frozenset[str] | None = None,
+) -> xr.Dataset:
+    batches: dict[str, NavBatch] = {}
+    epochs: dict[str, datetime] = {}
+    counts: dict[tuple[str, datetime], int] = {}
+    n_records = 0
+    for key, sv, lines in _ephemerides(stream, use, message_types):
+        stamp = lines[0][4:23]
+        epoch = epochs.get(stamp)
+        if epoch is None:
+            try:
+                epoch = parse_nav3_epoch(lines[0])
+            except ValueError:
+                continue
+            epochs[stamp] = epoch
+        if tlim is not None and not tlim[0] <= epoch <= tlim[1]:
+            continue
+        if key not in batches:
+            batches[key] = NavBatch(
+                _LAYOUTS[key], zero_missing=True, nullable=frozenset(_GLONASS_EXTRA), counts=counts
+            )
+        raw = pack_nav(lines[0], lines[1:], 4)
+        batches[key].add(sv, epoch, raw, record=n_records if records else None)
+        n_records += 1
+
+    nav = nav_dataset(batches, records=records, message_types=True)
+    nav.attrs.update(
+        version=header["version"], svtype=sorted({key[0] for key in batches}), rinextype="nav"
+    )
+    if isinstance(fn, Path):
+        nav.attrs["filename"] = fn.name
+    return nav
+
+
+def rinexnav4(
+    fn: FileLike,
+    *,
+    use: set[str] | None = None,
+    tlim: tuple[datetime, datetime] | None = None,
+    records: bool = False,
+    message_types: Iterable[str] | None = None,
+) -> xr.Dataset:
+    """Read RINEX 4 EPH messages into an xarray Dataset.
+
+    Parameters
+    ----------
+    fn:
+        RINEX 4 navigation file path or open text stream.
+    use:
+        Optional set of constellation letters.
+    tlim:
+        Inclusive datetime bounds for the broadcast clock epoch.
+    records:
+        If True, use one row per broadcast in file order, with time and
+        satellite coordinates on the record dimension. This saves memory
+        on large mixed files. By default use the NAV 3 time and satellite
+        grid with numbered suffixes for duplicate broadcasts.
+    message_types:
+        Optional message type or iterable, such as ``"INAV"`` or
+        ``{"LNAV", "FNAV"}``, to select before allocating arrays.
+
+    Returns
+    -------
+    xarray.Dataset
+        Broadcast fields and a ``message_type`` coordinate (empty for a
+        missing grid slot). Legacy LNAV, INAV, FNAV, FDMA, D1, D2 and
+        SBAS use the same field names and units as RINEX 3.05. Unknown
+        layouts are logged and skipped. Use :func:`load_nav4` for their
+        raw data and for STO, EOP and ION system messages.
+
+    Raises
+    ------
+    ValueError
+        If the source is not a RINEX 4 navigation file or a requested
+        message type is unknown.
+    """
+    if isinstance(fn, (str, Path)):
+        fn = Path(fn).expanduser()
+    if isinstance(use, str):
+        use = {use}
+    if isinstance(message_types, str):
+        message_types = [message_types]
+    wanted = frozenset(message_types) if message_types is not None else None
+    if wanted is not None and not wanted.issubset(_EPH_LINES):
+        raise ValueError(f"unknown EPH message type: {wanted.difference(_EPH_LINES)}")
+    with opener(fn) as f:
+        header = navheader3(f)
+        if int(header["version"]) != 4 or header["rinextype"] != "nav":
+            raise ValueError("expected a RINEX 4 navigation file")
+        return _read_nav4(f, header, fn, use=use, tlim=tlim, records=records, message_types=wanted)
+
+
+def _navtime4(stream: Iterable[str]) -> np.ndarray:
+    heads = (lines[0] for _, _, lines in _ephemerides(stream))
+    return nav_times(heads, version=4)
+
+
+def navtime4(fn: FileLike) -> np.ndarray:
+    """Scan supported RINEX 4 EPH clock epochs without decoding orbits.
+
+    Parameters
+    ----------
+    fn:
+        RINEX 4 navigation file path or open text stream.
+
+    Returns
+    -------
+    numpy.ndarray
+        Sorted unique ephemeris epochs as ``datetime64[ms]``. Reference
+        epochs in STO, EOP and ION messages are excluded.
+
+    Raises
+    ------
+    ValueError
+        For a source other than a RINEX 4 navigation file.
+    """
+    with opener(fn) as f:
+        header = navheader3(f)
+        if int(header["version"]) != 4 or header["rinextype"] != "nav":
+            raise ValueError("expected a RINEX 4 navigation file")
+        return _navtime4(f)
+
+
+__all__ = ["iter_nav4_records", "load_nav4", "navtime4", "rinexnav4"]

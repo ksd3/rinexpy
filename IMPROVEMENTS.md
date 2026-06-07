@@ -24,6 +24,7 @@
 14. **Inspect regional ionosphere parameters.** The grouped RINEX 4 reader now decodes NavIC L1NV regional Klobuchar, three-zone NeQuick-N and GLONASS LXOC records. The [official examples](https://files.igs.org/pub/data/format/rinex_4.02.pdf#page=120) include 14 time offset, five Earth orientation and seven ionosphere messages, all recovered.
 15. **Start PPP without surveyed station coordinates.** A missing or all-zero position now triggers a preliminary code solution using at least four satellites with independent geometry and valid clocks. The filter then starts from that position, where elevation masks make sense. Removing the ABMF marker before solving left a 4.47 m difference from that marker.
 16. **Carry station and equipment details through filtering.** Readers now keep the marker name, number and type, observer and agency, receiver, antenna and antenna offsets. These identify equipment changes and tie observations to a survey point.
+17. **Load RINEX 4 broadcast orbits with the main API.** `load`, `rinexnav`, `gettime` and `rinexheader` now recognise RINEX 4 navigation files. Select a signal family with `message_types="INAV"` and retain simultaneous messages with `records=True`. The `message_type` coordinate survives NetCDF conversion. A check against [DLR day 100 of 2024](https://igs.bkg.bund.de/root_ftp/IGS/BRDC/2024/100/BRDM00DLR_S_20241000000_01D_MN.rnx.gz) found exact agreement in 64 shared variables on 16,244 common broadcasts between two editions. The products have different record sets.
 
 ## Speedups and optimizations
 
