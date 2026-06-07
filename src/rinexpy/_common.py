@@ -100,6 +100,7 @@ def check_ram(needed_bytes: int, *, source: object | None = None) -> None:
 # table A2 page 7.
 _TIME_SYSTEMS: dict[str, str] = {
     "G": "GPS",
+    "S": "GPS",
     "R": "GLO",
     "E": "GAL",
     "J": "QZS",
@@ -120,9 +121,9 @@ def determine_time_system(header: Mapping[Hashable, Any]) -> str:
     Returns
     -------
     str
-        One of ``GPS``, ``GLO``, ``GAL``, ``QZS``, ``BDT``, ``IRN``. For mixed
-        files (file-type letter ``M``) the string is read from cols 48-51 of
-        the ``TIME OF FIRST OBS`` header field.
+        The explicit time system from ``TIME OF FIRST OBS``, or the
+        constellation default. An unlabeled mixed file returns an empty
+        string because there is no unambiguous default.
 
     Raises
     ------
@@ -134,10 +135,15 @@ def determine_time_system(header: Mapping[Hashable, Any]) -> str:
     except (KeyError, IndexError):
         file_type = header["systems"]
 
+    # Allow the one-column variation in the spacing before the time
+    # system seen in field data. Fixed slicing can turn "GPS" into "GP".
+    declared = header.get("TIME OF FIRST OBS", "")[45:60].strip()
+    if len(declared) == 3 and declared.isalpha():
+        return declared.upper()
     if file_type in _TIME_SYSTEMS:
         return _TIME_SYSTEMS[file_type]
     if file_type == "M":
-        return header["TIME OF FIRST OBS"][48:51].strip()
+        return ""
     raise ValueError(f"unknown file type {file_type!r}")
 
 

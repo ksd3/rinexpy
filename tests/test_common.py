@@ -83,3 +83,10 @@ def test_globber_multiple_patterns(tmp_path):
     b.write_text("b")
     matches = sorted(globber(tmp_path, ["*o", "*n"]))
     assert matches == [a, b]
+
+
+def test_time_system_accepts_shifted_and_absent_header_code():
+    assert determine_time_system({"systems": "M", "TIME OF FIRST OBS": " " * 49 + "GPS"}) == "GPS"
+    assert determine_time_system({"systems": "R", "TIME OF FIRST OBS": " " * 48 + "GPS"}) == "GPS"
+    assert determine_time_system({"systems": "M"}) == ""
+    assert determine_time_system({"systems": "S"}) == "GPS"
