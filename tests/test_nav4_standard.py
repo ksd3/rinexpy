@@ -259,3 +259,39 @@ def test_nav4_message_type_netcdf(tmp_path, records):
     nav.to_netcdf(out, group="NAV")
     with xr.open_dataset(out, group="NAV") as disk:
         xr.testing.assert_equal(disk, nav)
+
+
+@pytest.mark.parametrize("sv", ["G04", "J02"])
+def test_gps_qzss_cnav_layouts_are_distinct_from_lnav(sv):
+    text = _file(_eph(sv, "LNAV", 8), _eph(sv, "CNAV", 9), _eph(sv, "CNV2", 10))
+    nav = rinexnav4(text, records=True)
+    assert nav.message_type.values.tolist() == ["LNAV", "CNAV", "CNV2"]
+    np.testing.assert_array_equal(nav.IODE, [4, np.nan, np.nan])
+    np.testing.assert_array_equal(nav.ADot, [np.nan, 4, 4])
+    np.testing.assert_array_equal(nav.Top, [np.nan, 12, 12])
+    np.testing.assert_array_equal(nav.Toe, [12, np.nan, np.nan])
+    np.testing.assert_array_equal(nav.DeltaNDot, [np.nan, 21, 21])
+    np.testing.assert_array_equal(nav.URAI_NED0, [np.nan, 22, 22])
+    np.testing.assert_array_equal(nav.URAI_ED, [np.nan, 24, 24])
+    np.testing.assert_array_equal(nav.URAI_NED2, [np.nan, 27, 27])
+    np.testing.assert_array_equal(nav.ISC_L5Q5, [np.nan, 31, 31])
+    np.testing.assert_array_equal(nav.ISC_L1Cp, [np.nan, np.nan, 33])
+    np.testing.assert_array_equal(nav.TransTime, [28, 32, 36])
+    np.testing.assert_array_equal(nav.WnOp, [np.nan, 33, 37])
+    np.testing.assert_array_equal(nav.CNAVFlags, [np.nan, 34, 38])
+    assert "" not in nav.data_vars
+
+
+def test_cnav_blanks_are_not_zeros_and_legacy_writer_does_not_discard_them(tmp_path):
+    from rinexpy.nav_writer import write_nav3
+
+    lines = _eph("J02", "CNV2", 10).splitlines()
+    lines[-1] = _row(180000, 2010).rstrip()  # no status flags
+    lines[-2] = "    " + " " * 19 + f"{0: .12E}"
+    nav = rinexnav4(_file("\n".join(lines)))
+    assert np.isnan(nav.CNAVFlags.item())
+    assert np.isnan(nav.ISC_L1Cd.item())
+    assert nav.ISC_L1Cp.item() == 0
+    assert nav.WnOp.item() == 2010
+    with pytest.raises(ValueError, match="CNV2"):
+        write_nav3(nav, tmp_path / "legacy.rnx")

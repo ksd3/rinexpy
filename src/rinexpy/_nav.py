@@ -118,13 +118,14 @@ class NavBatch:
         except ValueError:
             # Preserve NAV 3's tolerance for malformed numeric fields. Keep
             # the scalar fallback off the common path for valid products.
-            log.warning("invalid NAV numeric field, substituting zero")
+            log.warning("invalid NAV numeric field, using the missing-value default")
             values = np.zeros(raw.shape)
             for idx, cell in np.ndenumerate(raw):
                 try:
                     values[idx] = float(cell)
                 except ValueError:
-                    pass
+                    if self.fields[idx[1]] in self.nullable:
+                        values[idx] = np.nan
             return values
 
 
@@ -169,7 +170,9 @@ def nav_dataset(
             indices[system] = it, js
         coords = {"time": _datetime64(epochs), "sv": labels}
 
-    fields = list(dict.fromkeys(f for system in sorted(batches) for f in batches[system].fields))
+    # Unnamed padding slots preserve the physical layout without
+    # allocating entire grid variables for reserved columns.
+    fields = list(dict.fromkeys(f for key in sorted(batches) for f in batches[key].fields if f))
     buffer = np.full((len(fields), *shape), np.nan)
     data = dict(zip(fields, buffer, strict=True))
     if message_types:
@@ -181,6 +184,8 @@ def nav_dataset(
         if message_types:
             messages[indices[key]] = key[1:]
         for name, values in zip(batch.fields, batch.decode().T, strict=True):
+            if not name:
+                continue
             if key[0] in {"R", "S"} and name in KM_FIELDS:
                 values *= 1000.0
             data[name][indices[key]] = values

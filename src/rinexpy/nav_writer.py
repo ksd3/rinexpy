@@ -126,13 +126,21 @@ def write_nav3(ds: xr.Dataset, outpath: Path | str) -> Path:
     ------
     ValueError
         For invalid labels or dimensions, incomplete or fractional epochs,
-        infinity, or values wider than a D19.12 field.
+        infinity, values wider than a D19.12 field, or message types
+        that cannot be expressed in RINEX 3.
 
     Notes
     -----
     This writes a minimal header. Use the compact layout to preserve file
     order. Dense datasets are written in satellite order.
     """
+    if "message_type" in ds.coords:
+        from .nav4 import _LEGACY
+
+        allowed = {msg for messages in _LEGACY.values() for msg in messages}
+        unsupported = set(ds.message_type.values.flat) - allowed - {""}
+        if unsupported:
+            raise ValueError(f"RINEX 3 cannot represent these message types: {unsupported}")
     out = Path(outpath).expanduser()
     extended = float(ds.attrs.get("version", 3.04)) >= 3.05 or any(
         name in ds.data_vars for name in _GLONASS_EXTRA

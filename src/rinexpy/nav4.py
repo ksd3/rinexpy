@@ -340,11 +340,49 @@ _LEGACY = {
     "I": ("LNAV",),
     "S": ("SBAS",),
 }
+
+
+def _layout(*rows: str) -> list[str]:
+    """Expand a field table, keeping each '-' as an unnamed padding slot."""
+    return [name if name != "-" else "" for row in rows for name in row.split()]
+
+
+def _keplerian(slot: str) -> tuple[str, ...]:
+    """Clock and first four modernized orbit rows. Row 3 varies by system."""
+    return (
+        "SVclockBias SVclockDrift SVclockDriftRate",
+        "ADot Crs DeltaN M0",
+        "Cuc Eccentricity Cus sqrtA",
+        f"{slot} Cic Omega0 Cis",
+        "Io Crc omega OmegaDot",
+    )
+
+
+# Tables A10-A11 and A20-A21. Top and WnOp describe the prediction
+# epoch. They are distinct from the ephemeris epoch and its week.
+_GPS_CIVIL = (
+    *_keplerian("Top"),
+    "IDOT DeltaNDot URAI_NED0 URAI_NED1",
+    "URAI_ED health TGD URAI_NED2",
+    "ISC_L1CA ISC_L2C ISC_L5I5 ISC_L5Q5",
+)
+_CIVIL_LAST = "TransTime WnOp CNAVFlags -"
+_MODERN = {
+    system + message: fields
+    for system in ("G", "J")
+    for message, fields in (
+        ("CNAV", _layout(*_GPS_CIVIL, _CIVIL_LAST)),
+        ("CNV2", _layout(*_GPS_CIVIL, "ISC_L1Cd ISC_L1Cp - -", _CIVIL_LAST)),
+    )
+}
+
+
 _LAYOUTS = {
     system + message: _system_fields(system, 4.0)
     for system, messages in _LEGACY.items()
     for message in messages
 }
+_LAYOUTS.update(_MODERN)
 
 
 def _ephemerides(
@@ -406,8 +444,11 @@ def _read_nav4(
         if tlim is not None and not tlim[0] <= epoch <= tlim[1]:
             continue
         if key not in batches:
+            # Blank flags and inter-signal corrections in civil navigation
+            # messages denote missing values, distinct from a measured zero.
+            nullable = frozenset(_LAYOUTS[key] if key in _MODERN else _GLONASS_EXTRA)
             batches[key] = NavBatch(
-                _LAYOUTS[key], zero_missing=True, nullable=frozenset(_GLONASS_EXTRA), counts=counts
+                _LAYOUTS[key], zero_missing=True, nullable=nullable, counts=counts
             )
         raw = pack_nav(lines[0], lines[1:], 4)
         batches[key].add(sv, epoch, raw, record=n_records if records else None)
@@ -454,8 +495,12 @@ def rinexnav4(
     xarray.Dataset
         Broadcast fields and a ``message_type`` coordinate (empty for a
         missing grid slot). Legacy LNAV, INAV, FNAV, FDMA, D1, D2 and
-        SBAS use the same field names and units as RINEX 3.05. Unknown
-        layouts are logged and skipped. Use :func:`load_nav4` for their
+        SBAS use the same field names and units as RINEX 3.05. GPS and
+        QZSS CNAV and CNV2 preserve prediction time (``Top``, ``WnOp``),
+        rates (``ADot``, ``DeltaNDot``), accuracy indices, signal corrections
+        and flags. The clock epoch is in ``time``. Blank modern fields
+        remain NaN. Unknown layouts are logged and skipped.
+        Use :func:`load_nav4` for their
         raw data and for STO, EOP and ION system messages.
 
     Raises
