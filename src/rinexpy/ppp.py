@@ -49,7 +49,7 @@ from .gpt2w import gpt2w
 from .interp import interpolate_sp3
 from .kalman import StaticPPPFilter
 from .multifreq import F1, F2, LAMBDA_L1, LAMBDA_L2
-from .positioning import _OMEGA_EARTH
+from .positioning import _OMEGA_EARTH, spp_solve
 
 log = logging.getLogger(__name__)
 
@@ -192,6 +192,42 @@ def _aligned_products(
             yield int(k), epoch, coordinates, clocks[i]
 
 
+def _coarse_position(
+    products: Iterator[tuple[int, datetime, np.ndarray, np.ndarray]],
+    code1: np.ndarray,
+    code2: np.ndarray,
+) -> tuple[float, float, float]:
+    """Bootstrap from the first epoch with independent dual-code geometry."""
+    for k, _, xyz, clocks in products:
+        p1, p2 = code1[k], code2[k]
+        keep = (
+            np.isfinite(xyz).all(axis=1)
+            & np.isfinite(clocks)
+            & np.isfinite(p1) & (p1 > 0)
+            & np.isfinite(p2) & (p2 > 0)
+        )
+        if keep.sum() < 4:
+            continue
+        ranges = _iono_free_code(p1[keep], p2[keep]) + _C * clocks[keep]
+        try:
+            result = spp_solve(xyz[keep], ranges, max_iter=20)
+        except RuntimeError:
+            continue
+        guess = result["position"]
+        if not np.isfinite(guess).all():
+            continue
+        # A rank-deficient least-squares fit can "converge" along the
+        # supported directions even though the position is indeterminate.
+        los = xyz[keep] - guess
+        distance = np.linalg.norm(los, axis=1)
+        if (distance <= 0).any():
+            continue
+        design = np.column_stack((los / distance[:, None], np.ones(distance.size)))
+        if np.linalg.matrix_rank(design) == 4:
+            return guess
+    raise ValueError("initial position requires at least four independent GPS code pairs with clocks and orbits")
+
+
 def ppp_solve(
     obs: xr.Dataset,
     sp3: xr.Dataset,
@@ -234,8 +270,9 @@ def ppp_solve(
         an SSR correction set is supplied that includes clock messages -
         in that case the SSR clock takes the place of CLK.
     initial_position_ecef:
-        Receiver position prior (m). Defaults to the obs header's
-        ``position`` attr, falling back to Earth's center.
+        Receiver position prior (m). Defaults to the observation header.
+        With a missing or all-zero prior, initialize from the first
+        epoch with four independent clock-corrected dual-code observations.
     obs_codes:
         ``(code1, code2, phase1, phase2)`` to use. If omitted, the
         first all-present quadruple from :data:`_DEFAULT_CODE_PRIORITY`
@@ -317,7 +354,8 @@ def ppp_solve(
     ------
     ValueError
         If no valid observation-code quadruple is available in ``obs``,
-        or the SP3 / CLK time ranges do not overlap the obs window.
+        if the SP3 / CLK time ranges do not overlap the obs window,
+        or if no initial station position can be determined.
     """
     codes = obs_codes or _pick_obs_codes(obs)
     if codes is None:
@@ -363,6 +401,9 @@ def ppp_solve(
     ):
         raise ValueError("signal corrections require at least one second of SP3 orbit coverage")
 
+    prior = np.asarray(initial_position_ecef, dtype=float)
+    if prior.shape != (3,) or not np.isfinite(prior).all():
+        raise ValueError("initial position must contain three finite ECEF coordinates")
     flt = StaticPPPFilter(
         n_sv=n_sv,
         initial_position=initial_position_ecef,
@@ -377,6 +418,16 @@ def ppp_solve(
     times = subset.time.values.astype("datetime64[ns]", copy=False)
     if np.isnat(times).any() or (times[1:] < times[:-1]).any():
         raise ValueError("observation times must be valid and in chronological order")
+    if not prior.any():
+        # The coarse pass runs without elevation masking. Once initialized,
+        # the real pass starts over, now using the correct receiver frame
+        # for flight time and elevation in the very first update.
+        approximate = _aligned_products(
+            sp3, clk, times, gps_svs, scale, ssr, max_clock_gap, max_orbit_gap,
+            receiver=flt, light_time=False, relativity=False,
+        )
+        flt.x[:3] = _coarse_position(approximate, c1, c2)
+        del approximate
     if max_phase_gap is None:
         steps = np.diff(times) / np.timedelta64(1, "s")
         steps = steps[steps > 0]

@@ -170,3 +170,17 @@ def test_half_cycle_flags_exclude_only_the_affected_phase():
     expected = ppp_solve(obs.drop_vars("L2Wlli"), sp3, clk)
     assert actual["trace"] == expected["trace"]
     assert actual["trace"][3]["ambiguity_resets"]
+
+
+@pytest.mark.parametrize("prior", [None, [0, 0, 0]])
+def test_missing_header_position_starts_from_dual_code(prior):
+    obs, sp3, clk, truth = _synth_session()
+    obs.attrs.clear()
+    # The first epoch has too few code observations to initialize.
+    obs["C1C"].values[0, 2:] = np.nan
+    result = ppp_solve(obs, sp3, clk, initial_position_ecef=prior, elevation_mask_deg=5)
+    assert np.linalg.norm(result["position"] - truth) < 0.1
+    with pytest.raises(ValueError, match="four independent"):
+        ppp_solve(obs.isel(sv=slice(0, 3)), sp3, clk)
+    with pytest.raises(ValueError, match="three finite"):
+        ppp_solve(obs, sp3, clk, initial_position_ecef=(0, 1, np.nan))
