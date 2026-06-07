@@ -161,10 +161,46 @@ def _legacy_ion(header: _Header, lines: list[str]) -> dict[str, Any]:
     return {"model": model, "raw_rows": rows}
 
 
+def _navic_ion(subtype: str, lines: list[str], issue: float) -> dict[str, Any]:
+    """Read regional NavIC L1NV model parameters (RINEX 4.02 A38-A39)."""
+    if subtype == "KLOB":
+        _check_size(lines, 4)
+        bounds = _fields(lines[3], 4)
+        return {
+            "model": "KLOB",
+            "IODK": int(issue),
+            "alpha": _fields(lines[1], 4),
+            "beta": _fields(lines[2], 4),
+            "longitude_bounds_deg": bounds[:2],
+            "latitude_bounds_deg": bounds[2:],
+        }
+    _check_size(lines, 7)
+    regions = []
+    for i in (1, 3, 5):
+        row = _fields(lines[i], 4)
+        bounds = _fields(lines[i + 1], 4)
+        regions.append(
+            {
+                "a_i0": row[0],
+                "a_i1": row[1],
+                "a_i2": row[2],
+                "IDF": int(row[3]),
+                "longitude_bounds_deg": bounds[:2],
+                "modip_bounds_deg": bounds[2:],
+            }
+        )
+    return {"model": "NEQN", "IODN": int(issue), "regions": regions}
+
+
 def _ion(header: _Header, lines: list[str]) -> dict[str, Any]:
     system = header.source[0]
     msg = header.message
     first = _fields(lines[0], 3, start=23)
+    if system == "I" and msg == "L1NV" and header.subtype in {"KLOB", "NEQN"}:
+        return _navic_ion(header.subtype, lines, first[0])
+    if system == "R" and msg == "LXOC":
+        _check_size(lines, 1)
+        return {"model": "LXOC", "c_A": first[0], "c_F10_7": first[1], "c_Ap": first[2]}
     if (system in {"G", "J", "I"} and msg in {"LNAV", "CNVX"}) or (system == "C" and msg == "D1D2"):
         _check_size(lines, 3)
         row = _fields(lines[1], 4)
@@ -274,7 +310,9 @@ def load_nav4(fn: FileLike) -> dict[str, list[dict[str, Any]]]:
         and UTC proxy (``utc_id``) from transmission time and polynomial
         coefficients. EOP returns polar motion in arcseconds and dUT1 in
         seconds, with derivatives per day. ION identifies the model from
-        the constellation and message type. See :func:`iter_nav4_records`
+        the constellation and message type. RINEX 4.02 models include
+        NavIC L1NV regional Klobuchar and NeQuick-N (three ``regions``),
+        and GLONASS CDMA LXOC. See :func:`iter_nav4_records`
         for the common fields.
     """
     out: dict[str, list[dict[str, Any]]] = {kind: [] for kind in _KINDS}

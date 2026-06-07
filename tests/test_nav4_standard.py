@@ -133,3 +133,39 @@ def test_stream_original_order_and_filter_before_decoding(caplog):
     assert list(iter_nav4_records(text, kinds=[])) == []
     with pytest.raises(ValueError, match="unknown NAV 4"):
         list(iter_nav4_records(text, kinds={"NAV"}))
+
+
+def test_navic_l1nv_regional_klobuchar_and_nequick_n():
+    klob = (
+        "> ION I10 L1NV KLOB\n"
+        + _row(1, prefix=_EPOCH)
+        + _row(1, 2, 3, 4)
+        + _row(5, 6, 7, 8)
+        + _row(50, 110, 0, 50)
+    )
+    neqn = "> ION I10 L1NV NEQN\n" + _row(2, prefix=_EPOCH)
+    for i in range(3):
+        neqn += _row(100 + i, -0.3, 0.01, 1)
+        neqn += _row(30, 130, -30 + 20 * i, -10 + 20 * i)
+    region, nequick = load_nav4(_file(klob, neqn))["ION"]
+    assert region["model"] == "KLOB"
+    assert region["IODK"] == 1
+    assert region["alpha"] == [1, 2, 3, 4]
+    assert region["beta"] == [5, 6, 7, 8]
+    assert region["longitude_bounds_deg"] == [50, 110]
+    assert region["latitude_bounds_deg"] == [0, 50]
+    assert nequick["model"] == "NEQN"
+    assert nequick["IODN"] == 2
+    assert [r["a_i0"] for r in nequick["regions"]] == [100, 101, 102]
+    assert nequick["regions"][2]["modip_bounds_deg"] == [10, 30]
+    assert nequick["regions"][0]["IDF"] == 1
+
+
+def test_glonass_lxoc_and_short_navic_record():
+    short = "> ION I10 L1NV NEQN\n" + _row(2, prefix=_EPOCH) + _row(1, 2, 3, 4)
+    glonass = "> ION R22 LXOC\n" + _row(1, 141, 5, prefix=_EPOCH)
+    records = load_nav4(_file(short, glonass))["ION"]
+    assert len(records) == 1
+    record = records[0]
+    assert record["model"] == "LXOC"
+    assert (record["c_A"], record["c_F10_7"], record["c_Ap"]) == (1, 141, 5)
