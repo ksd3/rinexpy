@@ -233,22 +233,18 @@ def parse_nav3_epoch(line: str) -> datetime:
 def parse_header_epoch(field: str) -> datetime:
     """Parse a ``TIME OF FIRST/LAST OBS`` header field into a ``datetime``.
 
-    The field is fixed-width but real-world files frequently abuse the
-    decimal-point alignment for the seconds, so we tolerate that by
-    float-parsing and discarding obviously invalid values.
+    Read the F13.7 seconds as decimal digits. The point can shift in
+    receiver-generated headers. Keep the first six fractional digits,
+    which is the maximum precision of a Python datetime.
     """
+    whole, _, digits = field[30:43].strip().partition(".")
     try:
-        second = int(float(field[30:36]))
+        second = int(whole)
     except ValueError:
         second = 0
     if not 0 <= second <= 59:
         second = 0
-    try:
-        usec = int(float(field[30:43]) % 1 * 1_000_000)
-    except ValueError:
-        usec = 0
-    if not 0 <= usec <= 999_999:
-        usec = 0
+    usec = int(digits[:6].ljust(6, "0")) if digits.isdecimal() else 0
 
     return datetime(
         int(field[:6]),

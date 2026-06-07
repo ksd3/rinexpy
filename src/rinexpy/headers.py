@@ -281,7 +281,7 @@ def obsheader3(
         observation labels), ``fields_ind`` (per-system NumPy index/slice
         into the per-epoch raw array), ``Fmax`` (max number of observation
         types across all systems, used to size the per-epoch buffer),
-        optionally ``t0``, ``interval``, ``position``, ``position_geodetic``.
+        optionally ``t0``, ``t1``, ``interval``, ``position``, ``position_geodetic``.
     """
     if isinstance(f, (str, Path)):
         with opener(f, header=True) as h:
@@ -336,11 +336,12 @@ def obsheader3(
     except (KeyError, ValueError):
         pass
 
-    if "TIME OF FIRST OBS" in hdr:
-        try:
-            hdr["t0"] = parse_header_epoch(hdr["TIME OF FIRST OBS"])
-        except ValueError:
-            pass
+    for key in ("TIME OF FIRST OBS", "TIME OF LAST OBS"):
+        if key in hdr:
+            try:
+                hdr["t0" if key == "TIME OF FIRST OBS" else "t1"] = parse_header_epoch(hdr[key])
+            except ValueError:
+                pass
 
     if "INTERVAL" in hdr:
         try:

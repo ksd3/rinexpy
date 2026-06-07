@@ -119,6 +119,38 @@ def test_parse_header_epoch_robust():
     assert t == datetime(2018, 6, 22, 6, 17, 30)
 
 
+@pytest.mark.parametrize(
+    ("seconds", "second", "microsecond"),
+    [
+        ("1.2000000", 1, 200_000),
+        ("30.2", 30, 200_000),
+        ("59.9999999", 59, 999_999),
+        ("12", 12, 0),
+        ("", 0, 0),
+    ],
+)
+def test_header_epoch_retains_all_microseconds(seconds, second, microsecond):
+    field = f"  2018     6    22     6    17{seconds:>13s}     GPS"
+    assert parse_header_epoch(field) == datetime(2018, 6, 22, 6, 17, second, microsecond)
+
+
+@pytest.mark.parametrize("version", ["2.11", "3.05", "4.02"])
+def test_first_and_last_observation_headers(version):
+    from io import StringIO
+
+    import rinexpy as rp
+
+    stream = StringIO(
+        f"     {version}           OBSERVATION DATA    G                   RINEX VERSION / TYPE\n"
+        "  2019     7    19     0     0    1.2000000     GPS         TIME OF FIRST OBS\n"
+        "  2019     7    19     0     0   30.2000000     GPS         TIME OF LAST OBS\n"
+        f"{'':60s}END OF HEADER\n"
+    )
+    header = rp.rinexheader(stream)
+    assert header["t0"] == datetime(2019, 7, 19, 0, 0, 1, 200_000)
+    assert header["t1"] == datetime(2019, 7, 19, 0, 0, 30, 200_000)
+
+
 def test_normalize_tlim_none():
     assert normalize_tlim(None) is None
 
