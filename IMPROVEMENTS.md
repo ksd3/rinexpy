@@ -39,6 +39,7 @@
 10. **Read all RINEX 2 systems in one pass.** The reader sizes arrays from satellites actually seen and avoids reopening the file for each system. GPS C1 alone on expanded YORK fell from 74.0 to 17.8 ms, the full day with indicators from 213 to 38.6 ms and compressed AB43 from 45.0 to 1.85 ms. It accepts IDs above 36 and retains 100 ns timestamps. Both `fast` settings now use the same single pass.
 11. **Write mixed navigation products from cached arrays.** `write_nav3` handles compact and dense broadcasts, restoring the constellation layout and converting GLONASS and SBAS state vectors back to kilometres. The GPS subset of ELKO went from 54.0 to 2.1 ms in seven warm runs. `write_nav3` and `write_sp3` are available from the package root.
 12. **Decode only the numbers callers ask for in the optional native reader.** Fixed-width decimals use integer arithmetic and one division. A values-only path avoids allocating and discarding two indicator planes, and releases the Python lock while decoding. Older installed extensions still work.
+13. **Decode a whole observation cell using SSE2.** On compatible compiler targets the optional extension validates all 16 bytes in one register and combines decimal digits in groups. Unusual formats use the scalar parser. Portable builds use the same interface.
 
 ## Correctness and interoperability
 

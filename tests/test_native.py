@@ -144,3 +144,41 @@ def test_native_rejects_short_value_buffer():
 
     with pytest.raises(ValueError, match="too small"):
         _native.decode_obs_values(np.zeros(15, np.uint8), 1, 1)
+
+
+@pytest.mark.skipif(_native._decode_obs_values is None, reason="requires the new decimal parser")
+def test_native_all_f14_3_widths_signs_and_indicators():
+    """Check every sign position and a reproducible range of magnitudes."""
+    import numpy as np
+
+    rng = np.random.default_rng(1205)
+    records = []
+    for width in range(1, 11):
+        for _ in range(25):
+            integer = rng.integers(10 ** (width - 1), 10**width)
+            fraction = rng.integers(0, 1000)
+            for sign in ("", "+", "-") if width < 10 else ("",):
+                text = f"{sign}{integer}.{fraction:03d}"
+                flags = rng.integers(0, 100)
+                records.append(f"{text:>14}{flags:02d}")
+    records.extend(["          .12357", "         -.000 0", "        +0.000 6", "              48"])
+    expected = np.array([float(raw[:14]) if raw[:14].strip() else np.nan for raw in records])
+    # A slice with a one-byte offset exercises unaligned input buffers.
+    raw = np.frombuffer(("X" + "".join(records)).encode(), dtype=np.uint8)[1:]
+    for decoder in (_native.decode_obs_values, _native.decode_obs_batch):
+        values = decoder(raw, len(records), 1)[:, 0]
+        np.testing.assert_array_equal(values, expected)
+        np.testing.assert_array_equal(np.signbit(values), np.signbit(expected))
+
+
+@pytest.mark.skipif(_native._decode_obs_values is None, reason="requires the new decimal parser")
+@pytest.mark.parametrize(
+    "field",
+    ["  + -   01.000", "  012 3456.789", "1234567890.0-0", "1234567890.0.0", "1234567890.#00"],
+)
+def test_native_damaged_columns_do_not_turn_into_digits(field):
+    import numpy as np
+
+    assert len(field) == 14
+    raw = np.frombuffer((field + " 9").encode(), dtype=np.uint8)
+    assert np.isnan(_native.decode_obs_values(raw, 1, 1).item())
