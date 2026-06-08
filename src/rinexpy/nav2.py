@@ -12,8 +12,8 @@ import xarray as xr
 from ._common import fortran_float
 from ._io import opener
 from ._nav import NavBatch, nav_blocks, nav_dataset, nav_times, pack_nav
-from ._time import parse_nav2_epoch
-from ._types import FileLike
+from ._time import normalize_tlim, parse_nav2_epoch
+from ._types import FileLike, TimeLimit
 from .headers import navheader2
 
 log = logging.getLogger(__name__)
@@ -110,7 +110,7 @@ _FILETYPE_TO_SYS: dict[str, str] = {"N": "G", "G": "R", "E": "E"}
 def rinexnav2(
     fn: FileLike,
     *,
-    tlim: tuple[datetime, datetime] | None = None,
+    tlim: TimeLimit = None,
     records: bool = False,
 ) -> xr.Dataset:
     """Read a RINEX-2 navigation file into an ``xarray.Dataset``.
@@ -121,9 +121,9 @@ def rinexnav2(
         Path or open text stream of a RINEX-2 NAV file (any compression
         recognized by :func:`rinexpy._io.opener` is fine).
     tlim:
-        Optional ``(start, stop)`` datetime bounds; SV records outside the
-        bounds are skipped without parsing.
-
+        Inclusive clock-epoch bounds as datetimes, NumPy datetime64 values
+        or ISO strings. Explicit offsets are converted to UTC clock readings.
+        No adjustment for GPS/UTC leap seconds is made.
     records:
         If True, return one row per broadcast in file order. Both
         ``time`` and ``sv`` are coordinates on the ``record`` dimension.
@@ -146,6 +146,7 @@ def rinexnav2(
         If the file contains a RINEX-2 NAV system other than ``G``, ``R``,
         or ``E``.
     """
+    tlim = normalize_tlim(tlim)
     if isinstance(fn, (str, Path)):
         fn = Path(fn).expanduser()
 

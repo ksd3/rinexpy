@@ -73,6 +73,7 @@
 20. **Read both header endpoints to microsecond precision.** Fractional seconds no longer drift down by a microsecond in `TIME OF FIRST OBS`. RINEX 3 and 4 header inspection now returns `t1` when the final observation time is supplied.
 21. **Use zone offsets consistently in time windows.** Offset-aware inputs are converted to UTC wall-clock readings before comparison with the file timestamps. No automatic conversion between GPS and UTC time scales is implied.
 22. **Make edited RINEX 2 and 3 observations readable again.** The writer now follows the [2.11 continuation rules](https://files.igs.org/pub/data/format/rinex211.txt) and [per-system observation lists](https://files.igs.org/pub/data/format/rinex305.pdf). It preserves the available station metadata, power flags, clock offsets and loaded indicators. It infers the input version by default, retains 100 ns timestamps and rejects incompatible signal names or overflowing fields before replacing the destination. It omits empty epochs and satellites. Source comments and special event records outside the dataset cannot be reconstructed.
+23. **Make direct navigation reads agree with `load`.** The version-specific readers accept the same offset-aware and sub-microsecond time limits. This avoids selecting different broadcasts when moving a filter into a processing loop.
 
 ## Measurements and verification
 

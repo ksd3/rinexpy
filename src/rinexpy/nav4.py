@@ -23,8 +23,8 @@ import xarray as xr
 
 from ._io import opener
 from ._nav import NavBatch, nav_dataset, nav_times, pack_nav
-from ._time import parse_nav3_epoch
-from ._types import FileLike
+from ._time import normalize_tlim, parse_nav3_epoch
+from ._types import FileLike, TimeLimit
 from .headers import navheader3
 from .nav3 import _GLONASS_EXTRA, _system_fields
 
@@ -507,7 +507,7 @@ def rinexnav4(
     fn: FileLike,
     *,
     use: set[str] | None = None,
-    tlim: tuple[datetime, datetime] | None = None,
+    tlim: TimeLimit = None,
     records: bool = False,
     message_types: Iterable[str] | None = None,
 ) -> xr.Dataset:
@@ -520,7 +520,9 @@ def rinexnav4(
     use:
         Optional set of constellation letters.
     tlim:
-        Inclusive datetime bounds for the broadcast clock epoch.
+        Inclusive clock-epoch bounds as datetimes, NumPy datetime64 values
+        or ISO strings. Explicit offsets are converted to UTC clock readings.
+        No adjustment for GPS/UTC leap seconds is made.
     records:
         If True, use one row per broadcast in file order, with time and
         satellite coordinates on the record dimension. This saves memory
@@ -554,6 +556,7 @@ def rinexnav4(
         If the source is not a RINEX 4 navigation file or a requested
         message type is unknown.
     """
+    tlim = normalize_tlim(tlim)
     if isinstance(fn, (str, Path)):
         fn = Path(fn).expanduser()
     if isinstance(use, str):

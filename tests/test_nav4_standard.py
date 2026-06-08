@@ -372,3 +372,14 @@ def test_navic_reference_signal_flag_and_optional_delays(rsf):
         assert nav.TGD_L1P_L5.item() == 26
         assert nav.ISC_S_L1P.item() == 28
         assert nav.ISC_L1D_L1P.item() == 29
+
+
+@pytest.mark.parametrize("reader", [rinexnav3, rinexnav4])
+def test_direct_nav4_normalizes_bounds_for_both_entry_points(reader):
+    text = _file(_eph("E12", "INAV", 8))
+    dt = np.datetime64("2024-04-09T02:03:04")
+    nav = reader(text, tlim=("2024-04-09T03:03:04+01:00", dt))
+    assert nav.sizes["time"] == 1
+    assert nav.time.values[0] == dt
+    empty = reader(text, tlim=("2024-04-09T02:03:04.000000000001", "2024-04-09T03"))
+    assert empty.sizes["time"] == 0

@@ -18,8 +18,8 @@ import xarray as xr
 
 from ._io import opener
 from ._nav import NavBatch, nav_blocks, nav_dataset, nav_times, pack_nav
-from ._time import parse_nav3_epoch
-from ._types import FileLike
+from ._time import normalize_tlim, parse_nav3_epoch
+from ._types import FileLike, TimeLimit
 from .headers import navheader3
 
 log = logging.getLogger(__name__)
@@ -247,7 +247,7 @@ def rinexnav3(
     fn: FileLike,
     *,
     use: set[str] | None = None,
-    tlim: tuple[datetime, datetime] | None = None,
+    tlim: TimeLimit = None,
     records: bool = False,
 ) -> xr.Dataset:
     """Read a RINEX-3 navigation file into an ``xarray.Dataset``.
@@ -260,8 +260,9 @@ def rinexnav3(
         Optional set of single-letter system codes to keep. Records for
         other systems are skipped without parsing.
     tlim:
-        Optional ``(start, stop)`` datetime bounds.
-
+        Inclusive clock-epoch bounds as datetimes, NumPy datetime64 values
+        or ISO strings. Explicit offsets are converted to UTC clock readings.
+        No adjustment for GPS/UTC leap seconds is made.
     records:
         If True, return one row per broadcast in file order. Both
         ``time`` and ``sv`` are coordinates on the ``record`` dimension.
@@ -285,6 +286,7 @@ def rinexnav3(
     ``URAI`` and ``HealthFlags``. Blank or absent extension fields are NaN.
     Numerical unknown-value codes in the file are retained verbatim.
     """
+    tlim = normalize_tlim(tlim)
     if isinstance(fn, (str, Path)):
         fn = Path(fn).expanduser()
 

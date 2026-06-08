@@ -204,3 +204,15 @@ def test_nav2_compact_filtered_empty():
     assert nav.sizes == {"record": 0}
     assert nav.X.dims == ("record",)
     assert nav.time.dtype == np.dtype("datetime64[ns]")
+
+
+def test_direct_nav2_uses_precise_mixed_bounds():
+    from rinexpy.nav2 import rinexnav2
+
+    path = fixture("ab422100.18n")
+    end = np.datetime64("2018-07-29T03:59:44")
+    nav = rinexnav2(path, tlim=("2018-07-29T05:59:44+02:00", end), records=True)
+    assert nav.sizes["record"] == 4
+    assert (nav.time.values == end).all()
+    empty = rinexnav2(path, tlim=("2018-07-29T03:59:44.000000000001", "2018-07-29T03:59:45"))
+    assert empty.sizes["time"] == 0

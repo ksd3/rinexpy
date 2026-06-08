@@ -284,3 +284,14 @@ def test_nav3_compact_matches_dense_for_every_elko_field():
     )
     for field in compact.data_vars:
         np.testing.assert_array_equal(compact[field].values, matched[field].values)
+
+
+def test_direct_nav3_normalizes_bounds_before_reading():
+    from rinexpy.nav3 import rinexnav3
+
+    path = fixture("demo_nav3.17n")
+    nav = rinexnav3(path, tlim=("2017-11-16T22:00:00-02:00", "2017-11-17T00:00:00Z"))
+    assert nav.sizes["time"] == 1
+    assert nav.time.values[0] == np.datetime64("2017-11-17T00")
+    with pytest.raises(ValueError, match="stop time"):
+        rinexnav3(path, tlim=("2017-11-17T00:00:00.000000000001", "2017-11-17T00:00:00"))
