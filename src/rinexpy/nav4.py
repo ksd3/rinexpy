@@ -408,6 +408,15 @@ for _message, _delay in (("L1OC", "TGD_L2OCp"), ("L3OC", "ISC_L3OCp")):
         "URAI_orb URAI_clk - TransTime",
     )
 
+# Table A31. RSF selects which three of the six TGD/ISC fields apply.
+_MODERN["IL1NV"] = _layout(
+    *_keplerian("IODEC"),
+    "IDOT DeltaNDot - RSF",
+    "URAI health TGD_L1P_L5 TGD_S_L5",
+    "ISC_S_L1P ISC_L1D_L1P ISC_L1P_S ISC_L1D_S",
+    "TransTime - - -",
+)
+
 _LAYOUTS = {
     system + message: _system_fields(system, 4.0)
     for system, messages in _LEGACY.items()
@@ -533,11 +542,11 @@ def rinexnav4(
         signal delays, SISAI and SISMAI indices, and integrity flags.
         GLONASS L1OC and L3OC position, velocity and acceleration use SI
         units. The ``PCX``, ``PCY`` and ``PCZ`` phase-center offsets are in
-        metres in the manufacturer frame. The clock epoch is in ``time``.
-        Blank modern fields
-        remain NaN. Unknown layouts are logged and skipped.
-        Use :func:`load_nav4` for their
-        raw data and for STO, EOP and ION system messages.
+        metres in the manufacturer frame. NavIC L1NV retains the reference
+        signal flag (``RSF``) and its corresponding group delays. The clock
+        epoch is in ``time``. Blank modern fields remain NaN. Unknown layouts
+        are logged and skipped. Use :func:`load_nav4` for their raw data
+        and for STO, EOP and ION system messages.
 
     Raises
     ------

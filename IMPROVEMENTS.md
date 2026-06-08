@@ -30,6 +30,7 @@
 20. **Read a precise epoch index without loading the observations.** `gettime(path, precise=True)` returns a time-indexed array of nanoseconds and preserves any extra picoseconds as `time_residual_ps`. This distinguishes two 4.02 samples that share the same nanosecond. The default NumPy return type stays available.
 21. **Decode BeiDou CNV1, CNV2 and CNV3.** Their delay, integrity and orbit correction fields occupy different positions. Using the [three layouts in Tables A24–A26](https://files.igs.org/pub/data/format/rinex_4.02.pdf) recovered 2,355 additional broadcasts on day 100 of 2024 and keeps absent delays as NaN.
 22. **Decode GLONASS L1OC and L3OC ephemerides.** These CDMA messages include validity, attitude and phase-centre data in addition to clock and motion. The reader keeps antenna offsets in metres and scales orbit coordinates to SI. Both published R26 examples in [Table A18](https://files.igs.org/pub/data/format/rinex_4.02.pdf#page=88) were checked.
+23. **Decode NavIC L1NV ephemerides.** This adds orbit derivatives and the signal-specific group delays described in [Tables A31 and A32](https://files.igs.org/pub/data/format/rinex_4.02.pdf). A combined read of the DLR day recovered all 20,574 ephemeris messages and 95 fields in the compact layout.
 
 ## Speedups and optimizations
 

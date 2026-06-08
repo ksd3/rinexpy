@@ -342,3 +342,33 @@ def test_glonass_cdma_phase_centers_and_clock_terms():
     np.testing.assert_array_equal(nav.PCZ, [31, 31, np.nan])
     np.testing.assert_array_equal(nav.URAI_orb, [32, 32, np.nan])
     np.testing.assert_array_equal(nav.TransTime, [35, 35, np.nan])
+
+
+@pytest.mark.parametrize("rsf", [0, 1])
+def test_navic_reference_signal_flag_and_optional_delays(rsf):
+    lines = _eph("I10", "L1NV", 9).splitlines()
+    lines[-4] = _row(20, 21).rstrip() + " " * 19 + f"{rsf: .12E}"
+    lines[-3] = _row(24, 25).rstrip() + " " * 19 * rsf + f"{26 + rsf: .12E}"
+    lines[-2] = "    " + " " * 38 * rsf + _row(28 + 2 * rsf, 29 + 2 * rsf)[4:].rstrip()
+    lines[-1] = _row(32).rstrip()
+    nav = rinexnav4(_file("\n".join(lines)))
+    assert nav.IODEC.item() == 12
+    assert nav.IDOT.item() == 20
+    assert nav.DeltaNDot.item() == 21
+    assert nav.RSF.item() == rsf
+    assert nav.URAI.item() == 24
+    assert nav.TransTime.item() == 32
+    if rsf:
+        assert np.isnan(nav.TGD_L1P_L5.item())
+        assert np.isnan(nav.ISC_S_L1P.item())
+        assert np.isnan(nav.ISC_L1D_L1P.item())
+        assert nav.TGD_S_L5.item() == 27
+        assert nav.ISC_L1P_S.item() == 30
+        assert nav.ISC_L1D_S.item() == 31
+    else:
+        assert np.isnan(nav.TGD_S_L5.item())
+        assert np.isnan(nav.ISC_L1P_S.item())
+        assert np.isnan(nav.ISC_L1D_S.item())
+        assert nav.TGD_L1P_L5.item() == 26
+        assert nav.ISC_S_L1P.item() == 28
+        assert nav.ISC_L1D_L1P.item() == 29
