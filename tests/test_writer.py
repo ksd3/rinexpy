@@ -144,3 +144,54 @@ def test_export_interoperates_with_rnxcmp(tmp_path):
         xr.testing.assert_equal(
             rp.load(StringIO(expanded.decode("ascii")), useindicators=True), obs
         )
+
+
+def test_rinex402_preserves_split_seconds_and_slice_clocks(tmp_path):
+    times = np.array(
+        [
+            "2024-04-09T00:00:01.000000100",
+            "2024-04-09T00:00:59.999999999",
+            "2024-04-09T00:01:00.000000000",
+        ],
+        dtype="datetime64[ns]",
+    )
+    obs = xr.Dataset(
+        {"C1C": (("time", "sv"), [[3.0], [4.0], [5.0]])},
+        coords={
+            "sv": ["G04"],
+            "time": times,
+            "time_residual_ps": ("time", [5, 999, 1]),
+            "receiver_clock_offset": ("time", [0.0, -1e-12, np.nan]),
+        },
+        attrs={"time_system": "GPS", "version": 4.02, "time_offset": [0.0, -1e-12, np.nan]},
+    )
+    sliced = obs.isel(time=slice(1, None))
+    path = to_rinex_obs(sliced, tmp_path / "pico.obs")
+    records = [s for s in path.read_text().splitlines() if s.startswith(">")]
+    assert records == [
+        "> 2024 04 09 00 00 59.9999999  0  1      -0.000000000001 99999",
+        "> 2024 04 09 00 01  0.0000000  0  1                      00001",
+    ]
+    xr.testing.assert_equal(sliced, rp.load(path))
+    assert rp.rinexheader(path)["version"] == 4.02
+    with pytest.raises(ValueError, match="precision"):
+        to_rinex_obs(obs, path, version=3)
+    xr.testing.assert_equal(sliced, rp.load(path))
+
+
+@pytest.mark.parametrize("residual", [-1, 1.5, 1000, np.nan])
+def test_invalid_picosecond_remainder(tmp_path, residual):
+    obs = rp.load(fixture("obs3.01gage.10o")).assign_coords(
+        time_residual_ps=("time", [1, residual])
+    )
+    with pytest.raises(ValueError, match="time_residual_ps"):
+        to_rinex_obs(obs, tmp_path / "pico.obs", version=4)
+
+
+def test_export_four_with_nanoseconds_only(tmp_path):
+    obs = rp.load(fixture("obs3.01gage.10o"))
+    obs = obs.assign_coords(time=obs.time + np.timedelta64(55, "ns"))
+    path = to_rinex_obs(obs, tmp_path / "nano.obs", version=4)
+    reread = rp.load(path)
+    np.testing.assert_array_equal(obs.time.values, reread.time.values)
+    assert reread.time_residual_ps.values.tolist() == [0, 0]

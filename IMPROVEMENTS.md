@@ -32,6 +32,7 @@
 22. **Decode GLONASS L1OC and L3OC ephemerides.** These CDMA messages include validity, attitude and phase-centre data in addition to clock and motion. The reader keeps antenna offsets in metres and scales orbit coordinates to SI. Both published R26 examples in [Table A18](https://files.igs.org/pub/data/format/rinex_4.02.pdf#page=88) were checked.
 23. **Decode NavIC L1NV ephemerides.** This adds orbit derivatives and the signal-specific group delays described in [Tables A31 and A32](https://files.igs.org/pub/data/format/rinex_4.02.pdf). A combined read of the DLR day recovered all 20,574 ephemeris messages and 95 fields in the compact layout.
 24. **Keep receiver clocks aligned through every time slice.** When present, `receiver_clock_offset(time)` now carries seconds in version 2 and 3 as well as 4. This additive coordinate survives reordering and NetCDF. The older `time_offset` attribute is still the original list, so use the coordinate on a slice. Time-only scans with `precise=True` also include the offset and power flag.
+25. **Export RINEX 4.02 timestamps.** `to_rinex_obs(obs, path, version=4)` splits seconds exactly at the seventh decimal place and appends the five optional digits from [Table A3](https://files.igs.org/pub/data/format/rinex_4.02.pdf#page=69). A timestamp one picosecond before the next minute now survives editing. Older output formats reject unrepresentable times.
 
 ## Speedups and optimizations
 

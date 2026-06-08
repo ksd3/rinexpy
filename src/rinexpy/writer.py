@@ -75,7 +75,7 @@ def _type_records(fields: dict[str, list[str]], version: int) -> Iterator[str]:
 def _header(
     obs: xr.Dataset, fields: dict[str, list[str]], version: int, times: np.ndarray
 ) -> Iterator[str]:
-    revision = 2.11 if version == 2 else 3.05
+    revision = {2: 2.11, 3: 3.05, 4: 4.02}[version]
     system = next(iter(fields)) if len(fields) == 1 else "M"
     yield _record("RINEX VERSION / TYPE", f"{revision:9.2f}           OBSERVATION DATA    {system}")
     yield _record("PGM / RUN BY / DATE", "rinexpy             rinexpy")
@@ -92,7 +92,7 @@ def _header(
         if key in attrs:
             yield _record(label, str(attrs[key]))
     yield from _type_records(fields, version)
-    if times.size > 1:
+    if times.size > 1 and "time_residual_ps" not in obs.coords:
         intervals = np.diff(times.astype(np.int64))
         if (
             (intervals == intervals[0]).all()
@@ -102,7 +102,7 @@ def _header(
             yield _record("INTERVAL", f"{intervals[0] / 1e9:10.3f}")
     for label, stamp in (("TIME OF FIRST OBS", times[0]), ("TIME OF LAST OBS", times[-1])):
         dt = stamp.astype("datetime64[s]").astype(datetime)
-        seconds = dt.second + int(stamp.astype(np.int64)) % 10**9 / 1e9
+        seconds = dt.second + (int(stamp.astype(np.int64)) % 10**9 // 100) / 1e7
         yield _record(
             label,
             f"{dt.year:6d}{dt.month:6d}{dt.day:6d}{dt.hour:6d}{dt.minute:6d}"
@@ -114,13 +114,20 @@ def _header(
 
 
 def _epoch(
-    stamp: np.datetime64, version: int, satellites: list[str], flag: int, offset: float
+    stamp: np.datetime64,
+    version: int,
+    satellites: list[str],
+    flag: int,
+    offset: float,
+    residual: int | None,
 ) -> str:
     dt = stamp.astype("datetime64[s]").astype(datetime)
     ns = int(stamp.astype(np.int64)) % 10**9
-    if ns % 100:
+    if version != 4 and (ns % 100 or residual):
         raise ValueError(f"timestamp {stamp} exceeds RINEX {version} precision")
-    seconds = dt.second + ns / 1e9
+    # Table A3 splits the fraction after seven digits. Rounding the
+    # leading part can carry into the next second before we append it.
+    seconds = dt.second + (ns // 100) / 1e7
     count = len(satellites)
     if count > 999:
         raise ValueError("more than 999 satellites at one epoch")
@@ -142,6 +149,9 @@ def _epoch(
             row = row.ljust(41) + f"{offset:15.12f}"
             if len(row) != 56:
                 raise ValueError("clock offset overflow")
+        if version == 4 and (ns % 100 or residual is not None):
+            extra = (ns % 100) * 1000 + (residual or 0)
+            row = row.ljust(57) + f"{extra:05d}"
     return row + "\n"
 
 
@@ -209,6 +219,11 @@ def _write_obs(obs: xr.Dataset, stream: TextIO, version: int) -> None:
     offsets = _epoch_values(obs, "receiver_clock_offset", obs.attrs.get("time_offset", np.nan))
     if np.isinf(offsets).any():
         raise ValueError("invalid receiver clock offset")
+    residuals = None
+    if "time_residual_ps" in obs.coords:
+        residuals = _epoch_values(obs, "time_residual_ps", 0)
+        if not np.isin(residuals, np.arange(1000)).all():
+            raise ValueError("time_residual_ps must be an integer between 0 and 999")
     flags = _epoch_values(obs, "epoch_flag", 0)
     if not np.isin(flags, (0, 1)).all():
         raise ValueError("only observation epoch flags 0 and 1 can be written")
@@ -224,7 +239,8 @@ def _write_obs(obs: xr.Dataset, stream: TextIO, version: int) -> None:
     for t in keep.tolist():
         indices = np.flatnonzero(present[t]).tolist()
         satellites = [svs[j] for j in indices]
-        stream.write(_epoch(times[t], version, satellites, int(flags[t]), offsets[t]))
+        residual = None if residuals is None else int(residuals[t])
+        stream.write(_epoch(times[t], version, satellites, int(flags[t]), offsets[t], residual))
         for j, sv in zip(indices, satellites, strict=True):
             row = []
             for values, lli, ssi in layouts[sv[0]]:
@@ -262,7 +278,9 @@ def to_rinex_obs(
     fn:
         Destination path. Replaced only when the whole export succeeds.
     version:
-        Major version 2 (2.11) or 3 (3.05). Defaults to the input version,
+        Major version 2 (2.11), 3 (3.05) or 4 (4.02). Version 4 preserves
+        nanoseconds plus any 0-999 picosecond remainder supplied in
+        ``time_residual_ps(time)``. Defaults to the input version,
         or 3 for unlabelled data. Observation codes must be appropriate for
         the destination format. Tracking modes cannot be inferred from
         two-character codes.
@@ -279,7 +297,7 @@ def to_rinex_obs(
         fixed-width field. Measurements are rounded to three decimal places.
     """
     version = int(obs.attrs.get("version", 3)) if version is None else version
-    if version not in {2, 3}:
+    if version not in {2, 3, 4}:
         raise ValueError(f"unsupported RINEX version {version}")
     out = Path(fn).expanduser()
     with TemporaryDirectory(dir=out.parent) as directory:
