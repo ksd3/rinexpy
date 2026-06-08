@@ -27,6 +27,7 @@
 17. **Load RINEX 4 broadcast orbits with the main API.** `load`, `rinexnav`, `gettime` and `rinexheader` now recognise RINEX 4 navigation files. Select a signal family with `message_types="INAV"` and retain simultaneous messages with `records=True`. The `message_type` coordinate survives NetCDF conversion. A check against [DLR day 100 of 2024](https://igs.bkg.bund.de/root_ftp/IGS/BRDC/2024/100/BRDM00DLR_S_20241000000_01D_MN.rnx.gz) found exact agreement in 64 shared variables on 16,244 common broadcasts between two editions. The products have different record sets.
 18. **Read GPS and QZSS CNAV and CNV2 orbits.** [The newer broadcasts](https://files.igs.org/pub/data/format/rinex_4.02.pdf#page=80) include a changing semi-major axis, rate of mean motion and signal corrections. They need their own field layouts. Export to RINEX 3 rejects messages the older format cannot represent.
 19. **Select individual high-rate epochs with precise time limits.** ISO timestamps retain up to 12 fractional digits. Inclusive endpoints work with NumPy nanosecond datetimes and the sub-nanosecond field in RINEX 4.02. Shorter-resolution products round bounds inward to avoid admitting samples outside the requested interval.
+20. **Read a precise epoch index without loading the observations.** `gettime(path, precise=True)` returns a time-indexed array of nanoseconds and preserves any extra picoseconds as `time_residual_ps`. This distinguishes two 4.02 samples that share the same nanosecond. The default NumPy return type stays available.
 
 ## Speedups and optimizations
 

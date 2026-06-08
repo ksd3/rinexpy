@@ -416,17 +416,26 @@ def _epoch_headers(
         yield t_ns, line, count
 
 
-def obstime2(fn: FileLike, *, verbose: bool = False) -> np.ndarray:
-    """Return observation timestamps in file order, at microsecond precision."""
+def obstime2(
+    fn: FileLike, *, verbose: bool = False, precise: bool = False
+) -> np.ndarray | xr.DataArray:
+    """Read just the RINEX 2 observation epochs in file order.
+
+    The default returns a NumPy ``datetime64[us]`` array. Set
+    ``precise=True`` for an xarray ``datetime64[ns]`` DataArray retaining
+    the seventh fractional digit.
+    """
     times: list[int] = []
     with opener(fn) as f:
         hdr = obsheader2(f)
         for t_ns, _, count in _epoch_headers(f, hdr["Nl_sv"]):
             times.append(t_ns)
             _skip_block(f, count, hdr["Nl_sv"])
-    arr = np.asarray(times, dtype=np.int64).view("datetime64[ns]").astype("datetime64[us]")
+    arr = np.asarray(times, dtype=np.int64).view("datetime64[ns]")
     check_unique_times(arr)
-    return arr
+    if precise:
+        return xr.DataArray(arr, dims="time", coords={"time": arr}, name="time")
+    return arr.astype("datetime64[us]")
 
 
 __all__ = ["obstime2", "rinexobs2", "rinexsystem2"]

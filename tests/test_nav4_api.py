@@ -24,3 +24,11 @@ def test_dispatch_nav4():
 def test_message_types_only_for_nav4(source):
     with pytest.raises(ValueError, match="RINEX 4 navigation"):
         rp.load(fixture(source), message_types="INAV")
+
+
+def test_precise_gettime_nav4():
+    source = _file(_eph("E09", "FNAV", 8), _eph("E09", "INAV", 8))
+    times = rp.gettime(source, precise=True)
+    assert times.dims == ("time",)
+    assert times.dtype == np.dtype("datetime64[ns]")
+    np.testing.assert_array_equal(times.values, rp.gettime(source))

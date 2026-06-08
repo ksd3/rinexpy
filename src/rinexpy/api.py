@@ -260,19 +260,23 @@ def rinexobs(
     return obs
 
 
-def gettime(fn: FileLike):
+def gettime(fn: FileLike, *, precise: bool = False):
     """Extract just the timestamp axis from a RINEX file.
 
     Parameters
     ----------
     fn:
         Path or open stream of a RINEX OBS or NAV file.
+    precise:
+        Return a time-indexed DataArray with nanosecond timestamps and,
+        when supplied in RINEX 4.02 observations, a ``time_residual_ps``
+        coordinate containing the additional picoseconds.
 
     Returns
     -------
-    numpy.ndarray
-        ``datetime64[ms]`` (NAV) or ``datetime64[us]`` (OBS) sorted unique
-        timestamps.
+    numpy.ndarray or xarray.DataArray
+        By default, ``datetime64[ms]`` (NAV) or ``datetime64[us]`` (OBS).
+        Navigation times are unique. Observation epochs retain file order.
     """
     from .nav2 import navtime2
     from .nav3 import navtime3
@@ -284,11 +288,14 @@ def gettime(fn: FileLike):
     version = int(info["version"])
     rinex_type = info["rinextype"]
     if rinex_type == "obs":
-        return obstime2(fn) if version in {1, 2} else obstime3(fn)
+        reader = obstime2 if version in {1, 2} else obstime3
+        return reader(fn, precise=precise)
     if rinex_type == "nav":
-        if version == 4:
-            return navtime4(fn)
-        return navtime2(fn) if version in {1, 2} else navtime3(fn)
+        times = {1: navtime2, 2: navtime2, 3: navtime3, 4: navtime4}[version](fn)
+        if precise:
+            times = times.astype("datetime64[ns]")
+            return xr.DataArray(times, dims="time", coords={"time": times}, name="time")
+        return times
     raise ValueError(f"per-epoch times not defined for {info}")
 
 

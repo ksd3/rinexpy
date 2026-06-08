@@ -149,6 +149,16 @@ def rinexobs3(
 _Epoch = tuple[int, list[str], list[str], float | None, int | None, int]
 
 
+def _extra_digits(line: str) -> tuple[int, int | None]:
+    """Split the optional RINEX 4.02 extension into ns and residual ps."""
+    tail = line[57:62]
+    if not tail.strip():
+        return 0, None
+    if len(tail) != 5 or not tail.isdecimal():
+        raise ValueError(f"invalid RINEX 4.02 picosecond field: {tail!r}")
+    return divmod(int(tail), 1000)
+
+
 def _iter_obs3_epochs(
     f: IO[str],
     hdr: Mapping[Hashable, Any],
@@ -205,11 +215,8 @@ def _iter_obs3_epochs(
         # Use Python integers for filtering, as absolute picoseconds would
         # overflow an int64 for modern dates.
         residual = None
-        if has_ps and len(line) > 57 and line[57:62].strip():
-            tail = line[57:62]
-            if len(tail) != 5 or not tail.isdigit():
-                raise ValueError(f"invalid RINEX 4.02 picosecond field: {tail!r}")
-            extra_ns, residual = divmod(int(tail), 1000)
+        if has_ps and len(line) > 57:
+            extra_ns, residual = _extra_digits(line)
             t_ns += extra_ns
         t_ps = t_ns * 1000 + (residual or 0)
 
@@ -306,15 +313,20 @@ def _assemble_obs3(
                 data.attrs["time_offset"],
                 {"units": "s"},
             )
+    _add_residuals(data, residuals)
+    if any(flags):
+        data.coords["epoch_flag"] = ("time", np.asarray(flags, dtype=np.int8))
+    return data
+
+
+def _add_residuals(data: xr.Dataset | xr.DataArray, residuals: list[int | None]) -> None:
+    """Expose the same time coordinate on full and timestamp-only reads."""
     if any(r is not None for r in residuals):
         data.coords["time_residual_ps"] = (
             "time",
             np.asarray([r or 0 for r in residuals], dtype=np.int16),
             {"units": "ps"},
         )
-    if any(flags):
-        data.coords["epoch_flag"] = ("time", np.asarray(flags, dtype=np.int8))
-    return data
 
 
 def _decode_sv_line(raw: str, n_obs: int) -> np.ndarray:
@@ -384,23 +396,40 @@ def _attach_obs3_attrs(
             pass
 
 
-def obstime3(fn: FileLike, *, verbose: bool = False) -> np.ndarray:
-    """Return observation timestamps, excluding special event records.
+def obstime3(
+    fn: FileLike, *, verbose: bool = False, precise: bool = False
+) -> np.ndarray | xr.DataArray:
+    """Read just the RINEX 3/4 observation epochs, excluding special events.
 
-    Returns
-    -------
-    numpy.ndarray
-        ``datetime64[us]`` array of epoch times, in file order.
+    The default returns a NumPy ``datetime64[us]`` array in file order.
+    Set ``precise=True`` for an xarray ``datetime64[ns]`` DataArray. If
+    RINEX 4.02 extra digits are present the ``time_residual_ps`` coordinate
+    gives the remaining 0 to 999 picoseconds for each epoch.
     """
     times_ns: list[int] = []
+    residuals: list[int | None] = []
     with opener(fn) as f:
+        has_ps = precise and obsheader3(f)["version"] >= 4.02
         for line in f:
-            if line.startswith("> ") and line[31:32] in ("0", "1"):
-                try:
-                    times_ns.append(parse_obs3_epoch_ns(line))
-                except (ValueError, IndexError):
-                    log.debug("not a time line: %r", line[:80])
+            if not line.startswith("> ") or line[31:32] not in ("0", "1"):
+                continue
+            try:
+                if int(line[32:35]) < 0:
+                    continue
+                ns = parse_obs3_epoch_ns(line)
+            except (ValueError, IndexError):
+                log.debug("not a time line: %r", line[:80])
+                continue
+            if has_ps:
+                extra_ns, residual = _extra_digits(line)
+                ns += extra_ns
+                residuals.append(residual)
+            times_ns.append(ns)
     arr_ns = np.asarray(times_ns, dtype="int64").view("datetime64[ns]")
+    if precise:
+        data = xr.DataArray(arr_ns, dims="time", coords={"time": arr_ns}, name="time")
+        _add_residuals(data, residuals)
+        return data
     return arr_ns.astype("datetime64[us]")
 
 

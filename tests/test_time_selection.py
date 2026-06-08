@@ -5,6 +5,7 @@ from io import StringIO
 
 import numpy as np
 import pytest
+import xarray as xr
 
 import rinexpy as rp
 from rinexpy._time import normalize_tlim
@@ -128,3 +129,53 @@ def test_high_precision_limits_validation_and_process_transfer():
         normalize_tlim((instant, instant + "1"))
     with pytest.raises(ValueError, match="NaT"):
         normalize_tlim((np.datetime64("NaT"), instant))
+
+
+@pytest.mark.parametrize("version", ["2.11", "3.05", "4.02"])
+def test_precise_timestamp_only_reads_match_observation_axis(version, caplog):
+    if version == "2.11":
+        stream = _obs2_stream(
+            " 19  7 19  0  0  1.0000002  0  1G01\n         2.000\n"
+            " 19  7 19  0  0  1.0000005  0  1G01\n         5.000\n"
+        )
+        reader = rp.obstime2
+    else:
+        stream = _obs3_stream(
+            "> 2019 07 19 00 00 01.0000002  0  1                      12345\nG01         2.000\n"
+            "> 2019 07 19 00 00 01.0000003  6  1\nG01         3.000\n"
+            "> 2019 07 19 00 00 01.0000005  0  1\nG01         5.000\n",
+            version=version,
+        )
+        reader = rp.obstime3
+    raw = reader(stream)
+    precise = reader(stream, precise=True)
+    xr.testing.assert_identical(rp.gettime(stream, precise=True), precise)
+    assert "timestamps are unique" not in caplog.text
+    assert raw.dtype == np.dtype("datetime64[us]")
+    assert raw[0] == raw[1]
+    assert precise.dtype == np.dtype("datetime64[ns]")
+    assert precise.values[0] != precise.values[1]
+    assert precise.name == "time"
+    xr.testing.assert_identical(precise, rp.load(stream).time)
+    if version == "4.02":
+        assert precise.time_residual_ps.values.tolist() == [345, 0]
+        assert precise.time_residual_ps.units == "ps"
+    else:
+        assert "time_residual_ps" not in precise.coords
+
+
+def test_precise_times_keep_picoseconds_on_coincident_nanoseconds():
+    stream = _obs3_stream(
+        "> 2019 07 19 00 00 00.0000000  0  1                      00001\nG01         1.000\n"
+        "> 2019 07 19 00 00 00.0000000  0  1                      00002\nG01         2.000\n",
+        version="4.02",
+    )
+    times = rp.obstime3(stream, precise=True)
+    assert times.values[0] == times.values[1]
+    assert times.time_residual_ps.values.tolist() == [1, 2]
+    stream = _obs3_stream(
+        "> 2019 07 19 00 00 00.0000000  0  1                      0000x\nG01         1.000\n",
+        version="4.02",
+    )
+    with pytest.raises(ValueError, match="picosecond"):
+        rp.obstime3(stream, precise=True)
