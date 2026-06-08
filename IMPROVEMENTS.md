@@ -28,6 +28,7 @@
 18. **Read GPS and QZSS CNAV and CNV2 orbits.** [The newer broadcasts](https://files.igs.org/pub/data/format/rinex_4.02.pdf#page=80) include a changing semi-major axis, rate of mean motion and signal corrections. They need their own field layouts. Export to RINEX 3 rejects messages the older format cannot represent.
 19. **Select individual high-rate epochs with precise time limits.** ISO timestamps retain up to 12 fractional digits. Inclusive endpoints work with NumPy nanosecond datetimes and the sub-nanosecond field in RINEX 4.02. Shorter-resolution products round bounds inward to avoid admitting samples outside the requested interval.
 20. **Read a precise epoch index without loading the observations.** `gettime(path, precise=True)` returns a time-indexed array of nanoseconds and preserves any extra picoseconds as `time_residual_ps`. This distinguishes two 4.02 samples that share the same nanosecond. The default NumPy return type stays available.
+21. **Decode BeiDou CNV1, CNV2 and CNV3.** Their delay, integrity and orbit correction fields occupy different positions. Using the [three layouts in Tables A24–A26](https://files.igs.org/pub/data/format/rinex_4.02.pdf) recovered 2,355 additional broadcasts on day 100 of 2024 and keeps absent delays as NaN.
 
 ## Speedups and optimizations
 

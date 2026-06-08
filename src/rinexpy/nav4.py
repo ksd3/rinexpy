@@ -377,6 +377,22 @@ _MODERN = {
 }
 
 
+# Tables A24-A26. The CNV1 and CNV2 signal correction sits on
+# opposite sides of a spare column. CNV3 has no issue-of-data fields.
+_BDS_CIVIL = (
+    *_keplerian("Toe"),
+    "IDOT DeltaNDot SatType Top",
+    "SISAI_oe SISAI_ocb SISAI_oc1 SISAI_oc2",
+)
+_BDS_LAST = ("SISMAI health IntegrityFlags IODC", "TransTime - - IODE")
+_MODERN.update(
+    {
+        "CCNV1": _layout(*_BDS_CIVIL, "ISC_B1Cd - TGD_B1Cp TGD_B2ap", *_BDS_LAST),
+        "CCNV2": _layout(*_BDS_CIVIL, "- ISC_B2ad TGD_B1Cp TGD_B2ap", *_BDS_LAST),
+        "CCNV3": _layout(*_BDS_CIVIL, "SISMAI health IntegrityFlags TGD_B2bI", "TransTime - - -"),
+    }
+)
+
 _LAYOUTS = {
     system + message: _system_fields(system, 4.0)
     for system, messages in _LEGACY.items()
@@ -498,7 +514,9 @@ def rinexnav4(
         SBAS use the same field names and units as RINEX 3.05. GPS and
         QZSS CNAV and CNV2 preserve prediction time (``Top``, ``WnOp``),
         rates (``ADot``, ``DeltaNDot``), accuracy indices, signal corrections
-        and flags. The clock epoch is in ``time``. Blank modern fields
+        and flags. BeiDou CNV1, CNV2 and CNV3 preserve the individual
+        signal delays, SISAI and SISMAI indices, and integrity flags.
+        The clock epoch is in ``time``. Blank modern fields
         remain NaN. Unknown layouts are logged and skipped.
         Use :func:`load_nav4` for their
         raw data and for STO, EOP and ION system messages.

@@ -295,3 +295,31 @@ def test_cnav_blanks_are_not_zeros_and_legacy_writer_does_not_discard_them(tmp_p
     assert nav.WnOp.item() == 2010
     with pytest.raises(ValueError, match="CNV2"):
         write_nav3(nav, tmp_path / "legacy.rnx")
+
+
+def test_beidou_modern_delays_and_week_are_not_gps_cnav2_fields():
+    text = _file(
+        _eph("C20", "CNV1", 10),
+        _eph("C20", "CNV2", 10),
+        _eph("C20", "CNV3", 9),
+        _eph("G20", "CNV2", 10),
+    )
+    nav = rinexnav4(text, records=True)
+    np.testing.assert_array_equal(nav.Toe, [12, 12, 12, np.nan])
+    np.testing.assert_array_equal(nav.SatType, [22, 22, 22, np.nan])
+    np.testing.assert_array_equal(nav.Top, [23, 23, 23, 12])
+    np.testing.assert_array_equal(nav.SISAI_oe, [24, 24, 24, np.nan])
+    np.testing.assert_array_equal(nav.ISC_B1Cd, [28, np.nan, np.nan, np.nan])
+    np.testing.assert_array_equal(nav.ISC_B2ad, [np.nan, 29, np.nan, np.nan])
+    np.testing.assert_array_equal(nav.TGD_B1Cp, [30, 30, np.nan, np.nan])
+    np.testing.assert_array_equal(nav.TGD_B2ap, [31, 31, np.nan, np.nan])
+    np.testing.assert_array_equal(nav.TGD_B2bI, [np.nan, np.nan, 31, np.nan])
+    np.testing.assert_array_equal(nav.SISMAI, [32, 32, 28, np.nan])
+    np.testing.assert_array_equal(nav.IntegrityFlags, [34, 34, 30, np.nan])
+    np.testing.assert_array_equal(nav.IODC, [35, 35, np.nan, np.nan])
+    np.testing.assert_array_equal(nav.TransTime, [36, 36, 32, 36])
+    np.testing.assert_array_equal(nav.IODE, [39, 39, np.nan, np.nan])
+    np.testing.assert_array_equal(nav.WnOp, [np.nan, np.nan, np.nan, 37])
+    only = rinexnav4(text, message_types="CNV3")
+    assert "IODE" not in only
+    assert "IODC" not in only
