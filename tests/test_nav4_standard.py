@@ -323,3 +323,22 @@ def test_beidou_modern_delays_and_week_are_not_gps_cnav2_fields():
     only = rinexnav4(text, message_types="CNV3")
     assert "IODE" not in only
     assert "IODC" not in only
+
+
+def test_glonass_cdma_phase_centers_and_clock_terms():
+    text = _file(_eph("R02", "L1OC", 9), _eph("R02", "L3OC", 9), _eph("R02", "FDMA", 5))
+    nav = rinexnav4(text, records=True)
+    np.testing.assert_array_equal(nav.SVclockDriftRate, [3, 3, np.nan])
+    np.testing.assert_array_equal(nav.X, [4000] * 3)
+    np.testing.assert_array_equal(nav.dY, [9000] * 3)
+    np.testing.assert_array_equal(nav.dZ2, [14000] * 3)
+    np.testing.assert_array_equal(nav.DataValidity, [11, 11, np.nan])
+    np.testing.assert_array_equal(nav.TGD_L2OCp, [15, np.nan, np.nan])
+    np.testing.assert_array_equal(nav.ISC_L3OCp, [np.nan, 15, np.nan])
+    np.testing.assert_array_equal(nav.AODE_days, [18, 18, np.nan])
+    np.testing.assert_array_equal(nav.YawAngle, [24, 24, np.nan])
+    np.testing.assert_array_equal(nav.AngularRate, [26, 26, np.nan])
+    np.testing.assert_array_equal(nav.PCX, [29, 29, np.nan])
+    np.testing.assert_array_equal(nav.PCZ, [31, 31, np.nan])
+    np.testing.assert_array_equal(nav.URAI_orb, [32, 32, np.nan])
+    np.testing.assert_array_equal(nav.TransTime, [35, 35, np.nan])

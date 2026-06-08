@@ -393,6 +393,21 @@ _MODERN.update(
     }
 )
 
+# Tables A16-A17. CDMA clock terms, validity and phase-center
+# offsets are distinct from the FDMA frame time and channel number.
+for _message, _delay in (("L1OC", "TGD_L2OCp"), ("L3OC", "ISC_L3OCp")):
+    _MODERN["R" + _message] = _layout(
+        "SVclockBias SVclockDrift SVclockDriftRate",
+        "X dX dX2 health",
+        "Y dY dY2 DataValidity",
+        f"Z dZ dZ2 {_delay}",
+        "SatType SourceFlags AODE_days AODC_days",
+        "AttitudeFlag Tin Tau1 Tau2",
+        "YawAngle SignFlag AngularRate AngularAcceleration",
+        "MaxAngularRate PCX PCY PCZ",
+        "URAI_orb URAI_clk - TransTime",
+    )
+
 _LAYOUTS = {
     system + message: _system_fields(system, 4.0)
     for system, messages in _LEGACY.items()
@@ -516,7 +531,10 @@ def rinexnav4(
         rates (``ADot``, ``DeltaNDot``), accuracy indices, signal corrections
         and flags. BeiDou CNV1, CNV2 and CNV3 preserve the individual
         signal delays, SISAI and SISMAI indices, and integrity flags.
-        The clock epoch is in ``time``. Blank modern fields
+        GLONASS L1OC and L3OC position, velocity and acceleration use SI
+        units. The ``PCX``, ``PCY`` and ``PCZ`` phase-center offsets are in
+        metres in the manufacturer frame. The clock epoch is in ``time``.
+        Blank modern fields
         remain NaN. Unknown layouts are logged and skipped.
         Use :func:`load_nav4` for their
         raw data and for STO, EOP and ION system messages.
