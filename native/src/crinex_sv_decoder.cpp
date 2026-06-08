@@ -153,26 +153,18 @@ std::string CrinexSVDecoder::decode_line(const std::string& line) {
     // CRINEX 3: positional TextDiff against the previous epoch
     //   (' ' = keep prev, '&' = the new char is space, others = override).
     //
-    // CRINEX 1: literal override at every position the encoder
-    //   transmitted, keep prev at trailing positions the encoder
-    //   omitted (rstripped). To express "this position is space"
-    //   the encoder just writes a literal ' '. Empty input means
-    //   the entire LLI/SSI is unchanged from the previous epoch.
+    // CRINEX 1 uses the same character differences, but a missing
+    // observation implicitly clears the two flags of that channel.
+    // CRINEX 3 transmits explicit '&' for a flag returning to blank.
     std::string flag_text;
     if (flags_absolute_) {
-        // CRINEX 1 uses pair-level TextDiff on the LLI/SSI string:
-        // each obs has a 2-char (LLI, SSI) pair. A pair of two spaces
-        // in the input means "keep the previous epoch's pair";
-        // anything else (one or both chars non-space) overrides the
-        // pair atomically. The encoder rstrips trailing all-space
-        // pairs, so positions past the input length also keep prev.
-        const std::size_t in_pairs = static_cast<std::size_t>(end - p) / 2;
-        for (std::size_t k = 0; k < in_pairs && k < n_obs_; ++k) {
-            const char a = p[2 * k];
-            const char b = p[2 * k + 1];
-            if (a == ' ' && b == ' ') continue;  // keep prev pair
-            flags_abs_state_[2 * k]     = a;
-            flags_abs_state_[2 * k + 1] = b;
+        const std::size_t length = static_cast<std::size_t>(end - p);
+        for (std::size_t k = 0; k < 2 * n_obs_; ++k) {
+            if (!filled_[k / 2]) {
+                flags_abs_state_[k] = ' ';
+            } else if (k < length && p[k] != ' ') {
+                flags_abs_state_[k] = p[k] == '&' ? ' ' : p[k];
+            }
         }
         flag_text = flags_abs_state_;
     } else {

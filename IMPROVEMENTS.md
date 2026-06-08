@@ -77,6 +77,7 @@
 22. **Make edited RINEX 2 and 3 observations readable again.** The writer now follows the [2.11 continuation rules](https://files.igs.org/pub/data/format/rinex211.txt) and [per-system observation lists](https://files.igs.org/pub/data/format/rinex305.pdf). It preserves the available station metadata, power flags, clock offsets and loaded indicators. It infers the input version by default, retains 100 ns timestamps and rejects incompatible signal names or overflowing fields before replacing the destination. It omits empty epochs and satellites. Source comments and special event records outside the dataset cannot be reconstructed.
 23. **Make direct navigation reads agree with `load`.** The version-specific readers accept the same offset-aware and sub-microsecond time limits. This avoids selecting different broadcasts when moving a filter into a processing loop.
 24. **Reject damaged Hatanaka differences in the native decoder.** Bad digits, uninitialised state, unsupported orders and values too wide for a RINEX field can corrupt subsequent measurements. The extension validates these cases before reconstructing a row.
+25. **Restore loss-of-lock and signal strength changes in CRINEX 1.** The native decoder now applies indicator changes character by character, resets missing channels and clears state at absolute epochs. All 4,126,428 decoded YORK bytes matched RNXCMP where 50,124 lines previously differed.
 
 ## Measurements and verification
 

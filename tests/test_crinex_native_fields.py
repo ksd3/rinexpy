@@ -42,3 +42,23 @@ def test_native_crinex_f14_boundaries(initial, delta, formatted):
     with pytest.raises(ValueError, match=r"F14\.3"):
         sv.decode_line(str(delta))
     assert sv.decode_line("3&1000").strip() == "1.000"
+
+
+def test_crinex1_flags_change_independently_and_clear_on_gap():
+    sv = decoder("G01", 1, True)
+    assert sv.decode_line("3&1000 12")[-2:] == "12"
+    assert sv.decode_line("0  7")[-2:] == "17"
+    assert sv.decode_line("0 2")[-2:] == "27"
+    assert sv.decode_line("0 &")[-2:] == " 7"
+    assert sv.decode_line("") == " " * 16
+    assert sv.decode_line("3&1001")[-2:] == "  "
+
+
+def test_full_day_crinex1_matches_reference_including_indicators():
+    from rinexpy.crinex import crx2rnx
+
+    from .conftest import fixture
+
+    hatanaka = pytest.importorskip("hatanaka")
+    compact = fixture("york0440.15d").read_text()
+    assert crx2rnx(compact) == hatanaka.crx2rnx(compact)

@@ -684,8 +684,8 @@ NB_MODULE(_ext, m) {
         "Fused per-SV CRINEX data-line decoder. Construct with a 3-char\n"
         "PRN, n_obs (the number of obs types for the SV), and a\n"
         "`flags_are_absolute` flag (False for CRINEX 3 = positional\n"
-        "TextDiff on LLI/SSI; True for CRINEX 1 = absolute LLI/SSI text\n"
-        "per epoch). Call .decode_line(crx_line) per epoch to get the\n"
+        "TextDiff on LLI/SSI; True for CRINEX 1 = clear flags on missing\n"
+        "observations). Call .decode_line(crx_line) per epoch to get the\n"
         "raw n_obs * 16-char obs string.")
         .def(nb::init<std::string, std::size_t, bool>(),
              nb::arg("sv_label"), nb::arg("n_obs"),

@@ -35,10 +35,9 @@ public:
     // the caller can prepend `sv_label` to the returned obs string;
     // for RINEX 2 the PRN isn't on the obs line so the label is
     // metadata only. n_obs: number of obs types declared for this
-    // SV. flags_are_absolute: CRINEX 1 transmits the LLI/SSI string
-    // as absolute text per epoch (rstrip of trailing spaces). CRINEX
-    // 3 transmits it as a positional TextDiff. Default false (= v3
-    // semantics) preserves the original behavior.
+    // SV. The historical flags_are_absolute argument selects CRINEX 1
+    // semantics, clearing LLI/SSI after a missing channel. Both formats
+    // update nonblank indicators one character at a time.
     CrinexSVDecoder(std::string sv_label, std::size_t n_obs,
                     bool flags_are_absolute = false);
 
@@ -60,7 +59,7 @@ private:
     std::vector<CrinexChannelState> channels_;
     std::vector<std::uint8_t> filled_;  // bool flags per channel
     TextDiffState flags_;           // CRINEX 3 mode
-    std::string flags_abs_state_;   // CRINEX 1 mode: literal prev LLI/SSI
+    std::string flags_abs_state_;   // CRINEX 1 mode: previous LLI/SSI
 };
 
 }  // namespace rinexpy_native

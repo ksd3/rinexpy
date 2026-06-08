@@ -202,6 +202,10 @@ def _decode_epoch_v2(
     decode each SV with the fused CrinexSVDecoder, wrap output at 5
     obs per line).
     """
+    # An absolute epoch restarts both text and numeric series. In
+    # particular, lock indicators from a previous occupation expire.
+    if crx_lines[idx].startswith("&"):
+        sv_state.clear()
     idx, epoch_text = _read_epoch_line_v2(crx_lines, idx, epoch_state)
     # Skip the blank line some encoders emit between the epoch
     # header and the first SV data row.
