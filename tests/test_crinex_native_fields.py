@@ -1,0 +1,44 @@
+"""Direct tests of the optional native Hatanaka observation channels."""
+
+import pytest
+
+decoder = pytest.importorskip("rinexpy_native").CrinexSVDecoder
+pytestmark = pytest.mark.skipif(
+    not getattr(decoder, "validated_fields", False), reason="needs updated native CRINEX decoder"
+)
+
+
+@pytest.mark.parametrize("value", ["3&", "9&1", "3&-", "3&x", "42", "3&12345678901234567890"])
+def test_invalid_numeric_input_rejected(value):
+    with pytest.raises(ValueError, match="CRINEX"):
+        decoder("G01", 1).decode_line(value)
+
+
+def test_missing_channel_must_be_reinitialized():
+    sv = decoder("G01", 2)
+    assert sv.decode_line("3&1000 3&2000").split() == ["1.000", "2.000"]
+    assert sv.decode_line("1000 ").split() == ["2.000"]
+    with pytest.raises(ValueError, match="uninitialized"):
+        sv.decode_line("0 1000")
+
+
+def test_invalid_delta_does_not_create_a_measurement():
+    sv = decoder("G01", 1)
+    sv.decode_line("3&2000")
+    with pytest.raises(ValueError, match="CRINEX observation integer"):
+        sv.decode_line("4x")
+
+
+@pytest.mark.parametrize(
+    ("initial", "delta", "formatted"),
+    [
+        (9_999_999_999_999, 1, "9999999999.999"),
+        (-999_999_999_999, -1, "-999999999.999"),
+    ],
+)
+def test_native_crinex_f14_boundaries(initial, delta, formatted):
+    sv = decoder("G01", 1)
+    assert sv.decode_line(f"3&{initial}") == formatted + "  "
+    with pytest.raises(ValueError, match=r"F14\.3"):
+        sv.decode_line(str(delta))
+    assert sv.decode_line("3&1000").strip() == "1.000"

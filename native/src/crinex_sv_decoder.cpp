@@ -5,29 +5,27 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 
 namespace rinexpy_native {
 
 namespace {
 
-// Parse a signed integer from [begin, end) without allocating a
-// std::string. Returns the value; sets *ok to false on parse error
-// (only if there are non-digit / non-sign characters).
-inline std::int64_t parse_int(const char* begin, const char* end, bool* ok) noexcept {
-    *ok = true;
-    if (begin == end) {
-        *ok = false;
-        return 0;
-    }
+// A scaled F14.3 measurement is below 10^13. Even a seventh-order
+// difference is below 2^7 * 10^13, so sixteen digits suffice. Check
+// before multiplying to keep the entire reconstruction within int64.
+inline std::int64_t parse_int(const char* begin, const char* end) {
     std::int64_t sign = 1;
-    if (*begin == '-') { sign = -1; ++begin; }
-    else if (*begin == '+') { ++begin; }
+    if (begin != end && *begin == '-') { sign = -1; ++begin; }
+    else if (begin != end && *begin == '+') { ++begin; }
+    if (begin == end) {
+        throw std::invalid_argument("missing CRINEX observation integer");
+    }
     std::int64_t v = 0;
     for (; begin != end; ++begin) {
         const char c = *begin;
-        if (c < '0' || c > '9') {
-            *ok = false;
-            return 0;
+        if (c < '0' || c > '9' || v >= 1000000000000000LL) {
+            throw std::invalid_argument("invalid CRINEX observation integer");
         }
         v = v * 10 + (c - '0');
     }
@@ -124,39 +122,27 @@ std::string CrinexSVDecoder::decode_line(const std::string& line) {
             filled_[i] = 0;
             // Out buffer already prefilled with spaces.
         } else {
-            // Non-empty: parse it.
-            // Look for "k&" prefix where k is a single digit.
-            std::int64_t value;
-            if ((sp - p) >= 3 && p[1] == '&' && p[0] >= '0' && p[0] <= '9') {
+            // A blank ends this observation's differential series. A
+            // returning channel must supply its order and initial value.
+            if ((sp - p) >= 2 && p[1] == '&') {
                 const int order = p[0] - '0';
-                bool ok = false;
-                value = parse_int(p + 2, sp, &ok);
-                if (ok) {
-                    crinex_channel_reset(&channels_[i], order);
-                    value = crinex_channel_step(&channels_[i], value);
-                    filled_[i] = 1;
-                } else {
-                    // Malformed init token; skip.
-                    filled_[i] = 0;
+                if (order < 0 || order > CrinexChannelState::MAX_ORDER) {
+                    throw std::invalid_argument("unsupported CRINEX difference order");
                 }
-            } else {
-                bool ok = false;
-                std::int64_t delta = parse_int(p, sp, &ok);
-                if (!ok) {
-                    // Malformed; skip.
-                } else if (!filled_[i]) {
-                    // No init yet but got a plain delta: use default
-                    // order (3) and treat this as init.
-                    crinex_channel_reset(&channels_[i], 3);
-                    value = crinex_channel_step(&channels_[i], delta);
-                    filled_[i] = 1;
-                } else {
-                    value = crinex_channel_step(&channels_[i], delta);
-                }
+                crinex_channel_reset(&channels_[i], order);
+                filled_[i] = 0;
+                p += 2;
+            } else if (!filled_[i]) {
+                throw std::invalid_argument("uninitialized CRINEX observation");
             }
-            if (filled_[i]) {
-                format_f14_3(value, &out[i * 16]);
+            const auto delta = parse_int(p, sp);
+            const auto value = crinex_channel_step(&channels_[i], delta);
+            if (value <= -1000000000000LL || value >= 10000000000000LL) {
+                filled_[i] = 0;
+                throw std::invalid_argument("CRINEX observation exceeds F14.3 width");
             }
+            format_f14_3(value, &out[i * 16]);
+            filled_[i] = 1;
         }
         // Advance p past the space (if any).
         p = (sp < end) ? sp + 1 : end;
