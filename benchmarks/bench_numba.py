@@ -1,108 +1,56 @@
-"""Benchmark numba-jitted fixed-width float parsing vs the pure-Python path.
+"""Compare actual OBS kernels on the bundled CEBR GPS measurements.
 
-Run from the repo root:
-
-    uv run python benchmarks/bench_numba.py
-
-The conclusion (recorded in this file's docstring rather than only in
-git) is that **numba is not worth the dependency for the OBS3 hot
-loop**. The Python `float()` builtin is C-implemented and ~25 ns per
-call; numba's bytes-to-float parse is ~80 ns per call, plus a one-time
-JIT compile cost of ~1.5 s. For typical RINEX-3 OBS files the
-break-even epoch count is in the millions.
-
-This script is kept around so the conclusion is empirical, not just
-asserted.
+Run with ``uv run python benchmarks/bench_numba.py`` after installing the
+optional decoders. This measures conversion of prepacked fields, excluding
+file I/O, Hatanaka decompression, Numba compilation and dataset assembly.
+See ``bench_observations.py`` for end-to-end loading benchmarks.
 """
 
 from __future__ import annotations
 
-import statistics
-import time
+from io import StringIO
+from pathlib import Path
+from statistics import median
+from time import perf_counter_ns
 
+import hatanaka
 import numpy as np
 
+from rinexpy import _jit, _native
+from rinexpy.headers import obsheader3
 from rinexpy.obs3 import _decode_sv_line
 
-
-def time_python(raw: str, n_obs: int, runs: int = 50) -> float:
-    """Time the current pure-Python fixed-width decoder."""
-    times: list[float] = []
-    for _ in range(runs):
-        t0 = time.perf_counter()
-        for _ in range(1000):
-            _decode_sv_line(raw, n_obs)
-        times.append(time.perf_counter() - t0)
-    return statistics.median(times)
-
-
-def time_numba(raw: str, n_obs: int, runs: int = 50) -> float | None:
-    """Time a numba-jitted bytes-based decoder for the same input."""
-    try:
-        from numba import njit
-    except ImportError:
-        return None
-
-    @njit(cache=True)
-    def decode_bytes(buf: np.ndarray, n_obs: int, cell: int) -> np.ndarray:
-        out = np.full((n_obs, 3), np.nan, dtype=np.float64)
-        for k in range(n_obs):
-            start = k * cell
-            # Parse 14-byte float
-            v = 0.0
-            sign = 1.0
-            seen = False
-            point = -1
-            i = 0
-            for i in range(14):
-                c = buf[start + i]
-                if c == 32:  # space
-                    continue
-                if c == 45:  # '-'
-                    sign = -1.0
-                elif c == 43:  # '+'
-                    sign = 1.0
-                elif c == 46:  # '.'
-                    point = 0
-                elif 48 <= c <= 57:  # digit
-                    v = v * 10.0 + (c - 48)
-                    if point >= 0:
-                        point += 1
-                    seen = True
-            if seen:
-                if point > 0:
-                    v /= 10.0**point
-                out[k, 0] = sign * v
-        return out
-
-    buf = np.frombuffer(raw.ljust(n_obs * 16).encode("ascii"), dtype=np.uint8)
-    # Warm up the JIT once.
-    decode_bytes(buf, n_obs, 16)
-
-    times: list[float] = []
-    for _ in range(runs):
-        t0 = time.perf_counter()
-        for _ in range(1000):
-            decode_bytes(buf, n_obs, 16)
-        times.append(time.perf_counter() - t0)
-    return statistics.median(times)
+DATA = Path(__file__).resolve().parents[1] / "tests" / "data"
 
 
 def main() -> None:
-    # Synthetic SV line: 8 measurements x 16 bytes.
-    raw = " 22227666.760  23456789.012  34567890.123  45678901.234"
-    raw += "    18.000  44.000   3.5  6.7"
-    raw = raw.ljust(8 * 16)
+    path = DATA / "CEBR00ESP_R_20182000000_01D_30S_MO.crx.gz"
+    with StringIO(hatanaka.decompress(path).decode("ascii")) as stream:
+        n_obs = len(obsheader3(stream)["fields"]["G"])
+        rows = [line[3:].rstrip().ljust(n_obs * 16) for line in stream if line.startswith("G")]
 
-    py = time_python(raw, n_obs=8)
-    nb = time_numba(raw, n_obs=8)
-
-    print(f"Python  : {py * 1000:6.2f} ms / 1000 calls")
-    if nb is None:
-        print("Numba   : not installed")
-        return
-    print(f"Numba   : {nb * 1000:6.2f} ms / 1000 calls")
-    print(f"Speedup : {py / nb:5.2f}x" if nb > 0 else "")
+    flat = np.frombuffer("".join(rows).encode("ascii"), dtype=np.uint8)
+    count = len(rows) * n_obs
+    assert flat.size == count * 16
+    expected = np.stack([_decode_sv_line(row, n_obs) for row in rows]).reshape(len(rows), -1)
+    print(f"CEBR GPS, {len(rows)} rows x {n_obs} cells, median of 21 after warm-up")
+    for name, backend in [("Numba", _jit), ("native", _native)]:
+        if not backend.is_available():
+            print(f"{name} unavailable")
+            continue
+        for kernel in ("decode_obs_batch", "decode_obs_values"):
+            decoder = getattr(backend, kernel, None)
+            if decoder is None:
+                continue
+            result = decoder(flat, len(rows), n_obs)
+            truth = expected if kernel == "decode_obs_batch" else expected[:, ::3]
+            np.testing.assert_array_equal(result, truth)
+            durations = []
+            for _ in range(21):
+                start = perf_counter_ns()
+                decoder(flat, len(rows), n_obs)
+                durations.append(perf_counter_ns() - start)
+            print(f"{name:8} {kernel:18} {median(durations) / count:7.3f} ns/cell")
 
 
 if __name__ == "__main__":

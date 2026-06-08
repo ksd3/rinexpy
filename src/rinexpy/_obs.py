@@ -117,9 +117,9 @@ class ObservationRows:
 
         if self._use_native or self._use_jit:
             packed = cells.view(np.uint8).reshape(-1)
-            if self._use_native and not self._indicators:
-                return _native.decode_obs_values(packed, n, self._fields)
             backend = _native if self._use_native else _jit
+            if not self._indicators:
+                return backend.decode_obs_values(packed, n, self._fields)
             decoded = backend.decode_obs_batch(packed, n, self._fields)
             # The optional kernels produce triples. Keep only the requested
             # outputs so missing indicators don't triple the working set.

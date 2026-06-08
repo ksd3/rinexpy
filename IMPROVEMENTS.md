@@ -43,6 +43,7 @@
 11. **Write mixed navigation products from cached arrays.** `write_nav3` handles compact and dense broadcasts, restoring the constellation layout and converting GLONASS and SBAS state vectors back to kilometres. The GPS subset of ELKO went from 54.0 to 2.1 ms in seven warm runs. `write_nav3` and `write_sp3` are available from the package root.
 12. **Decode only the numbers callers ask for in the optional native reader.** Fixed-width decimals use integer arithmetic and one division. A values-only path avoids allocating and discarding two indicator planes, and releases the Python lock while decoding. Older installed extensions still work.
 13. **Decode a whole observation cell using SSE2.** On compatible compiler targets the optional extension validates all 16 bytes in one register and combines decimal digits in groups. Unusual formats use the scalar parser. Portable builds use the same interface.
+14. **Accelerate the optional Numba reader.** Integer accumulation handles fixed decimals without temporary strings. Values-only reads avoid allocating two extra arrays. Invalid input such as `1a23` no longer becomes the plausible measurement 123. The revised `benchmarks/bench_numba.py` checks real cells against a scalar reference before timing them.
 
 ## Correctness and interoperability
 

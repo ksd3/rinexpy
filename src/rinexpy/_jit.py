@@ -1,14 +1,7 @@
 """Optional numba-jitted hot-path replacements.
 
-This module is wholly optional. If ``numba`` is not installed, importing
-it is still safe — the public functions fall back to ``None`` (callers
-check ``is_available()`` before dispatching).
-
-The current jitted kernel is :func:`decode_obs_block`, which parses the
-fixed-width per-epoch data section of a RINEX-3 OBS file. The pure-
-Python version in :mod:`rinexpy.obs3` is ~7x slower per cell on
-microbenchmarks; in end-to-end profiles the OBS3 read becomes ~1.4-1.8x
-faster overall (the rest is I/O and xarray construction).
+The fixed-width observation decoders operate on batches from both
+RINEX 2 and RINEX 3/4. Importing this module works without numba.
 
 The fast path is **off by default**. Opt in either by passing
 ``rinexobs3(..., use_jit=True)`` or by setting the environment variable
@@ -49,46 +42,77 @@ def is_enabled() -> bool:
 if _HAVE_NUMBA:
 
     @njit(cache=True)
+    def _decimal(buf: np.ndarray, start: int) -> float:
+        """Tolerate trailing spaces, integers and fields of unusual precision."""
+        i = start
+        end = start + 14
+        while i < end and buf[i] in (32, 9):
+            i += 1
+        if i == end:
+            return np.nan
+        negative = buf[i] == 45
+        if negative or buf[i] == 43:
+            i += 1
+        magnitude = 0
+        scale = 1
+        point = False
+        digit = False
+        while i < end:
+            c = buf[i]
+            if 48 <= c <= 57:
+                digit = True
+                magnitude = magnitude * 10 + (c - 48)
+                if point:
+                    scale *= 10
+            elif c == 46 and not point:
+                point = True
+            else:
+                break
+            i += 1
+        while i < end and buf[i] in (32, 9):
+            i += 1
+        if i < end or not digit:
+            return np.nan
+        value = magnitude / scale
+        return -value if negative else value
+
+    @njit(cache=True)
+    def _value(buf: np.ndarray, start: int) -> float:
+        """Parse a standard F14.3 observation exactly until the final division."""
+        if buf[start + 10] != 46:
+            for k in range(14):
+                if buf[start + k] != 32:
+                    return _decimal(buf, start)
+            return np.nan
+        i = start
+        while buf[i] == 32:
+            i += 1
+        negative = buf[i] == 45
+        if negative or buf[i] == 43:
+            i += 1
+        magnitude = 0
+        while i < start + 10:
+            c = buf[i]
+            if not 48 <= c <= 57:
+                return _decimal(buf, start)
+            magnitude = magnitude * 10 + (c - 48)
+            i += 1
+        for k in range(11, 14):
+            c = buf[start + k]
+            if not 48 <= c <= 57:
+                return _decimal(buf, start)
+            magnitude = magnitude * 10 + (c - 48)
+        value = magnitude / 1000.0
+        return -value if negative else value
+
+    @njit(cache=True)
     def _decode_one_cell(buf: np.ndarray, start: int, out: np.ndarray, row: int, col: int) -> None:
-        """Parse a single 16-byte (value, LLI, SSI) cell into ``out[row, col*3:col*3+3]``.
-
-        Fixed-width %14.3f for the value, then one digit each for LLI and
-        SSI. Blank fields stay NaN. RINEX 3 OBS values do not use
-        scientific notation (fixed format), so this parser is intentionally
-        narrow: a minus sign, a sequence of digits, an optional decimal
-        point, more digits.
-        """
-        v = 0.0
-        sign = 1.0
-        seen = False
-        point = -1
-        for i in range(14):
-            c = buf[start + i]
-            if c == 32:
-                continue
-            if c == 45:
-                sign = -1.0
-            elif c == 43:
-                sign = 1.0
-            elif c == 46:
-                point = 0
-            elif 48 <= c <= 57:
-                v = v * 10.0 + (c - 48)
-                if point >= 0:
-                    point += 1
-                seen = True
-        if seen:
-            if point > 0:
-                v /= 10.0**point
-            out[row, col * 3] = sign * v
-
+        """Write one value and both indicators, leaving no uninitialized cells."""
+        out[row, col * 3] = _value(buf, start)
         lli = buf[start + 14]
-        if 48 <= lli <= 57:
-            out[row, col * 3 + 1] = lli - 48
-
         ssi = buf[start + 15]
-        if 48 <= ssi <= 57:
-            out[row, col * 3 + 2] = ssi - 48
+        out[row, col * 3 + 1] = lli - 48 if 48 <= lli <= 57 else np.nan
+        out[row, col * 3 + 2] = ssi - 48 if 48 <= ssi <= 57 else np.nan
 
     @njit(cache=True)
     def decode_obs_block(bufs: list[np.ndarray], n_obs: int, n_sv: int) -> np.ndarray:
@@ -110,7 +134,12 @@ if _HAVE_NUMBA:
             ``(n_sv, n_obs * 3)`` float64 array; NaN for blank cells. The
             three columns per measurement are (value, LLI, SSI).
         """
-        out = np.full((n_sv, n_obs * 3), np.nan, dtype=np.float64)
+        if n_obs < 0 or n_sv < 0 or len(bufs) != n_sv:
+            raise ValueError("inconsistent observation dimensions")
+        for buf in bufs:
+            if n_obs > buf.size // 16:
+                raise ValueError("observation buffer too small")
+        out = np.empty((n_sv, n_obs * 3), dtype=np.float64)
         for s in range(n_sv):
             buf = bufs[s]
             for k in range(n_obs):
@@ -118,40 +147,30 @@ if _HAVE_NUMBA:
         return out
 
     @njit(cache=True)
+    def _check_buffer(size: int, n_lines: int, n_obs: int) -> None:
+        if n_obs < 0 or n_lines < 0 or (n_lines and n_obs > size // 16 // n_lines):
+            raise ValueError("observation buffer too small")
+
+    @njit(cache=True, nogil=True)
     def decode_obs_batch(flat: np.ndarray, n_lines: int, n_obs: int) -> np.ndarray:
-        """Batch-decode N concatenated SV lines from one contiguous bytes buffer.
-
-        Parameters
-        ----------
-        flat:
-            ``np.uint8`` buffer of shape ``(n_lines * n_obs * 16,)`` —
-            every SV line padded to the fixed width and concatenated.
-        n_lines:
-            Number of SV lines packed in ``flat``.
-        n_obs:
-            Number of measurement types (== ``Fmax`` from the header).
-
-        Returns
-        -------
-        np.ndarray
-            ``(n_lines, n_obs * 3)`` float64 array. The three columns per
-            measurement are (value, LLI, SSI).
-
-        Notes
-        -----
-        Batching the bytes-conversion to **once per file** rather than
-        once per SV is the key to making the JIT path actually faster
-        than the pure-Python loop. Per-call numba dispatch overhead is
-        ~50-100 µs; calling it once instead of once-per-SV brings that
-        cost down to negligible.
-        """
-        out = np.full((n_lines, n_obs * 3), np.nan, dtype=np.float64)
-        cell = 16
-        line_bytes = n_obs * cell
+        """Decode N concatenated rows to (n_lines, n_obs * 3) value/LLI/SSI triples."""
+        _check_buffer(flat.size, n_lines, n_obs)
+        out = np.empty((n_lines, n_obs * 3), dtype=np.float64)
         for s in range(n_lines):
-            base = s * line_bytes
+            base = s * n_obs * 16
             for k in range(n_obs):
-                _decode_one_cell(flat, base + k * cell, out, s, k)
+                _decode_one_cell(flat, base + k * 16, out, s, k)
+        return out
+
+    @njit(cache=True, nogil=True)
+    def decode_obs_values(flat: np.ndarray, n_lines: int, n_obs: int) -> np.ndarray:
+        """Decode N concatenated rows to (n_lines, n_obs) observation values."""
+        _check_buffer(flat.size, n_lines, n_obs)
+        out = np.empty((n_lines, n_obs), dtype=np.float64)
+        for s in range(n_lines):
+            base = s * n_obs * 16
+            for k in range(n_obs):
+                out[s, k] = _value(flat, base + k * 16)
         return out
 else:  # pragma: no cover
 
@@ -161,5 +180,13 @@ else:  # pragma: no cover
     def decode_obs_batch(*args, **kwargs):
         raise ImportError("numba is not installed; install with `uv add 'rinexpy[jit]'`")
 
+    decode_obs_values = decode_obs_batch
 
-__all__ = ["decode_obs_batch", "decode_obs_block", "is_available", "is_enabled"]
+
+__all__ = [
+    "decode_obs_batch",
+    "decode_obs_block",
+    "decode_obs_values",
+    "is_available",
+    "is_enabled",
+]

@@ -60,3 +60,35 @@ def test_jit_explicit_kwarg_overrides_env(monkeypatch):
     monkeypatch.setenv("RINEXPY_USE_JIT", "1")
     obs = rinexobs3(fixture("obs3.01gage.10o"), use_jit=False)
     assert obs.attrs["rinextype"] == "obs"
+
+
+def test_jit_blank_and_malformed_cells_are_not_partially_parsed():
+    import numpy as np
+
+    fields = [
+        "1234567890.987",
+        "        -0.000",
+        "          .001",
+        "       +.12345",
+        "      1a23.456",
+        "      1 23.456",
+        "        12..34",
+        "              ",
+    ]
+    flat = np.frombuffer("".join(value + "09" for value in fields).encode(), np.uint8)
+    expected = np.array([[1234567890.987, -0.0, 0.001, 0.12345], [np.nan, np.nan, np.nan, np.nan]])
+    values = _jit.decode_obs_values(flat, 2, 4)
+    np.testing.assert_array_equal(values, expected)
+    assert np.signbit(values[0, 1])
+    triples = _jit.decode_obs_batch(flat, 2, 4)
+    np.testing.assert_array_equal(triples[:, ::3], expected)
+    np.testing.assert_array_equal(triples[:, 1::3], 0)
+    np.testing.assert_array_equal(triples[:, 2::3], 9)
+
+
+@pytest.mark.parametrize("decoder", [_jit.decode_obs_values, _jit.decode_obs_batch])
+def test_jit_validates_observation_dimensions(decoder):
+    import numpy as np
+
+    with pytest.raises(ValueError, match="buffer too small"):
+        decoder(np.zeros(15, np.uint8), 1, 1)
