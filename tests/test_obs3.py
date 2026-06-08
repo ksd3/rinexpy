@@ -13,6 +13,13 @@ import rinexpy as rp
 from .conftest import fixture
 
 
+def _with_clock(truth):
+    """Extend the frozen reference with the two offsets in obs3.01gage.10o."""
+    return truth.assign_coords(
+        receiver_clock_offset=("time", [-0.123456789012, -0.123456789012], {"units": "s"})
+    )
+
+
 def test_obs3_contents():
     obs = rp.load(fixture("obs3.01gage.10o"))
     expected = {"L1C", "L2P", "C1P", "C2P", "C1C", "S1C", "S1P", "S2P"}
@@ -115,28 +122,28 @@ def test_obs3_one_system(use):
     pytest.importorskip("netCDF4")
     truth = xr.open_dataset(fixture("r3G.nc"), group="OBS")
     obs = rp.load(fixture("obs3.01gage.10o"), use=use)
-    assert obs.equals(truth)
+    assert obs.equals(_with_clock(truth))
 
 
 def test_obs3_multi_system():
     pytest.importorskip("netCDF4")
     truth = xr.open_dataset(fixture("r3GR.nc"), group="OBS")
     obs = rp.load(fixture("obs3.01gage.10o"), use=("G", "R"))
-    assert obs.equals(truth)
+    assert obs.equals(_with_clock(truth))
 
 
 def test_obs3_all_systems():
     pytest.importorskip("netCDF4")
     truth = rp.rinexobs(fixture("r3all.nc"), group="OBS")
     obs = rp.load(fixture("obs3.01gage.10o"))
-    assert obs.equals(truth)
+    assert obs.equals(_with_clock(truth))
 
 
 def test_obs3_all_indicators():
     pytest.importorskip("netCDF4")
     truth = rp.rinexobs(fixture("r3all_indicators.nc"), group="OBS")
     obs = rp.load(fixture("obs3.01gage.10o"), useindicators=True)
-    assert obs.equals(truth)
+    assert obs.equals(_with_clock(truth))
 
 
 @pytest.mark.parametrize(
@@ -199,6 +206,9 @@ def test_obs3_after_gaps_decimation_and_clock_offsets_stay_aligned():
     ds = rp.load(stream, interval=5, tlim=("2019-07-19T00:00:01", "2019-07-19T00:00:25"))
     assert ds.C1C.values[:, 0].tolist() == [2, 3, 5]
     np.testing.assert_equal(ds.attrs["time_offset"], [2e-12, np.nan, -5e-12])
+    selection = ds.sel(time=ds.time.values[[2, 0]])
+    np.testing.assert_equal(selection.receiver_clock_offset.values, [-5e-12, 2e-12])
+    assert selection.receiver_clock_offset.units == "s"
 
 
 def test_obs3_short_count_preserves_negative_clock_offset():

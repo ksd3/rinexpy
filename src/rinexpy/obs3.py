@@ -19,7 +19,13 @@ import xarray as xr
 from . import _jit, _native
 from ._common import determine_time_system
 from ._io import opener
-from ._obs import ObservationRows, assemble_observations, attach_station_attrs
+from ._obs import (
+    ObservationRows,
+    assemble_observations,
+    attach_epoch_coords,
+    attach_station_attrs,
+    receiver_offset,
+)
 from ._time import normalize_interval, normalize_tlim, observation_bounds, parse_obs3_epoch_ns
 from ._types import FileLike, MeasSelection, SystemSelection, TimeLimit
 from .headers import obsheader3
@@ -92,8 +98,10 @@ def rinexobs3(
         label, plus measurement-specific ``ssi``/``lli`` columns when
         ``useindicators`` is set. RINEX 4.02 timestamps with extra digits
         are split into a ``datetime64[ns]`` time and a ``time_residual_ps``
-        coordinate giving the remaining 0 to 999 picoseconds. Optional
-        RINEX 4 receiver clock offsets are also coordinates, in seconds.
+        coordinate giving the remaining 0 to 999 picoseconds. The optional
+        ``receiver_clock_offset`` coordinate gives seconds per epoch, with
+        NaN for missing entries. The legacy ``attrs["time_offset"]`` list
+        describes the original load.
         Each variable's ``systems`` attribute lists the constellations
         declaring that signal, including signals missing in the selected
         time range. When a power failure was reported, ``epoch_flag`` is 1 at the
@@ -234,14 +242,9 @@ def _iter_obs3_epochs(
         if verbose:
             print(t_ns, end="\r")
 
-        offset = None
-        if len(line) > 40:
-            try:
-                # Some receivers start the optional F15.12 one column
-                # early after a two-character satellite count.
-                offset = float(line[40:56])
-            except ValueError:
-                pass
+        # Some receivers start the optional F15.12 one column
+        # early after a two-character satellite count.
+        offset = receiver_offset(line[40:56])
 
         svs: list[str] = []
         raws: list[str] = []
@@ -305,17 +308,8 @@ def _assemble_obs3(
     data = assemble_observations(
         list(systems.values()), times, measurements + lli + ssi, systems=declared_by
     )
-    if any(t is not None for t in offsets):
-        data.attrs["time_offset"] = [t if t is not None else np.nan for t in offsets]
-        if hdr["version"] >= 4:
-            data.coords["receiver_clock_offset"] = (
-                "time",
-                data.attrs["time_offset"],
-                {"units": "s"},
-            )
+    attach_epoch_coords(data, offsets, flags)
     _add_residuals(data, residuals)
-    if any(flags):
-        data.coords["epoch_flag"] = ("time", np.asarray(flags, dtype=np.int8))
     return data
 
 
@@ -402,12 +396,15 @@ def obstime3(
     """Read just the RINEX 3/4 observation epochs, excluding special events.
 
     The default returns a NumPy ``datetime64[us]`` array in file order.
-    Set ``precise=True`` for an xarray ``datetime64[ns]`` DataArray. If
+    Set ``precise=True`` for an xarray ``datetime64[ns]`` DataArray with
+    optional receiver offset and flag coordinates. If
     RINEX 4.02 extra digits are present the ``time_residual_ps`` coordinate
     gives the remaining 0 to 999 picoseconds for each epoch.
     """
     times_ns: list[int] = []
     residuals: list[int | None] = []
+    offsets: list[float | None] = []
+    flags: list[int] = []
     with opener(fn) as f:
         has_ps = precise and obsheader3(f)["version"] >= 4.02
         for line in f:
@@ -424,10 +421,14 @@ def obstime3(
                 extra_ns, residual = _extra_digits(line)
                 ns += extra_ns
                 residuals.append(residual)
+            if precise:
+                offsets.append(receiver_offset(line[40:56]))
+                flags.append(int(line[31]))
             times_ns.append(ns)
     arr_ns = np.asarray(times_ns, dtype="int64").view("datetime64[ns]")
     if precise:
         data = xr.DataArray(arr_ns, dims="time", coords={"time": arr_ns}, name="time")
+        attach_epoch_coords(data, offsets, flags)
         _add_residuals(data, residuals)
         return data
     return arr_ns.astype("datetime64[us]")

@@ -19,7 +19,13 @@ import xarray as xr
 from . import _jit, _native
 from ._common import check_ram, check_unique_times, determine_time_system
 from ._io import opener
-from ._obs import ObservationRows, assemble_observations, attach_station_attrs
+from ._obs import (
+    ObservationRows,
+    assemble_observations,
+    attach_epoch_coords,
+    attach_station_attrs,
+    receiver_offset,
+)
 from ._time import (
     datetime_to_ns,
     normalize_interval,
@@ -67,9 +73,10 @@ def rinexobs2(
     xarray.Dataset
         Combined dataset with ``time`` and ``sv`` coords, one data variable
         per observation type (plus optional ``L1lli`` / ``C1ssi`` columns
-        when ``useindicators`` is set). Receiver clock offsets, if present,
-        are stored in ``attrs["time_offset"]`` in seconds. The optional
-        ``epoch_flag`` coordinate marks power failures with 1.
+        when ``useindicators`` is set). The optional ``receiver_clock_offset``
+        coordinate gives seconds per epoch, with NaN for missing entries.
+        The legacy ``attrs["time_offset"]`` list describes the original load.
+        The optional ``epoch_flag`` coordinate marks power failures with 1.
 
     Raises
     ------
@@ -153,7 +160,7 @@ def _iter_obs2_chunks(
                 use_jit=not native and _jit.is_enabled(),
             )
             times: list[int] = []
-            offsets: list[float] = []
+            offsets: list[float | None] = []
             flags: list[int] = []
             for t_ns, line, count in batch:
                 if verbose:
@@ -183,11 +190,7 @@ def _iter_obs2_chunks(
                             readline()
                 times.append(t_ns)
                 flags.append(int(line[28]))
-                clock = line[68:80].strip()
-                try:
-                    offsets.append(float(clock) if clock else np.nan)
-                except ValueError:
-                    offsets.append(np.nan)
+                offsets.append(receiver_offset(line[68:80]))
 
             if not times and chunk_size is not None:
                 return
@@ -203,7 +206,7 @@ def _assemble_obs2(
     group: ObservationRows,
     times: list[int],
     names: list[str],
-    offsets: list[float],
+    offsets: list[float | None],
     flags: list[int],
     fn: FileLike,
 ) -> xr.Dataset:
@@ -222,12 +225,11 @@ def _assemble_obs2(
             obs = obs.isel(time=keep_time, sv=keep_sv)
         # Keep receiver metadata aligned with the actual output times,
         # including when a measurement filter removed whole epochs.
-        kept_offsets = np.asarray(offsets)[keep_time]
-        if np.isfinite(kept_offsets).any():
-            obs.attrs["time_offset"] = kept_offsets.tolist()
-        kept_flags = np.asarray(flags, dtype=np.int8)[keep_time]
-        if kept_flags.any():
-            obs.coords["epoch_flag"] = ("time", kept_flags)
+        attach_epoch_coords(
+            obs,
+            np.asarray(offsets, dtype=np.float64)[keep_time],
+            np.asarray(flags, dtype=np.int8)[keep_time],
+        )
     else:
         obs = _empty_observations(names)
     return obs
@@ -423,18 +425,26 @@ def obstime2(
 
     The default returns a NumPy ``datetime64[us]`` array. Set
     ``precise=True`` for an xarray ``datetime64[ns]`` DataArray retaining
-    the seventh fractional digit.
+    the seventh fractional digit and optional receiver offset and flag
+    coordinates.
     """
     times: list[int] = []
+    offsets: list[float | None] = []
+    flags: list[int] = []
     with opener(fn) as f:
         hdr = obsheader2(f)
-        for t_ns, _, count in _epoch_headers(f, hdr["Nl_sv"]):
+        for t_ns, line, count in _epoch_headers(f, hdr["Nl_sv"]):
             times.append(t_ns)
+            if precise:
+                offsets.append(receiver_offset(line[68:80]))
+                flags.append(int(line[28]))
             _skip_block(f, count, hdr["Nl_sv"])
     arr = np.asarray(times, dtype=np.int64).view("datetime64[ns]")
     check_unique_times(arr)
     if precise:
-        return xr.DataArray(arr, dims="time", coords={"time": arr}, name="time")
+        data = xr.DataArray(arr, dims="time", coords={"time": arr}, name="time")
+        attach_epoch_coords(data, offsets, flags)
+        return data
     return arr.astype("datetime64[us]")
 
 

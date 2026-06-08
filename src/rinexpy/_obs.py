@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Hashable, Mapping, Sequence
 from typing import Any
 
@@ -34,6 +35,36 @@ def attach_station_attrs(data: xr.Dataset, header: Mapping[Hashable, Any]) -> No
         value = header.get(label, "")[:60].rstrip()
         if value:
             data.attrs[key] = value
+
+
+def receiver_offset(field: str) -> float | None:
+    """Read the optional offset in seconds. Missing or damaged fields stay unknown."""
+    if field.strip():
+        try:
+            offset = float(field)
+            if math.isfinite(offset):
+                return offset
+        except ValueError:
+            pass
+    return None
+
+
+def attach_epoch_coords(
+    data: xr.Dataset | xr.DataArray,
+    offsets: Sequence[float | None] | np.ndarray,
+    flags: Sequence[int] | np.ndarray,
+) -> None:
+    """Keep optional receiver metadata aligned through slicing and reordering."""
+    clocks = np.asarray(offsets, dtype=np.float64)
+    if np.isfinite(clocks).any():
+        data.coords["receiver_clock_offset"] = ("time", clocks, {"units": "s"})
+        # Preserve the original API on bulk reads. Only the coordinate
+        # tracks later changes to the time axis.
+        if isinstance(data, xr.Dataset):
+            data.attrs["time_offset"] = clocks.tolist()
+    epoch_flags = np.asarray(flags, dtype=np.int8)
+    if epoch_flags.any():
+        data.coords["epoch_flag"] = ("time", epoch_flags)
 
 
 def _numbers(cells: np.ndarray) -> np.ndarray:

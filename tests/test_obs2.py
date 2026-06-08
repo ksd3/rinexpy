@@ -14,6 +14,11 @@ from rinexpy.obs2 import _iter_obs2_chunks
 from .conftest import fixture
 
 
+def _with_clock(truth):
+    """Extend the frozen reference with the two offsets in demo.10o."""
+    return truth.assign_coords(receiver_clock_offset=("time", [-0.12345, -0.12345], {"units": "s"}))
+
+
 def test_obs2_fast_slow_equal():
     fn = fixture("minimal2.10o")
     fast = rp.load(fn, fast=True)
@@ -114,7 +119,7 @@ def test_obs2_all_systems(use):
     pytest.importorskip("netCDF4")
     truth = xr.open_dataset(fixture("r2all.nc"), group="OBS")
     obs = rp.load(fixture("demo.10o"), use=use)
-    assert obs.equals(truth)
+    assert obs.equals(_with_clock(truth))
     assert obs.position == approx([4789028.4701, 176610.0133, 4195017.031])
 
 
@@ -123,28 +128,28 @@ def test_obs2_one_system(use):
     pytest.importorskip("netCDF4")
     truth = xr.open_dataset(fixture("r2G.nc"), group="OBS")
     obs = rp.load(fixture("demo.10o"), use=use)
-    assert obs.equals(truth)
+    assert obs.equals(_with_clock(truth))
 
 
 def test_obs2_multi_system():
     pytest.importorskip("netCDF4")
     truth = xr.open_dataset(fixture("r2GR.nc"), group="OBS")
     obs = rp.load(fixture("demo.10o"), use=("G", "R"))
-    assert obs.equals(truth)
+    assert obs.equals(_with_clock(truth))
 
 
 def test_obs2_indicators():
     pytest.importorskip("netCDF4")
     obs = rp.load(fixture("demo.10o"), useindicators=True)
     truth = rp.rinexobs(fixture("r2all_indicators.nc"), group="OBS")
-    assert obs.equals(truth)
+    assert obs.equals(_with_clock(truth))
 
 
 def test_obs2_meas_indicators():
     pytest.importorskip("netCDF4")
     obs = rp.load(fixture("demo.10o"), meas="C1", useindicators=True)
     truth = rp.rinexobs(fixture("r2_C1_indicators.nc"), group="OBS")
-    assert obs.equals(truth)
+    assert obs.equals(_with_clock(truth))
 
 
 @pytest.mark.parametrize(
@@ -289,6 +294,9 @@ def test_obs2_receiver_clock_offsets_and_power_flag_follow_retained_epochs():
     ds = rp.load(_obs2_stream(body))
     assert ds.epoch_flag.values.tolist() == [0, 1, 0]
     np.testing.assert_equal(ds.attrs["time_offset"], [2e-9, -4e-9, np.nan])
+    selection = ds.isel(time=[2, 1, 0])
+    np.testing.assert_equal(selection.receiver_clock_offset.values, [np.nan, -4e-9, 2e-9])
+    assert selection.receiver_clock_offset.units == "s"
     assert rp.load(fixture("14601736.18o")).attrs["receiver_clock_offset_applied"] == 0
 
 
