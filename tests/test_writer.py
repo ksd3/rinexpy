@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+from io import StringIO
+
+import numpy as np
 import pytest
+import xarray as xr
 
 import rinexpy as rp
 from rinexpy.writer import to_rinex_obs
@@ -35,3 +39,108 @@ def test_writer_rejects_bad_version(tmp_path):
     src = rp.load(fixture("demo.10o"))
     with pytest.raises(ValueError):
         to_rinex_obs(src, tmp_path / "x.rnx", version=4)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "demo.10o",
+        "obs3.01gage.10o",
+        "obs3.05gage.19o",
+        "ab430140.18o.zip",
+        "ABMF00GLP_R_20181330000_01D_30S_MO.zip",
+        "P43300USA_R_20190012056_17M_15S_MO.crx",
+    ],
+)
+def test_writer_preserves_signals_indicators_and_equipment(name, tmp_path):
+    obs = rp.load(fixture(name), useindicators=True)
+    file = to_rinex_obs(obs.transpose("sv", "time"), tmp_path / "export.obs")
+    reread = rp.load(file, useindicators=True)
+    xr.testing.assert_equal(obs, reread)
+    for field in (
+        "marker_name",
+        "observer_agency",
+        "antenna",
+        "antenna_delta_hen",
+        "receiver",
+        "time_system",
+        "time_offset",
+        "receiver_clock_offset_applied",
+    ):
+        np.testing.assert_equal(obs.attrs.get(field), reread.attrs.get(field))
+    for code in obs:
+        assert obs[code].attrs.get("systems") == reread[code].attrs.get("systems")
+    for line in file.read_text().splitlines():
+        assert len(line) == 80
+        if line.endswith("END OF HEADER       "):
+            break
+
+
+def test_obs2_continuations_multi_digit_counts_and_negative_clock(tmp_path):
+    source = rp.load(fixture("demo.10o"), useindicators=True)
+    # More than nine codes, twelve satellites and five fields per record.
+    source = source.assign(D1=source.L1, D2=source.L2, D5=source.L2)
+    output = to_rinex_obs(source, tmp_path / "a.10o")
+    lines = output.read_text().splitlines()
+    assert all(len(line) <= 80 for line in lines)
+    assert len([s for s in lines if "# / TYPES OF OBSERV" in s]) == 2
+    epoch = next(i for i, row in enumerate(lines) if "END OF HEADER" in row) + 1
+    assert lines[epoch][68:] == "-0.123450000"
+    assert lines[epoch + 1].startswith(" " * 32)
+    # D1/D2/D5 are written with blank signal strength.
+    reread = rp.load(output, useindicators=True)
+    xr.testing.assert_equal(source, reread[list(source)])
+
+
+@pytest.mark.parametrize("version, code", [(2, "L1"), (3, "L1C")])
+def test_writer_preserves_submicrosecond_timing_power_and_lli(tmp_path, version, code):
+    times = np.array(
+        ["2019-01-01T12:34:05.0000001", "2019-01-01T12:34:05.9999999"], dtype="datetime64[ns]"
+    )
+    obs = xr.Dataset(
+        {
+            code: (("time", "sv"), [[1.123], [0.0]]),
+            code + "lli": (("time", "sv"), [[1.0], [0.0]]),
+            code + "ssi": (("time", "sv"), [[np.nan], [9.0]]),
+        },
+        coords={"sv": ["G07"], "time": times, "epoch_flag": ("time", [0, 1])},
+        attrs={"time_system": "GPS"},
+    )
+    path = to_rinex_obs(obs, tmp_path / "precision.obs", version=version)
+    reread = rp.load(path, useindicators=True)
+    xr.testing.assert_equal(obs, reread)
+    header = rp.rinexheader(path)
+    assert header["t1"].microsecond == 999999
+
+
+def test_failed_export_preserves_existing_file(tmp_path):
+    obs = rp.load(fixture("obs3.01gage.10o"), useindicators=True)
+    output = tmp_path / "known-good.rnx"
+    output.write_text("previous file")
+    obs["C1C"].values[-1, 0] = 1e12
+    with pytest.raises(ValueError, match="width"):
+        to_rinex_obs(obs, output)
+    assert output.read_text() == "previous file"
+    assert list(tmp_path.iterdir()) == [output]
+
+
+def test_writer_refuses_to_guess_tracking_codes_or_truncate_times(tmp_path):
+    out = tmp_path / "x.obs"
+    obs = rp.load(fixture("demo.10o"))
+    with pytest.raises(ValueError, match="observation code"):
+        to_rinex_obs(obs, out, version=3)
+    with pytest.raises(ValueError, match="precision"):
+        to_rinex_obs(obs.assign_coords(time=obs.time + np.timedelta64(1, "ns")), out)
+    assert not out.exists()
+
+
+def test_export_interoperates_with_rnxcmp(tmp_path):
+    hatanaka = pytest.importorskip("hatanaka")
+    for source in ("demo.10o", "obs3.05gage.19o"):
+        obs = rp.load(fixture(source), useindicators=True)
+        out = to_rinex_obs(obs, tmp_path / "observations.rnx")
+        compressed = hatanaka.rnx2crx(out.read_bytes())
+        expanded = hatanaka.crx2rnx(compressed)
+        xr.testing.assert_equal(
+            rp.load(StringIO(expanded.decode("ascii")), useindicators=True), obs
+        )

@@ -1,222 +1,293 @@
-"""RINEX OBS / NAV writer.
+"""Write filtered RINEX observations from a labelled xarray dataset.
 
-Round-trips a parsed ``xarray.Dataset`` back to a RINEX 2 / RINEX 3 OBS
-file. Sufficient for the read-modify-write workflow (filter, decimate,
-re-emit), not a full-fidelity replacement for the source bytes — header
-records that aren't in our dataset attrs (e.g. comments) are dropped.
-
-Usage:
-
-.. code-block:: python
-
-    obs = rinexpy.load("input.18o", tlim=("2018-07-29", "2018-07-30"))
-    rinexpy.to_rinex_obs(obs, "filtered.18o", version=2)
+Rebuild the observation header from retained metadata and the selected
+signals. Source comments, special event records and arbitrary headers that
+are absent from the dataset cannot be reconstructed.
 """
 
 from __future__ import annotations
 
+import re
+from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import TextIO
 
 import numpy as np
 import xarray as xr
+
+from ._obs import _STATION_FIELDS
+
+_BLANK = " " * 16
+
+
+def _record(label: str, value: str = "") -> str:
+    if len(value) > 60 or "\n" in value or "\r" in value:
+        raise ValueError(f"invalid or overlong {label} header field")
+    return f"{value:<60}{label:<20}\n"
+
+
+def _observation_types(obs: xr.Dataset, svs: list[str], version: int) -> dict[str, list[str]]:
+    """Group fields by constellation, including declared but currently missing signals."""
+    # A constellation can be declared without a visible satellite in a
+    # short slice. Such codes still belong in a round-tripped header.
+    declared_systems = {sv[0] for sv in svs}
+    if version != 2:
+        for var in obs.data_vars.values():
+            declared_systems.update(var.attrs.get("systems", ""))
+    systems = sorted(declared_systems)
+    if any(not re.fullmatch("[A-Z]", system) for system in systems):
+        raise ValueError("invalid constellation code")
+    fields: dict[str, list[str]] = {s: [] for s in systems}
+    for key, array in obs.data_vars.items():
+        name = str(key)
+        if name.endswith(("lli", "ssi")) or set(array.dims) != {"time", "sv"}:
+            continue
+        if not re.fullmatch("[A-Z][0-9]" if version == 2 else "[A-Z][0-9][A-Z0-9]", name):
+            raise ValueError(f"invalid RINEX {version} observation code {name!r}")
+        declared = array.attrs.get("systems") if version != 2 else None
+        for system in systems:
+            if declared is None or system in declared:
+                fields[system].append(name)
+    if not any(fields.values()):
+        raise ValueError("no observation codes for the selected satellites")
+    return fields
+
+
+def _type_records(fields: dict[str, list[str]], version: int) -> Iterator[str]:
+    if version == 2:
+        codes = next(iter(fields.values()))
+        for start in range(0, len(codes), 9):
+            prefix = f"{len(codes):6d}" if start == 0 else " " * 6
+            suffix = "".join(f"{code:>6}" for code in codes[start : start + 9])
+            yield _record("# / TYPES OF OBSERV", prefix + suffix)
+    else:
+        for system, codes in fields.items():
+            if len(codes) > 999:
+                raise ValueError("more than 999 observation codes for one constellation")
+            for start in range(0, len(codes), 13):
+                prefix = f"{system}{len(codes):5d}" if start == 0 else " " * 6
+                suffix = "".join(f" {code}" for code in codes[start : start + 13])
+                yield _record("SYS / # / OBS TYPES", prefix + suffix)
+
+
+def _header(
+    obs: xr.Dataset, fields: dict[str, list[str]], version: int, times: np.ndarray
+) -> Iterator[str]:
+    revision = 2.11 if version == 2 else 3.05
+    system = next(iter(fields)) if len(fields) == 1 else "M"
+    yield _record("RINEX VERSION / TYPE", f"{revision:9.2f}           OBSERVATION DATA    {system}")
+    yield _record("PGM / RUN BY / DATE", "rinexpy             rinexpy")
+    attrs = obs.attrs
+    for label, key in _STATION_FIELDS.items():
+        if key == "marker_type" and version == 2:
+            continue
+        if key == "antenna_delta_hen" and "position" in attrs:
+            xyz = np.asarray(attrs["position"], dtype=float)
+            coords = "".join(f"{x:14.4f}" for x in xyz)
+            if xyz.shape != (3,) or not np.isfinite(xyz).all() or len(coords) != 42:
+                raise ValueError("invalid approximate position")
+            yield _record("APPROX POSITION XYZ", coords)
+        if key in attrs:
+            yield _record(label, str(attrs[key]))
+    yield from _type_records(fields, version)
+    if times.size > 1:
+        intervals = np.diff(times.astype(np.int64))
+        if (
+            (intervals == intervals[0]).all()
+            and 0 < intervals[0] < 10**14
+            and intervals[0] % 10**6 == 0
+        ):
+            yield _record("INTERVAL", f"{intervals[0] / 1e9:10.3f}")
+    for label, stamp in (("TIME OF FIRST OBS", times[0]), ("TIME OF LAST OBS", times[-1])):
+        dt = stamp.astype("datetime64[s]").astype(datetime)
+        seconds = dt.second + int(stamp.astype(np.int64)) % 10**9 / 1e9
+        yield _record(
+            label,
+            f"{dt.year:6d}{dt.month:6d}{dt.day:6d}{dt.hour:6d}{dt.minute:6d}"
+            f"{seconds:13.7f}     {attrs.get('time_system', ''):3s}",
+        )
+    if "receiver_clock_offset_applied" in attrs:
+        yield _record("RCV CLOCK OFFS APPL", f"{int(attrs['receiver_clock_offset_applied']):6d}")
+    yield _record("END OF HEADER")
+
+
+def _epoch(
+    stamp: np.datetime64, version: int, satellites: list[str], flag: int, offset: float
+) -> str:
+    dt = stamp.astype("datetime64[s]").astype(datetime)
+    ns = int(stamp.astype(np.int64)) % 10**9
+    if ns % 100:
+        raise ValueError(f"timestamp {stamp} exceeds RINEX {version} precision")
+    seconds = dt.second + ns / 1e9
+    count = len(satellites)
+    if count > 999:
+        raise ValueError("more than 999 satellites at one epoch")
+    trailer = f"{seconds:11.7f}  {flag:1d}{count:3d}"
+    if version == 2:
+        if not 1980 <= dt.year < 2080:
+            raise ValueError("RINEX 2 supports years 1980 through 2079")
+        row = f" {dt.year % 100:02d} {dt.month:2d} {dt.day:2d} {dt.hour:2d} {dt.minute:2d}"
+        row += trailer + "".join(satellites[:12])
+        if offset == offset:
+            row = row.ljust(68) + f"{offset:12.9f}"
+            if len(row) != 80:
+                raise ValueError("RINEX 2 clock offset overflow")
+        for i in range(12, count, 12):
+            row += "\n" + " " * 32 + "".join(satellites[i : i + 12])
+    else:
+        row = f"> {dt.year:04d} {dt.month:02d} {dt.day:02d} {dt.hour:02d} {dt.minute:02d}" + trailer
+        if offset == offset:
+            row = row.ljust(41) + f"{offset:15.12f}"
+            if len(row) != 56:
+                raise ValueError("clock offset overflow")
+    return row + "\n"
+
+
+def _epoch_values(obs: xr.Dataset, name: str, default: object) -> np.ndarray:
+    if name in obs.coords:
+        if obs[name].dims != ("time",):
+            raise ValueError(f"{name} must have dimension time")
+        values = obs[name].values
+    else:
+        values = np.asarray(default)
+    if values.ndim == 0:
+        return np.full(obs.sizes["time"], values)
+    if values.shape != (obs.sizes["time"],):
+        raise ValueError(f"{name} is not aligned with the observation times")
+    return values
+
+
+def _column(obs: xr.Dataset, name: str) -> np.ndarray:
+    array = obs[name]
+    if set(array.dims) != {"time", "sv"}:
+        raise ValueError(f"{name} must have dimensions time and sv")
+    data = np.asarray(array.transpose("time", "sv").values, dtype=float)
+    if np.isinf(data).any():
+        raise ValueError(f"non-finite {name} observation")
+    return data
+
+
+def _observations(
+    obs: xr.Dataset, svs: list[str], fields: dict[str, list[str]]
+) -> tuple[dict[str, np.ndarray], np.ndarray]:
+    """Cache array views and identify populated satellite rows in one pass."""
+    columns = {}
+    present = np.zeros((obs.sizes["time"], len(svs)), dtype=bool)
+    for name in dict.fromkeys(code for codes in fields.values() for code in codes):
+        allowed = np.array([name in fields[sv[0]] for sv in svs])
+        for suffix in ("", "lli", "ssi"):
+            key = name + suffix
+            if key not in obs:
+                continue
+            values = _column(obs, key)
+            valid = ~np.isnan(values)
+            if not allowed.all() and valid[:, ~allowed].any():
+                raise ValueError(f"{key} has data outside its declared systems")
+            present |= valid
+            if suffix:
+                digits = values[valid]
+                if ((digits < 0) | (digits > 9) | (digits != np.floor(digits))).any():
+                    raise ValueError(f"{key} indicators must be single digits")
+            columns[key] = values
+    return columns, present
+
+
+def _write_obs(obs: xr.Dataset, stream: TextIO, version: int) -> None:
+    if any(key not in obs.coords or obs[key].dims != (key,) for key in ("time", "sv")):
+        raise ValueError("OBS dataset must have time and sv coords")
+    if obs.time.dtype.kind != "M":
+        raise ValueError("observation time must contain datetime64 values")
+    svs = obs.sv.values.astype(str).tolist()
+    if len(svs) != len(set(svs)) or any(not re.fullmatch("[A-Z][0-9]{2}", sv) for sv in svs):
+        raise ValueError("expected unique three-character satellite IDs")
+    fields = _observation_types(obs, svs, version)
+    times = obs.time.values.astype("datetime64[ns]")
+    if np.isnat(times).any():
+        raise ValueError("missing observation time")
+    offsets = _epoch_values(obs, "receiver_clock_offset", obs.attrs.get("time_offset", np.nan))
+    if np.isinf(offsets).any():
+        raise ValueError("invalid receiver clock offset")
+    flags = _epoch_values(obs, "epoch_flag", 0)
+    if not np.isin(flags, (0, 1)).all():
+        raise ValueError("only observation epoch flags 0 and 1 can be written")
+    columns, present = _observations(obs, svs, fields)
+    keep = np.flatnonzero(present.any(axis=1))
+    if keep.size == 0:
+        raise ValueError("no observations to write")
+    stream.writelines(_header(obs, fields, version, times[keep]))
+    layouts = {
+        system: [(columns[c], columns.get(c + "lli"), columns.get(c + "ssi")) for c in codes]
+        for system, codes in fields.items()
+    }
+    for t in keep.tolist():
+        indices = np.flatnonzero(present[t]).tolist()
+        satellites = [svs[j] for j in indices]
+        stream.write(_epoch(times[t], version, satellites, int(flags[t]), offsets[t]))
+        for j, sv in zip(indices, satellites, strict=True):
+            row = []
+            for values, lli, ssi in layouts[sv[0]]:
+                value = values[t, j]
+                if lli is None and ssi is None:
+                    cell = f"{value:14.3f}  " if value == value else _BLANK
+                else:
+                    loss = " " if lli is None or np.isnan(lli[t, j]) else str(int(lli[t, j]))
+                    strength = " " if ssi is None or np.isnan(ssi[t, j]) else str(int(ssi[t, j]))
+                    cell = (f"{value:14.3f}" if value == value else " " * 14) + loss + strength
+                if len(cell) != 16:
+                    raise ValueError(f"measurement {value} for {sv} exceeds RINEX field width")
+                row.append(cell)
+            if version == 2:
+                for i in range(0, len(row), 5):
+                    stream.write("".join(row[i : i + 5]) + "\n")
+            else:
+                stream.write(sv + "".join(row) + "\n")
 
 
 def to_rinex_obs(
     obs: xr.Dataset,
     fn: Path | str,
     *,
-    version: int = 3,
+    version: int | None = None,
 ) -> Path:
-    """Write a parsed OBS dataset back to a RINEX file.
+    """Write a filtered or edited observation dataset as RINEX text.
 
     Parameters
     ----------
     obs:
-        Dataset returned by :func:`rinexpy.rinexobs` (or filtered).
+        Dataset returned by :func:`rinexpy.rinexobs`. Load with
+        ``useindicators=True`` to retain loss-of-lock and strength indicators.
+        Epochs without observations in the selected systems are omitted.
     fn:
-        Output path.
+        Destination path. Replaced only when the whole export succeeds.
     version:
-        Either ``2`` (RINEX 2.11) or ``3`` (RINEX 3.04). Default 3.
+        Major version 2 (2.11) or 3 (3.05). Defaults to the input version,
+        or 3 for unlabelled data. Observation codes must be appropriate for
+        the destination format. Tracking modes cannot be inferred from
+        two-character codes.
 
     Returns
     -------
     pathlib.Path
-        The (resolved) output path.
+        Output path.
 
     Raises
     ------
     ValueError
-        If ``version`` is not 2 or 3, or the dataset lacks ``time``/``sv``
-        coords.
+        For an unsupported version, incompatible layout or overflowing
+        fixed-width field. Measurements are rounded to three decimal places.
     """
+    version = int(obs.attrs.get("version", 3)) if version is None else version
     if version not in {2, 3}:
         raise ValueError(f"unsupported RINEX version {version}")
-    if "time" not in obs.coords or "sv" not in obs.coords:
-        raise ValueError("OBS dataset must have time and sv coords")
-
     out = Path(fn).expanduser()
-    if version == 3:
-        text = _format_obs3(obs)
-    else:
-        text = _format_obs2(obs)
-    out.write_text(text)
+    with TemporaryDirectory(dir=out.parent) as directory:
+        path = Path(directory) / out.name
+        with path.open("w", encoding="ascii", newline="\n") as stream:
+            _write_obs(obs, stream, version)
+        path.replace(out)
     return out
-
-
-def _format_header_field(label: str, content: str) -> str:
-    """Pad ``content`` to 60 chars and append the right-justified ``label``."""
-    return f"{content[:60]:<60}{label:<20}\n"
-
-
-def _format_obs3(obs: xr.Dataset) -> str:
-    """Write a RINEX-3 OBS file body."""
-    out: list[str] = []
-    # Header.
-    out.append(
-        _format_header_field(
-            "RINEX VERSION / TYPE",
-            f"{3.04:9.2f}           OBSERVATION DATA    M (MIXED)",
-        )
-    )
-    out.append(
-        _format_header_field("PGM / RUN BY / DATE", "rinexpy             rinexpy             ")
-    )
-    if "position" in obs.attrs:
-        x, y, z = obs.attrs["position"][:3]
-        out.append(_format_header_field("APPROX POSITION XYZ", f"{x:14.4f}{y:14.4f}{z:14.4f}"))
-    if obs.time.size:
-        first = np.datetime64(obs.time.values[0], "us").astype(datetime)
-        sys_name = obs.attrs.get("time_system", "GPS")
-        out.append(
-            _format_header_field(
-                "TIME OF FIRST OBS",
-                f"{first.year:6d}{first.month:6d}{first.day:6d}"
-                f"{first.hour:6d}{first.minute:6d}{first.second:13.7f}"
-                f"     {sys_name:<3}",
-            )
-        )
-    # Group data variables by leading letter (assumed system-pure for now).
-    sys_letters = sorted({sv[0] for sv in obs.sv.values})
-    fields_by_sys: dict[str, list[str]] = {sk: [] for sk in sys_letters}
-    for v in obs.data_vars:
-        # Skip indicator (lli/ssi) columns - we only emit the value column.
-        if v.endswith(("lli", "ssi")):
-            continue
-        for sk in sys_letters:
-            fields_by_sys[sk].append(v)
-    for sk in sys_letters:
-        labels = fields_by_sys[sk]
-        cont = "".join(f" {lab:<3}" for lab in labels)
-        out.append(
-            _format_header_field(
-                "SYS / # / OBS TYPES",
-                f"{sk}{len(labels):5d}{cont}",
-            )
-        )
-    out.append(_format_header_field("END OF HEADER", ""))
-
-    # Data section.
-    times = obs.time.values
-    svs = obs.sv.values
-    fields = [v for v in obs.data_vars if not v.endswith(("lli", "ssi"))]
-    arrs = {v: obs[v].values for v in fields}
-
-    for ti, t in enumerate(times):
-        dt = np.datetime64(t, "ns").astype("datetime64[us]").astype(datetime)
-        # Find which SVs have any non-NaN data this epoch.
-        present = [
-            sv
-            for sj, sv in enumerate(svs)
-            if any(
-                np.isfinite(arrs[v][ti, sj]) for v in fields if v in fields_by_sys.get(sv[0], [])
-            )
-        ]
-        if not present:
-            continue
-        secs = dt.second + dt.microsecond / 1e6
-        out.append(
-            f"> {dt.year:4d} {dt.month:02d} {dt.day:02d} "
-            f"{dt.hour:02d} {dt.minute:02d}{secs:11.7f}  0"
-            f"{len(present):3d}\n"
-        )
-        for sv in present:
-            sk = sv[0]
-            row = [f"{sv:<3}"]
-            for v in fields_by_sys.get(sk, []):
-                sj = int(np.where(svs == sv)[0][0])
-                val = arrs[v][ti, sj]
-                if np.isfinite(val):
-                    row.append(f"{val:14.3f}  ")
-                else:
-                    row.append(" " * 16)
-            out.append("".join(row) + "\n")
-    return "".join(out)
-
-
-def _format_obs2(obs: xr.Dataset) -> str:
-    """Write a RINEX-2.11 OBS file body."""
-    out: list[str] = []
-    out.append(
-        _format_header_field(
-            "RINEX VERSION / TYPE",
-            f"{2.11:9.2f}           OBSERVATION DATA    M (MIXED)",
-        )
-    )
-    out.append(
-        _format_header_field("PGM / RUN BY / DATE", "rinexpy             rinexpy             ")
-    )
-    if "position" in obs.attrs:
-        x, y, z = obs.attrs["position"][:3]
-        out.append(_format_header_field("APPROX POSITION XYZ", f"{x:14.4f}{y:14.4f}{z:14.4f}"))
-    if obs.time.size:
-        first = np.datetime64(obs.time.values[0], "us").astype(datetime)
-        sys_name = obs.attrs.get("time_system", "GPS")
-        out.append(
-            _format_header_field(
-                "TIME OF FIRST OBS",
-                f"{first.year:6d}{first.month:6d}{first.day:6d}"
-                f"{first.hour:6d}{first.minute:6d}{first.second:13.7f}"
-                f"     {sys_name:<3}",
-            )
-        )
-    fields = [v for v in obs.data_vars if not v.endswith(("lli", "ssi"))]
-    n_obs = len(fields)
-    types_str = "".join(f"    {f:<2}" for f in fields)
-    out.append(_format_header_field("# / TYPES OF OBSERV", f"{n_obs:6d}{types_str}"))
-    out.append(_format_header_field("END OF HEADER", ""))
-
-    times = obs.time.values
-    svs = obs.sv.values
-    arrs = {v: obs[v].values for v in fields}
-
-    for ti, t in enumerate(times):
-        dt = np.datetime64(t, "ns").astype("datetime64[us]").astype(datetime)
-        # Year is 2-digit in RINEX 2.
-        year2 = dt.year % 100
-        present = [
-            (sj, sv)
-            for sj, sv in enumerate(svs)
-            if any(np.isfinite(arrs[v][ti, sj]) for v in fields)
-        ]
-        if not present:
-            continue
-        sv_str = "".join(sv for _, sv in present[:12])
-        out.append(
-            f" {year2:02d} {dt.month:2d} {dt.day:2d} "
-            f"{dt.hour:2d} {dt.minute:2d} {dt.second:10.7f}  0"
-            f"{len(present):3d}{sv_str}\n"
-        )
-        for sj, _sv in present:
-            row = []
-            for v in fields:
-                val = arrs[v][ti, sj]
-                if np.isfinite(val):
-                    row.append(f"{val:14.3f}  ")
-                else:
-                    row.append(" " * 16)
-            out.append("".join(row) + "\n")
-    return "".join(out)
 
 
 __all__ = ["to_rinex_obs"]
