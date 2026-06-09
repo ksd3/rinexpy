@@ -47,6 +47,7 @@ from .antex import apply_antex_pcv, find_antenna, load_antex
 from .api import batch_convert, gettime, load, rinexnav, rinexobs
 from .clk import interpolate_clk, interpolate_clocks, load_clk
 from .eop import interp_eop, load_eop
+from .glonass import glonass_channels
 from .gpt2w import gpt2w, load_gpt2w_grid
 from .headers import (
     navheader2,
@@ -81,6 +82,7 @@ __all__ = [
     "find_antenna",
     "gettime",
     "globber",
+    "glonass_channels",
     "gpt2w",
     "interp_eop",
     "interp_tec",

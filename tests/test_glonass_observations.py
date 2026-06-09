@@ -12,6 +12,7 @@ import rinexpy as rp
 from rinexpy.glonass import (
     _parse_slot_freq,
     frequencies_array,
+    glonass_channels,
     l1_frequency_hz,
     l2_frequency_hz,
     phase_cycles_to_meters,
@@ -128,3 +129,60 @@ def test_invalid_table_does_not_invent_assignments(table, caplog):
     assert "glonass_slot_freq" not in ds.attrs
     assert ds.C1C.item() == 1
     assert "ignoring invalid GLONASS SLOT / FRQ #" in caplog.text
+
+
+def test_channels_follow_selected_observation_order_and_skip_other_systems():
+    obs = rp.load(fixture("obs3.05gage.19o"))
+    ordered = obs.sel(sv=["R26", "R01", "R15"])
+    channels = glonass_channels(ordered)
+    assert channels.dims == ("sv",)
+    assert channels.name == "glonass_channel"
+    assert channels.dtype == np.int8
+    assert channels.sv.values.tolist() == ["R26", "R01", "R15"]
+    assert channels.values.tolist() == [-5, 1, 0]
+    assert glonass_channels(obs).values.tolist() == [1, -2, 0, -5]
+    assert glonass_channels(obs.sel(sv=obs.sv.str.startswith("G"))).size == 0
+
+
+@pytest.mark.parametrize("records", [False, True])
+def test_channels_from_real_nav_broadcasts_in_both_layouts(records):
+    obs = xr.Dataset(coords={"sv": ["R24", "G02", "R11", "R08", "R10"]})
+    nav = rp.rinexnav2(fixture("p1462100.18g"), records=records)
+    channels = glonass_channels(obs, nav)
+    assert channels.sv.values.tolist() == ["R24", "R11", "R08", "R10"]
+    assert channels.values.tolist() == [2, 0, 6, -7]
+
+
+def test_nav_only_fills_missing_observation_assignments():
+    obs = xr.Dataset(
+        coords={"sv": ["R01", "R03", "R02"]},
+        attrs={"glonass_slot_freq": "  1 R03 -4"},
+    )
+    # Multiple disagreeing R03 broadcasts have no effect on the OBS
+    # assignment. R02 is available only via a repeated broadcast.
+    nav = xr.Dataset(
+        {"FreqNum": (("sv", "time"), [[np.nan, 0], [1, 2], [np.nan, np.nan], [-7, -7]])},
+        coords={"sv": ["R01", "R03", "R02", "R02_1"]},
+    )
+    assert glonass_channels(obs, nav).values.tolist() == [0, -4, -7]
+    nav["FreqNum"][2, 0] = -6
+    with pytest.raises(ValueError, match=r"conflicting.*R02"):
+        glonass_channels(obs, nav)
+
+
+@pytest.mark.parametrize("values", [[np.nan, np.nan], [-5, -4], [1.5, 1.5], [7, 7], [np.inf] * 2])
+def test_bad_nav_records_do_not_invent_frequency_channels(values):
+    obs = xr.Dataset(coords={"sv": ["R01"]})
+    nav = xr.Dataset({"FreqNum": ("record", values)}, coords={"sv": ("record", ["R01", "R01"])})
+    with pytest.raises(ValueError, match=r"channel|conflicting"):
+        glonass_channels(obs, nav)
+
+
+def test_missing_channels_raise_instead_of_assuming_zero():
+    obs = rp.load(fixture("demo.10o"))
+    with pytest.raises(ValueError, match="R11, R19, R23"):
+        glonass_channels(obs)
+    with pytest.raises(ValueError, match="FreqNum"):
+        glonass_channels(obs, rp.load(fixture("demo.10n")))
+    with pytest.raises(ValueError, match=r"missing.*R19"):
+        glonass_channels(obs, rp.rinexnav2(fixture("p1462100.18g")))

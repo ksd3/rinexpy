@@ -27,6 +27,7 @@ import re
 from typing import Any
 
 import numpy as np
+import xarray as xr
 
 C_M_PER_S = 299_792_458.0
 
@@ -86,6 +87,92 @@ def _check_channel(k: int | float) -> None:
         raise ValueError(
             f"GLONASS channel number must be an integer in [{CHANNEL_MIN}, {CHANNEL_MAX}], got {k}"
         )
+
+
+def _nav_channels(nav: xr.Dataset, needed: set[str]) -> dict[str, int]:
+    """Require a single unambiguous channel across all broadcasts for each PRN."""
+    if "FreqNum" not in nav or "sv" not in nav.coords or nav.sv.ndim != 1:
+        raise ValueError("navigation data must contain FreqNum and a one-dimensional sv coordinate")
+    axis = nav.sv.dims[0]
+    freq = nav["FreqNum"]
+    if axis not in freq.dims or freq.dtype.kind not in "iuf":
+        raise ValueError("navigation FreqNum must contain numeric values indexed by satellite")
+
+    # In the record layout PRNs repeat. The dense layout uses numeric
+    # suffixes for simultaneous broadcasts. Include both in consistency
+    # checks, independent of satellite ordering in the OBS dataset.
+    indices: dict[str, list[int]] = {sv: [] for sv in sorted(needed)}
+    for i, label in enumerate(nav.sv.values):
+        sv, sep, suffix = str(label).partition("_")
+        if sv in needed and (not sep or suffix.isdecimal()):
+            indices[sv].append(i)
+
+    # Read a file-backed FreqNum column once, even for many satellites.
+    data = freq.transpose(axis, ...).values
+    channels: dict[str, int] = {}
+    for sv, rows in indices.items():
+        if not rows:
+            continue
+        values = data[rows]
+        values = values[~np.isnan(values)]
+        if not values.size:
+            continue
+        if np.any(values != values[0]):
+            raise ValueError(f"conflicting navigation FreqNum values for {sv}")
+        _check_channel(values[0])
+        channels[sv] = int(values[0])
+    return channels
+
+
+def glonass_channels(obs: xr.Dataset, nav: xr.Dataset | None = None) -> xr.DataArray:
+    """Resolve GLONASS FDMA channel numbers in observation satellite order.
+
+    Parameters
+    ----------
+    obs:
+        RINEX observations. The ``GLONASS SLOT / FRQ #`` header, when
+        available, is stored in ``obs.attrs["glonass_slot_freq"]``.
+    nav:
+        Optional navigation data from the observation period. Used only
+        for satellites missing from the OBS table. Both a dense NAV grid
+        and a dataset loaded with ``records=True`` are supported. Each
+        satellite must have one consistent non-missing ``FreqNum`` across
+        the supplied broadcasts. Slice NAV to the relevant period first
+        if it spans a reassignment.
+
+    Returns
+    -------
+    xarray.DataArray
+        Signed integer ``glonass_channel(sv)`` with just the GLONASS
+        satellites, including valid assignments to channel zero.
+
+    Raises
+    ------
+    ValueError
+        If a required channel is missing, conflicting or out of range.
+    """
+    if "sv" not in obs.coords or obs.sv.dims != ("sv",):
+        raise ValueError("observations must have a one-dimensional sv axis")
+    svs = obs.sv.values.astype(str, copy=False)
+    svs = svs[np.char.startswith(svs, "R")]
+    slots: dict[str, int] = {}
+    if "glonass_slot_freq" in obs.attrs:
+        content = obs.attrs["glonass_slot_freq"]
+        if not isinstance(content, str):
+            raise ValueError("glonass_slot_freq must contain a RINEX slot table string")
+        slots = _parse_slot_freq(content)
+    missing = set(svs.tolist()) - slots.keys()
+    if missing and nav is not None:
+        slots.update(_nav_channels(nav, missing))
+        missing.difference_update(slots)
+    if missing:
+        raise ValueError(f"missing GLONASS frequency channel for {', '.join(sorted(missing))}")
+    return xr.DataArray(
+        np.asarray([slots[sv] for sv in svs], dtype=np.int8),
+        dims=("sv",),
+        coords={"sv": svs},
+        name="glonass_channel",
+    )
 
 
 def l1_frequency_hz(channel: int) -> float:
@@ -404,6 +491,7 @@ __all__ = [
     "decode_glonass_string2",
     "decode_glonass_string3",
     "frequencies_array",
+    "glonass_channels",
     "iono_free_phase",
     "iono_free_pseudorange",
     "l1_frequency_hz",
