@@ -82,7 +82,7 @@ def rinexobs2(
     ------
     ValueError
         If a satellite list is malformed or if a special event redefines
-        the observation columns mid-file.
+        the observation columns or GLONASS frequency table mid-file.
     """
     (observations,) = _iter_obs2_chunks(
         fn,
@@ -394,8 +394,11 @@ def _epoch_headers(
         # satellites. Flag 6 uses the observation layout for cycle slips.
         if line[28] in "2345":
             for _ in range(count):
-                if "# / TYPES OF OBSERV" in f.readline()[60:80]:
+                label = f.readline()[60:80]
+                if "# / TYPES OF OBSERV" in label:
                     raise ValueError("mid-file changes to # / TYPES OF OBSERV are unsupported")
+                if "GLONASS SLOT / FRQ #" in label:
+                    raise ValueError("mid-file changes to GLONASS SLOT / FRQ # are unsupported")
             continue
         if line[28] == "6":
             _skip_block(f, count, nl_sv)

@@ -195,3 +195,17 @@ def test_export_four_with_nanoseconds_only(tmp_path):
     reread = rp.load(path)
     np.testing.assert_array_equal(obs.time.values, reread.time.values)
     assert reread.time_residual_ps.values.tolist() == [0, 0]
+
+
+def test_glonass_table_header_keeps_complete_continuations(tmp_path):
+    obs = rp.load(fixture("obs3.05gage.19o"))
+    channels = {f"R{i:02d}": i % 14 - 7 for i in range(1, 25)}
+    obs.attrs["glonass_slot_freq"] = f"{len(channels):3d}" + "".join(
+        f" {sv} {k:2d}" for sv, k in channels.items()
+    )
+    file = to_rinex_obs(obs, tmp_path / "glonass.obs")
+    rows = [row for row in file.read_text().splitlines() if "GLONASS SLOT / FRQ #" in row]
+    assert len(rows) == 3
+    assert [s[:3] for s in rows] == [" 24", "   ", "   "]
+    assert rp.rinexheader(file)["glonass_channels"] == channels
+    assert rp.load(file).attrs["glonass_slot_freq"] == obs.attrs["glonass_slot_freq"]

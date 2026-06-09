@@ -36,6 +36,7 @@ from ._version import (
     first_nonblank_line,
     rinex_version,
 )
+from .glonass import _parse_slot_freq
 
 log = logging.getLogger(__name__)
 
@@ -126,6 +127,16 @@ def _maybe_compute_geodetic(hdr: dict[Hashable, Any]) -> None:
     hdr["position_geodetic"] = _ecef2geodetic(*hdr["position"])
 
 
+def _glonass_slots(hdr: dict[Hashable, Any]) -> None:
+    """Decode the optional table while preserving the literal header value."""
+    label = "GLONASS SLOT / FRQ #"
+    if hdr.get(label, "").strip():
+        try:
+            hdr["glonass_channels"] = _parse_slot_freq(hdr[label])
+        except ValueError as exc:
+            log.warning("ignoring invalid %s header: %s", label, exc)
+
+
 def obsheader2(
     f: FileLike,
     *,
@@ -152,7 +163,7 @@ def obsheader2(
         Header dict with the original RINEX label keys plus the derived
         keys ``systems``, ``Nobs``, ``Nl_sv``, ``Nobsused``, ``fields``,
         ``fields_ind``, optionally ``t0``, ``t1``, ``interval``, ``rxmodel``,
-        ``position``, ``position_geodetic``.
+        ``position``, ``position_geodetic``, ``glonass_channels``.
     """
     if isinstance(f, (str, Path)):
         with opener(f, header=True) as h:
@@ -191,6 +202,7 @@ def obsheader2(
         # A blank satellite system in a RINEX 2 observation file means GPS.
         hdr["systems"] = "G"
 
+    _glonass_slots(hdr)
     hdr["Nobs"] = n_obs
     hdr["Nl_sv"] = ceil(n_obs / 5)
 
@@ -281,7 +293,8 @@ def obsheader3(
         observation labels), ``fields_ind`` (per-system NumPy index/slice
         into the per-epoch raw array), ``Fmax`` (max number of observation
         types across all systems, used to size the per-epoch buffer),
-        optionally ``t0``, ``t1``, ``interval``, ``position``, ``position_geodetic``.
+        optionally ``t0``, ``t1``, ``interval``, ``position``, ``position_geodetic``
+        and ``glonass_channels`` mapping satellite labels to FDMA channels.
     """
     if isinstance(f, (str, Path)):
         with opener(f, header=True) as h:
@@ -330,6 +343,7 @@ def obsheader3(
         else:
             hdr[key] += " " + content
 
+    _glonass_slots(hdr)
     try:
         hdr["position"] = [float(x) for x in hdr["APPROX POSITION XYZ"].split()][:3]
         _maybe_compute_geodetic(hdr)

@@ -23,6 +23,7 @@ combinations for GLONASS observations.
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import numpy as np
@@ -41,6 +42,38 @@ F_L2OF_STEP_HZ = 437_500.0
 #: Valid GLONASS channel numbers (inclusive).
 CHANNEL_MIN = -7
 CHANNEL_MAX = 6
+
+
+_SLOT = re.compile(r"R([0-9]{2}| ?[0-9]) +([+-]?[0-9]{1,2})\s*")
+
+
+def _parse_slot_freq(content: str) -> dict[str, int]:
+    """Parse joined GLONASS SLOT / FRQ # records (RINEX 4.02, Table A2).
+
+    Some receivers omit the trailing blank after each pair, for example
+    ``R11 -5R19 +3``. Require the count and consume every character so a
+    partial or corrupted table cannot silently bias a phase conversion.
+    """
+    prefix = re.match(r"\s*([0-9]{1,3})\s*", content)
+    if prefix is None:
+        raise ValueError("missing GLONASS slot count")
+    count = int(prefix[1])
+    cursor = prefix.end()
+    channels: dict[str, int] = {}
+    while cursor < len(content):
+        pair = _SLOT.match(content, cursor)
+        if pair is None:
+            raise ValueError(f"invalid GLONASS slot near {content[cursor : cursor + 12]!r}")
+        sv = f"R{int(pair[1]):02d}"
+        channel = int(pair[2])
+        if sv == "R00" or sv in channels:
+            raise ValueError(f"invalid or duplicate GLONASS slot {sv}")
+        _check_channel(channel)
+        channels[sv] = channel
+        cursor = pair.end()
+    if count != len(channels):
+        raise ValueError(f"expected {count} GLONASS slots, found {len(channels)}")
+    return channels
 
 
 def _check_channel(k: int) -> None:

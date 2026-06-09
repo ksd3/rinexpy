@@ -35,6 +35,12 @@ def attach_station_attrs(data: xr.Dataset, header: Mapping[Hashable, Any]) -> No
         value = header.get(label, "")[:60].rstrip()
         if value:
             data.attrs[key] = value
+    if "glonass_channels" in header:
+        # A single normalized string survives NetCDF and Zarr round trips.
+        slots = header["glonass_channels"]
+        data.attrs["glonass_slot_freq"] = f"{len(slots):3d}" + "".join(
+            f" {sv} {k:2d}" for sv, k in slots.items()
+        )
 
 
 def receiver_offset(field: str) -> float | None:

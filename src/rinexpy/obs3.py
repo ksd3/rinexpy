@@ -112,7 +112,8 @@ def rinexobs3(
     TypeError
         If ``tlim`` contains an unsupported type.
     ValueError
-        If a special event redefines the observation columns mid-file,
+        If a special event redefines the observation columns or
+        GLONASS frequency table mid-file,
         or if a RINEX 4.02 timestamp extension is malformed.
     """
     interval = normalize_interval(interval)
@@ -211,6 +212,8 @@ def _iter_obs3_epochs(
                         break
                     if "SYS / # / OBS TYPES" in record[60:80]:
                         raise ValueError("mid-file changes to SYS / # / OBS TYPES are unsupported")
+                    if "GLONASS SLOT / FRQ #" in record[60:80]:
+                        raise ValueError("mid-file changes to GLONASS SLOT / FRQ # are unsupported")
             continue
 
         try:

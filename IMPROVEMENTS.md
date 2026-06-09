@@ -33,6 +33,7 @@
 23. **Decode NavIC L1NV ephemerides.** This adds orbit derivatives and the signal-specific group delays described in [Tables A31 and A32](https://files.igs.org/pub/data/format/rinex_4.02.pdf). A combined read of the DLR day recovered all 20,574 ephemeris messages and 95 fields in the compact layout.
 24. **Keep receiver clocks aligned through every time slice.** When present, `receiver_clock_offset(time)` now carries seconds in version 2 and 3 as well as 4. This additive coordinate survives reordering and NetCDF. The older `time_offset` attribute is still the original list, so use the coordinate on a slice. Time-only scans with `precise=True` also include the offset and power flag.
 25. **Export RINEX 4.02 timestamps.** `to_rinex_obs(obs, path, version=4)` splits seconds exactly at the seventh decimal place and appends the five optional digits from [Table A3](https://files.igs.org/pub/data/format/rinex_4.02.pdf#page=69). A timestamp one picosecond before the next minute now survives editing. Older output formats reject unrepresentable times.
+26. **Preserve GLONASS frequency assignments.** `rinexheader` exposes a satellite-to-channel dictionary and the dataset keeps a NetCDF-safe `glonass_slot_freq` string. The writer splits it into groups of eight as specified by [Table A2](https://files.igs.org/pub/data/format/rinex_4.02.pdf#page=67). An invalid table or a mid-file reassignment must not silently change phase wavelengths.
 
 ## Speedups and optimizations
 

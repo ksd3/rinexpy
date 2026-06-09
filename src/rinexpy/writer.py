@@ -18,6 +18,7 @@ import numpy as np
 import xarray as xr
 
 from ._obs import _STATION_FIELDS
+from .glonass import _parse_slot_freq
 
 _BLANK = " " * 16
 
@@ -110,6 +111,12 @@ def _header(
         )
     if "receiver_clock_offset_applied" in attrs:
         yield _record("RCV CLOCK OFFS APPL", f"{int(attrs['receiver_clock_offset_applied']):6d}")
+    if "glonass_slot_freq" in attrs:
+        slots = _parse_slot_freq(attrs["glonass_slot_freq"])
+        entries = [f" {sv} {channel:2d}" for sv, channel in slots.items()]
+        for i in range(0, max(1, len(slots)), 8):
+            prefix = f"{len(slots):3d}" if i == 0 else "   "
+            yield _record("GLONASS SLOT / FRQ #", prefix + "".join(entries[i : i + 8]))
     yield _record("END OF HEADER")
 
 
