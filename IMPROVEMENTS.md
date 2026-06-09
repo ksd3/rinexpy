@@ -51,6 +51,7 @@
 12. **Decode only the numbers callers ask for in the optional native reader.** Fixed-width decimals use integer arithmetic and one division. A values-only path avoids allocating and discarding two indicator planes, and releases the Python lock while decoding. Older installed extensions still work.
 13. **Decode a whole observation cell using SSE2.** On compatible compiler targets the optional extension validates all 16 bytes in one register and combines decimal digits in groups. Unusual formats use the scalar parser. Portable builds use the same interface.
 14. **Accelerate the optional Numba reader.** Integer accumulation handles fixed decimals without temporary strings. Values-only reads avoid allocating two extra arrays. Invalid input such as `1a23` no longer becomes the plausible measurement 123. The revised `benchmarks/bench_numba.py` checks real cells against a scalar reference before timing them.
+15. **Format satellite rows in batches.** The writer gathers visible rows by constellation, formats each row at once and inserts indicator digits by column. On full-day CEBR the corrected scalar writer took 450 ms without indicators and 1,296 ms with them. Batching took 207 ms and 267 ms respectively. YORK took 58 ms and 63 ms, down from 95 ms and 239 ms. Each is the median of five warm exports with complete reread checks in `benchmarks/bench_writer.py`. The temporary row buffers raised peak Python allocations on YORK from 0.71 to 2.25 MiB with indicators.
 
 ## Correctness and interoperability
 

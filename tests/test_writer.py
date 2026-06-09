@@ -209,3 +209,36 @@ def test_glonass_table_header_keeps_complete_continuations(tmp_path):
     assert [s[:3] for s in rows] == [" 24", "   ", "   "]
     assert rp.rinexheader(file)["glonass_channels"] == channels
     assert rp.load(file).attrs["glonass_slot_freq"] == obs.attrs["glonass_slot_freq"]
+
+
+def test_sparse_batches_keep_satellite_order_and_each_indicator(tmp_path):
+    rng = np.random.default_rng(220)
+    shape = 283, 32
+    values = rng.uniform(-2e5, 2e7, size=shape).round(3)
+    values[rng.random(shape) < 0.4] = np.nan
+    values[:, 0] = 0
+    values[1, 0] = -0.0
+    values[0, 1] = -999999999.999
+    values[-1, 1] = 9999999999.999
+    flags = rng.integers(0, 8, size=shape).astype(float)
+    flags[::3, 3:] = np.nan
+    svs = [system + f"{i:02d}" for i in range(16, 0, -1) for system in ("R", "G")]
+    obs = xr.Dataset(
+        coords={
+            "time": np.datetime64("2017-05-17") + np.arange(shape[0]) * np.timedelta64(1, "s"),
+            "sv": svs,
+        }
+    )
+    for band in (1, 2, 5, 6):
+        obs[f"L{band}C"] = (("time", "sv"), values)
+        obs[f"L{band}Clli"] = (("time", "sv"), flags)
+        obs[f"L{band}Cssi"] = (("time", "sv"), flags[::-1])
+        obs[f"C{band}C"] = (("time", "sv"), values)
+        obs[f"C{band}Cssi"] = (("time", "sv"), flags)
+    path = rp.to_rinex_obs(obs, tmp_path / "rows.rnx")
+    reread = rp.load(path, useindicators=True).sel(sv=svs)
+    xr.testing.assert_equal(obs, reread)
+    assert np.signbit(reread.L1C.values[1, 0])
+    first = next(line for line in path.read_text().splitlines() if line.startswith(("R16", "G16")))
+    assert first.startswith("R16")
+    assert first[3:19] == f"{values[0, 0]:14.3f}{int(flags[0, 0])}{int(flags[-1, 0])}"

@@ -211,6 +211,66 @@ def _observations(
     return columns, present
 
 
+def _rows(
+    columns: dict[str, np.ndarray],
+    codes: list[str],
+    times: np.ndarray,
+    satellites: np.ndarray,
+) -> list[str]:
+    """Encode a block of visible satellites sharing a single layout."""
+    n = len(codes)
+    values = np.empty((len(times), n))
+    flags = None
+    for i, code in enumerate(codes):
+        values[:, i] = columns[code][times, satellites]
+        for k, suffix in enumerate(("lli", "ssi")):
+            array = columns.get(code + suffix)
+            if array is None:
+                continue
+            if flags is None:
+                flags = np.full((len(times), n, 2), 32, dtype=np.uint8)
+            indicators = array[times, satellites]
+            flags[:, i, k] = np.where(np.isnan(indicators), 32, 48 + indicators)
+
+    # A single formatting operation per row avoids Python scalar access
+    # and conditionals per cell. Each conversion is at least 14 columns
+    # wide, so any overflow is detectable from the final row width.
+    template = "%14.3f  " * n
+    width = 16 * n
+    rows = [(template % tuple(row)).replace("           nan  ", _BLANK) for row in values.tolist()]
+    if any(len(row) != width for row in rows):
+        raise ValueError("measurement exceeds RINEX field width")
+    if flags is not None:
+        data = bytearray("".join(rows), "ascii")
+        data[14::16] = flags[:, :, 0].tobytes()
+        data[15::16] = flags[:, :, 1].tobytes()
+        text = data.decode("ascii")
+        rows = [text[i : i + width] for i in range(0, len(text), width)]
+    return rows
+
+
+def _encoded_observations(
+    columns: dict[str, np.ndarray],
+    fields: dict[str, list[str]],
+    svs: list[str],
+    present: np.ndarray,
+) -> Iterator[str]:
+    """Gather visible rows by constellation in bounded batches, then restore file order."""
+    systems = np.array([sv[0] for sv in svs])
+    # Limit the number of formatted fields kept live at one time.
+    stride = max(1, 65536 // (len(svs) * max(map(len, fields.values()))))
+    for start in range(0, len(present), stride):
+        t, j = np.nonzero(present[start : start + stride])
+        t += start
+        labels = systems[j]
+        output = np.empty(len(j), dtype=object)
+        for system, codes in fields.items():
+            indices = np.flatnonzero(labels == system)
+            if indices.size:
+                output[indices] = _rows(columns, codes, t[indices], j[indices])
+        yield from output
+
+
 def _write_obs(obs: xr.Dataset, stream: TextIO, version: int) -> None:
     if any(key not in obs.coords or obs[key].dims != (key,) for key in ("time", "sv")):
         raise ValueError("OBS dataset must have time and sv coords")
@@ -239,33 +299,18 @@ def _write_obs(obs: xr.Dataset, stream: TextIO, version: int) -> None:
     if keep.size == 0:
         raise ValueError("no observations to write")
     stream.writelines(_header(obs, fields, version, times[keep]))
-    layouts = {
-        system: [(columns[c], columns.get(c + "lli"), columns.get(c + "ssi")) for c in codes]
-        for system, codes in fields.items()
-    }
+    rows = _encoded_observations(columns, fields, svs, present)
     for t in keep.tolist():
         indices = np.flatnonzero(present[t]).tolist()
         satellites = [svs[j] for j in indices]
         residual = None if residuals is None else int(residuals[t])
         stream.write(_epoch(times[t], version, satellites, int(flags[t]), offsets[t], residual))
-        for j, sv in zip(indices, satellites, strict=True):
-            row = []
-            for values, lli, ssi in layouts[sv[0]]:
-                value = values[t, j]
-                if lli is None and ssi is None:
-                    cell = f"{value:14.3f}  " if value == value else _BLANK
-                else:
-                    loss = " " if lli is None or np.isnan(lli[t, j]) else str(int(lli[t, j]))
-                    strength = " " if ssi is None or np.isnan(ssi[t, j]) else str(int(ssi[t, j]))
-                    cell = (f"{value:14.3f}" if value == value else " " * 14) + loss + strength
-                if len(cell) != 16:
-                    raise ValueError(f"measurement {value} for {sv} exceeds RINEX field width")
-                row.append(cell)
-            if version == 2:
-                for i in range(0, len(row), 5):
-                    stream.write("".join(row[i : i + 5]) + "\n")
-            else:
-                stream.write(sv + "".join(row) + "\n")
+        if version == 2:
+            for _ in satellites:
+                row = next(rows)
+                stream.write("\n".join(row[i : i + 80] for i in range(0, len(row), 80)) + "\n")
+        else:
+            stream.writelines(sv + next(rows) + "\n" for sv in satellites)
 
 
 def to_rinex_obs(
