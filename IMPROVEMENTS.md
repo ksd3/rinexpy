@@ -81,6 +81,7 @@
 25. **Restore loss-of-lock and signal strength changes in CRINEX 1.** The native decoder now applies indicator changes character by character, resets missing channels and clears state at absolute epochs. All 4,126,428 decoded YORK bytes matched RNXCMP where 50,124 lines previously differed.
 26. **Use the right week and gravitational constant in broadcast orbits.** A Galileo week in [RINEX](https://files.igs.org/pub/data/format/rinex305.pdf) is already aligned with the GPS week. Subtracting another 1,024 weeks displaced the E18 test case by 48,952 km. Using the [GPS constant](https://www.gps.gov/sites/default/files/2025-07/IS-GPS-200N.pdf) also removed a 1.16 m difference on G06. Both agree to 0.01 mm with independent [RTKLIB calculations](https://github.com/tomojitakasu/RTKLIB/blob/71db0ffa0d9735697c6adfd06fdf766d0e5ce807/src/ephemeris.c) using the same input parameters. This is an implementation check, not orbit accuracy.
 27. **Distinguish missing GLONASS channels from channel zero.** Blank or malformed frequency numbers in RINEX 3 and 4 navigation now give NaN. Zero is a valid frequency assignment and must remain available to phase processing.
+28. **Validate GLONASS channels and phase bands before conversion.** Reject fractional channels, large integers that would wrap and unsupported bands. Exact whole-valued navigation floats are accepted. Carrier frequencies are calculated in double precision.
 
 ## Measurements and verification
 

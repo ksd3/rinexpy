@@ -4,15 +4,46 @@ from __future__ import annotations
 
 from io import StringIO
 
+import numpy as np
 import pytest
 import xarray as xr
 
 import rinexpy as rp
-from rinexpy.glonass import _parse_slot_freq
+from rinexpy.glonass import (
+    _parse_slot_freq,
+    frequencies_array,
+    l1_frequency_hz,
+    l2_frequency_hz,
+    phase_cycles_to_meters,
+)
 
 from .conftest import fixture
 from .test_obs2 import _obs2_stream
 from .test_obs3 import _obs3_stream
+
+
+@pytest.mark.parametrize(
+    "channel",
+    [-7.01, -1.5, 6.1, np.nan, np.inf, -np.inf, True, np.bool_(False), np.uint64(2**64 - 1)],
+)
+def test_reject_invalid_channel_before_integer_cast(channel):
+    for scalar in (l1_frequency_hz, l2_frequency_hz):
+        with pytest.raises(ValueError, match="channel"):
+            scalar(channel)
+    with pytest.raises(ValueError, match="channel"):
+        frequencies_array(np.array([channel]))
+
+
+def test_integer_valued_floats_from_nav_keep_full_frequency_precision():
+    k = np.array([-7.0, 1.0, 6.0], dtype=np.float32)
+    f1, f2 = frequencies_array(k)
+    np.testing.assert_equal(f1, [l1_frequency_hz(int(x)) for x in k])
+    np.testing.assert_equal(f2, [l2_frequency_hz(int(x)) for x in k])
+
+
+def test_unknown_phase_band_is_not_interpreted_as_l2():
+    with pytest.raises(ValueError, match="band"):
+        phase_cycles_to_meters(np.array([1.0]), np.array([0]), band="L3")
 
 
 def _with_table(table, *, version="3.05", event=False):

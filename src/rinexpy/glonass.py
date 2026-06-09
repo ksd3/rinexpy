@@ -76,10 +76,15 @@ def _parse_slot_freq(content: str) -> dict[str, int]:
     return channels
 
 
-def _check_channel(k: int) -> None:
-    if not (CHANNEL_MIN <= int(k) <= CHANNEL_MAX):
+def _check_channel(k: int | float) -> None:
+    if (
+        isinstance(k, bool)
+        or not isinstance(k, (int, float, np.integer, np.floating))
+        or not CHANNEL_MIN <= k <= CHANNEL_MAX
+        or k != int(k)
+    ):
         raise ValueError(
-            f"GLONASS channel number must be in [{CHANNEL_MIN}, {CHANNEL_MAX}], got {k}"
+            f"GLONASS channel number must be an integer in [{CHANNEL_MIN}, {CHANNEL_MAX}], got {k}"
         )
 
 
@@ -118,11 +123,18 @@ def frequencies_array(channels: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     f_l1, f_l2 : ndarray
         ``(n,)`` arrays of L1OF and L2OF frequencies in Hz.
     """
-    k = np.asarray(channels, dtype=int)
-    if np.any(k < CHANNEL_MIN) or np.any(k > CHANNEL_MAX):
+    # NAV fields are floats. Check the original values before any cast,
+    # including for fractions, infinities, NaNs and unsigned overflow.
+    k = np.asarray(channels)
+    if (
+        k.dtype.kind not in "iuf"
+        or not np.all((k >= CHANNEL_MIN) & (k <= CHANNEL_MAX))
+        or (k.dtype.kind == "f" and np.any(k != np.trunc(k)))
+    ):
         raise ValueError(
-            f"channel numbers must be in [{CHANNEL_MIN}, {CHANNEL_MAX}]"
+            f"channel numbers must be integers in [{CHANNEL_MIN}, {CHANNEL_MAX}]"
         )
+    k = k.astype(np.float64, copy=False)
     return (
         F_L1OF_BASE_HZ + k * F_L1OF_STEP_HZ,
         F_L2OF_BASE_HZ + k * F_L2OF_STEP_HZ,
@@ -198,11 +210,9 @@ def phase_cycles_to_meters(
     band:
         ``"L1"`` or ``"L2"``. Default ``"L1"``.
     """
-    f = (
-        frequencies_array(channels)[0]
-        if band.upper() == "L1"
-        else frequencies_array(channels)[1]
-    )
+    if not isinstance(band, str) or band.upper() not in ("L1", "L2"):
+        raise ValueError("GLONASS FDMA band must be L1 or L2")
+    f = frequencies_array(channels)[0 if band.upper() == "L1" else 1]
     lam = C_M_PER_S / f
     return np.asarray(phi_cycles, dtype=float) * lam
 
