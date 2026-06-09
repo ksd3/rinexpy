@@ -242,3 +242,25 @@ def test_sparse_batches_keep_satellite_order_and_each_indicator(tmp_path):
     first = next(line for line in path.read_text().splitlines() if line.startswith(("R16", "G16")))
     assert first.startswith("R16")
     assert first[3:19] == f"{values[0, 0]:14.3f}{int(flags[0, 0])}{int(flags[-1, 0])}"
+
+
+@pytest.mark.parametrize(
+    ("suffix", "signature"), [(".gz", b"\x1f\x8b"), (".bz2", b"BZh"), (".zip", b"PK")]
+)
+def test_compressed_export_round_trip(tmp_path, suffix, signature):
+    import zipfile
+
+    source = rp.load(fixture("obs3.01gage.10o"), useindicators=True)
+    output = tmp_path / ("survey.rnx" + suffix)
+    assert to_rinex_obs(source, output) == output
+    assert output.read_bytes().startswith(signature)
+    if suffix == ".zip":
+        with zipfile.ZipFile(output) as archive:
+            assert archive.namelist() == ["survey.rnx"]
+    xr.testing.assert_equal(rp.load(output, useindicators=True), source)
+    source.C1C.values[-1, 1] = 1e14
+    with pytest.raises(ValueError, match="width"):
+        to_rinex_obs(source, output)
+    xr.testing.assert_equal(
+        rp.load(output, useindicators=True), rp.load(fixture("obs3.01gage.10o"), useindicators=True)
+    )

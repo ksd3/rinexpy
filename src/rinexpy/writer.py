@@ -7,12 +7,17 @@ are absent from the dataset cannot be reconstructed.
 
 from __future__ import annotations
 
+import bz2
+import gzip
 import re
 from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
+from io import TextIOWrapper
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import TextIO
+from typing import IO, TextIO
+from zipfile import ZIP_DEFLATED, ZipFile
 
 import numpy as np
 import xarray as xr
@@ -313,6 +318,27 @@ def _write_obs(obs: xr.Dataset, stream: TextIO, version: int) -> None:
             stream.writelines(sv + next(rows) + "\n" for sv in satellites)
 
 
+@contextmanager
+def _output_stream(path: Path) -> Iterator[IO[bytes] | gzip.GzipFile]:
+    """Open a binary stream with the optional outer compression layer."""
+    suffix = path.suffix.lower()
+    if suffix == ".zip":
+        with (
+            ZipFile(path, "w", compression=ZIP_DEFLATED) as archive,
+            archive.open(path.stem, "w", force_zip64=True) as member,
+        ):
+            yield member
+    elif suffix == ".gz":
+        with gzip.open(path, "wb", compresslevel=6) as gz:
+            yield gz
+    elif suffix == ".bz2":
+        with bz2.open(path, "wb") as bz:
+            yield bz
+    else:
+        with path.open("wb") as raw:
+            yield raw
+
+
 def to_rinex_obs(
     obs: xr.Dataset,
     fn: Path | str,
@@ -328,7 +354,10 @@ def to_rinex_obs(
         ``useindicators=True`` to retain loss-of-lock and strength indicators.
         Epochs without observations in the selected systems are omitted.
     fn:
-        Destination path. Replaced only when the whole export succeeds.
+        Destination path. A ``.gz``, ``.bz2`` or ``.zip`` suffix streams
+        the output through the corresponding compressor. ZIP archives
+        contain one member named after the destination without ``.zip``.
+        The destination is replaced only when the whole export succeeds.
     version:
         Major version 2 (2.11), 3 (3.05) or 4 (4.02). Version 4 preserves
         nanoseconds plus any 0-999 picosecond remainder supplied in
@@ -354,7 +383,10 @@ def to_rinex_obs(
     out = Path(fn).expanduser()
     with TemporaryDirectory(dir=out.parent) as directory:
         path = Path(directory) / out.name
-        with path.open("w", encoding="ascii", newline="\n") as stream:
+        with (
+            _output_stream(path) as binary,
+            TextIOWrapper(binary, encoding="ascii", newline="\n") as stream,
+        ):
             _write_obs(obs, stream, version)
         path.replace(out)
     return out
