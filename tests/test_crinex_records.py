@@ -1,0 +1,103 @@
+"""Check differential receiver clocks, empty satellite rows and event records."""
+
+from __future__ import annotations
+
+from io import StringIO
+
+import numpy as np
+import pytest
+
+import rinexpy as rp
+from rinexpy.crinex import crx2rnx
+
+from .conftest import fixture
+
+pytest.importorskip("rinexpy_native")
+
+
+def compact3(body: str) -> str:
+    return (
+        "3.0                 COMPACT RINEX FORMAT                    CRINEX VERS   / TYPE\n"
+        f"{'test':60s}CRINEX PROG / DATE\n"
+        "     3.05           OBSERVATION DATA    G                   RINEX VERSION / TYPE\n"
+        f"{'G    1 C1C':60s}SYS / # / OBS TYPES\n"
+        "  2019     7    19     0     0    0.0000000     GPS         TIME OF FIRST OBS\n"
+        f"{'':60s}END OF HEADER\n" + body
+    )
+
+
+def test_receiver_clock_and_measurement_differences_are_independent():
+    encoded = compact3(
+        "> 2019 07 19 00 00 00.0000000  0  1      G01\n3&-2\n3&1000 &7\n"
+        "                    1\n3\n100\n"
+        "                    2\n2\n20\n"
+        "                    3\n-1\n1\n"
+        "                    4\n\n0\n"
+        "                    5\n3&0\n0\n"
+    )
+    actual = rp.load(StringIO(encoded), useindicators=True)
+    np.testing.assert_equal(actual.attrs["time_offset"], [-2e-12, 1e-12, 6e-12, 12e-12, np.nan, 0])
+    np.testing.assert_equal(actual.C1C.values[:, 0], [1, 1.1, 1.22, 1.361, 1.523, 1.706])
+    assert actual.C1Cssi.values[:, 0].tolist() == [7] * 6
+
+
+def test_empty_observation_is_not_a_missing_line():
+    encoded = compact3(
+        "> 2019 07 19 00 00 00.0000000  0  2      G01G02\n\n\n3&1000 &7\n"
+        "                    1\n\n3&1000 &5\n1000\n"
+    )
+    actual = rp.load(StringIO(encoded), useindicators=True)
+    np.testing.assert_equal(actual.C1C.values, [[np.nan, 1], [1, 2]])
+    np.testing.assert_equal(actual.C1Cssi.values, [[np.nan, 7], [5, 7]])
+
+
+def test_repeated_epoch_and_optional_records_preserve_state():
+    encoded = compact3(
+        "> 2019 07 19 00 00 00.0000000  0  1      G01\n\n3&1000 &7\n"
+        "&reserved optional record\n"
+        "\n\n1000\n"
+        "> 2019 07 19 00 00 01.0000000  4  1\n"
+        f"{'equipment reset':60s}COMMENT\n"
+        "> 2019 07 19 00 00 02.0000000  0  1      G01\n\n3&4000 &&\n"
+    )
+    actual = rp.load(StringIO(encoded), useindicators=True)
+    np.testing.assert_equal(actual.C1C.values[:, 0], [1, 2, 4])
+    np.testing.assert_equal(actual.C1Cssi.values[:, 0], [7, 7, np.nan])
+    assert "equipment reset" in crx2rnx(encoded)
+
+
+@pytest.mark.parametrize(
+    ("name", "offset"), [("demo.10o", -0.12345), ("obs3.01gage.10o", -0.123456789012)]
+)
+def test_real_multisystem_clock_roundtrip(name, offset):
+    hatanaka = pytest.importorskip("hatanaka")
+    lines = fixture(name).read_text().splitlines()
+    # RNXCMP requires the optional clock in exactly F12.9 or F15.12.
+    # Normalize the padding of the receiver-provided fields for compression.
+    for i, line in enumerate(lines):
+        if line.startswith(" 10 "):
+            lines[i] = line[:68] + f"{float(line[68:]):12.9f}"
+        elif line.startswith("> "):
+            lines[i] = line[:32] + f"{int(line[32:35]):3d}      {float(line[40:]):15.12f}"
+    encoded = hatanaka.rnx2crx("\n".join(lines) + "\n")
+    expected = hatanaka.crx2rnx(encoded)
+    assert crx2rnx(encoded) == expected
+    actual = rp.load(StringIO(encoded), useindicators=True)
+    assert actual.attrs["time_offset"] == [offset] * 2
+    assert actual.equals(rp.load(StringIO(expected), useindicators=True))
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        ("> 2019 07 19 00 00 00.0000000  0  1      G01\n", "receiver clock"),
+        ("> 2019 07 19 00 00 00.0000000  0  1      G01\n\n", "observation"),
+        ("> 2019 07 19 00 00 00.0000000  0  1      G01\n42\n", "uninitialized"),
+        ("> 2019 07 19 00 00 00.0000000  0  2      G01\n", "satellite list"),
+        ("> 2019 07 19 00 00 00.0000000  0  1      E01\n", "signal layout"),
+        ("> 2019 07 19 00 00 00.0000000  4  1\n", "event"),
+    ],
+)
+def test_crinex_bad_epoch_is_not_silently_reassigned(body, message):
+    with pytest.raises(ValueError, match=message):
+        crx2rnx(compact3(body))

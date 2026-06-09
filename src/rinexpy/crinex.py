@@ -1,349 +1,218 @@
-"""CRINEX (Hatanaka) decompressor: in-tree CRINEX 1 / 3 -> RINEX 2 / 3 OBS.
+"""Decode Compact RINEX 1 and 3 into RINEX observation records.
 
-Reference: Hatanaka, Y. (2008), "A Compression Format and Tools for
-GNSS Observation Data". The format applies two complementary
-compression schemes:
+The character differences describe epoch headers, satellite lists and
+indicators. Numeric differences track receiver clocks and each observation
+channel independently. Only the previous epoch's state is required.
 
-- **TextDiff** (character-wise positional delta) for text fields:
-  the epoch line, the per-SV LLI/SSI 2*n_obs-char string.
-- **NumDiff** (k-th order integer differencing, default k=3) for
-  numeric observation values.
-
-This module drives the C++ kernels in :mod:`rinexpy_native` to
-reconstruct an absolute RINEX OBS byte stream from a compressed
-CRINEX stream. Drop-in replacement for the upstream ``hatanaka``
-Python package's :func:`crx2rnx` for both CRINEX 1 (wrapping
-RINEX 2 OBS) and CRINEX 3 (wrapping RINEX 3 OBS).
+Y. Hatanaka (2008), A Compression Format and Tools for GNSS Observation
+Data, Appendix 1, Eq. 3 and Appendix 2, Tables A1-A3.
+https://www.gsi.go.jp/common/000045517.pdf
 """
 
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Iterator
+from io import StringIO
+from typing import IO, Any
 
 from . import _native
 
-
-# ---------------------------------------------------------------------------
-# Header parsing
-# ---------------------------------------------------------------------------
-
-
-def _parse_obs_header_v3(rinex_header_lines: list[str]) -> dict[str, list[str]]:
-    """Walk the RINEX 3 header and return the per-system observation list.
-
-    Output maps a single-letter system code (G, R, E, C, S, J, I) to
-    the ordered list of observation codes for that system.
-    """
-    systems: dict[str, list[str]] = {}
-    current_sys: str | None = None
-    remaining = 0
-    for line in rinex_header_lines:
-        label = line[60:80].rstrip()
-        if label == "SYS / # / OBS TYPES":
-            head = line[:60]
-            sys_char = head[0]
-            if sys_char.strip():
-                current_sys = sys_char
-                remaining = int(head[3:6])
-                systems[current_sys] = []
-            obs_part = head[7:]
-            codes = obs_part.split()
-            for c in codes:
-                if remaining > 0 and current_sys is not None:
-                    systems[current_sys].append(c)
-                    remaining -= 1
-    return systems
+# A record for 999 signals, even with 16-digit signed differences,
+# order prefixes and flags, is shorter than 22,000 characters.
+_LINE_LIMIT = 32768
 
 
-def _parse_obs_header_v2(rinex_header_lines: list[str]) -> list[str]:
-    """Walk a RINEX 2 header and return the global observation list.
-
-    RINEX 2 uses one `# / TYPES OF OBSERV` block (no per-system
-    breakdown). The first line carries `Nobs` in cols 0-6 plus up
-    to 9 codes; if Nobs > 9, the remaining codes spill onto
-    continuation lines (each carrying up to 9 more).
-    """
-    codes: list[str] = []
-    remaining = 0
-    for line in rinex_header_lines:
-        label = line[60:80].rstrip()
-        if label == "# / TYPES OF OBSERV":
-            head = line[:60]
-            if remaining == 0:
-                try:
-                    remaining = int(head[:6])
-                except ValueError:
-                    continue
-            obs_part = head[6:]
-            # Each code lives in a 6-char field but is typically 2-3 chars
-            # right-justified. Use whitespace split.
-            for c in obs_part.split():
-                if remaining > 0:
-                    codes.append(c)
-                    remaining -= 1
-            if remaining == 0:
-                continue
-    return codes
+def _record(stream: IO[str], kind: str) -> str:
+    line = stream.readline(_LINE_LIMIT + 1)
+    if not line:
+        raise ValueError(f"truncated CRINEX {kind}")
+    if len(line) > _LINE_LIMIT:
+        raise ValueError(f"overlong CRINEX {kind}")
+    return line.rstrip("\r\n")
 
 
-# ---------------------------------------------------------------------------
-# CRINEX 3 -> RINEX 3 (existing path, kept intact)
-# ---------------------------------------------------------------------------
+class _Series:
+    """Invert successive integer differences, ramping up to the given order."""
+
+    __slots__ = ("order", "state")
+
+    def __init__(self) -> None:
+        self.order = -1
+        self.state: list[int] = []
+
+    def step(self, token: str) -> int:
+        if token[1:2] == "&":
+            if token[0] not in "01234567":
+                raise ValueError("unsupported CRINEX difference order")
+            self.order = int(token[0])
+            self.state.clear()
+            token = token[2:]
+        elif self.order < 0:
+            raise ValueError("uninitialized CRINEX difference")
+        digits = token[1:] if token[:1] in ("+", "-") else token
+        if len(digits) > 16 or not digits.isdecimal():
+            raise ValueError("invalid CRINEX integer")
+        delta = int(token)
+        state = self.state
+        if len(state) < self.order:
+            state.append(0)
+        for i in range(len(state) - 1, -1, -1):
+            delta += state[i]
+            state[i] = delta
+        return delta
 
 
-def _decode_epoch_v3(
-    crx_lines: list[str],
-    idx: int,
-    epoch_state: dict,
-    sv_state: dict,
-    systems: dict[str, list[str]],
-) -> tuple[int, list[str]]:
-    """Decode one CRINEX 3 epoch into RINEX 3 OBS lines."""
-    epoch_in = crx_lines[idx]
-    idx += 1
-    if epoch_in and epoch_in[0] == "&":
-        epoch_state["text"].reset()
-    epoch_text = epoch_state["text"].step(epoch_in)
-    while idx < len(crx_lines) and crx_lines[idx].strip() == "":
-        idx += 1
-    n_sv = int(epoch_text[32:35])
+def _fixed(value: int, decimals: int) -> str:
+    """Write the RNXCMP spelling of a scaled integer, e.g. -.004."""
+    whole, frac = divmod(abs(value), 10**decimals)
+    sign = "-" if value < 0 else ""
+    field = f"{sign}{whole or ''}.{frac:0{decimals}d}"
+    width = 14 if decimals == 3 else decimals + 3
+    if len(field) > width:
+        raise ValueError(f"CRINEX value exceeds F{width}.{decimals} width")
+    return field.rjust(width)
 
-    sv_field = epoch_text[35 + 6:]
-    sv_list = [sv_field[i:i + 3] for i in range(0, 3 * n_sv, 3)]
 
-    out_lines = [epoch_text[: 32 + 3].rstrip()]
+def _update_layout(line: str, layouts: dict[str, int], modern: bool) -> None:
+    """Read signal counts from original header lines and subsequent events."""
+    if modern:
+        if line[60:79] != "SYS / # / OBS TYPES" or line[0] == " ":
+            return
+        key, number = line[0], line[3:6]
+    else:
+        if line[60:79] != "# / TYPES OF OBSERV" or not line[:6].strip():
+            return
+        key, number = "", line[:6]
+    count = int(number)
+    if not 1 <= count <= 999:
+        raise ValueError(f"invalid CRINEX signal count {count}")
+    layouts[key] = count
 
-    for sv in sv_list:
-        if idx >= len(crx_lines):
+
+def _satellites(
+    ids: str, layouts: dict[str, int], previous: dict[str, Any], modern: bool
+) -> dict[str, Any]:
+    """Keep state for continuous arcs, ordered by the current satellite list."""
+    current: dict[str, Any] = {}
+    for i in range(0, len(ids), 3):
+        sv = ids[i : i + 3]
+        if sv in current or not sv[1:].strip().isdigit():
+            raise ValueError(f"invalid or repeated CRINEX satellite {sv!r}")
+        decoder = previous.get(sv)
+        if decoder is None:
+            n = layouts.get(sv[0] if modern else "")
+            if n is None:
+                raise ValueError(f"no CRINEX signal layout for {sv!r}")
+            decoder = _native.CrinexSVDecoder(sv, n, not modern)
+        current[sv] = decoder
+    return current
+
+
+def _iter_crinex(stream: IO[str]) -> Iterator[str]:
+    """Yield newline-terminated RINEX lines while retaining one epoch of state."""
+    first = _record(stream, "header")
+    for _ in range(9):
+        if first.strip():
             break
-        data_line = crx_lines[idx]
-        idx += 1
-        sys_char = sv[0]
-        obs_codes = systems.get(sys_char, [])
-        n_obs = len(obs_codes)
-        if n_obs == 0:
+        first = _record(stream, "header")
+    if "CRINEX VERS" not in first[60:80]:
+        raise ValueError("not a CRINEX file (missing CRINEX VERS header)")
+    version = first[:20].strip()
+    modern = version.startswith("3")
+    if not modern and not version.startswith("1"):
+        raise NotImplementedError(f"unsupported CRINEX version {version!r}")
+    _record(stream, "program header")
+    layouts: dict[str, int] = {}
+    while True:
+        line = _record(stream, "header (no END OF HEADER)")
+        _update_layout(line, layouts, modern)
+        yield line + "\n"
+        if line[60:80].rstrip() == "END OF HEADER":
+            break
+
+    marker = ">" if modern else "&"
+    flag_start = 31 if modern else 28
+    first_sv = 41 if modern else 32
+    decimals = 12 if modern else 9
+    text = _native.TextDiffState()
+    satellites: dict[str, Any] = {}
+    last_ids = ""
+    clock: _Series | None = None
+    initialized = False
+    readline = stream.readline
+    while line := readline(_LINE_LIMIT + 1):
+        if len(line) > _LINE_LIMIT:
+            raise ValueError("overlong CRINEX epoch")
+        if modern and line[0] == "&":
+            # Optional records do not restart the differential series.
             continue
-        dec = sv_state.get(sv)
-        if dec is None:
-            dec = _native.CrinexSVDecoder(sv, n_obs)
-            sv_state[sv] = dec
-        obs_str = dec.decode_line(data_line)
-        out_lines.append((sv + obs_str).rstrip())
+        if line[0] == marker:
+            text.reset()
+            satellites.clear()
+            last_ids = ""
+            clock = None
+            initialized = True
+        elif not initialized:
+            raise ValueError("uninitialized CRINEX epoch")
+        # An empty difference repeats the previous epoch exactly.
+        epoch = text.step(line.rstrip("\r\n"))
+        try:
+            flag = int(epoch[flag_start])
+            count = int(epoch[flag_start + 1 : flag_start + 4])
+        except (ValueError, IndexError) as exc:
+            raise ValueError(f"invalid CRINEX epoch {epoch[:35]!r}") from exc
+        if count < 0 or flag > 6:
+            raise ValueError(f"invalid CRINEX epoch {epoch[:35]!r}")
+        if flag > 1:
+            # Event text is stored verbatim. There is no clock line.
+            yield epoch.rstrip() + "\n"
+            for _ in range(count):
+                event = _record(stream, "event")
+                _update_layout(event, layouts, modern)
+                yield event + "\n"
+            satellites.clear()
+            last_ids = ""
+            clock = None
+            initialized = False
+            continue
 
-    return idx, out_lines
+        ids = epoch[first_sv : first_sv + 3 * count]
+        if len(ids) != 3 * count:
+            raise ValueError("incomplete CRINEX satellite list")
+        if ids != last_ids:
+            satellites = _satellites(ids, layouts, satellites, modern)
+            last_ids = ids
 
-
-# ---------------------------------------------------------------------------
-# CRINEX 1 -> RINEX 2 OBS
-# ---------------------------------------------------------------------------
-
-
-def _wrap_obs_rinex2(obs_str: str, n_obs: int) -> list[str]:
-    """Wrap a contiguous n_obs * 16-char obs string into RINEX 2 lines.
-
-    RINEX 2 OBS data is laid out in lines of up to 5 obs each (80
-    chars max). For each line the reference output:
-
-    - finds the rightmost non-empty 16-char obs slot,
-    - truncates the line at the end of that slot,
-    - if NO slot is non-empty, keeps a single 16-char slot of spaces
-      (a placeholder so the line isn't silently dropped).
-    """
-    OBS_PER_LINE = 5
-    lines: list[str] = []
-    for start in range(0, n_obs, OBS_PER_LINE):
-        end = min(start + OBS_PER_LINE, n_obs)
-        chunk = obs_str[start * 16 : end * 16]
-        last_nonempty = -1
-        for slot in range(end - start):
-            base = slot * 16
-            if chunk[base : base + 16] != " " * 16:
-                last_nonempty = slot
-        if last_nonempty < 0:
-            lines.append("")
+        # The clock line is present even when blank. Consuming all blank
+        # lines here would silently shift an empty satellite onto its neighbour.
+        token = _record(stream, "receiver clock").strip()
+        head = epoch[:41] if modern else epoch[:32] + ids[:36]
+        if token:
+            if clock is None:
+                clock = _Series()
+            head = head.ljust(41 if modern else 68) + _fixed(clock.step(token), decimals)
         else:
-            keep = (last_nonempty + 1) * 16
-            # rstrip the final kept slot's trailing LLI/SSI spaces to
-            # match hatanaka's output convention (a slot ending with
-            # blank flags drops them; non-blank flags are preserved).
-            lines.append(chunk[:keep].rstrip())
-    return lines
+            clock = None
+        yield head.rstrip() + "\n"
+        if not modern:
+            for start in range(36, len(ids), 36):
+                yield " " * 32 + ids[start : start + 36] + "\n"
 
-
-def _read_epoch_line_v2(
-    crx_lines: list[str], idx: int, epoch_state: dict
-) -> tuple[int, str]:
-    """Read one CRINEX 1 epoch header line through TextDiff.
-
-    Handles the leading-``&`` reinitialisation marker: when present,
-    the TextDiff state is discarded before stepping, so the rest of
-    the line becomes the absolute reconstruction (with the ``&``
-    itself decoded to a leading space).
-    """
-    epoch_in = crx_lines[idx]
-    idx += 1
-    if epoch_in and epoch_in[0] == "&":
-        epoch_state["text"].reset()
-    epoch_text = epoch_state["text"].step(epoch_in)
-    return idx, epoch_text
-
-
-def _decode_epoch_v2(
-    crx_lines: list[str],
-    idx: int,
-    epoch_state: dict,
-    sv_state: dict,
-    obs_codes: list[str],
-) -> tuple[int, list[str]]:
-    """Decode one CRINEX 1 epoch into RINEX 2 OBS lines.
-
-    Handles event-flag epochs (flag in 2..6: pass through event-data
-    lines verbatim) and normal data epochs (flag 0/1: parse SV list,
-    decode each SV with the fused CrinexSVDecoder, wrap output at 5
-    obs per line).
-    """
-    # An absolute epoch restarts both text and numeric series. In
-    # particular, lock indicators from a previous occupation expire.
-    if crx_lines[idx].startswith("&"):
-        sv_state.clear()
-    idx, epoch_text = _read_epoch_line_v2(crx_lines, idx, epoch_state)
-    # Skip the blank line some encoders emit between the epoch
-    # header and the first SV data row.
-    while idx < len(crx_lines) and crx_lines[idx].strip() == "":
-        idx += 1
-    # RINEX 2 epoch line layout:
-    #   col 0      : ' '   (leading space)
-    #   cols 1- 25 : ' YY MM DD HH MM SS.SSSSSSS' (date+time)
-    #   col 26     : ' '
-    #   col 28     : event flag (single digit at col 28? typically col 28)
-    #   cols 29-32 : n_sv (3-char right-justified)
-    #   cols 32+   : SV PRN list (3 chars per SV, up to 12 on this line)
-    # When the epoch has a clock-offset reading, it appears in cols 68-80
-    # as F12.9. CRINEX 1 transmits it as a NumDiff in the trailing part
-    # of the data section (one line per epoch after the SV rows).
-    try:
-        epoch_flag = int(epoch_text[28:29])
-    except (ValueError, IndexError):
-        epoch_flag = 0
-    try:
-        n_sv = int(epoch_text[29:32])
-    except (ValueError, IndexError):
-        n_sv = 0
-
-    if epoch_flag in (2, 3, 4, 5, 6):
-        # Event-flag epoch: pass through n_sv lines of free text.
-        out: list[str] = [epoch_text.rstrip()]
-        for _ in range(n_sv):
-            if idx >= len(crx_lines):
-                break
-            out.append(crx_lines[idx])
-            idx += 1
-        return idx, out
-
-    # Normal data epoch: parse the SV list (all on one line in CRINEX 1,
-    # regardless of n_sv).
-    sv_field = epoch_text[32:]
-    sv_list = [sv_field[i:i + 3] for i in range(0, 3 * n_sv, 3)]
-
-    # Build the RINEX 2 output epoch line(s): up to 12 SVs on the first
-    # line, then continuation lines (32 leading spaces + up to 12 SVs).
-    head = epoch_text[:32]
-    first_chunk = sv_list[:12]
-    out_lines = [(head + "".join(first_chunk)).rstrip()]
-    for start in range(12, len(sv_list), 12):
-        chunk = sv_list[start:start + 12]
-        out_lines.append((" " * 32 + "".join(chunk)).rstrip())
-
-    # Per-SV data rows.
-    for sv in sv_list:
-        if idx >= len(crx_lines):
-            break
-        data_line = crx_lines[idx]
-        idx += 1
-        n_obs = len(obs_codes)
-        if n_obs == 0:
-            continue
-        dec = sv_state.get(sv)
-        if dec is None:
-            # CRINEX 1 transmits LLI/SSI text as absolute per epoch
-            # (no TextDiff against prev); flag this in the decoder.
-            dec = _native.CrinexSVDecoder(sv, n_obs, True)
-            sv_state[sv] = dec
-        obs_str = dec.decode_line(data_line)
-        out_lines.extend(_wrap_obs_rinex2(obs_str, n_obs))
-
-    return idx, out_lines
-
-
-# ---------------------------------------------------------------------------
-# Public entry point
-# ---------------------------------------------------------------------------
+        for sv, decoder in satellites.items():
+            values = decoder.decode_line(_record(stream, "observation"))
+            if modern:
+                yield sv + values.rstrip() + "\n"
+            else:
+                for i in range(0, len(values), 80):
+                    yield values[i : i + 80].rstrip() + "\n"
 
 
 def crx2rnx(crx_text: str) -> str:
-    """Decompress a CRINEX text stream into a RINEX OBS text stream.
+    """Return reconstructed RINEX observation text for a Compact RINEX string.
 
-    Handles both CRINEX 1 (wrapping RINEX 2 OBS) and CRINEX 3
-    (wrapping RINEX 3 OBS) byte-for-byte against the upstream
-    ``hatanaka`` reference. Returns the reconstructed RINEX text.
+    For large products, use :func:`rinexpy.opener` to read records in order.
     """
-    lines = crx_text.split("\n")
-    if not lines or "CRINEX VERS" not in (lines[0][60:80] if len(lines[0]) >= 60 else ""):
-        raise ValueError("not a CRINEX file (missing CRINEX VERS header)")
-    crinex_version = lines[0][:20].strip()
-
-    # Find end of RINEX header.
-    body_start = None
-    for i, line in enumerate(lines[2:], start=2):
-        if line[60:80].rstrip() == "END OF HEADER":
-            body_start = i + 1
-            break
-    if body_start is None:
-        raise ValueError("CRINEX file: no END OF HEADER")
-
-    out_header = lines[2:body_start]
-
-    if crinex_version.startswith("3"):
-        return _decode_v3_body(out_header, lines[body_start:])
-    if crinex_version.startswith("1"):
-        return _decode_v1_body(out_header, lines[body_start:])
-    raise NotImplementedError(
-        f"unsupported CRINEX version {crinex_version!r}"
-    )
-
-
-def _decode_v3_body(out_header: list[str], body_lines: list[str]) -> str:
-    systems = _parse_obs_header_v3(out_header)
-    epoch_state = {"text": _native.TextDiffState()}
-    sv_state: dict[str, Any] = {}
-    out_data: list[str] = []
-    idx = 0
-    n_lines = len(body_lines)
-    while idx < n_lines:
-        line = body_lines[idx]
-        if line.strip() == "":
-            idx += 1
-            continue
-        idx, ep_out = _decode_epoch_v3(body_lines, idx, epoch_state, sv_state, systems)
-        out_data.extend(ep_out)
-    return "\n".join(out_header + out_data) + "\n"
-
-
-def _decode_v1_body(out_header: list[str], body_lines: list[str]) -> str:
-    obs_codes = _parse_obs_header_v2(out_header)
-    epoch_state = {"text": _native.TextDiffState()}
-    sv_state: dict[str, Any] = {}
-    out_data: list[str] = []
-    idx = 0
-    n_lines = len(body_lines)
-    while idx < n_lines:
-        line = body_lines[idx]
-        if line.strip() == "":
-            idx += 1
-            continue
-        idx, ep_out = _decode_epoch_v2(body_lines, idx, epoch_state, sv_state, obs_codes)
-        out_data.extend(ep_out)
-    return "\n".join(out_header + out_data) + "\n"
+    return "".join(_iter_crinex(StringIO(crx_text)))
 
 
 __all__ = ["crx2rnx"]
