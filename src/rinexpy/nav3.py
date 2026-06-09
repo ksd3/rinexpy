@@ -234,6 +234,8 @@ _FIELDS_BY_SYS: dict[str, list[str]] = {
 
 # IGS RINEX 3.05 Table A10 adds a fourth GLONASS broadcast orbit line.
 _GLONASS_EXTRA = ["StatusFlags", "DeltaTauN", "URAI", "HealthFlags"]
+# Channel 0 is a real GLONASS FDMA channel. A blank must not select it.
+_GLONASS_NULLABLE = frozenset({"FreqNum", *_GLONASS_EXTRA})
 
 
 def _system_fields(system: str, version: float) -> list[str]:
@@ -284,7 +286,8 @@ def rinexnav3(
 
     RINEX 3.05 adds GLONASS ``StatusFlags``, ``DeltaTauN`` (seconds),
     ``URAI`` and ``HealthFlags``. Blank or absent extension fields are NaN.
-    Numerical unknown-value codes in the file are retained verbatim.
+    A missing or malformed FDMA channel number (``FreqNum``) is NaN in
+    every version. Numerical unknown codes in the file are retained verbatim.
     """
     tlim = normalize_tlim(tlim)
     if isinstance(fn, (str, Path)):
@@ -340,7 +343,7 @@ def _read_ephemerides(
             continue
         if system not in batches:
             fields = _system_fields(system, header["version"])
-            nullable = frozenset(_GLONASS_EXTRA) if system == "R" else frozenset()
+            nullable = _GLONASS_NULLABLE if system == "R" else frozenset()
             batches[system] = NavBatch(fields, zero_missing=True, nullable=nullable)
         batch = batches[system]
         # Some BeiDou writers omit the spare *before* BDTWeek as

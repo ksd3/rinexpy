@@ -295,3 +295,18 @@ def test_direct_nav3_normalizes_bounds_before_reading():
     assert nav.time.values[0] == np.datetime64("2017-11-17T00")
     with pytest.raises(ValueError, match="stop time"):
         rinexnav3(path, tlim=("2017-11-17T00:00:00.000000000001", "2017-11-17T00:00:00"))
+
+
+@pytest.mark.parametrize("version", [3.04, 3.05, 4.0])
+def test_glonass_unknown_channel_is_distinct_from_real_zero(version):
+    records = []
+    for sv, channel in (("R01", None), ("R02", 0), ("R03", -5), ("R04", 999)):
+        record = _orbit(sv, [10, 2, 3, 0], [14, 5, 6, channel], [17, 8, 9, 0])
+        record = record.replace(f"{999: .12E}", "?" * 19)
+        if version >= 3.05:
+            record += "\n    " + f"{179: .12E}"
+        if version >= 4:
+            record = f"> EPH {sv} FDMA\n" + record
+        records.append(record)
+    nav = rp.rinexnav3(_nav_text(*records, version=version))
+    np.testing.assert_array_equal(nav.FreqNum.values, [[np.nan, 0, -5, np.nan]])

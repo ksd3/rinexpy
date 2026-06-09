@@ -26,7 +26,7 @@ from ._nav import NavBatch, nav_dataset, nav_times, pack_nav
 from ._time import normalize_tlim, parse_nav3_epoch
 from ._types import FileLike, TimeLimit
 from .headers import navheader3
-from .nav3 import _GLONASS_EXTRA, _system_fields
+from .nav3 import _GLONASS_NULLABLE, _system_fields
 
 log = logging.getLogger(__name__)
 _KINDS = ("EPH", "STO", "EOP", "ION")
@@ -486,7 +486,7 @@ def _read_nav4(
         if key not in batches:
             # Blank flags and inter-signal corrections in civil navigation
             # messages denote missing values, distinct from a measured zero.
-            nullable = frozenset(_LAYOUTS[key] if key in _MODERN else _GLONASS_EXTRA)
+            nullable = frozenset(_LAYOUTS[key]) if key in _MODERN else _GLONASS_NULLABLE
             batches[key] = NavBatch(
                 _LAYOUTS[key], zero_missing=True, nullable=nullable, counts=counts
             )
