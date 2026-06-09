@@ -38,3 +38,20 @@ def test_keplerian_constants():
 
     assert approx(3.986004418e14) == _GM
     assert approx(7.2921151467e-5) == _OMEGA_E
+
+
+@pytest.mark.parametrize(
+    ("source", "sv", "expected"),
+    [
+        # The GPS clock epoch is 4096 s after Toe, so the GPS gravitational
+        # parameter affects the computed position.
+        ("demo.10n", "G06", [-5025270.642015051, -25156727.68150546, 6400599.212551791]),
+        # RINEX reports GALWeek=2012 aligned with the continuous GPS week.
+        ("ceda2100.18e", "E18", [-12996074.01590684, -23486537.62862615, -6099217.648552876]),
+    ],
+)
+def test_clock_epoch_position_against_rtklib(source, sv, expected):
+    """RTKLIB 71db0ffa eph2pos, using the indicated RINEX fields at Toc."""
+    row = rp.load(fixture(source)).sel(sv=sv).dropna(dim="time", how="all")
+    actual = np.asarray(keplerian2ecef(row)).reshape(3)
+    np.testing.assert_allclose(actual, expected, rtol=0.0, atol=1e-5)

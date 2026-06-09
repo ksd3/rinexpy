@@ -2,7 +2,12 @@
 
 References
 ----------
-- ICD-GPS-200, table 20-IV
+- IS-GPS-200N, Table 20-IV
+  https://www.gps.gov/sites/default/files/2025-07/IS-GPS-200N.pdf
+- Galileo OS SIS ICD 2.1, Table 66
+  https://www.gsc-europa.eu/sites/default/files/sites/all/files/Galileo_OS_SIS_ICD_v2.1.pdf
+- RINEX 3.05, Section 4.1.3 and Table A8 (continuous Galileo weeks)
+  https://files.igs.org/pub/data/format/rinex305.pdf
 - ASCE manual chapter Ap03:
   https://ascelibrary.org/doi/pdf/10.1061/9780784411506.ap03
 - Schwarz (2014), Keplerian Orbit Elements -> Cartesian State Vectors:
@@ -16,8 +21,9 @@ from datetime import datetime
 import numpy as np
 import xarray as xr
 
-# Geodetic constants (WGS-84 / GPS-ICD-200).
-_GM = 3.986004418e14  # [m^3 s^-2]    Earth's gravitational parameter
+# Gravitational parameters are specific to each broadcast model, in m³/s².
+_GM = 3.986004418e14  # Galileo
+_GPS_GM = 3.986005e14  # GPS
 _OMEGA_E = 7.2921151467e-5  # [rad s^-1]    Earth's mean angular velocity
 _GPS_EPOCH = datetime(1980, 1, 6)
 
@@ -55,9 +61,12 @@ def keplerian2ecef(
         return sv["X"], sv["Y"], sv["Z"]
 
     if sys_letter == "E":
-        weeks = sv["GALWeek"].values - 1024
+        # RINEX writers have already aligned GALWeek to the GPS epoch.
+        weeks = sv["GALWeek"].values
+        gm = _GM
     elif sys_letter == "G":
         weeks = sv["GPSWeek"].values
+        gm = _GPS_GM
     else:
         raise ValueError(f"unsupported satellite system {sys_letter!r}")
 
@@ -66,7 +75,7 @@ def keplerian2ecef(
     e = sv["Eccentricity"].values
     A = sv["sqrtA"].values ** 2
 
-    n0 = np.sqrt(_GM / A**3)
+    n0 = np.sqrt(gm / A**3)
     n = n0 + sv["DeltaN"].values
 
     # Vectorized t_k computation. Build a NumPy datetime64 representation of

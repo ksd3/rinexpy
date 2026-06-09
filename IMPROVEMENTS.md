@@ -79,6 +79,7 @@
 23. **Make direct navigation reads agree with `load`.** The version-specific readers accept the same offset-aware and sub-microsecond time limits. This avoids selecting different broadcasts when moving a filter into a processing loop.
 24. **Reject damaged Hatanaka differences in the native decoder.** Bad digits, uninitialised state, unsupported orders and values too wide for a RINEX field can corrupt subsequent measurements. The extension validates these cases before reconstructing a row.
 25. **Restore loss-of-lock and signal strength changes in CRINEX 1.** The native decoder now applies indicator changes character by character, resets missing channels and clears state at absolute epochs. All 4,126,428 decoded YORK bytes matched RNXCMP where 50,124 lines previously differed.
+26. **Use the right week and gravitational constant in broadcast orbits.** A Galileo week in [RINEX](https://files.igs.org/pub/data/format/rinex305.pdf) is already aligned with the GPS week. Subtracting another 1,024 weeks displaced the E18 test case by 48,952 km. Using the [GPS constant](https://www.gps.gov/sites/default/files/2025-07/IS-GPS-200N.pdf) also removed a 1.16 m difference on G06. Both agree to 0.01 mm with independent [RTKLIB calculations](https://github.com/tomojitakasu/RTKLIB/blob/71db0ffa0d9735697c6adfd06fdf766d0e5ce807/src/ephemeris.c) using the same input parameters. This is an implementation check, not orbit accuracy.
 
 ## Measurements and verification
 
