@@ -13,8 +13,8 @@ yields a text stream for any supported input:
 - in-memory ``StringIO`` / generic text streams (passed through).
 
 Container signatures determine compression, even for renamed files. Plain
-text, gzip, bzip2 and ZIP stream through bounded buffers. The LZW and
-CRINEX decoders require the whole payload.
+text, gzip, bzip2, ZIP and the in-process CRINEX readers stream through
+bounded buffers. LZW requires the whole payload.
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ import zipfile
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import IO
+from typing import IO, cast
 
 from ._types import FileLike
 from ._version import first_nonblank_line, rinex_version
@@ -38,12 +38,12 @@ log = logging.getLogger(__name__)
 try:
     from hatanaka import crx2rnx as _crx2rnx
 except ImportError:
-    _crx2rnx = None  # type: ignore[assignment]
+    _crx2rnx = None
 
 try:
     from ncompress import decompress as _unlzw
 except ImportError:
-    _unlzw = None  # type: ignore[assignment]
+    _unlzw = None
 
 # File-signature byte sequences. See https://en.wikipedia.org/wiki/List_of_file_signatures
 _MAGIC_GZIP = b"\x1f\x8b"
@@ -70,18 +70,19 @@ def _is_crinex_stream(stream: IO[str]) -> bool:
     return is_crinex
 
 
-def _decode_crinex(stream: IO[str], *, external: bool = False) -> io.StringIO:
+def _decode_crinex(stream: IO[str], *, external: bool = False) -> IO[str]:
     """Decode a CRINEX text stream into a RINEX text stream.
 
     Prefer the in-tree native decoder. Use the optional ``hatanaka``
     executable only for files opened here, keeping caller-owned streams
     in this process.
     """
-    from .crinex import _has_native_decoder, crx2rnx
+    from ._crinex_io import RecordStream
+    from .crinex import _has_native_decoder, _iter_crinex
 
-    raw = stream.read()
-    decoder = _crx2rnx if external and _crx2rnx and not _has_native_decoder() else crx2rnx
-    return io.StringIO(decoder(raw))
+    if external and _crx2rnx is not None and not _has_native_decoder():
+        return io.StringIO(_crx2rnx(stream.read()))
+    return cast(IO[str], RecordStream(stream, _iter_crinex))
 
 
 @contextmanager
@@ -94,10 +95,9 @@ def opener(fn: FileLike, *, header: bool = False) -> Iterator[IO[str]]:
         Path or open text stream to read. Strings are expanded via
         :meth:`pathlib.Path.expanduser`.
     header:
-        If True, the caller only intends to read the header. CRINEX files are
-        therefore *not* run through ``hatanaka.crx2rnx``, since the header is
-        unchanged by Hatanaka compression and the conversion is expensive.
-        Default ``False``.
+        Read the original Compact RINEX header, including its two
+        compression records. By default the reader reconstructs RINEX
+        observation lines as they are requested.
 
     Yields
     ------
@@ -139,7 +139,7 @@ def opener(fn: FileLike, *, header: bool = False) -> Iterator[IO[str]]:
         # plain or zipped file to StringIO for a one-line header probe.
         binary: IO[bytes]
         if magic.startswith(_MAGIC_GZIP):
-            binary = stack.enter_context(gzip.GzipFile(fileobj=raw, mode="rb"))
+            binary = cast(IO[bytes], stack.enter_context(gzip.GzipFile(fileobj=raw, mode="rb")))
         elif magic.startswith(_MAGIC_BZIP2):
             binary = stack.enter_context(bz2.BZ2File(raw, mode="rb"))
         elif magic.startswith(_MAGIC_ZIP):
