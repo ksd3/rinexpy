@@ -11,7 +11,7 @@ import numpy as np
 import xarray as xr
 
 from ._nav import KM_FIELDS
-from .nav3 import _FIELDS_BY_SYS, _GLONASS_EXTRA, _system_fields
+from .nav3 import _FIELDS_BY_SYS, _GLONASS_EXTRA, _NAV_NULLABLE, _system_fields
 
 _SV = re.compile(r"([A-Z][0-9]{2})(?:_([1-9][0-9]*))?")
 _BLANK = " " * 19
@@ -84,7 +84,7 @@ def _blocks(ds: xr.Dataset, version: float) -> Iterator[str]:
             if name in ds.data_vars:
                 values = ds.variables[name].transpose(*dims).values
             else:
-                values = blank if name.startswith("spare") or name in _GLONASS_EXTRA else zero
+                values = blank if name.startswith("spare") or name in _NAV_NULLABLE else zero
             scale = 0.001 if system in {"R", "S"} and name in KM_FIELDS else 1.0
             columns.append((values, scale))
         n_lines = (len(fields) - 3) // 4

@@ -234,8 +234,10 @@ _FIELDS_BY_SYS: dict[str, list[str]] = {
 
 # IGS RINEX 3.05 Table A10 adds a fourth GLONASS broadcast orbit line.
 _GLONASS_EXTRA = ["StatusFlags", "DeltaTauN", "URAI", "HealthFlags"]
-# Channel 0 is a real GLONASS FDMA channel. A blank must not select it.
-_GLONASS_NULLABLE = frozenset({"FreqNum", *_GLONASS_EXTRA})
+# Zero is a real FDMA channel, health status, group delay and Sunday
+# transmission epoch. Treating blank fields as zero can cause an orbit
+# selector to use unverified data before they were broadcast.
+_NAV_NULLABLE = frozenset({"FreqNum", "health", "SatH1", "TransTime", "TGD", *_GLONASS_EXTRA})
 
 
 def _system_fields(system: str, version: float) -> list[str]:
@@ -286,8 +288,9 @@ def rinexnav3(
 
     RINEX 3.05 adds GLONASS ``StatusFlags``, ``DeltaTauN`` (seconds),
     ``URAI`` and ``HealthFlags``. Blank or absent extension fields are NaN.
-    A missing or malformed FDMA channel number (``FreqNum``) is NaN in
-    every version. Numerical unknown codes in the file are retained verbatim.
+    Missing or malformed FDMA channels (``FreqNum``), health, transmission
+    time and ``TGD`` fields remain NaN. Numerical unknown codes in the file
+    are retained verbatim.
     """
     tlim = normalize_tlim(tlim)
     if isinstance(fn, (str, Path)):
@@ -343,8 +346,7 @@ def _read_ephemerides(
             continue
         if system not in batches:
             fields = _system_fields(system, header["version"])
-            nullable = _GLONASS_NULLABLE if system == "R" else frozenset()
-            batches[system] = NavBatch(fields, zero_missing=True, nullable=nullable)
+            batches[system] = NavBatch(fields, zero_missing=True, nullable=_NAV_NULLABLE)
         batch = batches[system]
         # Some BeiDou writers omit the spare *before* BDTWeek as
         # well as the trailing one on line 5. Restore its column before

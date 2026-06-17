@@ -88,6 +88,7 @@
 27. **Distinguish missing GLONASS channels from channel zero.** Blank or malformed frequency numbers in RINEX 3 and 4 navigation now give NaN. Zero is a valid frequency assignment and must remain available to phase processing.
 28. **Validate GLONASS channels and phase bands before conversion.** Reject fractional channels, large integers that would wrap and unsupported bands. Exact whole-valued navigation floats are accepted. Carrier frequencies are calculated in double precision.
 29. **Recover receiver clock differences while expanding CRINEX.** The in-tree decoder now separates the clock record from the first satellite, reconstructs decimal differences exactly and handles blank rows, repeats, events and resets. Tests use RNXCMP with real 2.11 and 3.01 clock records. See [Hatanaka 2008](https://www.gsi.go.jp/common/000045517.pdf) for the differencing method.
+30. **Keep unknown broadcast health, transmission times and GPS delays missing.** A blank field means the source did not supply a value. Treating it as zero can make an unverified satellite look healthy or turn an unknown transmission time into midnight on Sunday. Navigation reads and writes now preserve those blanks.
 
 ## Measurements and verification
 

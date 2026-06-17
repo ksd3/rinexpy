@@ -310,3 +310,24 @@ def test_glonass_unknown_channel_is_distinct_from_real_zero(version):
         records.append(record)
     nav = rp.rinexnav3(_nav_text(*records, version=version))
     np.testing.assert_array_equal(nav.FreqNum.values, [[np.nan, 0, -5, np.nan]])
+
+
+@pytest.mark.parametrize("version", [3.04, 4.0])
+def test_transmission_time_zero_is_distinct_from_absent_or_unknown(version, tmp_path):
+    from rinexpy.nav_writer import write_nav3
+
+    records = []
+    for sv, field in (("G01", None), ("G02", 0), ("G03", 999999999.999)):
+        record = _orbit(sv, *([[1, 2, 3, 4]] * 5), [2, field, field, 3], [field, 4])
+        if version >= 4:
+            record = f"> EPH {sv} LNAV\n" + record
+        records.append(record)
+    nav = rp.rinexnav3(_nav_text(*records, version=version), records=True)
+    for name in ("TransTime", "health", "TGD"):
+        np.testing.assert_array_equal(nav[name], [np.nan, 0, 999999999.999])
+
+    # Missing columns should stay unknown, even if the entire field was dropped.
+    out = write_nav3(nav.drop_vars("TransTime"), tmp_path / "trimmed.rnx")
+    reread = rp.rinexnav3(out, records=True)
+    assert np.isnan(reread.TransTime.values).all()
+    np.testing.assert_array_equal(reread.health.values, nav.health.values)
