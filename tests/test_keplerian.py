@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+import xarray as xr
 from pytest import approx
 
 import rinexpy as rp
@@ -55,3 +56,70 @@ def test_clock_epoch_position_against_rtklib(source, sv, expected):
     row = rp.load(fixture(source)).sel(sv=sv).dropna(dim="time", how="all")
     actual = np.asarray(keplerian2ecef(row)).reshape(3)
     np.testing.assert_allclose(actual, expected, rtol=0.0, atol=1e-5)
+
+
+def test_grid_axes_transpose_and_scalar_selection():
+    nav = rp.load(fixture("brdc2800.15n"))
+    grid = keplerian2ecef(nav)
+    transposed = keplerian2ecef(nav.transpose("sv", "time"))
+    for component, swapped, name in zip(grid, transposed, "XYZ", strict=True):
+        assert isinstance(component, xr.DataArray)
+        assert component.dims == ("time", "sv")
+        assert component.name == name
+        assert component.attrs["units"] == "m"
+        xr.testing.assert_identical(component, swapped.transpose())
+        np.testing.assert_array_equal(np.isnan(component), np.isnan(nav.sqrtA))
+    row = nav.sel(sv="G01").dropna(dim="time", how="all").isel(time=0)
+    for component, expected in zip(keplerian2ecef(row), grid, strict=True):
+        assert component.dims == ()
+        xr.testing.assert_identical(component, expected.sel(sv="G01", time=row.time))
+
+
+def test_mixed_system_records_and_dense_positions():
+    path = fixture("ELKO00USA_R_20182100000_01D_MN.rnx.gz")
+    use = {"G", "E", "R"}
+    nav = rp.rinexnav3(path, use=use)
+    compact = rp.rinexnav3(path, use=use, records=True)
+    grid = keplerian2ecef(nav)
+    records = keplerian2ecef(compact)
+    for component, record, axis in zip(grid, records, "XYZ", strict=True):
+        assert record.dims == ("record",)
+        assert record.time.equals(compact.time)
+        assert record.sv.equals(compact.sv)
+        assert np.isfinite(record).all()
+        # GLONASS positions are already in SI units in the input dataset.
+        glo = compact.sv.values == "R01"
+        np.testing.assert_array_equal(record.values[glo], compact[axis].values[glo])
+        np.testing.assert_array_equal(component.sel(sv="R01"), nav[axis].sel(sv="R01"))
+        # Check both dense and selected-satellite views despite the mixed attrs.
+        gps = compact.sv.values == "G02"
+        np.testing.assert_array_equal(
+            record.values[gps], component.sel(sv="G02").sel(time=compact.time.values[gps])
+        )
+
+    gal = nav.sel(sv="E04", time="2018-07-28T22:50:00")
+    # RTKLIB 71db0ffa eph2pos for the first ELKO E04 broadcast at Toc.
+    np.testing.assert_allclose(
+        np.asarray(keplerian2ecef(gal)),
+        [12011103.56994985, -14966565.72022782, 22548948.99234512],
+        atol=1e-5,
+        rtol=0.0,
+    )
+    for actual, expected in zip(keplerian2ecef(gal), grid, strict=True):
+        xr.testing.assert_identical(actual, expected.sel(sv="E04", time=gal.time))
+
+
+@pytest.mark.parametrize("records", [False, True])
+def test_empty_navigation_filter(records):
+    empty = rp.rinexnav3(fixture("demo_nav3.17n"), use={"S"}, records=records)
+    for component in keplerian2ecef(empty):
+        assert component.sizes == empty.sizes
+        assert not component.size
+
+
+def test_invalid_elements_are_not_propagated():
+    nav = rp.rinexnav2(fixture("demo.10n"), records=True)
+    nav.sqrtA.values[0] = 0
+    nav.Eccentricity.values[1] = 1.2
+    with np.errstate(invalid="raise", divide="raise"):
+        assert np.isnan(keplerian2ecef(nav)).all()

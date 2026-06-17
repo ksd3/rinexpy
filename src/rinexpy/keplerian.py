@@ -16,8 +16,6 @@ References
 
 from __future__ import annotations
 
-from datetime import datetime
-
 import numpy as np
 import xarray as xr
 
@@ -25,108 +23,208 @@ import xarray as xr
 _GM = 3.986004418e14  # Galileo
 _GPS_GM = 3.986005e14  # GPS
 _OMEGA_E = 7.2921151467e-5  # [rad s^-1]    Earth's mean angular velocity
-_GPS_EPOCH = datetime(1980, 1, 6)
+_GPS_EPOCH = np.datetime64("1980-01-06", "ns")
+_WEEK_S = 604800
+_ORBIT_FIELDS = (
+    "sqrtA",
+    "Eccentricity",
+    "DeltaN",
+    "M0",
+    "omega",
+    "Cuc",
+    "Cus",
+    "Cic",
+    "Cis",
+    "Crc",
+    "Crs",
+    "Io",
+    "IDOT",
+    "Omega0",
+    "OmegaDot",
+)
+
+
+def _systems(nav: xr.Dataset) -> set[str]:
+    """An SV selection retains the original file's constellation metadata."""
+    advertised = set(nav.attrs.get("svtype", ()))
+    unknown = advertised.difference("GERSJCIM")
+    if unknown:
+        raise ValueError(f"unsupported satellite system {sorted(unknown)}")
+    if "sv" in nav.coords:
+        return set(np.unique(nav.variables["sv"].values.astype("U1")))
+    if len(advertised) != 1:
+        raise ValueError("mixed navigation data need an sv coordinate")
+    return advertised
+
+
+class _OrbitRows:
+    """Gather only populated Keplerian cells, matching coordinates by dimension.
+
+    On a mixed NAV grid fewer than one cell in a hundred may be populated.
+    Both the trigonometric work and intermediate arrays scale with the
+    number of ephemerides. Record arrays and scalar slices work as well.
+    """
+
+    def __init__(self, nav: xr.Dataset, *, gps_only: bool = False) -> None:
+        self._variables = nav.variables
+        template = self._variables["sqrtA"]
+        roots = template.values
+        ecc = self._variables["Eccentricity"].values
+        present = np.isfinite(roots) & (roots > 0) & (ecc >= 0) & (ecc < 1)
+        indices = np.nonzero(np.atleast_1d(present))
+        self.size = indices[0].size
+        self._axes = dict(zip(template.dims, indices))
+        labels = (
+            self.get("sv")
+            if "sv" in self._variables
+            else np.full(self.size, next(iter(_systems(nav))))
+        )
+        self.sv = labels.astype("U3", copy=False)
+        self.system = self.sv.astype("U1")
+        if gps_only:
+            gps = self.system == "G"
+            self.sv = self.sv[gps]
+            self.system = self.system[gps]
+            self.size = self.sv.size
+            self._axes = {key: idx[gps] for key, idx in self._axes.items()}
+        self.index = tuple(self._axes.values())
+        self.toc = self.get("time").astype("datetime64[ns]", copy=False)
+
+    def get(self, name: str, default: float | None = None) -> np.ndarray:
+        """Read a data field or coordinate in broadcast order."""
+        if default is not None and name not in self._variables:
+            return np.full(self.size, default)
+        var = self._variables[name]
+        if not var.dims:
+            return np.full(self.size, var.values[()])
+        return var.values[tuple(self._axes[dim] for dim in var.dims)]
+
+    def elements(self) -> dict[str, np.ndarray]:
+        return {field: self.get(field).astype(float, copy=False) for field in _ORBIT_FIELDS}
+
+    def reference(self) -> tuple[np.ndarray, np.ndarray]:
+        """Return absolute ephemeris epochs and seconds of the indicated week."""
+        # RINEX writers align Galileo weeks to the continuous GPS week.
+        week = self.get("GPSWeek", np.nan)
+        if np.any(self.system == "E"):
+            week = np.where(self.system == "E", self.get("GALWeek"), week)
+        toe = self.get("Toe")
+        valid = (week >= 0) & (week < 15000) & (toe >= 0) & (toe <= _WEEK_S)
+        ref = np.full(week.shape, np.datetime64("NaT", "ns"))
+        ref[valid] = (
+            _GPS_EPOCH
+            + week[valid].astype("timedelta64[W]")
+            + np.rint(toe[valid] * 1e9).astype("timedelta64[ns]")
+        )
+        return ref, toe
+
+
+def _position(
+    orbit: dict[str, np.ndarray],
+    tk: np.ndarray,
+    toe: np.ndarray,
+    gm: float | np.ndarray = _GPS_GM,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Broadcast position and sin(E) for the relativistic clock term."""
+    a = orbit["sqrtA"] ** 2
+    e = orbit["Eccentricity"]
+    mean = orbit["M0"] + (np.sqrt(gm / (a * a * a)) + orbit["DeltaN"]) * tk
+    # Three Newton steps suffice at typical GPS eccentricities. Some
+    # Galileo vehicles occupy more eccentric orbits and need extra steps.
+    eccentric = mean.copy()
+    steps = 3 if np.all(e < 0.05) else 6
+    if steps > 3 and np.any(e > 0.75):
+        eccentric += 0.85 * e * np.sign(np.sin(mean))
+        steps = 12
+    for _ in range(steps):
+        eccentric -= (eccentric - e * np.sin(eccentric) - mean) / (1.0 - e * np.cos(eccentric))
+    sin_e = np.sin(eccentric)
+    cos_e = np.cos(eccentric)
+    true_anomaly = np.arctan2(np.sqrt(1 - e * e) * sin_e, cos_e - e)
+
+    phi = true_anomaly + orbit["omega"]
+    cos2p = np.cos(2 * phi)
+    sin2p = np.sin(2 * phi)
+    u = phi + orbit["Cuc"] * cos2p + orbit["Cus"] * sin2p
+    i = orbit["Io"] + orbit["IDOT"] * tk + orbit["Cic"] * cos2p + orbit["Cis"] * sin2p
+    r = a * (1 - e * cos_e) + orbit["Crc"] * cos2p + orbit["Crs"] * sin2p
+    node = orbit["Omega0"] + (orbit["OmegaDot"] - _OMEGA_E) * tk - _OMEGA_E * toe
+    x_orbit = r * np.cos(u)
+    y_orbit = r * np.sin(u)
+    y_cos_i = y_orbit * np.cos(i)
+    cos_node = np.cos(node)
+    sin_node = np.sin(node)
+    x = x_orbit * cos_node - y_cos_i * sin_node
+    y = x_orbit * sin_node + y_cos_i * cos_node
+    z = y_orbit * np.sin(i)
+    return x, y, z, sin_e
 
 
 def keplerian2ecef(
     sv: xr.Dataset,
 ) -> tuple[xr.DataArray, xr.DataArray, xr.DataArray]:
-    """Convert a NAV dataset's Keplerian elements to ECEF position arrays.
+    """Compute ECEF positions at the broadcast clock epochs.
 
     Parameters
     ----------
     sv:
-        An ``xarray.Dataset`` slice for a single satellite (or stack) such as
-        ``nav.sel(sv="G07")``. Must contain Keplerian variables ``sqrtA``,
-        ``DeltaN``, ``Eccentricity``, ``M0``, ``omega``, ``Cuc``, ``Cus``,
-        ``Cic``, ``Cis``, ``Crc``, ``Crs``, ``Io``, ``IDOT``, ``Omega0``,
-        ``OmegaDot``, ``Toe``. The dataset's ``svtype`` attribute must be
-        ``"G"`` (GPS) or ``"E"`` (Galileo); for GLONASS / SBAS the orbital
-        state is reported directly as ECEF and is returned unchanged.
+        Navigation dataset, single satellite, or scalar broadcast from
+        a NAV reader. GPS and Galileo use the Keplerian elements and
+        continuous RINEX week. GLONASS and SBAS report ECEF directly.
+        The ``sv`` coordinate identifies each system in a mixed file.
+        If missing, a single-system ``svtype`` attribute is required.
 
     Returns
     -------
     X, Y, Z : xarray.DataArray
-        ECEF position components, in meters.
+        Position components in metres with the original dimensions
+        and coordinates. Empty slots on a dense grid remain NaN.
+        No health or age selection is applied.
 
     Raises
     ------
     ValueError
-        If the satellite system is unsupported (anything other than G/E or
-        the directly-reported R/S).
+        If a satellite system is unsupported or cannot be identified.
     """
-    sys_letter = sv.svtype[0]
-    # GLONASS / SBAS report ECEF directly — no Keplerian conversion needed.
-    if sys_letter in {"R", "S"}:
+    systems = _systems(sv)
+    unsupported = systems.difference("GERS")
+    if unsupported:
+        raise ValueError(f"unsupported satellite system {sorted(unsupported)}")
+    if not systems and not sv.data_vars and 0 in sv.sizes.values():
+
+        def empty(name: str) -> xr.DataArray:
+            return xr.DataArray(
+                np.empty(tuple(sv.sizes.values())),
+                dims=tuple(sv.dims),
+                coords=sv.coords,
+                name=name,
+                attrs={"units": "m"},
+            )
+
+        return empty("X"), empty("Y"), empty("Z")
+    if systems.issubset({"R", "S"}) and "X" in sv:
         return sv["X"], sv["Y"], sv["Z"]
 
-    if sys_letter == "E":
-        # RINEX writers have already aligned GALWeek to the GPS epoch.
-        weeks = sv["GALWeek"].values
-        gm = _GM
-    elif sys_letter == "G":
-        weeks = sv["GPSWeek"].values
-        gm = _GPS_GM
-    else:
-        raise ValueError(f"unsupported satellite system {sys_letter!r}")
+    template = sv["sqrtA"]
+    rows = _OrbitRows(sv)
+    ref, toe = rows.reference()
+    tk = (rows.toc - ref) / np.timedelta64(1, "s")
+    gm = np.where(rows.system == "E", _GM, _GPS_GM)
+    x, y, z, _ = _position(rows.elements(), tk, toe, gm)
 
-    weeks = np.atleast_1d(weeks).astype(float)
-    toe = np.atleast_1d(sv["Toe"].values).astype(float)
-    e = sv["Eccentricity"].values
-    A = sv["sqrtA"].values ** 2
+    def component(name: str, values: np.ndarray) -> xr.DataArray:
+        if name in sv:
+            data = sv[name].transpose(*template.dims).values.astype(float, copy=True)
+        else:
+            data = np.full(template.shape, np.nan)
+        if rows.size:
+            data[rows.index] = values if rows.index else values[0]
+        result = template.copy(deep=False, data=data)
+        result.name = name
+        result.attrs = {"units": "m"}
+        return result
 
-    n0 = np.sqrt(gm / A**3)
-    n = n0 + sv["DeltaN"].values
-
-    # Vectorized t_k computation. Build a NumPy datetime64 representation of
-    # each (week, toe) reference epoch, subtract from sv.time once.
-    week_seconds = weeks * 7 * 86400.0
-    ref_seconds = week_seconds + toe  # seconds since GPS_EPOCH
-    gps_epoch_ns = np.datetime64(_GPS_EPOCH, "ns")
-    ref_ns = gps_epoch_ns + (ref_seconds * 1e9).astype("timedelta64[ns]")
-    tk = (sv["time"].values - ref_ns) / np.timedelta64(1, "s")
-    tk = tk.astype(float)
-
-    Mk = sv["M0"].values + n * tk
-    # Solve Kepler's equation M = E - e*sin(E) for E by Newton-Raphson.
-    # Starting from E_0 = M and iterating
-    #   E_{k+1} = E_k - (E_k - e*sin(E_k) - M) / (1 - e*cos(E_k))
-    # converges to ~1e-12 within ~5 iterations for e < 0.05 (all GPS,
-    # Galileo, and BeiDou MEO satellites). One iteration like the previous
-    # code did was wrong: position error scales as a*e^2, which is
-    # ~1.3 km for typical GPS at e=0.01.
-    Ek = Mk.copy()
-    for _ in range(8):
-        f = Ek - e * np.sin(Ek) - Mk
-        Ek = Ek - f / (1.0 - e * np.cos(Ek))
-    nu = np.arctan2(np.sqrt(1 - e**2) * np.sin(Ek), np.cos(Ek) - e)
-
-    phi = nu + sv["omega"].values
-    cos2p = np.cos(2 * phi)
-    sin2p = np.sin(2 * phi)
-    duk = sv["Cuc"].values * cos2p + sv["Cus"].values * sin2p
-    dik = sv["Cic"].values * cos2p + sv["Cis"].values * sin2p
-    drk = sv["Crc"].values * cos2p + sv["Crs"].values * sin2p
-
-    uk = phi + duk
-    ik = sv["Io"].values + sv["IDOT"].values * tk + dik
-    rk = A * (1 - e * np.cos(Ek)) + drk
-
-    Omega = sv["Omega0"].values + (sv["OmegaDot"].values - _OMEGA_E) * tk - _OMEGA_E * toe
-
-    cos_u = np.cos(uk)
-    sin_u = np.sin(uk)
-    cos_O = np.cos(Omega)
-    sin_O = np.sin(Omega)
-    cos_i = np.cos(ik)
-    sin_i = np.sin(ik)
-
-    Xk1 = rk * cos_u
-    Yk1 = rk * sin_u
-    X = Xk1 * cos_O - Yk1 * sin_O * cos_i
-    Y = Xk1 * sin_O + Yk1 * cos_O * cos_i
-    Z = Yk1 * sin_i
-    return X, Y, Z
+    return component("X", x), component("Y", y), component("Z", z)
 
 
 __all__ = ["keplerian2ecef"]
