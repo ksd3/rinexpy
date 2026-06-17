@@ -36,6 +36,7 @@
 26. **Preserve GLONASS frequency assignments.** `rinexheader` exposes a satellite-to-channel dictionary and the dataset keeps a NetCDF-safe `glonass_slot_freq` string. The writer splits it into groups of eight as specified by [Table A2](https://files.igs.org/pub/data/format/rinex_4.02.pdf#page=67). An invalid table or a mid-file reassignment must not silently change phase wavelengths.
 27. **Resolve carrier channels from tracking data or broadcasts.** `glonass_channels(obs, nav)` returns the channel for each observed GLONASS satellite in observation order. The receiver header takes priority. Where it is incomplete, a dense or compact navigation file must supply an unambiguous assignment. Split the period if the channel changes.
 28. **Write compressed observations directly.** A `.gz`, `.bz2` or `.zip` destination now streams through the selected compressor, avoiding a complete intermediate text file. A ZIP archive contains one named RINEX member. Tests reopen each result and check that failed rewrites preserve existing files.
+29. **Expand Hatanaka files without optional dependencies.** A Python implementation handles compact RINEX 1 and 3 differences when a recent native decoder is unavailable. It produced the same full text as RNXCMP on P433, CEBR and YORK. Native wheels remain useful for high-volume reads.
 
 ## Speedups and optimizations
 

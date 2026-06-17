@@ -8,8 +8,8 @@ yields a text stream for any supported input:
 - bzip2 (``.bz2``) — including bzip2-compressed CRINEX;
 - zip (``.zip``) — yields the first member as a text stream;
 - LZW (``.Z``) — requires the optional ``ncompress`` extra;
-- Hatanaka CRINEX (``.crx`` and any compressed variant) — requires the
-  optional ``hatanaka`` extra;
+- Hatanaka CRINEX (``.crx`` and compressed variants), with optional
+  accelerators from the ``native`` and ``hatanaka`` extras;
 - in-memory ``StringIO`` / generic text streams (passed through).
 
 Container signatures determine compression, even for renamed files. Plain
@@ -70,33 +70,18 @@ def _is_crinex_stream(stream: IO[str]) -> bool:
     return is_crinex
 
 
-def _decode_crinex(stream: IO[str]) -> io.StringIO:
+def _decode_crinex(stream: IO[str], *, external: bool = False) -> io.StringIO:
     """Decode a CRINEX text stream into a RINEX text stream.
 
-    Prefers the in-tree decoder (:mod:`rinexpy.crinex`, backed by the
-    ``rinexpy_native`` C++ kernels) which handles both CRINEX 1 and
-    CRINEX 3 byte-for-byte against the upstream reference. Falls back
-    to the legacy ``hatanaka`` Python package only when the in-tree
-    path is unavailable.
+    Prefer the in-tree native decoder. Use the optional ``hatanaka``
+    executable only for files opened here, keeping caller-owned streams
+    in this process.
     """
+    from .crinex import _has_native_decoder, crx2rnx
+
     raw = stream.read()
-    # In-tree decoder first when the C++ kernels are available.
-    try:
-        from . import _native
-
-        if _native.TextDiffState is not None and _native.CrinexChannel is not None:
-            from .crinex import crx2rnx as _intree_crx2rnx
-
-            return io.StringIO(_intree_crx2rnx(raw))
-    except (ImportError, ValueError, NotImplementedError):
-        pass
-    if _crx2rnx is None:
-        raise ImportError(
-            "CRINEX (.crx) input needs the C++ extension: install with "
-            "`uv sync --extra native`. (As a Python-only fallback, the "
-            "legacy `[hatanaka]` extra still works.)"
-        )
-    return io.StringIO(_crx2rnx(raw))
+    decoder = _crx2rnx if external and _crx2rnx and not _has_native_decoder() else crx2rnx
+    return io.StringIO(decoder(raw))
 
 
 @contextmanager
@@ -124,8 +109,7 @@ def opener(fn: FileLike, *, header: bool = False) -> Iterator[IO[str]]:
     FileNotFoundError
         If ``fn`` is a path that does not exist.
     ImportError
-        If the file uses LZW or CRINEX compression and the corresponding
-        optional extra is not installed.
+        If the file uses LZW compression and the optional extra is not installed.
     OSError
         If ``fn`` is of a type rinexpy does not know how to open.
     """
@@ -173,7 +157,7 @@ def opener(fn: FileLike, *, header: bool = False) -> Iterator[IO[str]]:
 
         stream = stack.enter_context(io.TextIOWrapper(binary, encoding="ascii", errors="ignore"))
         if not header and _is_crinex_stream(stream):
-            yield stack.enter_context(_decode_crinex(stream))
+            yield stack.enter_context(_decode_crinex(stream, external=True))
         else:
             yield stream
 

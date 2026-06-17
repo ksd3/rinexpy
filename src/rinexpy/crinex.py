@@ -11,7 +11,7 @@ https://www.gsi.go.jp/common/000045517.pdf
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from io import StringIO
 from typing import IO, Any
 
@@ -20,6 +20,12 @@ from . import _native
 # A record for 999 signals, even with 16-digit signed differences,
 # order prefixes and flags, is shorter than 22,000 characters.
 _LINE_LIMIT = 32768
+
+
+def _has_native_decoder() -> bool:
+    # Older wheels did not validate reconstructed widths and could leave
+    # stale CRINEX 1 indicators on a new observation arc.
+    return bool(getattr(_native.CrinexSVDecoder, "validated_fields", False))
 
 
 def _record(stream: IO[str], kind: str) -> str:
@@ -73,6 +79,56 @@ def _fixed(value: int, decimals: int) -> str:
     return field.rjust(width)
 
 
+class _EpochText:
+    """An unchanged character is a space, and an explicit blank is '&'."""
+
+    def __init__(self) -> None:
+        self.text = ""
+
+    def reset(self) -> None:
+        self.text = ""
+
+    def step(self, delta: str) -> str:
+        base = self.text.ljust(len(delta))
+        head = "".join(base[i] if c == " " else c for i, c in enumerate(delta))
+        self.text = head.replace("&", " ") + base[len(delta) :]
+        return self.text
+
+
+class _Satellite:
+    """Python implementation of the per-satellite decoder for portable installs."""
+
+    def __init__(self, sv: str, n: int, legacy: bool) -> None:
+        self.channels: list[_Series | None] = [None] * n
+        self.flags = [" "] * (2 * n)
+        self.legacy = legacy
+
+    def decode_line(self, line: str) -> str:
+        channels, flags = self.channels, self.flags
+        n = len(channels)
+        # The first n spaces are separators, including successive spaces
+        # for missing values. The entire suffix is one indicator difference.
+        parts = line.split(" ", n)
+        if len(parts) > n:
+            suffix = parts.pop()
+            for j, c in enumerate(suffix[: 2 * n]):
+                if c != " ":
+                    flags[j] = " " if c == "&" else c
+        fields = []
+        for j, channel in enumerate(channels):
+            a = 2 * j
+            if j >= len(parts) or not parts[j]:
+                channels[j] = None
+                if self.legacy:
+                    flags[a] = flags[a + 1] = " "
+                fields.append(" " * 16)
+            else:
+                if channel is None:
+                    channels[j] = channel = _Series()
+                fields.append(_fixed(channel.step(parts[j]), 3) + flags[a] + flags[a + 1])
+        return "".join(fields)
+
+
 def _update_layout(line: str, layouts: dict[str, int], modern: bool) -> None:
     """Read signal counts from original header lines and subsequent events."""
     if modern:
@@ -90,7 +146,11 @@ def _update_layout(line: str, layouts: dict[str, int], modern: bool) -> None:
 
 
 def _satellites(
-    ids: str, layouts: dict[str, int], previous: dict[str, Any], modern: bool
+    ids: str,
+    layouts: dict[str, int],
+    previous: dict[str, Any],
+    modern: bool,
+    make_decoder: Callable[[str, int, bool], Any],
 ) -> dict[str, Any]:
     """Keep state for continuous arcs, ordered by the current satellite list."""
     current: dict[str, Any] = {}
@@ -103,7 +163,7 @@ def _satellites(
             n = layouts.get(sv[0] if modern else "")
             if n is None:
                 raise ValueError(f"no CRINEX signal layout for {sv!r}")
-            decoder = _native.CrinexSVDecoder(sv, n, not modern)
+            decoder = make_decoder(sv, n, not modern)
         current[sv] = decoder
     return current
 
@@ -134,7 +194,9 @@ def _iter_crinex(stream: IO[str]) -> Iterator[str]:
     flag_start = 31 if modern else 28
     first_sv = 41 if modern else 32
     decimals = 12 if modern else 9
-    text = _native.TextDiffState()
+    native = _has_native_decoder()
+    text = _native.TextDiffState() if native else _EpochText()
+    make_decoder = _native.CrinexSVDecoder if native else _Satellite
     satellites: dict[str, Any] = {}
     last_ids = ""
     clock: _Series | None = None
@@ -180,7 +242,7 @@ def _iter_crinex(stream: IO[str]) -> Iterator[str]:
         if len(ids) != 3 * count:
             raise ValueError("incomplete CRINEX satellite list")
         if ids != last_ids:
-            satellites = _satellites(ids, layouts, satellites, modern)
+            satellites = _satellites(ids, layouts, satellites, modern, make_decoder)
             last_ids = ids
 
         # The clock line is present even when blank. Consuming all blank
@@ -210,6 +272,7 @@ def _iter_crinex(stream: IO[str]) -> Iterator[str]:
 def crx2rnx(crx_text: str) -> str:
     """Return reconstructed RINEX observation text for a Compact RINEX string.
 
+    Runs on Python alone, using the optional native decoder when available.
     For large products, use :func:`rinexpy.opener` to read records in order.
     """
     return "".join(_iter_crinex(StringIO(crx_text)))

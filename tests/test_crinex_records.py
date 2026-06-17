@@ -8,11 +8,19 @@ import numpy as np
 import pytest
 
 import rinexpy as rp
+from rinexpy import _io, _native
 from rinexpy.crinex import crx2rnx
 
 from .conftest import fixture
 
-pytest.importorskip("rinexpy_native")
+
+@pytest.fixture(autouse=True, params=["auto", "python"])
+def decoder(request, monkeypatch):
+    if request.param == "python":
+        monkeypatch.setattr(_native, "CrinexSVDecoder", None)
+        monkeypatch.setattr(_native, "TextDiffState", None)
+        monkeypatch.setattr(_native, "CrinexChannel", None)
+        monkeypatch.setattr(_io, "_crx2rnx", None)
 
 
 def compact3(body: str) -> str:
@@ -101,3 +109,28 @@ def test_real_multisystem_clock_roundtrip(name, offset):
 def test_crinex_bad_epoch_is_not_silently_reassigned(body, message):
     with pytest.raises(ValueError, match=message):
         crx2rnx(compact3(body))
+
+
+@pytest.mark.parametrize("name", ["P43300USA_R_20190012056_17M_15S_MO.crx", "york0440.15d"])
+def test_signal_differences_and_flags_match_real_data(name):
+    hatanaka = pytest.importorskip("hatanaka")
+    raw = fixture(name).read_text()
+    assert crx2rnx(raw) == hatanaka.crx2rnx(raw)
+
+
+def test_missing_numeric_channel_expires_legacy_flags():
+    encoded = (
+        "1.0                 COMPACT RINEX FORMAT                    CRINEX VERS   / TYPE\n"
+        f"{'test':60s}CRINEX PROG / DATE\n"
+        "     2.11           OBSERVATION DATA    G                   RINEX VERSION / TYPE\n"
+        f"{'     2    C1    L1':60s}# / TYPES OF OBSERV\n"
+        f"{'':60s}END OF HEADER\n"
+        "&19  7 19  0  0  0.0000000  0  1G01\n\n3&12345 3&-12  715\n"
+        "                 1\n\n5\n"
+        "                 2\n\n0 3&1234\n"
+    )
+    actual = rp.load(StringIO(encoded), useindicators=True)
+    np.testing.assert_equal(actual.C1.values[:, 0], [12.345, 12.35, 12.355])
+    np.testing.assert_equal(actual.L1.values[:, 0], [-0.012, np.nan, 1.234])
+    np.testing.assert_equal(actual.L1lli.values[:, 0], [1, np.nan, np.nan])
+    np.testing.assert_equal(actual.C1ssi.values[:, 0], [7, 7, 7])
