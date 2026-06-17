@@ -38,6 +38,7 @@
 28. **Write compressed observations directly.** A `.gz`, `.bz2` or `.zip` destination now streams through the selected compressor, avoiding a complete intermediate text file. A ZIP archive contains one named RINEX member. Tests reopen each result and check that failed rewrites preserve existing files.
 29. **Expand Hatanaka files without optional dependencies.** A Python implementation handles compact RINEX 1 and 3 differences when a recent native decoder is unavailable. It produced the same full text as RNXCMP on P433, CEBR and YORK. Native wheels remain useful for high-volume reads.
 30. **Export Compact RINEX.** A `.crx` or legacy `.YYd` suffix now invokes the optional `hatanaka` compressor. It also works inside gzip, bzip2 or ZIP. RNXCMP 4.1.0 silently dropped five extended epoch digits in a 4.02 test. Such exports now raise a clear error and recommend `.rnx.gz`, which retains the digits. The compact path uses a temporary plain file and stores the compressed result in memory.
+31. **Compute ionosphere-free GLONASS carrier phase.** `glonass_dual_phase(obs, nav)` converts cycles to metres using [each satellite’s channel](https://files.igs.org/pub/data/format/rinex_4.02.pdf#page=128), then forms the [dual-frequency combination](https://gssc.esa.int/navipedia/index.php/Ionosphere-free_Combination_for_Dual_Frequency_Receivers). It removes the first-order ionospheric effect. Ambiguities and cycle slips remain. On CEBR, 20,451 valid samples agreed with the separate scalar calculation within 0.000000023 m.
 
 ## Speedups and optimizations
 

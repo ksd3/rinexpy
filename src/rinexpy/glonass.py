@@ -304,6 +304,73 @@ def phase_cycles_to_meters(
     return np.asarray(phi_cycles, dtype=float) * lam
 
 
+def glonass_dual_phase(
+    obs: xr.Dataset,
+    nav: xr.Dataset | None = None,
+    *,
+    l1: str = "L1C",
+    l2: str = "L2P",
+) -> xr.Dataset:
+    """Convert two GLONASS FDMA phases to meters and combine them.
+
+    Parameters
+    ----------
+    obs:
+        RINEX observations with carrier phase in full cycles.
+    nav:
+        Optional broadcast navigation data for missing channel assignments.
+        See :func:`glonass_channels` for the consistency requirements.
+    l1, l2:
+        Exact phase variables. Choose ``L1C`` or ``L1P`` and ``L2C`` or
+        ``L2P`` for RINEX 3/4. Specify ``l1="L1", l2="L2"`` for RINEX 2.
+
+    Returns
+    -------
+    xarray.Dataset
+        ``l1_m``, ``l2_m`` and ``iono_free_phase_m`` on ``(time, sv)`` for
+        GLONASS satellites, with the channel and both frequencies on ``sv``.
+        The combination is missing wherever either phase is missing.
+
+    Notes
+    -----
+    This removes the first-order ionospheric term. Phase ambiguities,
+    hardware biases and cycle slips remain. The channel-dependent carrier
+    frequencies follow RINEX 4.02 Table A45, with a fixed ratio of 9/7.
+    """
+    for band, signal in (("L1", l1), ("L2", l2)):
+        if signal not in (band, band + "C", band + "P"):
+            raise ValueError(f"invalid GLONASS FDMA {band} phase variable {signal!r}")
+        if signal not in obs.data_vars:
+            raise KeyError(f"missing phase variable {signal}")
+        phase = obs[signal]
+        if set(phase.dims) != {"time", "sv"}:
+            raise ValueError(f"{signal} must have time and sv dimensions")
+        if "systems" in phase.attrs and "R" not in phase.attrs["systems"]:
+            raise ValueError(f"{signal} was not declared for GLONASS")
+
+    channels = glonass_channels(obs, nav)
+    f1, f2 = frequencies_array(channels.values)
+    keep = np.char.startswith(obs.sv.values.astype(str, copy=False), "R")
+    phases = obs[[l1, l2]].isel(sv=keep).transpose("time", "sv")
+    first = phases[l1] * (C_M_PER_S / f1)
+    second = phases[l2] * (C_M_PER_S / f2)
+    # f2² / (f1² - f2²) = 49/32 for every FDMA channel. Computing
+    # the difference in meters first avoids subtracting large products.
+    combined = first + (49 / 32) * (first - second)
+    first.attrs = {"units": "m", "signal": l1}
+    second.attrs = {"units": "m", "signal": l2}
+    combined.attrs = {"units": "m", "signals": f"{l1} {l2}"}
+    return xr.Dataset(
+        {"l1_m": first, "l2_m": second, "iono_free_phase_m": combined},
+        coords={
+            "glonass_channel": channels,
+            "l1_frequency_hz": ("sv", f1, {"units": "Hz"}),
+            "l2_frequency_hz": ("sv", f2, {"units": "Hz"}),
+        },
+        attrs={key: obs.attrs[key] for key in ("time_system", "interval") if key in obs.attrs},
+    )
+
+
 # ---------------------------------------------------------------------------
 # Raw string decoders (GLONASS ICD §4.4)
 # ---------------------------------------------------------------------------
@@ -492,6 +559,7 @@ __all__ = [
     "decode_glonass_string3",
     "frequencies_array",
     "glonass_channels",
+    "glonass_dual_phase",
     "iono_free_phase",
     "iono_free_pseudorange",
     "l1_frequency_hz",
