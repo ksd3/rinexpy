@@ -264,3 +264,31 @@ def test_compressed_export_round_trip(tmp_path, suffix, signature):
     xr.testing.assert_equal(
         rp.load(output, useindicators=True), rp.load(fixture("obs3.01gage.10o"), useindicators=True)
     )
+
+
+@pytest.mark.parametrize(
+    ("source", "outname"),
+    [("demo.10o", "demo.10d"), ("obs3.01gage.10o", "test.crx"), ("obs3.05gage.19o", "test.crx.gz")],
+)
+def test_compact_export(source, outname, tmp_path):
+    import gzip
+
+    pytest.importorskip("hatanaka")
+    obs = rp.load(fixture(source), useindicators=True)
+    path = rp.to_rinex_obs(obs, tmp_path / outname)
+    content = path.read_bytes()
+    if path.suffix == ".gz":
+        content = gzip.decompress(content)
+    assert b"COMPACT RINEX FORMAT" in content.splitlines()[0]
+    xr.testing.assert_equal(rp.load(path, useindicators=True), obs)
+
+
+def test_compact_export_guard_for_extended_time(tmp_path):
+    obs = rp.load(fixture("obs3.01gage.10o"))
+    obs = obs.assign_coords(time_residual_ps=("time", [1, 12]))
+    out = tmp_path / "test.crx.gz"
+    with pytest.raises(ValueError, match="extended epoch digits"):
+        rp.to_rinex_obs(obs, out, version=4)
+    assert not out.exists()
+    path = rp.to_rinex_obs(obs, tmp_path / "test.rnx.gz", version=4)
+    xr.testing.assert_equal(rp.load(path), obs)

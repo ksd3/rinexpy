@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from io import TextIOWrapper
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 from typing import IO, TextIO
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -339,6 +339,31 @@ def _output_stream(path: Path) -> Iterator[IO[bytes] | gzip.GzipFile]:
             yield raw
 
 
+def _compact(obs: xr.Dataset, version: int) -> bytes:
+    # RNXCMP 4.1.0 accepts a 4.02 header but omits the optional five
+    # digits on decompression. Plain RINEX in a gzip container is lossless.
+    if (
+        version == 4
+        and "time" in obs.coords
+        and (
+            "time_residual_ps" in obs.coords
+            or (obs.time.values.astype("datetime64[ns]").view("i8") % 100).any()
+        )
+    ):
+        raise ValueError("compact RINEX cannot retain extended epoch digits, use .rnx.gz")
+    try:
+        from hatanaka import rnx2crx
+    except ImportError as exc:
+        raise ImportError("writing compact RINEX requires the rinexpy[hatanaka] extra") from exc
+    # Pass a file descriptor to RNXCMP so it need only materialise the
+    # smaller compressed result, even on a 1 Hz day.
+    with TemporaryFile("w+b") as raw, TextIOWrapper(raw, encoding="ascii", newline="\n") as text:
+        _write_obs(obs, text, version)
+        text.flush()
+        raw.seek(0)
+        return rnx2crx(raw)
+
+
 def to_rinex_obs(
     obs: xr.Dataset,
     fn: Path | str,
@@ -357,6 +382,10 @@ def to_rinex_obs(
         Destination path. A ``.gz``, ``.bz2`` or ``.zip`` suffix streams
         the output through the corresponding compressor. ZIP archives
         contain one member named after the destination without ``.zip``.
+        A ``.crx`` or legacy ``.YYd`` suffix (before optional compression)
+        requests Hatanaka encoding via the ``hatanaka`` extra. This uses
+        a temporary text file and holds the compact result in memory.
+        Use ``.rnx.gz`` for RINEX 4.02 with extended timestamp digits.
         The destination is replaced only when the whole export succeeds.
     version:
         Major version 2 (2.11), 3 (3.05) or 4 (4.02). Version 4 preserves
@@ -383,11 +412,14 @@ def to_rinex_obs(
     out = Path(fn).expanduser()
     with TemporaryDirectory(dir=out.parent) as directory:
         path = Path(directory) / out.name
-        with (
-            _output_stream(path) as binary,
-            TextIOWrapper(binary, encoding="ascii", newline="\n") as stream,
-        ):
-            _write_obs(obs, stream, version)
+        name = path.with_suffix("") if path.suffix.lower() in {".gz", ".bz2", ".zip"} else path
+        compact = re.fullmatch(r"\.(crx|[0-9]{2}d)", name.suffix.lower())
+        with _output_stream(path) as binary:
+            if compact:
+                binary.write(_compact(obs, version))
+            else:
+                with TextIOWrapper(binary, encoding="ascii", newline="\n") as stream:
+                    _write_obs(obs, stream, version)
         path.replace(out)
     return out
 

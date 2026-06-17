@@ -37,6 +37,7 @@
 27. **Resolve carrier channels from tracking data or broadcasts.** `glonass_channels(obs, nav)` returns the channel for each observed GLONASS satellite in observation order. The receiver header takes priority. Where it is incomplete, a dense or compact navigation file must supply an unambiguous assignment. Split the period if the channel changes.
 28. **Write compressed observations directly.** A `.gz`, `.bz2` or `.zip` destination now streams through the selected compressor, avoiding a complete intermediate text file. A ZIP archive contains one named RINEX member. Tests reopen each result and check that failed rewrites preserve existing files.
 29. **Expand Hatanaka files without optional dependencies.** A Python implementation handles compact RINEX 1 and 3 differences when a recent native decoder is unavailable. It produced the same full text as RNXCMP on P433, CEBR and YORK. Native wheels remain useful for high-volume reads.
+30. **Export Compact RINEX.** A `.crx` or legacy `.YYd` suffix now invokes the optional `hatanaka` compressor. It also works inside gzip, bzip2 or ZIP. RNXCMP 4.1.0 silently dropped five extended epoch digits in a 4.02 test. Such exports now raise a clear error and recommend `.rnx.gz`, which retains the digits. The compact path uses a temporary plain file and stores the compressed result in memory.
 
 ## Speedups and optimizations
 
