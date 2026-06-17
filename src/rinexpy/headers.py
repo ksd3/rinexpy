@@ -24,7 +24,6 @@ from pathlib import Path
 from typing import IO, Any
 
 import numpy as np
-import xarray as xr
 
 from ._common import fortran_float
 from ._io import opener
@@ -37,13 +36,14 @@ from ._version import (
     rinex_version,
 )
 from .glonass import _parse_slot_freq
+from .netcdf import netcdf_info
 
 log = logging.getLogger(__name__)
 
 try:
     from pymap3d import ecef2geodetic as _ecef2geodetic
 except ImportError:
-    _ecef2geodetic = None  # type: ignore[assignment]
+    _ecef2geodetic = None
 
 
 def rinexinfo(fn: FileLike) -> dict[Hashable, Any]:
@@ -68,22 +68,8 @@ def rinexinfo(fn: FileLike) -> dict[Hashable, Any]:
     """
     if isinstance(fn, (str, Path)):
         path = Path(fn).expanduser()
-        if path.suffix == ".nc":
-            rinex_types: list[str] = []
-            attrs: dict[Hashable, Any] = {}
-            for grp in ("OBS", "NAV"):
-                try:
-                    ds = xr.open_dataset(path, group=grp)
-                except OSError:
-                    continue
-                rinex_types.append(grp.lower())
-                # Merge group attrs but never let the group's own
-                # 'rinextype' string clobber our accumulating list.
-                for k, v in ds.attrs.items():
-                    if k != "rinextype":
-                        attrs[k] = v
-            attrs["rinextype"] = rinex_types
-            return attrs
+        if path.suffix.lower() == ".nc":
+            return netcdf_info(path)
 
         with opener(path, header=True) as stream:
             return rinexinfo(stream)
@@ -463,7 +449,7 @@ def rinexheader(fn: FileLike) -> dict[Hashable, Any]:
     """
     if isinstance(fn, (str, Path)):
         path = Path(fn).expanduser()
-        if path.suffix == ".nc":
+        if path.suffix.lower() == ".nc":
             return rinexinfo(path)
         with opener(path, header=True) as h:
             return rinexheader(h)

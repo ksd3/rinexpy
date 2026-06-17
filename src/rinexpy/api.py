@@ -21,7 +21,7 @@ from .headers import rinexinfo
 from .nav2 import rinexnav2
 from .nav3 import rinexnav3
 from .nav4 import rinexnav4
-from .netcdf import write_dataset
+from .netcdf import open_product, open_products, write_dataset
 from .obs2 import rinexobs2
 from .obs3 import rinexobs3
 from .sp3 import load_sp3
@@ -47,8 +47,10 @@ def load(
     """Auto-detect the type of ``rinexfn`` and dispatch to the right reader.
 
     Supports RINEX 2/3/4 NAV and OBS, SP3-a/c/d, and pre-converted ``.nc``
-    files. For ``.nc`` files containing both ``NAV`` and ``OBS`` groups, a
-    ``{"nav": ..., "obs": ...}`` dict is returned.
+    files. NetCDF products may occupy an identified root dataset or
+    named OBS, NAV, SP3 and CLK groups. Multiple products are returned
+    as a dict keyed by lower-case product name. Close each NetCDF
+    dataset when finished, or use a context manager for a single product.
 
     Parameters
     ----------
@@ -71,7 +73,7 @@ def load(
     Returns
     -------
     xarray.Dataset | dict
-        The parsed data (or a NAV+OBS dict for ``.nc`` files containing both).
+        The parsed dataset or a dict of datasets in a multi-product NetCDF file.
 
     Raises
     ------
@@ -86,6 +88,11 @@ def load(
 
     outfn = _resolve_outfn(rinexfn, out)
     tlim = normalize_tlim(tlim)
+
+    if isinstance(rinexfn, Path) and rinexfn.suffix.lower() == ".nc":
+        if records or message_types is not None:
+            raise ValueError("records and message_types require a text navigation file")
+        return open_products(rinexfn)
 
     info = rinexinfo(rinexfn)
     rinex_type = info["rinextype"]
@@ -119,9 +126,6 @@ def load(
         )
     if rinex_type == "sp3":
         return load_sp3(rinexfn, outfn, overwrite=overwrite)
-
-    if isinstance(rinexfn, Path) and rinexfn.suffix == ".nc":
-        return _load_nc(rinexfn)
 
     raise ValueError(f"unknown RINEX/SP3 file: {rinexfn}")
 
@@ -167,15 +171,12 @@ def rinexnav(
     tlim = normalize_tlim(tlim)
     if isinstance(fn, (str, Path)):
         fn = Path(fn).expanduser()
-        if fn.suffix == ".nc":
+        if fn.suffix.lower() == ".nc":
             if message_types is not None:
                 raise ValueError("message_types requires a RINEX 4 navigation file")
             if records:
                 raise ValueError("records=True requires a RINEX navigation file")
-            try:
-                return xr.open_dataset(fn, group=group)
-            except OSError as e:
-                raise LookupError(f"group {group} not found in {fn}: {e}") from e
+            return open_product(fn, group)
 
     info = rinexinfo(fn)
     version = int(info["version"])
@@ -220,11 +221,8 @@ def rinexobs(
     tlim = normalize_tlim(tlim)
     if isinstance(fn, (str, Path)):
         fn = Path(fn).expanduser()
-        if fn.suffix == ".nc":
-            try:
-                return xr.open_dataset(fn, group=group)
-            except OSError as e:
-                raise LookupError(f"group {group} not found in {fn}: {e}") from e
+        if fn.suffix.lower() == ".nc":
+            return open_product(fn, group)
 
     info = rinexinfo(fn)
     version = int(info["version"])
@@ -518,26 +516,6 @@ def _resolve_outfn(rinexfn: FileLike, out: Path | str | None) -> Path | None:
     if out_p.suffix == ".nc":
         return out_p
     raise ValueError(f"don't know how to handle out={out!r}")
-
-
-def _load_nc(fn: Path) -> object:
-    """Try to read NAV and/or OBS groups from a NetCDF file."""
-    nav = obs = None
-    try:
-        nav = rinexnav(fn)
-    except LookupError:
-        pass
-    try:
-        obs = rinexobs(fn)
-    except LookupError:
-        pass
-    if nav is not None and obs is not None:
-        return {"nav": nav, "obs": obs}
-    if nav is not None:
-        return nav
-    if obs is not None:
-        return obs
-    raise ValueError(f"no NAV or OBS data in {fn}")
 
 
 def _normalize_use(use: SystemSelection) -> set[str] | None:
