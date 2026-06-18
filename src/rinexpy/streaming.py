@@ -10,7 +10,7 @@ import numpy as np
 import xarray as xr
 
 from . import _jit, _native
-from ._io import opener
+from ._io import opener, probe_source
 from ._time import normalize_interval, normalize_tlim
 from ._types import FileLike, MeasSelection, SystemSelection, TimeLimit
 from .headers import obsheader3, rinexinfo
@@ -58,7 +58,7 @@ def _iter_obs3_chunks(
 def _epoch_coordinates(ds: xr.Dataset) -> None:
     """Keep metadata aligned even if a flag occurs only in a later chunk."""
     n = ds.sizes["time"]
-    coords = {}
+    coords: dict[str, tuple] = {}
     offsets = ds.attrs.pop("time_offset", None)
     if "receiver_clock_offset" not in ds.coords:
         if offsets is None:
@@ -87,9 +87,9 @@ def iter_obs_chunks(
     Parameters
     ----------
     fn:
-        Observation path or seekable text stream. Plain text, ZIP, gzip
-        and bzip2 inputs stream directly. The underlying LZW and Hatanaka
-        decoders may materialize their payload before the first yield.
+        Observation path or text stream, including a one-way pipe. Plain
+        text, Hatanaka, ZIP, gzip and bzip2 inputs stream directly. The
+        LZW decoder may materialize its payload before the first yield.
     chunk_size:
         Maximum number of selected epochs per block, default 256.
     use, tlim, interval, meas, useindicators:
@@ -120,21 +120,22 @@ def iter_obs_chunks(
     """
     if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size <= 0:
         raise ValueError("chunk_size must be a positive integer")
-    info = rinexinfo(fn)
-    if info["rinextype"] != "obs" or int(info["version"]) not in (1, 2, 3, 4):
-        raise ValueError("expected a RINEX observation file")
-    reader = _iter_obs2_chunks if int(info["version"]) < 3 else _iter_obs3_chunks
-    for chunk in reader(
-        fn,
-        chunk_size=chunk_size,
-        use=use,
-        meas=meas,
-        useindicators=useindicators,
-        tlim=normalize_tlim(tlim),
-        interval=interval,
-    ):
-        _epoch_coordinates(chunk)
-        yield chunk
+    with probe_source(fn) as fn:
+        info = rinexinfo(fn)
+        if info["rinextype"] != "obs" or int(info["version"]) not in (1, 2, 3, 4):
+            raise ValueError("expected a RINEX observation file")
+        reader = _iter_obs2_chunks if int(info["version"]) < 3 else _iter_obs3_chunks
+        for chunk in reader(
+            fn,
+            chunk_size=chunk_size,
+            use=use,
+            meas=meas,
+            useindicators=useindicators,
+            tlim=normalize_tlim(tlim),
+            interval=interval,
+        ):
+            _epoch_coordinates(chunk)
+            yield chunk
 
 
 def iter_obs3_epochs(
@@ -151,7 +152,7 @@ def iter_obs3_epochs(
     Parameters
     ----------
     fn:
-        Observation file or seekable text stream.
+        Observation file or text stream, including one-way input.
     use, tlim, interval, meas, useindicators:
         Same selection options as :func:`iter_obs_chunks`.
 

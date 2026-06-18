@@ -16,7 +16,6 @@ the literal RINEX header label (e.g. ``"APPROX POSITION XYZ"``).
 
 from __future__ import annotations
 
-import io
 import logging
 from collections.abc import Hashable
 from math import ceil
@@ -75,10 +74,11 @@ def rinexinfo(fn: FileLike) -> dict[Hashable, Any]:
         with opener(path, header=True) as stream:
             return rinexinfo(stream)
 
-    # Stream branch.
-    fn.seek(0)
+    # A bare pipe can be consumed only once. Use opener to retain the
+    # prefix when inspecting and then reading the same stream.
     try:
-        line = first_nonblank_line(fn)
+        with opener(fn, header=True) as handle:
+            line = first_nonblank_line(handle)
     except (TypeError, AttributeError, ValueError) as e:
         raise ValueError(f"not a known/valid RINEX file: {e}") from e
 
@@ -458,13 +458,14 @@ def rinexheader(fn: FileLike) -> dict[Hashable, Any]:
         with opener(path, header=True) as h:
             return rinexheader(h)
 
-    if isinstance(fn, io.StringIO):
-        fn.seek(0)
-    elif isinstance(fn, io.TextIOWrapper) or hasattr(fn, "read"):
-        pass
-    else:
+    if not hasattr(fn, "read") and not hasattr(fn, "readline"):
         raise TypeError(f"unknown RINEX file type {type(fn).__name__}")
 
+    with opener(fn, header=True) as stream:
+        return _read_header(stream)
+
+
+def _read_header(fn: IO[str]) -> dict[Hashable, Any]:
     info = rinexinfo(fn)
     if info["rinextype"] == "clk":
         fn.seek(0)

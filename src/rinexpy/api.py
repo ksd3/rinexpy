@@ -14,7 +14,7 @@ from pathlib import Path
 
 import xarray as xr
 
-from ._io import opener  # noqa: F401  (re-exported for advanced users)
+from ._io import opener, probe_source  # noqa: F401  (re-exported for advanced users)
 from ._time import normalize_tlim
 from ._types import FileLike, MeasSelection, SystemSelection, TimeLimit
 from .clk import load_clk
@@ -95,45 +95,46 @@ def load(
             raise ValueError("records and message_types require a text navigation file")
         return open_products(rinexfn)
 
-    info = rinexinfo(rinexfn)
-    rinex_type = info["rinextype"]
+    with probe_source(rinexfn) as rinexfn:
+        info = rinexinfo(rinexfn)
+        rinex_type = info["rinextype"]
 
-    if rinex_type == "nav":
-        return rinexnav(
-            rinexfn,
-            outfn,
-            use=use,
-            tlim=tlim,
-            overwrite=overwrite,
-            records=records,
-            message_types=message_types,
-        )
-    if message_types is not None:
-        raise ValueError("message_types requires a RINEX 4 navigation file")
-    if records:
-        raise ValueError("records=True requires a RINEX navigation file")
-    if rinex_type == "obs":
-        return rinexobs(
-            rinexfn,
-            outfn,
-            use=use,
-            tlim=tlim,
-            useindicators=useindicators,
-            meas=meas,
-            verbose=verbose,
-            overwrite=overwrite,
-            fast=fast,
-            interval=interval,
-        )
-    if rinex_type == "clk":
-        clk = load_clk(rinexfn, use=use, tlim=tlim)
-        if outfn is not None:
-            write_dataset(clk, outfn, group="CLK", overwrite=overwrite)
-        return clk
-    if rinex_type == "sp3":
-        return load_sp3(rinexfn, outfn, overwrite=overwrite)
+        if rinex_type == "nav":
+            return rinexnav(
+                rinexfn,
+                outfn,
+                use=use,
+                tlim=tlim,
+                overwrite=overwrite,
+                records=records,
+                message_types=message_types,
+            )
+        if message_types is not None:
+            raise ValueError("message_types requires a RINEX 4 navigation file")
+        if records:
+            raise ValueError("records=True requires a RINEX navigation file")
+        if rinex_type == "obs":
+            return rinexobs(
+                rinexfn,
+                outfn,
+                use=use,
+                tlim=tlim,
+                useindicators=useindicators,
+                meas=meas,
+                verbose=verbose,
+                overwrite=overwrite,
+                fast=fast,
+                interval=interval,
+            )
+        if rinex_type == "clk":
+            clk = load_clk(rinexfn, use=use, tlim=tlim)
+            if outfn is not None:
+                write_dataset(clk, outfn, group="CLK", overwrite=overwrite)
+            return clk
+        if rinex_type == "sp3":
+            return load_sp3(rinexfn, outfn, overwrite=overwrite)
 
-    raise ValueError(f"unknown RINEX/SP3 file: {rinexfn}")
+        raise ValueError(f"unknown RINEX/SP3 file: {rinexfn}")
 
 
 def rinexnav(
@@ -184,20 +185,21 @@ def rinexnav(
                 raise ValueError("records=True requires a RINEX navigation file")
             return open_product(fn, group)
 
-    info = rinexinfo(fn)
-    version = int(info["version"])
-    if version != 4 and message_types is not None:
-        raise ValueError("message_types requires a RINEX 4 navigation file")
-    if version == 2:
-        nav = rinexnav2(fn, tlim=tlim, records=records)
-    elif version == 3:
-        nav = rinexnav3(fn, use=_normalize_use(use), tlim=tlim, records=records)
-    elif version == 4:
-        nav = rinexnav4(
-            fn, use=_normalize_use(use), tlim=tlim, records=records, message_types=message_types
-        )
-    else:
-        raise LookupError(f"unsupported RINEX version: {info}")
+    with probe_source(fn) as fn:
+        info = rinexinfo(fn)
+        version = int(info["version"])
+        if version != 4 and message_types is not None:
+            raise ValueError("message_types requires a RINEX 4 navigation file")
+        if version == 2:
+            nav = rinexnav2(fn, tlim=tlim, records=records)
+        elif version == 3:
+            nav = rinexnav3(fn, use=_normalize_use(use), tlim=tlim, records=records)
+        elif version == 4:
+            nav = rinexnav4(
+                fn, use=_normalize_use(use), tlim=tlim, records=records, message_types=message_types
+            )
+        else:
+            raise LookupError(f"unsupported RINEX version: {info}")
 
     if outfn is not None:
         write_dataset(nav, Path(outfn), group=group, overwrite=overwrite)
@@ -230,34 +232,35 @@ def rinexobs(
         if fn.suffix.lower() == ".nc":
             return open_product(fn, group)
 
-    info = rinexinfo(fn)
-    version = int(info["version"])
-    use_norm = _normalize_use(use)
+    with probe_source(fn) as fn:
+        info = rinexinfo(fn)
+        version = int(info["version"])
+        use_norm = _normalize_use(use)
 
-    if version in {1, 2}:
-        obs = rinexobs2(
-            fn,
-            use_norm,
-            tlim=tlim,
-            useindicators=useindicators,
-            meas=meas,
-            verbose=verbose,
-            fast=fast,
-            interval=interval,
-        )
-    elif version in {3, 4}:
-        obs = rinexobs3(
-            fn,
-            use_norm,
-            tlim=tlim,
-            useindicators=useindicators,
-            meas=meas,
-            verbose=verbose,
-            fast=fast,
-            interval=interval,
-        )
-    else:
-        raise ValueError(f"unsupported RINEX version: {info}")
+        if version in {1, 2}:
+            obs = rinexobs2(
+                fn,
+                use_norm,
+                tlim=tlim,
+                useindicators=useindicators,
+                meas=meas,
+                verbose=verbose,
+                fast=fast,
+                interval=interval,
+            )
+        elif version in {3, 4}:
+            obs = rinexobs3(
+                fn,
+                use_norm,
+                tlim=tlim,
+                useindicators=useindicators,
+                meas=meas,
+                verbose=verbose,
+                fast=fast,
+                interval=interval,
+            )
+        else:
+            raise ValueError(f"unsupported RINEX version: {info}")
 
     if outfn is not None:
         write_dataset(obs, Path(outfn), group=group, overwrite=overwrite)
@@ -288,22 +291,23 @@ def gettime(fn: FileLike, *, precise: bool = False):
     from .obs2 import obstime2
     from .obs3 import obstime3
 
-    info = rinexinfo(fn)
-    version = int(info["version"])
-    rinex_type = info["rinextype"]
-    if rinex_type == "obs":
-        reader = obstime2 if version in {1, 2} else obstime3
-        return reader(fn, precise=precise)
-    if rinex_type == "clk":
-        clock_times = load_clk(fn).time
-        return clock_times if precise else clock_times.values.astype("datetime64[us]")
-    if rinex_type == "nav":
-        times = {1: navtime2, 2: navtime2, 3: navtime3, 4: navtime4}[version](fn)
-        if precise:
-            times = times.astype("datetime64[ns]")
-            return xr.DataArray(times, dims="time", coords={"time": times}, name="time")
-        return times
-    raise ValueError(f"per-epoch times not defined for {info}")
+    with probe_source(fn) as fn:
+        info = rinexinfo(fn)
+        version = int(info["version"])
+        rinex_type = info["rinextype"]
+        if rinex_type == "obs":
+            reader = obstime2 if version in {1, 2} else obstime3
+            return reader(fn, precise=precise)
+        if rinex_type == "clk":
+            clock_times = load_clk(fn).time
+            return clock_times if precise else clock_times.values.astype("datetime64[us]")
+        if rinex_type == "nav":
+            times = {1: navtime2, 2: navtime2, 3: navtime3, 4: navtime4}[version](fn)
+            if precise:
+                times = times.astype("datetime64[ns]")
+                return xr.DataArray(times, dims="time", coords={"time": times}, name="time")
+            return times
+        raise ValueError(f"per-epoch times not defined for {info}")
 
 
 def batch_convert(

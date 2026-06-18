@@ -93,7 +93,9 @@ def opener(fn: FileLike, *, header: bool = False) -> Iterator[IO[str]]:
     ----------
     fn:
         Path or open text stream to read. Strings are expanded via
-        :meth:`pathlib.Path.expanduser`.
+        :meth:`pathlib.Path.expanduser`. Caller-owned streams stay open.
+        Non-seekable inputs allow a rewind to zero for format detection
+        within the first 1024 characters, then read forward only.
     header:
         Read the original Compact RINEX header, including its two
         compression records. By default the reader reconstructs RINEX
@@ -117,15 +119,18 @@ def opener(fn: FileLike, *, header: bool = False) -> Iterator[IO[str]]:
         fn = Path(fn).expanduser()
 
     if not isinstance(fn, Path):
-        # Streams owned by the caller must stay open after this context.
-        if getattr(fn, "seekable", lambda: False)():
+        with ExitStack() as stack:
+            if not getattr(fn, "seekable", lambda: False)():
+                from ._crinex_io import RecordStream, borrowed_records
+
+                if not isinstance(fn, RecordStream):
+                    wrapped = stack.enter_context(RecordStream(fn, borrowed_records))
+                    fn = cast(IO[str], wrapped)
             if header:
                 fn.seek(0)
             elif _is_crinex_stream(fn):
-                with _decode_crinex(fn) as decoded:
-                    yield decoded
-                return
-        yield fn
+                fn = stack.enter_context(_decode_crinex(fn))
+            yield fn
         return
 
     size = fn.stat().st_size
@@ -159,6 +164,16 @@ def opener(fn: FileLike, *, header: bool = False) -> Iterator[IO[str]]:
         if not header and _is_crinex_stream(stream):
             yield stack.enter_context(_decode_crinex(stream, external=True))
         else:
+            yield stream
+
+
+@contextmanager
+def probe_source(fn: FileLike, *, header: bool = False) -> Iterator[FileLike]:
+    """Keep a one-way source alive across format detection and the actual read."""
+    if isinstance(fn, (str, Path)) or getattr(fn, "seekable", lambda: False)():
+        yield fn
+    else:
+        with opener(fn, header=header) as stream:
             yield stream
 
 

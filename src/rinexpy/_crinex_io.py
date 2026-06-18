@@ -6,13 +6,26 @@ import io
 from collections.abc import Callable, Iterator
 from typing import IO
 
+from .crinex import _LINE_LIMIT
+
+_PROBE_LIMIT = 1024  # first_nonblank_line reads up to ten 86-character header records
+
+
+def borrowed_records(source: IO[str]) -> Iterator[str]:
+    """Read caller-owned, one-way text streams without closing them."""
+    while line := source.readline(_LINE_LIMIT + 1):
+        if len(line) > _LINE_LIMIT:
+            raise ValueError("overlong RINEX record")
+        yield line
+
 
 class RecordStream(io.TextIOBase):
     """Read complete records lazily, retaining only a partially consumed line.
 
     Header inspection calls ``seek(0)`` several times. When the input is
     seekable a backward seek can restart the decoder and replay records.
-    The caller retains ownership of the encoded source throughout.
+    For a one-way stream keep a small initial prefix for header probes.
+    The caller retains ownership of the source throughout.
     """
 
     def __init__(self, source: IO[str], decode: Callable[[IO[str]], Iterator[str]]) -> None:
@@ -22,6 +35,9 @@ class RecordStream(io.TextIOBase):
         self._lines = decode(source)
         self._tail = ""
         self._position = 0
+        self._seekable = getattr(source, "seekable", lambda: False)()
+        self._prefix: list[str] | None = None if self._seekable else []
+        self._cursor = 0
 
     def _check_open(self) -> None:
         if self.closed:
@@ -33,7 +49,7 @@ class RecordStream(io.TextIOBase):
 
     def seekable(self) -> bool:
         self._check_open()
-        return self._source.seekable()
+        return self._seekable
 
     def tell(self) -> int:
         self._check_open()
@@ -47,12 +63,20 @@ class RecordStream(io.TextIOBase):
         if self._tail:
             line = self._tail
             self._tail = ""
+        elif self._prefix is not None and self._cursor < len(self._prefix):
+            line = self._prefix[self._cursor]
+            self._cursor += 1
         else:
             line = next(self._lines, "")
+            if self._prefix is not None and line:
+                self._prefix.append(line)
+                self._cursor += 1
         if size is not None and 0 <= size < len(line):
             self._tail = line[size:]
             line = line[:size]
         self._position += len(line)
+        if self._prefix is not None and self._position > _PROBE_LIMIT:
+            self._prefix = None
         return line
 
     def read(self, size: int | None = -1, /) -> str:
@@ -70,6 +94,7 @@ class RecordStream(io.TextIOBase):
         if close is not None:
             close()
         self._tail = ""
+        self._prefix = None
 
     def close(self) -> None:
         if self.closed:
@@ -84,6 +109,12 @@ class RecordStream(io.TextIOBase):
         self._check_open()
         if whence == io.SEEK_CUR and offset == 0:
             return self._position
+        if not self._seekable:
+            if whence != io.SEEK_SET or offset or self._prefix is None:
+                raise io.UnsupportedOperation("cannot seek outside the header probe")
+            self._position = self._cursor = 0
+            self._tail = ""
+            return 0
         if whence == io.SEEK_END and offset == 0:
             while self.readline():
                 pass

@@ -29,6 +29,61 @@ class BoundedSource(io.StringIO):
         return super().readline(size)
 
 
+class OneWaySource(BoundedSource):
+    def seekable(self):
+        return False
+
+    def seek(self, *args):
+        raise io.UnsupportedOperation("pipe input")
+
+
+@pytest.mark.parametrize("name", ["demo.10o", "obs3.01gage.10o", _P433, "york0440.15d"])
+def test_one_way_header_probes_then_observation_read(name):
+    source = OneWaySource(fixture(name).read_text())
+    with rp.opener(source) as f:
+        assert not f.seekable()
+        prefix = f.read(16)
+        f.seek(0)
+        assert next(f).startswith(prefix)
+        assert rp.rinexinfo(f)["rinextype"] == "obs"
+        assert rp.load(f).equals(rp.load(fixture(name)))
+        with pytest.raises(io.UnsupportedOperation):
+            f.seek(0)
+    assert f.closed and not source.closed
+
+
+def test_one_way_compact_header_and_early_stop():
+    text = fixture(_P433).read_text()
+    source = OneWaySource(text)
+    with rp.opener(source, header=True) as f:
+        assert "CRINEX VERS" in next(f)
+        assert source.tell() <= 86
+    assert not source.closed
+    source = OneWaySource(text)
+    first = next(rp.iter_obs3_epochs(source))[1]
+    assert first.time.size == 1
+    assert source.tell() < len(text) // 5
+    assert not source.closed
+
+
+def test_one_way_prefix_handles_ten_clock_header_probes():
+    line = " " * 85 + "\n"
+    text = line * 9 + f"{'3.04                 C':65}RINEX VERSION / TYPE\nbody\n"
+    source = OneWaySource(text)
+    with rp.opener(source, header=True) as f:
+        assert [len(f.readline(86)) for _ in range(10)] == [86] * 10
+        f.seek(0)
+        assert f.read() == text
+        assert source.tell() == len(text)
+
+
+def test_one_way_failure_does_not_close_borrowed_source():
+    source = OneWaySource(compact3("> invalid epoch\n"))
+    with pytest.raises(ValueError, match="CRINEX epoch"), rp.opener(source) as f:
+        f.read()
+    assert f.closed and not source.closed
+
+
 @pytest.mark.parametrize("name", [_P433, "york0440.15d"])
 def test_one_chunk_reads_a_prefix_and_keeps_borrowed_stream_open(name):
     text = fixture(name).read_text()
