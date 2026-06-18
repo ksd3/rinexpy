@@ -136,3 +136,23 @@ def test_qzss_and_navic_legacy_week_fields():
     mixed = xr.concat([qzss, navic], dim="record")
     x, y, z = keplerian2ecef(mixed)
     np.testing.assert_allclose(np.stack([x, y, z], axis=1), [expected, expected], atol=1e-5, rtol=0)
+
+
+@pytest.mark.parametrize(
+    ("system", "message"),
+    [("G", "CNAV"), ("G", "CNV2"), ("J", "CNAV"), ("J", "CNV2"), ("I", "L1NV")],
+)
+def test_modern_shared_clock_epoch_is_not_prediction_time(system, message):
+    gps = rp.rinexnav2(fixture("demo.10n"), records=True).isel(record=[1])
+    # G13 has identical clock and ephemeris epochs. Storing the same
+    # elements in a message with only Toc should preserve that position.
+    modern = gps.drop_vars(["GPSWeek", "Toe"]).assign_coords(
+        sv=("record", [system + "01"]), message_type=("record", [message])
+    )
+    modern["Top"] = "record", [1200.0]
+    modern["WnOp"] = "record", [1024.0]
+    modern["IODEC"] = "record", [128.0]
+    expected = np.asarray(keplerian2ecef(gps))
+    np.testing.assert_array_equal(keplerian2ecef(modern), expected)
+    mixed = xr.concat([gps.assign_coords(message_type=("record", ["LNAV"])), modern], dim="record")
+    np.testing.assert_array_equal(keplerian2ecef(mixed), np.repeat(expected, 2, axis=1))

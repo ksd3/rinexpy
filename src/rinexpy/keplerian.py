@@ -12,6 +12,10 @@ References
   https://qzss.go.jp/en/technical/download/pdf/ps-is-qzss/is-qzss-pnt-003.pdf
 - IRNSS SPS ICD 1.1, Appendix B
   https://www.isro.gov.in/media_isro/pdf/SateliteNavigation/irnss_sps_icd_version1.1-2017.pdf
+- NavIC L1 SPS ICD 1.0, Appendix A
+  https://www.isro.gov.in/media_isro/pdf/SateliteNavigation/NavIC_SPS_ICD_L1_final.pdf
+- RINEX 4.02, Tables A10-A11, A20-A21 and A31 (modern clock epochs)
+  https://files.igs.org/pub/data/format/rinex_4.02.pdf
 - ASCE manual chapter Ap03:
   https://ascelibrary.org/doi/pdf/10.1061/9780784411506.ap03
 - Schwarz (2014), Keplerian Orbit Elements -> Cartesian State Vectors:
@@ -114,7 +118,7 @@ class _OrbitRows:
             if name in self._variables:
                 selected = self.system == code
                 week[selected] = self.get(name)[selected]
-        toe = self.get("Toe")
+        toe = self.get("Toe", np.nan).astype(float, copy=False)
         valid = (week >= 0) & (week < 15000) & (toe >= 0) & (toe <= _WEEK_S)
         ref = np.full(week.shape, np.datetime64("NaT", "ns"))
         ref[valid] = (
@@ -122,6 +126,18 @@ class _OrbitRows:
             + week[valid].astype("timedelta64[W]")
             + np.rint(toe[valid] * 1e9).astype("timedelta64[ns]")
         )
+        if "message_type" in self._variables:
+            # CNAV/CNAV-2 store Top and WnOp, which describe prediction
+            # time. Toe is the clock epoch. NavIC L1NV likewise uses one
+            # shared clock/orbit epoch and stores IODEC in the Toe slot.
+            message = self.get("message_type")
+            shared = (
+                ((self.system == "G") | (self.system == "J"))
+                & ((message == "CNAV") | (message == "CNV2"))
+            ) | ((self.system == "I") & (message == "L1NV"))
+            ref[shared] = self.toc[shared]
+            within_week = (ref[shared] - _GPS_EPOCH) % np.timedelta64(7, "D")
+            toe[shared] = within_week / np.timedelta64(1, "s")
         return ref, toe
 
 
@@ -176,8 +192,9 @@ def keplerian2ecef(
     sv:
         Navigation dataset, single satellite, or scalar broadcast from
         a NAV reader. GPS, Galileo, QZSS and NavIC legacy messages use the
-        Keplerian elements and continuous RINEX week. GLONASS and SBAS
-        report ECEF directly.
+        Keplerian elements and continuous RINEX week. GPS/QZSS CNAV and
+        CNV2, and NavIC L1NV, share one clock and orbit epoch. GLONASS
+        and SBAS report ECEF directly.
         The ``sv`` coordinate identifies each system in a mixed file.
         If missing, a single-system ``svtype`` attribute is required.
 
