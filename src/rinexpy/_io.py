@@ -13,8 +13,8 @@ yields a text stream for any supported input:
 - in-memory ``StringIO`` / generic text streams (passed through).
 
 Container signatures determine compression, even for renamed files. Plain
-text, gzip, bzip2, ZIP and the in-process CRINEX readers stream through
-bounded buffers. LZW requires the whole payload.
+text, gzip, bzip2, ZIP and Compact RINEX stream through bounded buffers.
+LZW requires the whole payload.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ import gzip
 import io
 import logging
 import zipfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import IO, cast
@@ -33,12 +33,6 @@ from ._types import FileLike
 from ._version import first_nonblank_line, rinex_version
 
 log = logging.getLogger(__name__)
-
-# Optional extras — kept lazy so the package imports cleanly without them.
-try:
-    from hatanaka import crx2rnx as _crx2rnx
-except ImportError:
-    _crx2rnx = None
 
 try:
     from ncompress import decompress as _unlzw
@@ -80,9 +74,12 @@ def _decode_crinex(stream: IO[str], *, external: bool = False) -> IO[str]:
     from ._crinex_io import RecordStream
     from .crinex import _has_native_decoder, _iter_crinex
 
-    if external and _crx2rnx is not None and not _has_native_decoder():
-        return io.StringIO(_crx2rnx(stream.read()))
-    return cast(IO[str], RecordStream(stream, _iter_crinex))
+    decoder: Callable[[IO[str]], Iterator[str]] = _iter_crinex
+    if external and not _has_native_decoder():
+        from ._crinex_process import reference_records
+
+        decoder = reference_records
+    return cast(IO[str], RecordStream(stream, decoder))
 
 
 @contextmanager

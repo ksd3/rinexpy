@@ -10,8 +10,8 @@ import zipfile
 import pytest
 
 import rinexpy as rp
-from rinexpy import _io
-from rinexpy.crinex import crx2rnx
+from rinexpy import _crinex_process
+from rinexpy.crinex import _iter_crinex, crx2rnx
 
 from .conftest import fixture
 from .test_crinex_records import compact3
@@ -142,7 +142,7 @@ def test_record_stream_supports_partial_reads_seeks_and_iteration():
 
 @pytest.mark.parametrize("container", ["plain", "gzip", "bzip2", "zip"])
 def test_outer_container_does_not_eagerly_decode_tail(tmp_path, monkeypatch, container):
-    monkeypatch.setattr(_io, "_crx2rnx", None)
+    monkeypatch.setattr(_crinex_process, "reference_records", _iter_crinex)
     raw = fixture(_P433).read_bytes() + b"> corrupt final epoch\n"
     path = tmp_path / "unknown"
     if container == "gzip":

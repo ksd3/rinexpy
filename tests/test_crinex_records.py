@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 import rinexpy as rp
-from rinexpy import _io, _native
+from rinexpy import _native
 from rinexpy.crinex import crx2rnx
 
 from .conftest import fixture
@@ -20,7 +20,6 @@ def decoder(request, monkeypatch):
         monkeypatch.setattr(_native, "CrinexSVDecoder", None)
         monkeypatch.setattr(_native, "TextDiffState", None)
         monkeypatch.setattr(_native, "CrinexChannel", None)
-        monkeypatch.setattr(_io, "_crx2rnx", None)
 
 
 def compact3(body: str) -> str:
