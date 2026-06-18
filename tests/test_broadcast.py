@@ -1,0 +1,165 @@
+"""GPS broadcast selection and positions at arbitrary GPST transmit times."""
+
+from __future__ import annotations
+
+from datetime import datetime
+
+import numpy as np
+import pytest
+import xarray as xr
+
+from rinexpy.broadcast import BroadcastEphemeris, broadcast_state
+from rinexpy.nav2 import rinexnav2
+from rinexpy.nav3 import rinexnav3
+
+from .conftest import fixture
+
+_EPOCH = np.datetime64("2018-07-29T00:00:00", "ns")  # Sunday of GPS week 2012
+
+
+def _two_broadcasts() -> xr.Dataset:
+    """Keep physical orbital elements, with controlled reference and transmission times."""
+    nav = rinexnav2(fixture("demo.10n"), records=True).isel(record=[1, 1])
+    nav = nav.assign_coords(time=("record", _EPOCH + np.array([0, 7200], dtype="timedelta64[s]")))
+    nav.GPSWeek.values[:] = 2012
+    nav.Toe.values[:] = [0, 7200]
+    nav.TransTime.values[:] = [-120, 3900]
+    nav.TGD.values[:] = [1e-9, 2e-9]
+    return nav
+
+
+@pytest.mark.parametrize("records", [True, False])
+def test_rtklib_positions_and_relativistic_clocks(records):
+    """RTKLIB 71db0ffa eph2pos evaluated at Toc + 423.125 s for both PRNs."""
+    nav = rinexnav2(fixture("demo.10n"), records=records)
+    result = broadcast_state(nav, ["G06", "G13"], "1999-09-02T19:07:03.125")
+    assert result["valid"].all()
+    expected = [
+        [-4890435.000779795, -25482329.66251045, 5119334.113148427],
+        [-14323049.8000106, -17767166.85507792, 13682518.46138397],
+    ]
+    np.testing.assert_allclose(result["position_m"], expected, rtol=0, atol=1e-5)
+    np.testing.assert_allclose(
+        result["clock_bias_s"], [-0.000839718960365102, 0.0004900257981649802], rtol=0, atol=1e-15
+    )
+    # G06's Toe is 4096 s before Toc.
+    np.testing.assert_array_equal(result["age_s"], [4519.125, 423.125])
+    np.testing.assert_array_equal(result["tgd_s"], [0, 0])
+
+
+def test_scalar_and_transmit_time_per_satellite():
+    nav = rinexnav2(fixture("demo.10n"))
+    eph = BroadcastEphemeris(nav)
+    query = datetime(1999, 9, 2, 19, 0, 0)
+    scalar = eph.state("G13", query)
+    assert scalar["position_m"].shape == (3,)
+    assert scalar["valid"].shape == ()
+    assert scalar["valid"].item()
+    times = np.array(["1999-09-02T19:07:03.125", "1999-09-02T19:00:00"], dtype="datetime64[ns]")
+    vector = eph.state(["G06", "G13"], times)
+    assert vector["position_m"].shape == (2, 3)
+    np.testing.assert_array_equal(vector["position_m"][1], scalar["position_m"])
+    np.testing.assert_allclose(
+        vector["clock_bias_s"], [-0.000839718960365102, 0.0004900246545031111], rtol=0, atol=1e-15
+    )
+
+
+def test_nearest_and_available_have_distinct_information_sets():
+    nav = _two_broadcasts().isel(record=[1, 0])  # unsorted
+    eph = BroadcastEphemeris(nav)
+    time = _EPOCH + np.array([-121, -120, 3600, 3700, 3900], dtype="timedelta64[s]")
+    nearest = eph.state("G13", time)
+    available = eph.state("G13", time, selection="available")
+    np.testing.assert_array_equal(nearest["tgd_s"], [1e-9, 1e-9, 1e-9, 2e-9, 2e-9])
+    np.testing.assert_array_equal(available["tgd_s"], [np.nan, 1e-9, 1e-9, 1e-9, 2e-9])
+    np.testing.assert_array_equal(available["age_s"], [np.nan, 120, 3600, 3700, 3300])
+    np.testing.assert_array_equal(available["valid"], [False, True, True, True, True])
+
+
+def test_available_accepts_transmission_in_the_following_week():
+    nav = _two_broadcasts().isel(record=[0])
+    nav.GPSWeek.values[:] = 2011
+    nav.Toe.values[:] = 604780
+    nav.TransTime.values[:] = 604805
+    times = _EPOCH + np.array([4, 5, 6], dtype="timedelta64[s]")
+    state = broadcast_state(nav, "G13", times, selection="available")
+    np.testing.assert_array_equal(state["age_s"], [np.nan, 25, 26])
+    np.testing.assert_array_equal(state["valid"], [False, True, True])
+
+
+def test_unknown_transmission_never_becomes_available():
+    nav = _two_broadcasts()
+    nav.TransTime.values[:] = [np.nan, 999999999.999]
+    eph = BroadcastEphemeris(nav)
+    assert eph.state("G13", _EPOCH)["valid"]
+    assert not eph.state("G13", _EPOCH, selection="available")["valid"]
+
+
+def test_real_unsorted_gps_data():
+    nav = rinexnav2(fixture("ab422100.18n"))
+    eph = BroadcastEphemeris(nav)
+    # The 04:00 broadcast arrives before the 03:59:44 update.
+    t = ["2018-07-29T02:37:35", "2018-07-29T02:37:36"]
+    available = eph.state("G20", t, selection="available")
+    np.testing.assert_array_equal(available["age_s"], [4945, 4928])
+    np.testing.assert_array_equal(eph.state("G20", t)["age_s"], [2255, 2256])
+
+
+def test_health_filter_duplicate_suffixes_and_snapshot():
+    nav = rinexnav2(fixture("demo.10n")).sel(sv=["G13", "G13"])
+    nav = nav.assign_coords(sv=["G13", "G13_1"])
+    nav.health.values[0] = [1, 0]
+    nav.TGD.values[0] = [1e-9, 2e-9]
+    eph = BroadcastEphemeris(nav)
+    nav.TGD.values[:] = 0  # Later edits must not change a cached model.
+    t = nav.time.values[0]
+    assert eph.state("G13", t)["tgd_s"] == 2e-9
+    assert eph.state("G13", t, healthy_only=False)["tgd_s"] == 1e-9
+    unknown = nav.drop_vars(["health", "TGD"])
+    state = broadcast_state(unknown, "G13", t)
+    assert not state["valid"]
+    state = broadcast_state(unknown, "G13", t, healthy_only=False)
+    assert state["valid"]
+    assert np.isnan(state["tgd_s"])
+
+
+def test_maximum_age_is_inclusive_and_does_not_repeat_next_week():
+    old = _two_broadcasts().isel(record=0)
+    times = _EPOCH + np.array([7_200_000_000_000, 7_200_000_000_001], dtype="timedelta64[ns]")
+    state = broadcast_state(old, "G13", times)
+    np.testing.assert_array_equal(state["valid"], [True, False])
+    assert not broadcast_state(old, "G13", _EPOCH + np.timedelta64(7, "D"))["valid"]
+    assert broadcast_state(old, "G13", _EPOCH, max_age_s=0)["valid"]
+
+
+def test_mixed_grid_and_record_layouts_skip_unavailable_satellites():
+    path = fixture("ELKO00USA_R_20182100000_01D_MN.rnx.gz")
+    labels = ["C06", "G02", "G99", "G02X", "R01"]
+    times = np.array(["2018-07-28T22:00", "2018-07-28T22:10", "NaT"], dtype="datetime64[m]")[
+        :, None
+    ]
+    dense = broadcast_state(rinexnav3(path), labels, times)
+    compact = broadcast_state(rinexnav3(path, records=True), labels, times)
+    for key in dense:
+        np.testing.assert_array_equal(dense[key], compact[key])
+    assert dense["position_m"].shape == (3, 5, 3)
+    assert dense["age_s"].shape == (3, 5)
+    assert dense["valid"].sum() == 2
+    assert dense["valid"][:2, 1].all()
+    for name in ("clock_bias_s", "tgd_s", "age_s", "position_m"):
+        assert np.isnan(dense[name][~dense["valid"]]).all()
+
+
+def test_empty_or_malformed_inputs():
+    nav = rinexnav2(fixture("p1462100.18g"))
+    eph = BroadcastEphemeris(nav)
+    assert not eph.state("G01", _EPOCH)["valid"]
+    assert eph.state([], _EPOCH)["position_m"].shape == (0, 3)
+    assert eph.state("G01", [])["valid"].shape == (0,)
+    for value in (-1, np.nan, np.inf):
+        with pytest.raises(ValueError, match="max_age_s"):
+            eph.state("G01", _EPOCH, max_age_s=value)
+    with pytest.raises(ValueError, match="selection"):
+        eph.state("G01", _EPOCH, selection="past")
+    with pytest.raises(TypeError, match="time"):
+        eph.state("G01", 12345)
