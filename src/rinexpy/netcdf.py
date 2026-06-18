@@ -10,6 +10,7 @@ Round-tripping a `.nc` file produced by georinex is a tested invariant — see
 
 from __future__ import annotations
 
+import json
 import logging
 from pathlib import Path
 from typing import Literal
@@ -25,6 +26,12 @@ ENC = {"zlib": True, "complevel": 1, "fletcher32": True}
 
 
 _GROUPS = ("OBS", "NAV", "SP3", "CLK")
+
+
+def _restore_clock_header(attrs: dict) -> None:
+    """Restore only the clock attributes encoded by write_dataset."""
+    if attrs.get("rinextype") == "clk" and "rinexpy_clock_metadata" in attrs:
+        attrs.update(json.loads(attrs.pop("rinexpy_clock_metadata")))
 
 
 def _catalog(path: Path) -> dict[str, tuple[str | None, dict]]:
@@ -64,6 +71,7 @@ def netcdf_info(path: Path) -> dict:
     entries = _catalog(path)
     attrs = {}
     for _, metadata in entries.values():
+        _restore_clock_header(metadata)
         attrs.update(metadata)
     attrs["rinextype"] = list(entries)
     return attrs
@@ -78,6 +86,7 @@ def open_products(path: Path) -> xr.Dataset | dict[str, xr.Dataset]:
     try:
         for kind, (group, _) in entries.items():
             opened[kind] = xr.open_dataset(path, group=group)
+            _restore_clock_header(opened[kind].attrs)
     except BaseException:
         for dataset in opened.values():
             dataset.close()
@@ -129,6 +138,16 @@ def write_dataset(ds: xr.Dataset, path: Path, *, group: str, overwrite: bool = F
     if "time" in ds.coords and ds.time.dtype != "datetime64[ns]":
         ds = ds.assign_coords(time=ds.time.astype("datetime64[ns]"))
 
+    if ds.attrs.get("rinextype") == "clk":
+        # Clock labels contain slashes and leading number signs. Also preserve the
+        # station list when it has only zero or one element.
+        ds = ds.copy(deep=False)
+        special = {
+            k: ds.attrs.pop(k)
+            for k in list(ds.attrs)
+            if not str(k).isidentifier() or k == "stations"
+        }
+        ds.attrs["rinexpy_clock_metadata"] = json.dumps(special)
     enc = dict.fromkeys(ds.data_vars, ENC)
     ds.to_netcdf(path, group=group, mode=mode, encoding=enc, format="NETCDF4")
     return path

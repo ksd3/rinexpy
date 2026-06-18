@@ -134,3 +134,43 @@ def test_interpolate_clocks_edge_conditions(sample_clk):
         rp.interpolate_clocks(ds.isel(time=[1, 0]), ds.time)
     with pytest.raises(ValueError, match="dimensional"):
         rp.interpolate_clocks(ds, ds.time.values[0])
+
+
+@pytest.mark.parametrize("wide", [True, False])
+@pytest.mark.parametrize("station", [True, False])
+def test_clock_dispatch_header_and_netcdf(wide, station, tmp_path):
+    import gzip
+
+    import numpy as np
+    import xarray as xr
+
+    import rinexpy as rp
+
+    width = 65 if wide else 60
+    first = (
+        "3.04                 C                    M"
+        if wide
+        else "     3.00           C                   M"
+    )
+    text = f"{first:{width}}RINEX VERSION / TYPE\n"
+    text += f"{'GPS':{width}}TIME SYSTEM ID\n{'   2':{width}}# OF SOLN SATS\n{'':{width}}END OF HEADER\n"
+    if station:
+        text += "AR SITE00USA 2024 03 14 00 00 00.000000 1 0.1\n"
+    text += "AS G01 2024 03 14 00 00 00.500000 1 1.0D-04\n"
+    text += "AS R02 2024 03 14 00 00 01.500000 1 2.0D-04\n"
+    src = tmp_path / "unlabelled.gz"
+    src.write_bytes(gzip.compress(text.encode("ascii")))
+    info = rp.rinexinfo(src)
+    assert info["rinextype"] == "clk" and info["systems"] == "M" and info["filetype"] == "C"
+    assert rp.rinexheader(src)["time_system"] == "GPS"
+    clock = load_clk(src)
+    xr.testing.assert_identical(clock, rp.load(src))
+    np.testing.assert_array_equal(rp.gettime(src), clock.time.values)
+    xr.testing.assert_identical(rp.gettime(src, precise=True), clock.time)
+    assert rp.load(src, use="G", tlim=("2024-03-14T00:00:00.5",) * 2).bias.item() == 1e-4
+    pytest.importorskip("netCDF4")
+    out = tmp_path / "products.nc"
+    xr.testing.assert_identical(rp.load(src, out), clock)
+    assert rp.rinexinfo(out)["# OF SOLN SATS"].strip() == "2"
+    with rp.load(out) as stored:
+        xr.testing.assert_identical(stored, clock)

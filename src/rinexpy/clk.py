@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 from datetime import datetime
 from pathlib import Path
+from typing import IO, Any
 
 import numpy as np
 import xarray as xr
@@ -36,6 +37,26 @@ def _clock_epoch(parts: list[str]) -> datetime:
         int(seconds),
         int(fraction.ljust(6, "0")),
     )
+
+
+def _clock_header(stream: IO[str]) -> dict[str, Any]:
+    """Read legacy and widened clock headers, leaving the stream at the data."""
+    width = 60
+    header: dict[str, Any] = {"rinextype": "clk"}
+    for line in stream:
+        if "END OF HEADER" in line:
+            break
+        if "RINEX VERSION / TYPE" in line[59:]:
+            width = 65 if line[65:85] == "RINEX VERSION / TYPE" else 60
+            header["version"] = float(line[:9])
+            header["RINEX VERSION / TYPE"] = line[:width]
+            continue
+        label = line[width:].strip()
+        if label:
+            header.setdefault(label, line[:width])
+        if label == "TIME SYSTEM ID":
+            header["time_system"] = line[:width].strip()
+    return header
 
 
 def load_clk(
@@ -73,20 +94,8 @@ def load_clk(
     rows: dict[datetime, dict[str, float]] = {}
     satellites: set[str] = set()
     stations: set[str] = set()
-    header = {"rinextype": "clk"}
     with opener(fn) as f:
-        # Clock 3.04 widened the header by five columns. Detect it from
-        # the label, since some producers still use the previous layout.
-        width = 60
-        for line in f:
-            if "END OF HEADER" in line:
-                break
-            if line[65:85] == "RINEX VERSION / TYPE":
-                width = 65
-            label = line[width:].strip()
-            if label:
-                header.setdefault(label, line[:width])
-
+        header = _clock_header(f)
         last_fields = None
         for line in f:
             kind = line[:2]
@@ -176,7 +185,7 @@ def interpolate_clk(
     """
     _check_max_gap(max_gap)
     times = ds["time"].values
-    target = np.datetime64(epoch, "ns")
+    target = np.asarray(epoch, dtype="datetime64[ns]")[()]
     if not times.size or np.isnat(target) or target < times[0] or target > times[-1]:
         return float("nan")
     try:

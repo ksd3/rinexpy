@@ -17,6 +17,7 @@ import xarray as xr
 from ._io import opener  # noqa: F401  (re-exported for advanced users)
 from ._time import normalize_tlim
 from ._types import FileLike, MeasSelection, SystemSelection, TimeLimit
+from .clk import load_clk
 from .headers import rinexinfo
 from .nav2 import rinexnav2
 from .nav3 import rinexnav3
@@ -46,7 +47,7 @@ def load(
 ):
     """Auto-detect the type of ``rinexfn`` and dispatch to the right reader.
 
-    Supports RINEX 2/3/4 NAV and OBS, SP3-a/c/d, and pre-converted ``.nc``
+    Supports RINEX 2/3/4 NAV and OBS, RINEX clocks, SP3-a/c/d, and pre-converted ``.nc``
     files. NetCDF products may occupy an identified root dataset or
     named OBS, NAV, SP3 and CLK groups. Multiple products are returned
     as a dict keyed by lower-case product name. Close each NetCDF
@@ -124,6 +125,11 @@ def load(
             fast=fast,
             interval=interval,
         )
+    if rinex_type == "clk":
+        clk = load_clk(rinexfn, use=use, tlim=tlim)
+        if outfn is not None:
+            write_dataset(clk, outfn, group="CLK", overwrite=overwrite)
+        return clk
     if rinex_type == "sp3":
         return load_sp3(rinexfn, outfn, overwrite=overwrite)
 
@@ -264,7 +270,7 @@ def gettime(fn: FileLike, *, precise: bool = False):
     Parameters
     ----------
     fn:
-        Path or open stream of a RINEX OBS or NAV file.
+        Path or open stream of a RINEX OBS, NAV or clock file.
     precise:
         Return a time-indexed DataArray with nanosecond timestamps and,
         when supplied in RINEX 4.02 observations, a ``time_residual_ps``
@@ -273,7 +279,7 @@ def gettime(fn: FileLike, *, precise: bool = False):
     Returns
     -------
     numpy.ndarray or xarray.DataArray
-        By default, ``datetime64[ms]`` (NAV) or ``datetime64[us]`` (OBS).
+        By default, ``datetime64[ms]`` (NAV) or ``datetime64[us]`` (OBS or clocks).
         Navigation times are unique. Observation epochs retain file order.
     """
     from .nav2 import navtime2
@@ -288,6 +294,9 @@ def gettime(fn: FileLike, *, precise: bool = False):
     if rinex_type == "obs":
         reader = obstime2 if version in {1, 2} else obstime3
         return reader(fn, precise=precise)
+    if rinex_type == "clk":
+        clock_times = load_clk(fn).time
+        return clock_times if precise else clock_times.values.astype("datetime64[us]")
     if rinex_type == "nav":
         times = {1: navtime2, 2: navtime2, 3: navtime3, 4: navtime4}[version](fn)
         if precise:

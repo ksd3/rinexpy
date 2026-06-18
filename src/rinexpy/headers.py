@@ -35,6 +35,7 @@ from ._version import (
     first_nonblank_line,
     rinex_version,
 )
+from .clk import _clock_header
 from .glonass import _parse_slot_freq
 from .netcdf import netcdf_info
 
@@ -57,7 +58,7 @@ def rinexinfo(fn: FileLike) -> dict[Hashable, Any]:
     Returns
     -------
     dict
-        Always contains ``rinextype`` (one of ``"obs"``, ``"nav"``, ``"sp3"``,
+        Always contains ``rinextype`` (one of ``"obs"``, ``"nav"``, ``"clk"``, ``"sp3"``,
         or — for ``.nc`` inputs — a list of types found). For RINEX/CRINEX/SP3
         also contains ``version``, ``filetype``, and ``systems``.
 
@@ -90,10 +91,13 @@ def rinexinfo(fn: FileLike) -> dict[Hashable, Any]:
     except ValueError as e:
         raise ValueError(f"not a known/valid RINEX file: {e}") from e
 
+    if len(line) < 41:
+        raise ValueError("incomplete RINEX type record")
+    kind = detect_filetype(line, version)
     return {
         "version": version,
-        "filetype": line[20],
-        "rinextype": detect_filetype(line, version),
+        "filetype": "C" if kind == "clk" else line[20],
+        "rinextype": kind,
         "systems": detect_systems(line, version),
     }
 
@@ -462,6 +466,10 @@ def rinexheader(fn: FileLike) -> dict[Hashable, Any]:
         raise TypeError(f"unknown RINEX file type {type(fn).__name__}")
 
     info = rinexinfo(fn)
+    if info["rinextype"] == "clk":
+        fn.seek(0)
+        info.update(_clock_header(fn))
+        return info
     version = int(info["version"])
     rinex_type = info["rinextype"]
 

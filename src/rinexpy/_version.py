@@ -71,7 +71,11 @@ def rinex_version(line: str) -> tuple[float | str, bool]:
         return f"sp3{line[1]}", False
 
     # RINEX files have a standard 80-byte first line.
-    if len(line) >= 80 and line[60:80] not in (_RINEX_TAG, _CRINEX_TAG):
+    if (
+        len(line) >= 80
+        and line[60:80] not in (_RINEX_TAG, _CRINEX_TAG)
+        and not (_clock_type(line) and _RINEX_TAG in line[59:85])
+    ):
         raise ValueError("the first line of the RINEX file header is corrupted.")
 
     try:
@@ -80,6 +84,12 @@ def rinex_version(line: str) -> tuple[float | str, bool]:
         raise ValueError(f"could not parse RINEX version from {line[:9]!r}: {err}") from err
 
     return version, line[20:40] == _CRINEX_FORMAT_TAG
+
+
+def _clock_type(line: str) -> bool:
+    # Clock v3.04 Table A15 moved the type from col 21 to 22 and
+    # header labels to 66-85. "COMPACT RINEX FORMAT" is a different file.
+    return line[20:22].strip() == "C" or line[20:25] == "CLOCK"
 
 
 def detect_filetype(line: str, version: float | str) -> str:
@@ -96,7 +106,7 @@ def detect_filetype(line: str, version: float | str) -> str:
     Returns
     -------
     str
-        One of ``"obs"``, ``"nav"``, ``"sp3"`` or — if the column-20 letter is
+        One of ``"obs"``, ``"nav"``, ``"clk"``, ``"sp3"`` or — if the column-20 letter is
         not recognised — the raw character from column 20 of the header.
 
     Notes
@@ -109,6 +119,8 @@ def detect_filetype(line: str, version: float | str) -> str:
     if isinstance(version, str) and version.startswith("sp3"):
         return "sp3"
 
+    if _clock_type(line):
+        return "clk"
     flag = line[20]
     if flag in ("O", "C"):
         return "obs"
@@ -133,6 +145,8 @@ def detect_systems(line: str, version: float | str) -> str:
         Single-character system code: one of ``G``, ``R``, ``E``, ``C``,
         ``J``, ``S``, ``I``, or ``M`` for mixed.
     """
+    if _clock_type(line) and line[21] == "C":
+        return line[42:43]
     if int(version) == 2:
         match line[20]:
             case "N":
@@ -147,7 +161,7 @@ def detect_systems(line: str, version: float | str) -> str:
 
 
 def first_nonblank_line(stream: IO[str], max_lines: int = 10) -> str:
-    """Return the first non-blank, ≤ 81-character line from ``stream``.
+    """Return the first non-blank, up to 86-character line from ``stream``.
 
     Parameters
     ----------
@@ -173,7 +187,7 @@ def first_nonblank_line(stream: IO[str], max_lines: int = 10) -> str:
 
     line = ""
     for _ in range(max_lines):
-        line = stream.readline(81)
+        line = stream.readline(86)
         if line.strip():
             return line
 
