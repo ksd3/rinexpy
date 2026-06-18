@@ -123,3 +123,16 @@ def test_invalid_elements_are_not_propagated():
     nav.Eccentricity.values[1] = 1.2
     with np.errstate(invalid="raise", divide="raise"):
         assert np.isnan(keplerian2ecef(nav)).all()
+
+
+def test_qzss_and_navic_legacy_week_fields():
+    # RTKLIB 71db0ffa eph2pos for the bundled QZSS navigation message.
+    qzss = rp.rinexnav3(fixture("qzss_nav3.14n"), records=True)
+    expected = [-30959077.25846226, 18967965.44578153, -16755256.46086189]
+    np.testing.assert_allclose(np.asarray(keplerian2ecef(qzss))[:, 0], expected, atol=1e-5, rtol=0)
+    # IRNSS SPS ICD 1.1 Appendix B uses the same model. RINEX stores the
+    # week on the GPS epoch but in IRNWeek. Check both together.
+    navic = qzss.rename(GPSWeek="IRNWeek").assign_coords(sv=("record", ["I02"]))
+    mixed = xr.concat([qzss, navic], dim="record")
+    x, y, z = keplerian2ecef(mixed)
+    np.testing.assert_allclose(np.stack([x, y, z], axis=1), [expected, expected], atol=1e-5, rtol=0)

@@ -8,6 +8,10 @@ References
   https://www.gsc-europa.eu/sites/default/files/sites/all/files/Galileo_OS_SIS_ICD_v2.1.pdf
 - RINEX 3.05, Section 4.1.3 and Table A8 (continuous Galileo weeks)
   https://files.igs.org/pub/data/format/rinex305.pdf
+- IS-QZSS-PNT-003, Tables 5.6.1-3 and 5.6.2-3
+  https://qzss.go.jp/en/technical/download/pdf/ps-is-qzss/is-qzss-pnt-003.pdf
+- IRNSS SPS ICD 1.1, Appendix B
+  https://www.isro.gov.in/media_isro/pdf/SateliteNavigation/irnss_sps_icd_version1.1-2017.pdf
 - ASCE manual chapter Ap03:
   https://ascelibrary.org/doi/pdf/10.1061/9780784411506.ap03
 - Schwarz (2014), Keplerian Orbit Elements -> Cartesian State Vectors:
@@ -104,10 +108,12 @@ class _OrbitRows:
 
     def reference(self) -> tuple[np.ndarray, np.ndarray]:
         """Return absolute ephemeris epochs and seconds of the indicated week."""
-        # RINEX writers align Galileo weeks to the continuous GPS week.
+        # RINEX writers align Galileo, QZSS and NavIC to the GPS week.
         week = self.get("GPSWeek", np.nan)
-        if np.any(self.system == "E"):
-            week = np.where(self.system == "E", self.get("GALWeek"), week)
+        for code, name in (("E", "GALWeek"), ("I", "IRNWeek")):
+            if name in self._variables:
+                selected = self.system == code
+                week[selected] = self.get(name)[selected]
         toe = self.get("Toe")
         valid = (week >= 0) & (week < 15000) & (toe >= 0) & (toe <= _WEEK_S)
         ref = np.full(week.shape, np.datetime64("NaT", "ns"))
@@ -169,8 +175,9 @@ def keplerian2ecef(
     ----------
     sv:
         Navigation dataset, single satellite, or scalar broadcast from
-        a NAV reader. GPS and Galileo use the Keplerian elements and
-        continuous RINEX week. GLONASS and SBAS report ECEF directly.
+        a NAV reader. GPS, Galileo, QZSS and NavIC legacy messages use the
+        Keplerian elements and continuous RINEX week. GLONASS and SBAS
+        report ECEF directly.
         The ``sv`` coordinate identifies each system in a mixed file.
         If missing, a single-system ``svtype`` attribute is required.
 
@@ -187,7 +194,7 @@ def keplerian2ecef(
         If a satellite system is unsupported or cannot be identified.
     """
     systems = _systems(sv)
-    unsupported = systems.difference("GERS")
+    unsupported = systems.difference("GERSJI")
     if unsupported:
         raise ValueError(f"unsupported satellite system {sorted(unsupported)}")
     if not systems and not sv.data_vars and 0 in sv.sizes.values():
