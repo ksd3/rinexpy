@@ -7,7 +7,7 @@ relative to the continuous week of the ephemeris reference epoch (Toe).
 
 from __future__ import annotations
 
-from typing import Literal, NamedTuple
+from typing import Literal
 
 import numpy as np
 import xarray as xr
@@ -17,61 +17,81 @@ from .keplerian import _GPS_GM, _WEEK_S, _OrbitRows, _position
 
 _CLOCK_FIELDS = ("SVclockBias", "SVclockDrift", "SVclockDriftRate")
 _RELATIVITY = -2.0 * np.sqrt(_GPS_GM) / (299_792_458.0**2)
-_KEY = np.dtype([("sv", "U3"), ("time", "datetime64[ns]")])
 _Selection = Literal["nearest", "available"]
 
 
-class _Index(NamedTuple):
-    """Lexicographic keys allow a vector of different PRNs in one search."""
-
-    keys: np.ndarray
-    rows: np.ndarray
-
-
-def _keys(sv: np.ndarray, times: np.ndarray) -> np.ndarray:
-    keys = np.empty(times.size, dtype=_KEY)
+def _wide_keys(sv: np.ndarray, times: np.ndarray) -> np.ndarray:
+    keys = np.empty(times.size, dtype=[("sv", "U3"), ("time", "datetime64[ns]")])
     keys["sv"] = sv
     keys["time"] = times
     return keys
 
 
-def _build_index(sv: np.ndarray, epochs: np.ndarray, allowed: np.ndarray) -> _Index:
-    rows = np.flatnonzero(allowed & ~np.isnat(epochs))
-    if rows.size:
+class _Index:
+    """Binary search by physical PRN and exact nanosecond timestamp."""
+
+    def __init__(self, sv: np.ndarray, epochs: np.ndarray, allowed: np.ndarray) -> None:
+        rows = np.flatnonzero(allowed & ~np.isnat(epochs))
+        if not rows.size:
+            self.rows = rows
+            return
         rows = rows[np.lexsort((epochs[rows], sv[rows]))]
-        # Resolve duplicate keys before searching, so a tie consistently
-        # picks the first eligible row even when searching from the right.
+        # Keep the first eligible row on duplicate keys, even when
+        # searching from the right for the most recent transmission.
         prev, curr = rows[:-1], rows[1:]
         first = (sv[prev] != sv[curr]) | (epochs[prev] != epochs[curr])
-        rows = rows[np.r_[True, first]]
-    return _Index(_keys(sv[rows], epochs[rows]), rows)
+        self.rows = rows[np.r_[True, first]]
+        self.sv = sv[self.rows]
+        self.times = epochs[self.rows]
 
+        # A structured (string, datetime) comparison is expensive inside
+        # searchsorted. Give each PRN a disjoint integer range of the
+        # same width as the file's actual span. No rounding is needed.
+        ns = self.times.view(np.int64)
+        self._lo = int(ns.min())
+        self._hi = int(ns.max())
+        self._width = self._hi - self._lo + 1
+        starts = np.empty(self.sv.size, dtype=bool)
+        starts[0] = True
+        starts[1:] = self.sv[1:] != self.sv[:-1]
+        self._labels = self.sv[starts]
+        if self._width * self._labels.size <= np.iinfo(np.int64).max:
+            groups = np.cumsum(starts, dtype=np.int64) - 1
+            self._keys = (ns - self._lo) + groups * self._width
+        else:
+            # Very long merged archives can exceed the packing range.
+            self._keys = _wide_keys(self.sv, self.times)
 
-def _select(
-    index: _Index,
-    sv: np.ndarray,
-    times: np.ndarray,
-    selection: _Selection,
-) -> tuple[np.ndarray, np.ndarray]:
-    keys, rows = index
-    query = _keys(sv, times)
-    if selection == "available":
-        i = np.maximum(0, np.searchsorted(keys, query, side="right") - 1)
-        valid = (keys["sv"][i] == sv) & (keys["time"][i] <= times)
-    else:
-        insertion = np.searchsorted(keys, query)
-        left = np.maximum(0, insertion - 1)
-        right = np.minimum(insertion, rows.size - 1)
-        # The neighbors at either end of a PRN's range may belong to a
-        # different satellite. Ties within a PRN favor the earlier Toe.
-        delta_left = times - keys["time"][left]
-        delta_right = keys["time"][right] - times
-        earlier = (keys["sv"][left] == sv) & (
-            (keys["sv"][right] != sv) | (delta_left <= delta_right)
-        )
-        i = np.where(earlier, left, right)
-        valid = (keys["sv"][i] == sv) & ~np.isnat(times)
-    return rows[i], valid
+    def select(
+        self,
+        sv: np.ndarray,
+        times: np.ndarray,
+        selection: _Selection,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        if self._keys.dtype.fields:
+            query = _wide_keys(sv, times)
+        else:
+            # Clamp only for searching. The original times and labels are
+            # used for the availability, PRN, nearest and age checks below.
+            query = times.view(np.int64).clip(self._lo, self._hi)
+            query -= self._lo
+            group = np.minimum(self._labels.searchsorted(sv), self._labels.size - 1)
+            query += group.astype(np.int64, copy=False) * self._width
+        if selection == "available":
+            i = np.maximum(0, self._keys.searchsorted(query, side="right") - 1)
+            valid = (self.sv[i] == sv) & (self.times[i] <= times)
+        else:
+            insertion = self._keys.searchsorted(query)
+            left = np.maximum(0, insertion - 1)
+            right = np.minimum(insertion, self.rows.size - 1)
+            # The neighbors at either end of a PRN's range may belong to
+            # a different satellite. Ties within a PRN favor earlier Toe.
+            delta_left = times - self.times[left]
+            delta_right = self.times[right] - times
+            earlier = (self.sv[left] == sv) & ((self.sv[right] != sv) | (delta_left <= delta_right))
+            i = np.where(earlier, left, right)
+            valid = (self.sv[i] == sv) & ~np.isnat(times)
+        return self.rows[i], valid
 
 
 class BroadcastEphemeris:
@@ -134,7 +154,7 @@ class BroadcastEphemeris:
         if key not in self._indices:
             allowed = self._allowed & self._healthy if healthy_only else self._allowed
             epoch = self._transmission if selection == "available" else self._reference
-            self._indices[key] = _build_index(self._sv, epoch, allowed)
+            self._indices[key] = _Index(self._sv, epoch, allowed)
         return self._indices[key]
 
     def state(
@@ -207,7 +227,7 @@ class BroadcastEphemeris:
         if not index.rows.size:
             return result
 
-        rows, valid = _select(index, labels, times, selection)
+        rows, valid = index.select(labels, times, selection)
         tk = (times - self._reference[rows]) / np.timedelta64(1, "s")
         valid &= np.abs(tk) <= max_age_s
         if not valid.any():

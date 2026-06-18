@@ -163,3 +163,43 @@ def test_empty_or_malformed_inputs():
         eph.state("G01", _EPOCH, selection="past")
     with pytest.raises(TypeError, match="time"):
         eph.state("G01", 12345)
+
+
+@pytest.mark.parametrize("policy", ["nearest", "available"])
+@pytest.mark.parametrize("years_apart", [False, True])
+def test_index_matches_exhaustive_scan_including_multi_decade_archive(policy, years_apart):
+    nav = rinexnav2(fixture("brdc2800.15n"), records=True)
+    if years_apart:
+        # A second archive 20 years later puts the product of satellite
+        # count and time span outside the range of a signed 64-bit key.
+        later = nav.copy(deep=True)
+        later.GPSWeek.values[:] += 1040
+        later = later.assign_coords(time=later.time + np.timedelta64(1040 * 7, "D"))
+        nav = xr.concat([nav, later], dim="record")
+
+    # Keep an unambiguous marker for the exact source row through selection.
+    nav.TGD.values[:] = np.arange(nav.sizes["record"])
+    rng = np.random.default_rng(1024)
+    reference = np.datetime64("1980-01-06", "ns") + (
+        nav.GPSWeek.values * 604800 + nav.Toe.values
+    ).astype("timedelta64[s]")
+    sent = reference + (nav.TransTime.values - nav.Toe.values).astype("timedelta64[s]")
+    epochs = reference[rng.integers(0, reference.size, 200)]
+    epochs += rng.integers(-10800, 10800, epochs.size).astype("timedelta64[s]")
+    labels = rng.choice(np.append(nav.sv.values, ["G00", "G99"]), epochs.size)
+    markers = np.full(epochs.size, np.nan)
+    healthy = nav.health.values == 0
+    for i, (sv, epoch) in enumerate(zip(labels, epochs, strict=True)):
+        candidates = np.flatnonzero((nav.sv.values == sv) & healthy)
+        if policy == "available":
+            candidates = candidates[sent[candidates] <= epoch]
+        if not candidates.size:
+            continue
+        if policy == "available":
+            chosen = candidates[sent[candidates].argmax()]
+        else:
+            chosen = min(candidates, key=lambda j: (abs(reference[j] - epoch), reference[j]))
+        if abs(reference[chosen] - epoch) <= np.timedelta64(7200, "s"):
+            markers[i] = chosen
+    state = broadcast_state(nav, labels, epochs, selection=policy)
+    np.testing.assert_array_equal(state["tgd_s"], markers)
