@@ -178,3 +178,22 @@ def test_load_compact_navigation(file):
 def test_load_rejects_record_layout_for_observations():
     with pytest.raises(ValueError, match="navigation"):
         rp.load(fixture("demo.10o"), records=True)
+
+
+@pytest.mark.parametrize(
+    "name", ["obs3.01gage.10o", "ab430140.18o.zip", "demo_nav3.17n", "demo.10n"]
+)
+def test_dispatch_probes_file_kind_once(name, monkeypatch):
+    from rinexpy import api
+
+    calls = []
+    real = api.rinexinfo
+
+    def probe(fn):
+        calls.append(fn)
+        return real(fn)
+
+    monkeypatch.setattr(api, "rinexinfo", probe)
+    path = fixture(name)
+    rp.load(path)
+    assert calls == [path]

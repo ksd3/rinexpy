@@ -99,42 +99,64 @@ def load(
         info = rinexinfo(rinexfn)
         rinex_type = info["rinextype"]
 
-        if rinex_type == "nav":
-            return rinexnav(
-                rinexfn,
-                outfn,
-                use=use,
-                tlim=tlim,
-                overwrite=overwrite,
-                records=records,
-                message_types=message_types,
-            )
-        if message_types is not None:
-            raise ValueError("message_types requires a RINEX 4 navigation file")
-        if records:
-            raise ValueError("records=True requires a RINEX navigation file")
+        if rinex_type != "nav":
+            if message_types is not None:
+                raise ValueError("message_types requires a RINEX 4 navigation file")
+            if records:
+                raise ValueError("records=True requires a RINEX navigation file")
         if rinex_type == "obs":
-            return rinexobs(
+            data = _read_obs(
                 rinexfn,
-                outfn,
+                int(info["version"]),
                 use=use,
                 tlim=tlim,
                 useindicators=useindicators,
                 meas=meas,
                 verbose=verbose,
-                overwrite=overwrite,
                 fast=fast,
                 interval=interval,
             )
-        if rinex_type == "clk":
-            clk = load_clk(rinexfn, use=use, tlim=tlim)
-            if outfn is not None:
-                write_dataset(clk, outfn, group="CLK", overwrite=overwrite)
-            return clk
-        if rinex_type == "sp3":
+        elif rinex_type == "nav":
+            data = _read_nav(
+                rinexfn,
+                int(info["version"]),
+                use=use,
+                tlim=tlim,
+                records=records,
+                message_types=message_types,
+            )
+        elif rinex_type == "clk":
+            data = load_clk(rinexfn, use=use, tlim=tlim)
+        elif rinex_type == "sp3":
             return load_sp3(rinexfn, outfn, overwrite=overwrite)
+        else:
+            raise ValueError(f"unknown RINEX/SP3 file: {rinexfn}")
 
-        raise ValueError(f"unknown RINEX/SP3 file: {rinexfn}")
+    if outfn is not None:
+        write_dataset(data, outfn, group=rinex_type.upper(), overwrite=overwrite)
+    return data
+
+
+def _read_nav(
+    fn: FileLike,
+    version: int,
+    *,
+    use: SystemSelection,
+    tlim: TimeLimit,
+    records: bool,
+    message_types: Iterable[str] | None,
+) -> xr.Dataset:
+    if version != 4 and message_types is not None:
+        raise ValueError("message_types requires a RINEX 4 navigation file")
+    if version == 2:
+        return rinexnav2(fn, tlim=tlim, records=records)
+    if version == 3:
+        return rinexnav3(fn, use=_normalize_use(use), tlim=tlim, records=records)
+    if version == 4:
+        return rinexnav4(
+            fn, use=_normalize_use(use), tlim=tlim, records=records, message_types=message_types
+        )
+    raise LookupError(f"unsupported RINEX navigation version: {version}")
 
 
 def rinexnav(
@@ -187,23 +209,45 @@ def rinexnav(
 
     with probe_source(fn) as fn:
         info = rinexinfo(fn)
-        version = int(info["version"])
-        if version != 4 and message_types is not None:
-            raise ValueError("message_types requires a RINEX 4 navigation file")
-        if version == 2:
-            nav = rinexnav2(fn, tlim=tlim, records=records)
-        elif version == 3:
-            nav = rinexnav3(fn, use=_normalize_use(use), tlim=tlim, records=records)
-        elif version == 4:
-            nav = rinexnav4(
-                fn, use=_normalize_use(use), tlim=tlim, records=records, message_types=message_types
-            )
-        else:
-            raise LookupError(f"unsupported RINEX version: {info}")
+        nav = _read_nav(
+            fn,
+            int(info["version"]),
+            use=use,
+            tlim=tlim,
+            records=records,
+            message_types=message_types,
+        )
 
     if outfn is not None:
         write_dataset(nav, Path(outfn), group=group, overwrite=overwrite)
     return nav
+
+
+def _read_obs(
+    fn: FileLike,
+    version: int,
+    *,
+    use: SystemSelection,
+    tlim: TimeLimit,
+    useindicators: bool,
+    meas: MeasSelection,
+    verbose: bool,
+    fast: bool,
+    interval: float | int | timedelta | None,
+) -> xr.Dataset:
+    if version not in {1, 2, 3, 4}:
+        raise ValueError(f"unsupported RINEX observation version: {version}")
+    reader = rinexobs2 if version in {1, 2} else rinexobs3
+    return reader(
+        fn,
+        _normalize_use(use),
+        tlim=tlim,
+        useindicators=useindicators,
+        meas=meas,
+        verbose=verbose,
+        fast=fast,
+        interval=interval,
+    )
 
 
 def rinexobs(
@@ -234,33 +278,17 @@ def rinexobs(
 
     with probe_source(fn) as fn:
         info = rinexinfo(fn)
-        version = int(info["version"])
-        use_norm = _normalize_use(use)
-
-        if version in {1, 2}:
-            obs = rinexobs2(
-                fn,
-                use_norm,
-                tlim=tlim,
-                useindicators=useindicators,
-                meas=meas,
-                verbose=verbose,
-                fast=fast,
-                interval=interval,
-            )
-        elif version in {3, 4}:
-            obs = rinexobs3(
-                fn,
-                use_norm,
-                tlim=tlim,
-                useindicators=useindicators,
-                meas=meas,
-                verbose=verbose,
-                fast=fast,
-                interval=interval,
-            )
-        else:
-            raise ValueError(f"unsupported RINEX version: {info}")
+        obs = _read_obs(
+            fn,
+            int(info["version"]),
+            use=use,
+            tlim=tlim,
+            useindicators=useindicators,
+            meas=meas,
+            verbose=verbose,
+            fast=fast,
+            interval=interval,
+        )
 
     if outfn is not None:
         write_dataset(obs, Path(outfn), group=group, overwrite=overwrite)

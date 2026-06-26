@@ -69,6 +69,7 @@
 18. **Start analysing Hatanaka files before the last epoch is expanded.** The in-process decoder now reconstructs one record at a time. On compressed CEBR, reading and closing the first one-epoch chunk fell from 140.8 to 1.41 ms, and traced peak allocations fell from 92.7 to 0.33 MiB. YORK fell from 44.2 to 0.85 ms and 20.6 to 0.073 MiB. These are five-run warm medians with the native wheel on one pinned core.
 19. **Index broadcast times in integer nanoseconds.** Cached GPS queries now search per-satellite ranges with an exact fallback for long archives. On 92,160 requests, nearest selection took 22.0 ms instead of 46.9 ms and transmission-aware selection took 20.4 ms instead of 45.0 ms. Building a new dense index for just 12 requests rose from 206 to 221 µs, so repeated calls benefit most.
 20. **Stream the optional RNXCMP decoder.** Without an updated native wheel, file inputs can pass through the compressor package’s decoder in bounded blocks. On CEBR this cut time to the first chunk from 184 to 2.88 ms and traced Python allocations from 92.7 to 0.42 MiB. External process memory is outside that measurement. Stopping 120 readers early across four workers left no child processes, worker threads or extra open descriptors.
+21. **Skip repeated file detection.** `load` now passes the detected version directly to the same helpers as `rinexobs` and `rinexnav`. This removes a redundant open, seek and compression check. Repeated reads of the small AB43 ZIP fell from 1.67 to 1.59 ms.
 
 ## Correctness and interoperability
 
