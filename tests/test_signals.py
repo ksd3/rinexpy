@@ -148,6 +148,22 @@ def test_single_satellite_squeezed_or_anonymous():
         np.testing.assert_equal(signal_values(single, pairs, "l1"), [[3], [4]])
 
 
+def test_tec_preference_avoids_nearby_carriers_with_similar_coverage():
+    # Ten E5a/E5 AltBOC transitions vs eight E1/E5a transitions.
+    obs = _single("E11", L1C=[0, 0] + [1] * 9, L5Q=[2] * 11, L8Q=[3] * 11)
+    (coverage,) = select_signals(obs)
+    assert (coverage.l1, coverage.l2) == ("L5Q", "L8Q")
+    (sensitive,) = select_signals(obs, prefer_tec=True)
+    assert (sensitive.l1, sensitive.l2) == ("L1C", "L5Q")
+    # Below the relative coverage floor the complete signal pair wins.
+    obs["L1C"][2, 0] = 0
+    assert select_signals(obs, prefer_tec=True) == [coverage]
+    (restricted,) = select_signals(obs, bands=(1, 8), prefer_tec=True)
+    assert (restricted.l1, restricted.l2) == ("L1C", "L8Q")
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        select_signals(obs, prefer_tec=True, require_code=True)
+
+
 @pytest.mark.parametrize("bands", [(1, 1), (1,), (1, 2, 5), (0, 1), (False, 2), (1, 10)])
 def test_invalid_band_restrictions(bands):
     with pytest.raises(ValueError, match="bands"):

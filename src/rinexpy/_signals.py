@@ -114,6 +114,7 @@ def _choose(
     frequencies: dict[str, float],
     bands: str | None,
     require_code: bool,
+    prefer_tec: bool,
 ) -> SignalPair:
     """Maximize simultaneous coverage, then prefer matching tracking codes."""
     order = bands or "".join(frequencies)
@@ -127,7 +128,16 @@ def _choose(
         for phase in phases
     }
     best = SignalPair(sv)
-    best_score: tuple[int, ...] = ()
+    best_score: tuple[float, ...] = ()
+    min_steps = 0
+    if prefer_tec:
+        most_steps = 0
+        for first, second in combinations(phases, 2):
+            f1, f2 = frequencies.get(first[1]), frequencies.get(second[1])
+            if f1 is not None and f2 is not None and f1 != f2:
+                overlap = mask[first] & mask[second]
+                most_steps = max(most_steps, (overlap & (overlap >> 1)).bit_count())
+        min_steps = (4 * most_steps + 4) // 5
     for first, second in combinations(phases, 2):
         f1 = frequencies.get(first[1])
         f2 = frequencies.get(second[1])
@@ -137,7 +147,13 @@ def _choose(
         if not both:
             continue
         steps = (both & (both >> 1)).bit_count()
+        if steps < min_steps:
+            continue
         n = both.bit_count()
+        # At equal noise in meters the geometry-free TEC variance is
+        # proportional to 1 / (1/f1² - 1/f2²)². GHz scaling only changes
+        # the common factor in the score.
+        weight = steps * ((1e9 / f1) ** 2 - (1e9 / f2) ** 2) ** 2 if prefer_tec else 0.0
         primary: Sequence[str | None] = codes[first] or (None,)
         secondary: Sequence[str | None] = codes[second] or (None,)
         for code1 in primary:
@@ -149,9 +165,9 @@ def _choose(
                 consecutive = (complete & (complete >> 1)).bit_count()
                 matched = int(code1 == "C" + first[1:]) + int(code2 == "C" + second[1:])
                 if require_code:
-                    score = (joint, consecutive, matched, steps, n)
+                    score = (0.0, joint, consecutive, matched, steps, n)
                 else:
-                    score = (steps, n, consecutive, joint, matched)
+                    score = (weight, steps, n, consecutive, joint, matched)
                 if score > best_score:
                     best = SignalPair(sv, first, second, code1, code2, f1, f2)
                     best_score = score
@@ -171,6 +187,7 @@ def select_signals(
     nav: xr.Dataset | None = None,
     bands: tuple[int, int] | None = None,
     require_code: bool = False,
+    prefer_tec: bool = False,
 ) -> list[SignalPair]:
     """Choose one signal pair per satellite in OBS order.
 
@@ -182,9 +199,17 @@ def select_signals(
 
     Both blank and zero observations count as missing. Tracking codes
     stay fixed over the selected time range to avoid changes of bias.
+
+    For ionospheric rates, ``prefer_tec=True`` ranks phase pairs by
+    ``n_adjacent * (f1**-2 - f2**-2)**2`` under an equal, independent
+    phase-noise assumption in meters. The 80% minimum relative coverage
+    is a heuristic to avoid selecting a sparse signal with high TEC
+    sensitivity. This option is independent of the positioning workflow.
     """
     if "time" not in obs.dims:
         raise ValueError("observations require a time dimension")
+    if prefer_tec and require_code:
+        raise ValueError("prefer_tec and require_code are mutually exclusive")
     order = None
     if bands is not None:
         if (
@@ -210,7 +235,7 @@ def select_signals(
     for sv, mask in zip(labels, masks):
         system = sv[:1] if sv != "<single>" else "G"
         frequencies = _frequencies(system, version, slots.get(sv))
-        result.append(_choose(sv, mask, frequencies, order, require_code))
+        result.append(_choose(sv, mask, frequencies, order, require_code, prefer_tec))
     return result
 
 
