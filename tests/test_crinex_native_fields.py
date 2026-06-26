@@ -54,6 +54,17 @@ def test_crinex1_flags_change_independently_and_clear_on_gap():
     assert sv.decode_line("3&1001")[-2:] == "  "
 
 
+def test_crinex3_padded_fields_and_indicator_inheritance():
+    sv = decoder("G01", 6)
+    values = ["3&0", "3&1", "3&-2", "3&-999", "3&1000", "3&12000000001"]
+    expected = [".000", ".001", "-.002", "-.999", "1.000", "12000000.001"]
+    flags = ["  ", " 7", "  ", "  ", "15", "  "]
+    line = sv.decode_line(" ".join(values) + " &&&7&&&&15&&")
+    assert line == "".join(f"{x:>14}{f}" for x, f in zip(expected, flags))
+    assert sv.decode_line("0 0 0 0 0 0") == line
+    assert sv.decode_line("0 0 0 0 0 0    &") == line.replace(".001 7", ".001  ")
+
+
 def test_full_day_crinex1_matches_reference_including_indicators():
     from rinexpy.crinex import crx2rnx
 

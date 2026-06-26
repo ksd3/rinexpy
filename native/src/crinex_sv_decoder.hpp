@@ -21,7 +21,6 @@
 #pragma once
 
 #include "crinex_diff.hpp"
-#include "text_diff.hpp"
 
 #include <cstddef>
 #include <string>
@@ -58,8 +57,7 @@ private:
     bool flags_absolute_;
     std::vector<CrinexChannelState> channels_;
     std::vector<std::uint8_t> filled_;  // bool flags per channel
-    TextDiffState flags_;           // CRINEX 3 mode
-    std::string flags_abs_state_;   // CRINEX 1 mode: previous LLI/SSI
+    std::string flags_;  // previous LLI and SSI, updated in place
 };
 
 }  // namespace rinexpy_native

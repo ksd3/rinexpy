@@ -2,10 +2,8 @@
 
 #include "crinex_sv_decoder.hpp"
 
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
 #include <stdexcept>
+#include <utility>
 
 namespace rinexpy_native {
 
@@ -33,57 +31,21 @@ inline std::int64_t parse_int(const char* begin, const char* end) {
 }
 
 // Format `int_value` (= value_m * 1000) into a 14-char RINEX 3 F14.3
-// field. Writes 14 characters into out[0..13]. Matches the hatanaka
+// field. The record is already space-padded. Matches the hatanaka
 // reference: when |value| < 1, the leading "0" is omitted ("0.192"
 // becomes ".192", "-0.192" becomes "-.192").
 void format_f14_3(std::int64_t v, char* out) noexcept {
-    char body[24];
-    int body_len = 0;
-    char sign = '\0';
-    std::int64_t absv = v;
-    if (v < 0) {
-        sign = '-';
-        absv = -v;
+    const auto magnitude = static_cast<std::uint64_t>(v < 0 ? -v : v);
+    const auto frac = static_cast<unsigned>(magnitude % 1000);
+    out[10] = '.';
+    out[11] = static_cast<char>('0' + frac / 100);
+    out[12] = static_cast<char>('0' + (frac / 10) % 10);
+    out[13] = static_cast<char>('0' + frac % 10);
+    int pos = 10;
+    for (auto whole = magnitude / 1000; whole; whole /= 10) {
+        out[--pos] = static_cast<char>('0' + whole % 10);
     }
-    const std::int64_t whole = absv / 1000;
-    const std::int64_t frac = absv % 1000;
-    if (whole == 0) {
-        // ".xxx" or "-.xxx"
-        if (sign) {
-            body[body_len++] = sign;
-        }
-        body[body_len++] = '.';
-        body[body_len++] = static_cast<char>('0' + (frac / 100) % 10);
-        body[body_len++] = static_cast<char>('0' + (frac / 10) % 10);
-        body[body_len++] = static_cast<char>('0' + frac % 10);
-    } else {
-        char wb[24];
-        int wb_len = 0;
-        std::int64_t w = whole;
-        while (w > 0) {
-            wb[wb_len++] = static_cast<char>('0' + (w % 10));
-            w /= 10;
-        }
-        if (sign) {
-            body[body_len++] = sign;
-        }
-        // Reverse the digits into body.
-        for (int i = wb_len - 1; i >= 0; --i) {
-            body[body_len++] = wb[i];
-        }
-        body[body_len++] = '.';
-        body[body_len++] = static_cast<char>('0' + (frac / 100) % 10);
-        body[body_len++] = static_cast<char>('0' + (frac / 10) % 10);
-        body[body_len++] = static_cast<char>('0' + frac % 10);
-    }
-    // Right-justify into 14 chars (pad left with spaces).
-    const int pad = 14 - body_len;
-    for (int i = 0; i < pad; ++i) {
-        out[i] = ' ';
-    }
-    for (int i = 0; i < body_len; ++i) {
-        out[pad + i] = body[i];
-    }
+    if (v < 0) out[--pos] = '-';
 }
 
 }  // namespace
@@ -95,11 +57,7 @@ CrinexSVDecoder::CrinexSVDecoder(std::string sv_label, std::size_t n_obs,
       flags_absolute_(flags_are_absolute),
       channels_(n_obs),
       filled_(n_obs, 0),
-      flags_abs_state_(2 * n_obs, ' ') {
-    for (auto& c : channels_) {
-        crinex_channel_reset(&c, 0);
-    }
-}
+      flags_(2 * n_obs, ' ') {}
 
 std::string CrinexSVDecoder::decode_line(const std::string& line) {
     // Output buffer: n_obs * 16. Caller prepends a 3-char PRN for
@@ -116,9 +74,8 @@ std::string CrinexSVDecoder::decode_line(const std::string& line) {
         const char* sp = p;
         while (sp < end && *sp != ' ') ++sp;
         if (sp == p) {
-            // Empty token -> obs missing at this epoch. Reset state
-            // so the next non-empty token has to carry a "k&" init.
-            crinex_channel_reset(&channels_[i], 0);
+            // A missing channel requires a fresh k& prefix before
+            // reuse, so defer clearing its history until that reset.
             filled_[i] = 0;
             // Out buffer already prefilled with spaces.
         } else {
@@ -156,31 +113,22 @@ std::string CrinexSVDecoder::decode_line(const std::string& line) {
     // CRINEX 1 uses the same character differences, but a missing
     // observation implicitly clears the two flags of that channel.
     // CRINEX 3 transmits explicit '&' for a flag returning to blank.
-    std::string flag_text;
-    if (flags_absolute_) {
-        const std::size_t length = static_cast<std::size_t>(end - p);
-        for (std::size_t k = 0; k < 2 * n_obs_; ++k) {
-            if (!filled_[k / 2]) {
-                flags_abs_state_[k] = ' ';
-            } else if (k < length && p[k] != ' ') {
-                flags_abs_state_[k] = p[k] == '&' ? ' ' : p[k];
-            }
-        }
-        flag_text = flags_abs_state_;
-    } else {
-        std::string flag_delta(p, end - p);
-        flag_delta.resize(2 * n_obs_, ' ');
-        flag_text = flags_.step(flag_delta);
+    const auto length = static_cast<std::size_t>(end - p);
+    for (std::size_t k = 0; k < length && k < flags_.size(); ++k) {
+        if (p[k] != ' ') flags_[k] = p[k] == '&' ? ' ' : p[k];
     }
     // Place flag chars at offsets 14, 15 of each obs. For obs that
     // are missing at this epoch (filled_[i] == 0), the entire 16-char
     // slot stays blank regardless of any LLI/SSI state — the encoder
     // doesn't carry flag values for absent observations.
     for (std::size_t i = 0; i < n_obs_; ++i) {
-        if (!filled_[i]) continue;
+        if (!filled_[i]) {
+            if (flags_absolute_) flags_[2 * i] = flags_[2 * i + 1] = ' ';
+            continue;
+        }
         const std::size_t base = i * 16 + 14;
-        out[base]     = (2 * i     < flag_text.size()) ? flag_text[2 * i] : ' ';
-        out[base + 1] = (2 * i + 1 < flag_text.size()) ? flag_text[2 * i + 1] : ' ';
+        out[base]     = flags_[2 * i];
+        out[base + 1] = flags_[2 * i + 1];
     }
     return out;
 }
