@@ -124,6 +124,22 @@ def _nav_channels(nav: xr.Dataset, needed: set[str]) -> dict[str, int]:
     return channels
 
 
+def _slot_assignments(
+    obs: xr.Dataset, svs: list[str], nav: xr.Dataset | None
+) -> dict[str, int]:
+    """Resolve known slots. Callers decide whether to allow missing channels."""
+    slots: dict[str, int] = {}
+    if "glonass_slot_freq" in obs.attrs:
+        content = obs.attrs["glonass_slot_freq"]
+        if not isinstance(content, str):
+            raise ValueError("glonass_slot_freq must contain a RINEX slot table string")
+        slots = _parse_slot_freq(content)
+    missing = set(svs) - slots.keys()
+    if missing and nav is not None:
+        slots.update(_nav_channels(nav, missing))
+    return slots
+
+
 def glonass_channels(obs: xr.Dataset, nav: xr.Dataset | None = None) -> xr.DataArray:
     """Resolve GLONASS FDMA channel numbers in observation satellite order.
 
@@ -155,16 +171,8 @@ def glonass_channels(obs: xr.Dataset, nav: xr.Dataset | None = None) -> xr.DataA
         raise ValueError("observations must have a one-dimensional sv axis")
     svs = obs.sv.values.astype(str, copy=False)
     svs = svs[np.char.startswith(svs, "R")]
-    slots: dict[str, int] = {}
-    if "glonass_slot_freq" in obs.attrs:
-        content = obs.attrs["glonass_slot_freq"]
-        if not isinstance(content, str):
-            raise ValueError("glonass_slot_freq must contain a RINEX slot table string")
-        slots = _parse_slot_freq(content)
+    slots = _slot_assignments(obs, svs.tolist(), nav)
     missing = set(svs.tolist()) - slots.keys()
-    if missing and nav is not None:
-        slots.update(_nav_channels(nav, missing))
-        missing.difference_update(slots)
     if missing:
         raise ValueError(f"missing GLONASS frequency channel for {', '.join(sorted(missing))}")
     return xr.DataArray(

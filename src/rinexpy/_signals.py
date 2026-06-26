@@ -1,0 +1,241 @@
+"""Choose fixed phase and code signals for each observation satellite."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass
+from itertools import combinations
+
+import numpy as np
+import xarray as xr
+
+from .glonass import _slot_assignments, l1_frequency_hz, l2_frequency_hz
+
+# RINEX 4.02 Tables 10-16, Hz. The insertion order breaks coverage ties.
+# GLONASS G1/G2 need a separate frequency-channel assignment.
+_FREQUENCIES = {
+    "G": {"1": 1575.42e6, "2": 1227.60e6, "5": 1176.45e6},
+    "R": {"3": 1202.025e6, "4": 1600.995e6, "6": 1248.06e6},
+    "E": {"1": 1575.42e6, "5": 1176.45e6, "7": 1207.14e6, "8": 1191.795e6, "6": 1278.75e6},
+    "C": {
+        "1": 1575.42e6,
+        "2": 1561.098e6,
+        "5": 1176.45e6,
+        "7": 1207.14e6,
+        "6": 1268.52e6,
+        "8": 1191.795e6,
+    },
+    "J": {"1": 1575.42e6, "2": 1227.60e6, "5": 1176.45e6, "6": 1278.75e6},
+    "S": {"1": 1575.42e6, "5": 1176.45e6},
+    "I": {"1": 1575.42e6, "5": 1176.45e6, "9": 2492.028e6},
+}
+_MEASUREMENT = re.compile(r"[LC][1-9][A-Z]?|P[12]")
+
+
+@dataclass(frozen=True, slots=True)
+class SignalPair:
+    """One stable set of observation names for an SV, possibly incomplete."""
+
+    sv: str
+    l1: str | None = None
+    l2: str | None = None
+    p1: str | None = None
+    p2: str | None = None
+    f1_hz: float | None = None
+    f2_hz: float | None = None
+
+
+def _labels(obs: xr.Dataset) -> list[str]:
+    if "sv" not in obs.dims:
+        return [str(obs.sv.item()) if "sv" in obs.coords else "<single>"]
+    if "sv" not in obs.coords or obs.sv.dims != ("sv",):
+        raise ValueError("observations need satellite labels along the sv dimension")
+    return obs.sv.values.astype(str, copy=False).tolist()
+
+
+def _values(obs: xr.Dataset, name: str) -> np.ndarray:
+    """View one measurement in (time, sv) order, including a squeezed SV."""
+    variable = obs[name]
+    if "sv" not in obs.dims and variable.dims == ("time",):
+        return variable.values[:, None]
+    if variable.dims == ("time", "sv"):
+        return variable.values
+    if variable.dims == ("sv", "time"):
+        return variable.values.T
+    raise ValueError(f"{name} must have time and sv dimensions")
+
+
+def _coverage(obs: xr.Dataset, labels: list[str], bands: str | None) -> list[dict[str, int]]:
+    """Encode valid epochs as bit sets, one per observed signal and satellite.
+
+    Intersections and population counts then score all candidate pairs
+    without allocating another time-length array for every combination.
+    """
+    masks: list[dict[str, int]] = [{} for _ in labels]
+    all_columns = list(range(len(labels)))
+    for name, variable in obs.data_vars.items():
+        if not isinstance(name, str) or _MEASUREMENT.fullmatch(name) is None:
+            continue
+        if bands is not None and name[1] not in bands:
+            continue
+        systems = variable.attrs.get("systems")
+        columns = all_columns
+        if systems:
+            columns = [j for j, sv in enumerate(labels) if sv == "<single>" or sv[:1] in systems]
+        if not columns:
+            continue
+        # Gather only the declared systems, contiguous along time for
+        # bit packing. A mixed file has many wholly empty columns.
+        data = _values(obs, name)[:, columns].T
+        valid = np.isfinite(data) & (data != 0)
+        packed = np.packbits(valid, axis=1, bitorder="little")
+        for j, row in zip(columns, packed, strict=True):
+            coverage = int.from_bytes(row, "little")
+            if coverage:
+                masks[j][name] = coverage
+    return masks
+
+
+def _frequencies(system: str, version: float, channel: int | None) -> dict[str, float]:
+    bands = _FREQUENCIES.get(system, {})
+    if system == "R" and channel is not None:
+        return {"1": l1_frequency_hz(channel), "2": l2_frequency_hz(channel), **bands}
+    if system == "C" and version == 3.02:
+        # 3.02 used both 1I/Q/X and 2I/Q/X for the same B1 frequency.
+        # RINEX 3.05 Table 19 explicitly requires reading both aliases.
+        return {**bands, "1": bands["2"]}
+    return bands
+
+
+def _choose(
+    sv: str,
+    mask: dict[str, int],
+    frequencies: dict[str, float],
+    bands: str | None,
+    require_code: bool,
+) -> SignalPair:
+    """Maximize simultaneous coverage, then prefer matching tracking codes."""
+    order = bands or "".join(frequencies)
+    rank = {band: i for i, band in enumerate(order)}
+    phases = sorted(
+        (name for name in mask if name.startswith("L")),
+        key=lambda name: (rank.get(name[1], 10), name not in ("L1C", "L2W"), name),
+    )
+    codes = {
+        phase: [name for name in mask if not name.startswith("L") and name[1] == phase[1]]
+        for phase in phases
+    }
+    best = SignalPair(sv)
+    best_score: tuple[int, ...] = ()
+    for first, second in combinations(phases, 2):
+        f1 = frequencies.get(first[1])
+        f2 = frequencies.get(second[1])
+        if f1 is None or f2 is None or f1 == f2:
+            continue
+        both = mask[first] & mask[second]
+        if not both:
+            continue
+        steps = (both & (both >> 1)).bit_count()
+        n = both.bit_count()
+        primary: Sequence[str | None] = codes[first] or (None,)
+        secondary: Sequence[str | None] = codes[second] or (None,)
+        for code1 in primary:
+            for code2 in secondary:
+                complete = both & mask[code1] & mask[code2] if code1 and code2 else 0
+                if require_code and not complete:
+                    continue
+                joint = complete.bit_count()
+                consecutive = (complete & (complete >> 1)).bit_count()
+                matched = int(code1 == "C" + first[1:]) + int(code2 == "C" + second[1:])
+                if require_code:
+                    score = (joint, consecutive, matched, steps, n)
+                else:
+                    score = (steps, n, consecutive, joint, matched)
+                if score > best_score:
+                    best = SignalPair(sv, first, second, code1, code2, f1, f2)
+                    best_score = score
+
+    if best.l1 is not None or require_code or not phases:
+        return best
+    # A single-frequency detector needs no wavelength. This also allows
+    # GLONASS phase-only checks in the absence of an assigned channel.
+    phase = max(phases, key=lambda name: mask[name].bit_count())
+    code = max(codes[phase], key=lambda name: (mask[phase] & mask[name]).bit_count(), default=None)
+    return SignalPair(sv, l1=phase, p1=code, f1_hz=frequencies.get(phase[1]))
+
+
+def select_signals(
+    obs: xr.Dataset,
+    *,
+    nav: xr.Dataset | None = None,
+    bands: tuple[int, int] | None = None,
+    require_code: bool = False,
+) -> list[SignalPair]:
+    """Choose one signal pair per satellite in OBS order.
+
+    By default maximize consecutive samples of two phases at distinct
+    frequencies, then simultaneous code coverage. A missing second phase
+    permits a single-phase fallback. Use ``bands=(1, 2), require_code=True``
+    for GPS L1/L2 positioning, maximizing joint code and phase coverage
+    and returning an empty pair for an SV with no usable quadruple.
+
+    Both blank and zero observations count as missing. Tracking codes
+    stay fixed over the selected time range to avoid changes of bias.
+    """
+    if "time" not in obs.dims:
+        raise ValueError("observations require a time dimension")
+    order = None
+    if bands is not None:
+        if (
+            len(bands) != 2
+            or bands[0] == bands[1]
+            or any(
+                isinstance(b, bool) or not isinstance(b, (int, np.integer)) or not 1 <= b <= 9
+                for b in bands
+            )
+        ):
+            raise ValueError("bands must be two distinct RINEX band numbers")
+        order = f"{bands[0]}{bands[1]}"
+    labels = _labels(obs)
+    masks = _coverage(obs, labels, order)
+    glonass = [
+        sv
+        for sv, mask in zip(labels, masks)
+        if sv.startswith("R") and any(name[:2] in ("L1", "L2") for name in mask)
+    ]
+    slots = _slot_assignments(obs, glonass, nav) if glonass else {}
+    version = float(obs.attrs.get("version", 3))
+    result = []
+    for sv, mask in zip(labels, masks):
+        system = sv[:1] if sv != "<single>" else "G"
+        frequencies = _frequencies(system, version, slots.get(sv))
+        result.append(_choose(sv, mask, frequencies, order, require_code))
+    return result
+
+
+def signal_values(obs: xr.Dataset, pairs: Sequence[SignalPair], role: str) -> np.ndarray:
+    """Gather ``l1/l2/p1/p2/l1lli/l2lli`` into a (time, sv) float array.
+
+    Missing observations become NaN. Zero for an LLI is a valid flag.
+    """
+    if role not in ("l1", "l2", "p1", "p2", "l1lli", "l2lli"):
+        raise ValueError(f"unknown signal role {role!r}")
+    if [pair.sv for pair in pairs] != _labels(obs):
+        raise ValueError("signal pairs must match the observation satellite order")
+    groups: dict[str, list[int]] = {}
+    for j, pair in enumerate(pairs):
+        name = getattr(pair, role[:2])
+        if name:
+            name += role[2:]
+            if name in obs:
+                groups.setdefault(name, []).append(j)
+    out = np.full((obs.sizes["time"], len(pairs)), np.nan, order="F")
+    for name, columns in groups.items():
+        data = _values(obs, name)
+        for j in columns:
+            out[:, j] = data[:, j]
+    out[~np.isfinite(out)] = np.nan
+    if not role.endswith("lli"):
+        out[out == 0] = np.nan
+    return out
