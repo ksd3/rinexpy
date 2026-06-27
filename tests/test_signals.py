@@ -7,7 +7,7 @@ import pytest
 import xarray as xr
 
 import rinexpy as rp
-from rinexpy._signals import SignalPair, select_signals, signal_values
+from rinexpy._signals import SignalPair, epoch_steps, phase_arcs, select_signals, signal_values
 
 from .conftest import fixture
 
@@ -168,3 +168,96 @@ def test_tec_preference_avoids_nearby_carriers_with_similar_coverage():
 def test_invalid_band_restrictions(bands):
     with pytest.raises(ValueError, match="bands"):
         select_signals(_single(L1=[1]), bands=bands)
+
+
+def test_phase_arcs_reset_on_gaps_power_loss_and_both_phase_flags():
+    obs = _single(
+        L1C=[1, 2, 3, 0, 5, 6, 7, 8, 9, 10, 11, 12],
+        L2W=[1, 2, 3, 4, 5, 6, 7, 8, np.nan, 10, 11, 12],
+        L1Clli=[0, np.nan, 1, 0, 0, 2, 2, 0, 0, 0, 0, 0],
+        L2Wlli=[0, 4, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0],
+        C1C=[1] + [0] * 11,
+    ).assign_coords(
+        epoch_flag=("time", [0] * 10 + [1, 0]),
+        time=[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 20],
+    )
+    pairs = select_signals(obs)
+    arcs = phase_arcs(obs, pairs)
+    assert np.flatnonzero(arcs.loss_of_lock).tolist() == [2, 7]
+    assert np.flatnonzero(arcs.half_cycle).tolist() == [5, 6]
+    assert np.flatnonzero(arcs.power_failure).tolist() == [10]
+    assert np.flatnonzero(~arcs.valid).tolist() == [3, 5, 6, 8]
+    assert np.flatnonzero(arcs.start).tolist() == [0, 2, 4, 7, 9, 10, 11]
+    phases = signal_values(obs, pairs, "l1"), signal_values(obs, pairs, "l2")
+    cached = phase_arcs(obs, pairs, phases=phases)
+    np.testing.assert_equal(cached.valid, arcs.valid)
+    np.testing.assert_equal(cached.start, arcs.start)
+
+
+def test_lli_bit_one_depends_on_rinex_generation():
+    obs = _single(version=2.11, L1=[1, 2, 3, 4, 5], L1lli=[0, 2, 2, 0, 4])
+    pairs = select_signals(obs)
+    v2 = phase_arcs(obs, pairs)
+    assert not v2.half_cycle.any()
+    assert v2.valid.all()
+    assert np.flatnonzero(v2.start).tolist() == [0, 1, 3]
+    obs.attrs["version"] = 3.05
+    modern = phase_arcs(obs, pairs)
+    assert np.flatnonzero(modern.half_cycle).tolist() == [1, 2]
+    assert np.flatnonzero(modern.start).tolist() == [0, 3]
+    keep = phase_arcs(obs, pairs, reject_half_cycle=False)
+    assert keep.valid.all()
+    assert np.flatnonzero(keep.start).tolist() == [0, 1, 3]
+
+
+def test_gap_limit_includes_exact_boundary_and_uses_observed_cadence():
+    obs = _single(L1C=np.arange(1, 6)).assign_coords(
+        time=np.datetime64("2020-01-01", "ns") + np.array([0, 30, 60, 120, 180], "timedelta64[s]")
+    )
+    obs.attrs["interval"] = 1
+    pairs = select_signals(obs)
+    assert np.flatnonzero(phase_arcs(obs, pairs, max_gap_s=30).start).tolist() == [0, 3, 4]
+    assert np.flatnonzero(phase_arcs(obs, pairs).start).tolist() == [0]
+
+
+def test_epoch_steps_retain_one_picosecond_across_nanosecond_boundaries():
+    obs = _single(L1=[1, 2, 3, 4]).assign_coords(
+        time=np.datetime64("2026-05-10", "ns") + np.array([0, 0, 1, 1], dtype="timedelta64[ns]"),
+        time_residual_ps=("time", np.array([998, 999, 0, 1], dtype=np.uint16)),
+    )
+    np.testing.assert_equal(epoch_steps(obs), np.full(3, 1e-12))
+    assert np.flatnonzero(phase_arcs(obs, select_signals(obs)).start).tolist() == [0]
+    for residuals in ([998, 998, 0, 1], [999, 998, 0, 1]):
+        bad = obs.assign_coords(time_residual_ps=("time", residuals))
+        with pytest.raises(ValueError, match="strictly increasing"):
+            phase_arcs(bad, select_signals(bad))
+    for value in (-1, 0.5, 1000, np.nan):
+        bad = obs.assign_coords(time_residual_ps=("time", [0, value, 0, 1]))
+        with pytest.raises(ValueError, match="picoseconds"):
+            epoch_steps(bad)
+
+
+@pytest.mark.parametrize("max_gap_s", [0, -0.1, np.nan, np.inf, True])
+def test_phase_arcs_reject_invalid_gap(max_gap_s):
+    obs = _single(L1=[1, 2])
+    with pytest.raises(ValueError, match="max_gap_s"):
+        phase_arcs(obs, select_signals(obs), max_gap_s=max_gap_s)
+
+
+def test_phase_arcs_invalid_flags_and_times():
+    obs = _single(L1=[1, 2], L1lli=[0, 8])
+    with pytest.raises(ValueError, match="LLI"):
+        phase_arcs(obs, select_signals(obs))
+    with pytest.raises(ValueError, match="NaT"):
+        epoch_steps(obs.assign_coords(time=np.array(["2020-01-01", "NaT"], dtype="datetime64[ns]")))
+
+
+def test_phase_arcs_empty_selection_and_single_epoch():
+    obs = _single(L1=[3.0])
+    single = phase_arcs(obs, select_signals(obs))
+    assert single.start.shape == (1, 1) and single.start.all()
+    for dim in ("sv", "time"):
+        empty = obs.isel({dim: slice(0)})
+        arcs = phase_arcs(empty, select_signals(empty))
+        assert arcs.valid.shape == empty.L1.shape
+        assert not arcs.start.any()

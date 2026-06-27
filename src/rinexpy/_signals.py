@@ -264,3 +264,116 @@ def signal_values(obs: xr.Dataset, pairs: Sequence[SignalPair], role: str) -> np
     if not role.endswith("lli"):
         out[out == 0] = np.nan
     return out
+
+
+def epoch_steps(obs: xr.Dataset) -> np.ndarray:
+    """Return positive adjacent time differences in seconds, including OBS4 picoseconds."""
+    if "time" not in obs.dims or obs.time.dims != ("time",):
+        raise ValueError("observations require a one-dimensional time axis")
+    time = obs.time.values
+    if time.dtype.kind in "Mm":
+        if np.isnat(time).any():
+            raise ValueError("observation time contains NaT")
+        # Difference before conversion to float so modern absolute times
+        # do not lose their last several nanosecond digits.
+        dtype = "datetime64[ns]" if time.dtype.kind == "M" else "timedelta64[ns]"
+        ns = np.diff(time.astype(dtype)).astype(np.float64)
+        steps = ns / 1e9
+    elif time.dtype.kind in "iuf" and np.isfinite(time).all():
+        steps = np.diff(time.astype(np.float64))
+    else:
+        raise ValueError("observation time must contain finite seconds or datetimes")
+    if "time_residual_ps" in obs:
+        extra = obs["time_residual_ps"]
+        ps = extra.values
+        if (
+            extra.dims != ("time",)
+            or ps.dtype.kind not in "iuf"
+            or not np.all((ps >= 0) & (ps <= 999))
+            or np.any(ps != np.trunc(ps))
+        ):
+            raise ValueError("time_residual_ps must contain integer picoseconds from 0 to 999")
+        if time.dtype.kind in "Mm":
+            steps = (ns * 1000 + np.diff(ps.astype(np.int64))) / 1e12
+        else:
+            steps += np.diff(ps.astype(np.int64)) / 1e12
+    if np.any(steps <= 0) or not np.isfinite(steps).all():
+        raise ValueError("observation times must be strictly increasing")
+    return steps
+
+
+@dataclass(frozen=True, slots=True)
+class ArcMasks:
+    """Tracking status as boolean arrays aligned with (time, sv)."""
+
+    valid: np.ndarray
+    start: np.ndarray
+    loss_of_lock: np.ndarray
+    half_cycle: np.ndarray
+    power_failure: np.ndarray
+
+
+def phase_arcs(
+    obs: xr.Dataset,
+    pairs: Sequence[SignalPair],
+    *,
+    max_gap_s: float | None = None,
+    reject_half_cycle: bool = True,
+    phases: tuple[np.ndarray, np.ndarray] | None = None,
+) -> ArcMasks:
+    """Identify continuous tracking of each selected phase or phase pair.
+
+    A valid sample starts a new arc after missing data, at loss of lock
+    or power interruption, after an interval larger than ``max_gap_s``
+    (default 1.5 times the median observed step), and when LLI bit 1
+    changes. RINEX 3/4 bit 1 indicates a possible half-cycle ambiguity,
+    excluded by default. RINEX 2 bit 1 indicates a change of wavelength
+    factor and does not by itself invalidate a phase measurement.
+
+    If ``phases`` is given it must contain the already gathered ``l1`` and
+    ``l2`` values from :func:`signal_values`. Missing codes alone do not
+    interrupt carrier tracking.
+    """
+    steps = epoch_steps(obs)
+    if max_gap_s is None:
+        max_gap_s = 1.5 * float(np.median(steps)) if steps.size else np.inf
+    elif not np.isfinite(max_gap_s) or max_gap_s <= 0 or isinstance(max_gap_s, (bool, np.bool_)):
+        raise ValueError("max_gap_s must be positive and finite")
+    shape = (obs.sizes["time"], len(pairs))
+    if phases is None:
+        first = signal_values(obs, pairs, "l1")
+        second = signal_values(obs, pairs, "l2")
+    else:
+        first, second = phases
+        if first.shape != shape or second.shape != shape or [p.sv for p in pairs] != _labels(obs):
+            raise ValueError("phases must match the observation times and satellite order")
+    need_second = np.asarray([pair.l2 is not None for pair in pairs], dtype=bool)
+    valid = np.isfinite(first) & (first != 0)
+    valid &= ~need_second | (np.isfinite(second) & (second != 0))
+    loss = np.zeros(shape, dtype=bool)
+    half_cycle = np.zeros(shape, dtype=bool)
+    change = np.zeros(shape, dtype=bool)
+    for role in ("l1", "l2"):
+        if not any((getattr(p, role) or "") + "lli" in obs for p in pairs):
+            continue
+        lli = signal_values(obs, pairs, role + "lli")
+        lli[np.isnan(lli)] = 0
+        if not np.all((lli >= 0) & (lli <= 7)) or np.any(lli != np.trunc(lli)):
+            raise ValueError("phase LLI must contain integer flags from 0 to 7")
+        bits = lli.astype(np.uint8)
+        loss |= (bits & 1) != 0
+        opposite = (bits & 2) != 0
+        change[1:] |= opposite[1:] != opposite[:-1]
+        if float(obs.attrs.get("version", 3)) >= 3:
+            half_cycle |= opposite
+    if reject_half_cycle:
+        valid &= ~half_cycle
+
+    power = np.zeros(shape, dtype=bool)
+    if "epoch_flag" in obs:
+        if obs["epoch_flag"].dims != ("time",):
+            raise ValueError("epoch_flag must have only the time dimension")
+        power[:] = (obs["epoch_flag"].values == 1)[:, None]
+    start = valid.copy()
+    start[1:] &= ~valid[:-1] | loss[1:] | change[1:] | power[1:] | (steps > max_gap_s)[:, None]
+    return ArcMasks(valid, start, loss, half_cycle, power)
