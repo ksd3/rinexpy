@@ -44,30 +44,33 @@ def load_antex(fn: FileLike) -> list[dict[str, Any]]:
         where ``noazi`` is a 1-D ndarray of zenith-angle PCV values and
         ``pcv`` (when present) is a 2-D ``(azi, zen)`` ndarray.
     """
-    import numpy as np
-
     entries: list[dict[str, Any]] = []
     with opener(fn) as f:
-        # Read header for DAZI (azimuth step) and skip to END OF HEADER.
-        dazi = 0.0
+        # Some older writers put the azimuth step in the header. A
+        # per-antenna value overrides this compatibility default.
+        default_dazi = 0.0
         for line in f:
             label = line[60:].strip()
             if label == "DAZI":
                 try:
-                    dazi = float(line[0:8])
+                    default_dazi = float(line[0:8])
                 except ValueError:
-                    dazi = 0.0
+                    default_dazi = 0.0
             if "END OF HEADER" in line:
                 break
 
         cur: dict[str, Any] | None = None
         cur_freq: str | None = None
-        zen1 = zen2 = dzen = None
+        zen_axis: np.ndarray | None = None
+        dazi = default_dazi
 
         for line in f:
             label = line[60:].strip()
             if label == "START OF ANTENNA":
                 cur = {"frequencies": {}}
+                cur_freq = None
+                zen_axis = None
+                dazi = default_dazi
             elif label == "END OF ANTENNA":
                 if cur is not None:
                     entries.append(cur)
@@ -81,10 +84,18 @@ def load_antex(fn: FileLike) -> list[dict[str, Any]]:
                 cur["valid_from"] = _parse_atx_epoch(line)
             elif label == "VALID UNTIL":
                 cur["valid_until"] = _parse_atx_epoch(line)
+            elif label == "DAZI":
+                dazi = float(line[:8])
+                if not 0 <= dazi <= 360 or (
+                    dazi and not math.isclose(360 / dazi, round(360 / dazi))
+                ):
+                    raise ValueError(f"invalid ANTEX azimuth step {dazi}")
             elif label == "ZEN1 / ZEN2 / DZEN":
-                zen1 = float(line[2:8])
-                zen2 = float(line[8:14])
-                dzen = float(line[14:20])
+                # Accept legacy writers that omitted the first two spaces.
+                zen1, zen2, dzen = map(float, line[:20].split())
+                if dzen <= 0 or zen2 < zen1:
+                    raise ValueError("invalid ANTEX zenith grid")
+                zen_axis = np.linspace(zen1, zen2, round((zen2 - zen1) / dzen) + 1)
             elif label == "# OF FREQUENCIES":
                 pass  # ignored; we count by walking blocks
             elif label == "START OF FREQUENCY":
@@ -92,6 +103,8 @@ def load_antex(fn: FileLike) -> list[dict[str, Any]]:
                 cur["frequencies"][cur_freq] = {"pcv_rows": []}
             elif label == "END OF FREQUENCY":
                 f_entry = cur["frequencies"][cur_freq]
+                if zen_axis is not None:
+                    f_entry["zenith_deg"] = zen_axis.copy()
                 if f_entry["pcv_rows"]:
                     f_entry["pcv"] = np.array(f_entry["pcv_rows"])
                     # Build the azimuth axis from DAZI: rows are at
@@ -100,9 +113,6 @@ def load_antex(fn: FileLike) -> list[dict[str, Any]]:
                     if dazi > 0:
                         n_az = round(360.0 / dazi) + 1
                         f_entry["azimuth_deg"] = np.linspace(0.0, 360.0, n_az)
-                    if zen1 is not None and zen2 is not None and dzen is not None:
-                        n_zen = round((zen2 - zen1) / dzen) + 1
-                        f_entry["zenith_deg"] = np.linspace(zen1, zen2, n_zen)
                 f_entry.pop("pcv_rows", None)
                 cur_freq = None
             elif cur_freq is not None and label == "NORTH / EAST / UP":
@@ -116,9 +126,9 @@ def load_antex(fn: FileLike) -> list[dict[str, Any]]:
                 # data, not a label), so we must NOT skip on label != ''.
                 head = line[:8]
                 if head.strip() == "NOAZI":
-                    if zen1 is None or zen2 is None or dzen is None:
+                    if zen_axis is None:
                         continue
-                    n = int((zen2 - zen1) / dzen) + 1
+                    n = zen_axis.size
                     vals = [fortran_float(line[8 + i * 8 : 16 + i * 8]) for i in range(n)]
                     cur["frequencies"][cur_freq]["noazi"] = np.array(vals)
                 else:
@@ -126,9 +136,9 @@ def load_antex(fn: FileLike) -> list[dict[str, Any]]:
                         float(head)
                     except ValueError:
                         continue
-                    if zen1 is None or zen2 is None or dzen is None:
+                    if zen_axis is None:
                         continue
-                    n = int((zen2 - zen1) / dzen) + 1
+                    n = zen_axis.size
                     vals = [fortran_float(line[8 + i * 8 : 16 + i * 8]) for i in range(n)]
                     cur["frequencies"][cur_freq]["pcv_rows"].append(vals)
 
@@ -138,13 +148,15 @@ def load_antex(fn: FileLike) -> list[dict[str, Any]]:
 def _parse_atx_epoch(line: str) -> datetime | None:
     """Parse an ANTEX VALID FROM/UNTIL date line."""
     try:
+        second, _, fraction = line[30:43].strip().partition(".")
         return datetime(
             int(line[0:6]),
             int(line[6:12]),
             int(line[12:18]),
             int(line[18:24]) if line[18:24].strip() else 0,
             int(line[24:30]) if line[24:30].strip() else 0,
-            int(float(line[30:43])) if line[30:43].strip() else 0,
+            int(second or 0),
+            int(fraction[:6].ljust(6, "0")),
         )
     except ValueError:
         return None
@@ -233,12 +245,15 @@ def apply_antex_pcv(
     if f_entry is None:
         return 0.0
     zen = 90.0 - el_deg
+    if not math.isfinite(zen):
+        return math.nan
     if zen < 0 or zen > 90:
         return 0.0
 
     # Azimuth-dependent path.
     if (
         az_deg is not None
+        and math.isfinite(az_deg)
         and "pcv" in f_entry
         and "azimuth_deg" in f_entry
         and "zenith_deg" in f_entry
@@ -246,7 +261,8 @@ def apply_antex_pcv(
         az_axis = f_entry["azimuth_deg"]
         zen_axis = f_entry["zenith_deg"]
         grid = f_entry["pcv"]  # (n_az, n_zen)
-        if grid.shape == (az_axis.size, zen_axis.size):
+        if grid.shape == (az_axis.size, zen_axis.size) and az_axis.size and zen_axis.size:
+            zen = min(max(zen, zen_axis[0]), zen_axis[-1])
             val_mm = float(_bilinear(az_axis, zen_axis, grid, az_deg % 360.0, zen))
             return val_mm * 1e-3
 
@@ -315,6 +331,7 @@ def pcv_corrections_for_observations(
         observation: ``pr_corr = pr - pcv``.
     """
     from .geodesy import ecef_to_enu
+
     sv = np.asarray(sv_ecef, dtype=float)
     station = np.asarray(station_ecef, dtype=float)
     if sv.ndim == 1:

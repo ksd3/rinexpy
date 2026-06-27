@@ -177,54 +177,50 @@ def write_antex(entries: list[dict[str, Any]], path: str | Path) -> None:
     """
     path = Path(path)
     with path.open("w") as f:
-        if entries:
-            dazi = entries[0].get("dazi_deg", 5.0)
-        else:
-            dazi = 5.0
-        # Header.
         f.write(_fmt_header_line("     1.4            M", "ANTEX VERSION / SYST"))
         f.write(_fmt_header_line("A", "PCV TYPE / REFANT"))
-        f.write(_fmt_header_line(f"{dazi:6.1f}", "DAZI"))
-        # We use 0..90 / 5 by default; report it explicitly.
-        first = entries[0] if entries else None
-        if first:
-            z = first["zenith_deg"]
-            dzen = float(z[1] - z[0]) if z.size > 1 else 5.0
-            f.write(_fmt_header_line(
-                f"{z[0]:6.1f}{z[-1]:6.1f}{dzen:6.1f}",
-                "ZEN1 / ZEN2 / DZEN",
-            ))
         f.write(_fmt_header_line("", "END OF HEADER"))
 
         for entry in entries:
             f.write(_fmt_header_line("", "START OF ANTENNA"))
-            f.write(_fmt_header_line(
-                f"{entry.get('type', ''):<20}{entry.get('serial', ''):<20}",
-                "TYPE / SERIAL NO",
-            ))
-            valid_from = entry.get("valid_from")
-            if isinstance(valid_from, datetime):
-                f.write(_fmt_header_line(
-                    f"{valid_from.year:6d}{valid_from.month:6d}{valid_from.day:6d}"
-                    f"{valid_from.hour:6d}{valid_from.minute:6d}"
-                    f"{valid_from.second:13.7f}",
-                    "VALID FROM",
-                ))
+            f.write(
+                _fmt_header_line(
+                    f"{entry.get('type', ''):<20}{entry.get('serial', ''):<20}",
+                    "TYPE / SERIAL NO",
+                )
+            )
+            dazi = entry.get("dazi_deg", 5.0)
+            f.write(_fmt_header_line(f"  {dazi:6.1f}", "DAZI"))
             z = entry["zenith_deg"]
             dzen = float(z[1] - z[0]) if z.size > 1 else 5.0
-            f.write(_fmt_header_line(
-                f"{z[0]:6.1f}{z[-1]:6.1f}{dzen:6.1f}",
-                "ZEN1 / ZEN2 / DZEN",
-            ))
+            f.write(
+                _fmt_header_line(
+                    f"  {z[0]:6.1f}{z[-1]:6.1f}{dzen:6.1f}",
+                    "ZEN1 / ZEN2 / DZEN",
+                )
+            )
             f.write(_fmt_header_line(f"{len(entry['frequencies']):6d}", "# OF FREQUENCIES"))
+            for field, label in (("valid_from", "VALID FROM"), ("valid_until", "VALID UNTIL")):
+                when = entry.get(field)
+                if isinstance(when, datetime):
+                    f.write(
+                        _fmt_header_line(
+                            f"{when.year:6d}{when.month:6d}{when.day:6d}"
+                            f"{when.hour:6d}{when.minute:6d}"
+                            f"{when.second + when.microsecond * 1e-6:13.7f}",
+                            label,
+                        )
+                    )
             for freq_id, freq in entry["frequencies"].items():
                 f.write(_fmt_header_line(f"   {freq_id:<3}", "START OF FREQUENCY"))
-                f.write(_fmt_header_line(
-                    f"{freq.get('north', 0.0):10.2f}{freq.get('east', 0.0):10.2f}"
-                    f"{freq.get('up', 0.0):10.2f}",
-                    "NORTH / EAST / UP",
-                ))
-                f.write(_fmt_pcv_row("NOAZI", freq["noazi"]))
+                f.write(
+                    _fmt_header_line(
+                        f"{freq.get('north', 0.0):10.2f}{freq.get('east', 0.0):10.2f}"
+                        f"{freq.get('up', 0.0):10.2f}",
+                        "NORTH / EAST / UP",
+                    )
+                )
+                f.write(_fmt_pcv_row("   NOAZI", freq["noazi"]))
                 pcv = freq["pcv"]
                 azi = entry["azimuth_deg"]
                 for ai in range(pcv.shape[0]):
