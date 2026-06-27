@@ -7,7 +7,7 @@ import pytest
 import xarray as xr
 
 import rinexpy as rp
-from rinexpy.qc import detect_slips
+from rinexpy.qc import detect_slips, hatch_filter, multipath_rms
 
 from .conftest import fixture
 
@@ -82,6 +82,24 @@ def test_no_numeric_comparison_across_power_events_missing_phases_or_time_gaps()
     assert report["loss_of_lock_by_sv"] == {"G05": [9]}
     assert report["slips_by_sv"] == {"G05": [9]}
     assert report["checks_by_sv"]["G05"] == {"mw": 16, "gf": 0, "phase": 0}
+    assert report["arc_starts_by_sv"]["G05"] == [0, 3, 6, 9, 13, 15]
+
+
+def test_return_masks_are_aligned_and_can_reset_a_filter_without_fabricating_slips():
+    obs = _mixed().sel(sv=["G05"]).assign_coords(time=np.arange(24) + 75 * (np.arange(24) >= 9))
+    report = detect_slips(obs, as_mask=True)
+    starts = report["arc_starts_by_sv"]["G05"]
+    slips = report["slips_by_sv"]["G05"]
+    assert starts.dtype == slips.dtype == np.bool_
+    assert starts.shape == slips.shape == obs.time.shape
+    np.testing.assert_equal(np.flatnonzero(starts), [0, 9, 12])
+    np.testing.assert_equal(np.flatnonzero(slips), [12])
+    assert not report["loss_of_lock_by_sv"]["G05"].any()
+    phase = obs.L1C.values[:, 0] * 299792458 / 1575.42e6
+    code = obs.C1C.values[:, 0] + np.arange(24)
+    filtered = hatch_filter(code, phase, slips=starts)
+    np.testing.assert_equal(filtered[starts], code[starts])
+    assert np.isfinite(multipath_rms(filtered - code, slips=starts))
 
 
 def test_single_phase_uses_actual_time_steps_and_skips_sparse_series_by_default():

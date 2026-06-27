@@ -258,6 +258,7 @@ def detect_slips(
     max_gap_s: float | None = None,
     max_phase_step_s: float | None = 1.0,
     reject_half_cycle: bool = True,
+    as_mask: bool = False,
 ) -> dict:
     """Report cycle-slip candidates and actual coverage by satellite.
 
@@ -292,6 +293,10 @@ def detect_slips(
         as slips. Use None to disable this limit.
     reject_half_cycle:
         Exclude RINEX 3/4 phases with LLI bit 1 set, default True.
+    as_mask:
+        Return epoch flags as boolean arrays aligned with ``obs.time``
+        instead of lists of epoch indices. Pass these directly to
+        repair, smoothing and multipath routines.
 
     Returns
     -------
@@ -302,6 +307,9 @@ def detect_slips(
         ``checks_by_sv`` counts comparisons by method, ``signals_by_sv``
         records the selected variables and frequencies in Hz, and
         ``loss_of_lock_by_sv`` lists receiver-reported events separately.
+        ``arc_starts_by_sv`` marks the first valid sample after a gap or
+        receiver event, as well as valid slip candidates. Use these
+        boundaries to restart a Hatch filter.
 
     Raises
     ------
@@ -336,16 +344,21 @@ def detect_slips(
         phases=(first, second),
     )
     steps = epoch_steps(obs)
-    slips_by_sv: dict[str, list[int]] = {}
+
+    def events(mask: np.ndarray) -> np.ndarray | list[int]:
+        return mask.copy() if as_mask else np.flatnonzero(mask).tolist()
+
+    slips_by_sv: dict[str, np.ndarray | list[int]] = {}
     methods_by_sv: dict[str, str] = {}
     checks_by_sv: dict[str, dict[str, int]] = {}
     signals_by_sv: dict[str, dict] = {}
-    loss_of_lock: dict[str, list[int]] = {}
+    loss_of_lock: dict[str, np.ndarray | list[int]] = {}
+    arc_starts: dict[str, np.ndarray | list[int]] = {}
 
     for j, pair in enumerate(pairs):
         label = pair.sv if "sv" in obs.dims else "<single>"
         flags = arcs.loss_of_lock[:, j].copy()
-        loss_of_lock[label] = np.flatnonzero(flags).tolist()
+        loss_of_lock[label] = events(flags)
         checks = {"mw": 0, "gf": 0, "phase": 0}
         continuous = arcs.valid[:, j] & ~arcs.start[:, j]
         f1, f2 = pair.f1_hz, pair.f2_hz
@@ -381,7 +394,8 @@ def detect_slips(
             )
             flags |= candidates
 
-        slips_by_sv[label] = np.flatnonzero(flags).tolist()
+        slips_by_sv[label] = events(flags)
+        arc_starts[label] = events(arcs.start[:, j] | (flags & arcs.valid[:, j]))
         methods_by_sv[label] = next((name for name, count in checks.items() if count), "none")
         checks_by_sv[label] = checks
         signals_by_sv[label] = {
@@ -399,6 +413,7 @@ def detect_slips(
         "checks_by_sv": checks_by_sv,
         "signals_by_sv": signals_by_sv,
         "loss_of_lock_by_sv": loss_of_lock,
+        "arc_starts_by_sv": arc_starts,
     }
 
 
