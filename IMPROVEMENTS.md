@@ -120,6 +120,7 @@
 29. **Recover receiver clock differences while expanding CRINEX.** The in-tree decoder now separates the clock record from the first satellite, reconstructs decimal differences exactly and handles blank rows, repeats, events and resets. Tests use RNXCMP with real 2.11 and 3.01 clock records. See [Hatanaka 2008](https://www.gsi.go.jp/common/000045517.pdf) for the differencing method.
 30. **Keep unknown broadcast health, transmission times and GPS delays missing.** A blank field means the source did not supply a value. Treating it as zero can make an unverified satellite look healthy or turn an unknown transmission time into midnight on Sunday. Navigation reads and writes now preserve those blanks.
 31. **Reject misaligned quality-control inputs.** A mismatched slip mask could broadcast across samples or reach the native smoother with the wrong length. The detectors, repair routines and Hatch filter now check dimensions, flags, windows and frequencies before computation.
+32. **Check slips on signals that each satellite actually tracks.** `qc.detect_slips` reports per-satellite coverage, codes and loss of lock. It uses the phase combination during code gaps and avoids comparisons across restarts. Single-carrier tests default to intervals up to one second because orbit curvature dominates longer intervals. Use `max_phase_step_s=None` to lift that limit. On CEBR the method checked 74,386 dual-frequency transitions across 84 satellites. Treat jumps as candidates and tune thresholds to receiver noise.
 
 ## Measurements and verification
 

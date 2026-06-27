@@ -17,8 +17,8 @@ Three detection methods, roughly in increasing data requirement:
    threshold flags a slip. Needs dual-frequency code AND carrier,
    and is the most reliable when available.
 
-``detect_slips(obs)`` picks the best available method per SV based
-on which variables are in the dataset.
+``detect_slips(obs)`` selects signals separately for each satellite
+and compares samples only within continuous phase-tracking arcs.
 """
 
 from __future__ import annotations
@@ -27,8 +27,10 @@ import math
 from numbers import Real
 
 import numpy as np
+import xarray as xr
 
 from . import _native
+from ._signals import epoch_steps, phase_arcs, select_signals, signal_values
 
 _C = 299_792_458.0
 _F_L1 = 1575.42e6
@@ -66,7 +68,12 @@ def _window(value: int, *, name: str = "window", minimum: int = 1) -> int:
 
 
 def _threshold(value: float) -> None:
-    if isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(value) or value < 0:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, Real)
+        or not math.isfinite(value)
+        or value < 0
+    ):
         raise ValueError("threshold must be finite and nonnegative")
 
 
@@ -215,104 +222,184 @@ def detect_slips_mw(
     return out
 
 
-def _first_present(obs, candidates):
-    for c in candidates:
-        if c in obs:
-            return c
-    return None
+def _phase_candidates(
+    phase: np.ndarray,
+    continuous: np.ndarray,
+    steps: np.ndarray,
+    threshold: float,
+    max_step: float | None,
+) -> tuple[np.ndarray, int]:
+    """Extrapolate the last rate using the actual spacing of three epochs."""
+    out = np.zeros(len(phase), dtype=bool)
+    good = continuous[1:]
+    if max_step is not None:
+        good = good & (steps <= max_step)
+    tested = good[1:] & good[:-1]
+    count = int(tested.sum())
+    if count:
+        rate = np.diff(phase) / steps
+        residual = np.diff(rate) * steps[1:]
+        out[2:] = tested & (np.abs(residual) > threshold)
+        # A single permanent step makes two opposite second differences.
+        # Suppress its compensating pulse when the original rate resumes.
+        resumed = np.abs((rate[2:] - rate[:-2]) * steps[2:]) <= threshold
+        out[3:] &= ~(out[2:-1] & resumed)
+    return out, count
 
 
 def detect_slips(
-    obs,
+    obs: xr.Dataset,
     *,
     threshold_cycles_mw: float = 0.5,
     threshold_m_gf: float = 0.05,
     threshold_cycles_phase: float = 1.0,
+    nav: xr.Dataset | None = None,
+    bands: tuple[int, int] | None = None,
+    max_gap_s: float | None = None,
+    max_phase_step_s: float | None = 1.0,
+    reject_half_cycle: bool = True,
 ) -> dict:
-    """Detect cycle slips across every SV in an OBS dataset.
+    """Report cycle-slip candidates and actual coverage by satellite.
 
-    For each SV, picks the highest-quality method available given
-    the observations present:
-
-    - dual-freq code + carrier: MW
-    - dual-freq carrier only: GF
-    - single-freq carrier: phase-only second difference
+    Keep a single pair of tracking codes per satellite over the selected
+    span. At adjacent, valid epochs use Melbourne-Wuebbena (MW) when both
+    codes and phases are present. Use geometry-free (GF) phase changes
+    where a code drops out. For a single carrier, extrapolate the previous
+    phase rate using the actual time steps. No numerical test crosses a
+    tracking interruption, receiver power event or large data gap.
 
     Parameters
     ----------
     obs:
-        ``xarray.Dataset`` as returned by ``rinexobs``. Looks for the
-        standard RINEX 3 measurement names (C1C, C2C, L1C, L2C) and
-        the RINEX 2 fallbacks (C1, C2, P1, P2, L1, L2).
+        RINEX observations. Load with ``useindicators=True`` to include
+        reported loss of lock and half-cycle status in the checks.
     threshold_cycles_mw, threshold_m_gf, threshold_cycles_phase:
-        Per-method detection thresholds.
+        Absolute thresholds for the three methods. Tune these to code
+        noise, dynamics and sampling interval. An MW-only check cannot
+        detect equal integer jumps on both carriers.
+    nav:
+        Optional navigation data to supply missing GLONASS channel
+        assignments. Unknown FDMA frequencies allow only a single-phase
+        check on those signals.
+    bands:
+        Optional two RINEX band numbers, for example ``(1, 5)`` for E1/E5a.
+    max_gap_s:
+        Maximum time between adjacent samples of a continuous arc,
+        default 1.5 times the median time step.
+    max_phase_step_s:
+        Upper limit in seconds for single-phase checks. The conservative
+        1 s default avoids interpreting orbital curvature in sparse data
+        as slips. Use None to disable this limit.
+    reject_half_cycle:
+        Exclude RINEX 3/4 phases with LLI bit 1 set, default True.
 
     Returns
     -------
     dict
-        ``{"slips_by_sv": {sv: [epoch_idx, ...]}, "methods_by_sv":
-        {sv: "mw" | "gf" | "phase"}}``.
+        ``slips_by_sv`` maps each SV to a list of candidate epoch indices,
+        including loss-of-lock reports. ``methods_by_sv`` lists the primary
+        numerical check (``mw``, ``gf``, ``phase``, or ``none``). For each SV,
+        ``checks_by_sv`` counts comparisons by method, ``signals_by_sv``
+        records the selected variables and frequencies in Hz, and
+        ``loss_of_lock_by_sv`` lists receiver-reported events separately.
 
     Raises
     ------
     ValueError
-        If the dataset has no L1 carrier-phase variable.
+        If there is no carrier phase, times are out of order or detection
+        parameters are invalid.
     """
-    l1_name = _first_present(obs, ("L1C", "L1"))
-    l2_name = _first_present(obs, ("L2C", "L2W", "L2P", "L2"))
-    p1_name = _first_present(obs, ("C1C", "C1", "P1"))
-    p2_name = _first_present(obs, ("C2C", "C2W", "C2P", "P2"))
+    for threshold in (threshold_cycles_mw, threshold_m_gf, threshold_cycles_phase):
+        _threshold(threshold)
+    if max_phase_step_s is not None and (
+        isinstance(max_phase_step_s, bool)
+        or not isinstance(max_phase_step_s, Real)
+        or not math.isfinite(max_phase_step_s)
+        or max_phase_step_s <= 0
+    ):
+        raise ValueError("max_phase_step_s must be positive and finite")
+    if not any(
+        isinstance(name, str) and name.startswith("L") and 2 <= len(name) <= 3 and name[1].isdigit()
+        for name in obs.data_vars
+    ):
+        raise ValueError("detect_slips requires a carrier-phase variable such as L1C or L1")
 
-    if l1_name is None:
-        raise ValueError(
-            "detect_slips: no L1 carrier-phase variable in obs "
-            "(looked for L1C, L1)"
-        )
-
-    has_sv = "sv" in obs[l1_name].dims
-    sv_iter = obs[l1_name].sv.values if has_sv else [None]
-
+    pairs = select_signals(obs, nav=nav, bands=bands)
+    first, second, code1, code2 = (
+        signal_values(obs, pairs, role) for role in ("l1", "l2", "p1", "p2")
+    )
+    arcs = phase_arcs(
+        obs,
+        pairs,
+        max_gap_s=max_gap_s,
+        reject_half_cycle=reject_half_cycle,
+        phases=(first, second),
+    )
+    steps = epoch_steps(obs)
     slips_by_sv: dict[str, list[int]] = {}
     methods_by_sv: dict[str, str] = {}
+    checks_by_sv: dict[str, dict[str, int]] = {}
+    signals_by_sv: dict[str, dict] = {}
+    loss_of_lock: dict[str, list[int]] = {}
 
-    for sv in sv_iter:
-        def _get(name, sv=sv):
-            if name is None:
-                return None
-            arr = obs[name]
-            if has_sv:
-                arr = arr.sel(sv=sv)
-            return arr.values
-
-        phi1 = _get(l1_name)
-        phi2 = _get(l2_name)
-        p1 = _get(p1_name)
-        p2 = _get(p2_name)
-
-        if phi2 is not None and p1 is not None and p2 is not None:
-            mask = detect_slips_mw(
-                phi1, phi2, p1, p2,
-                threshold_cycles=threshold_cycles_mw,
+    for j, pair in enumerate(pairs):
+        label = pair.sv if "sv" in obs.dims else "<single>"
+        flags = arcs.loss_of_lock[:, j].copy()
+        loss_of_lock[label] = np.flatnonzero(flags).tolist()
+        checks = {"mw": 0, "gf": 0, "phase": 0}
+        continuous = arcs.valid[:, j] & ~arcs.start[:, j]
+        f1, f2 = pair.f1_hz, pair.f2_hz
+        if f1 is not None and f2 is not None:
+            p1, p2 = code1[:, j], code2[:, j]
+            dual_code = np.isfinite(p1) & np.isfinite(p2)
+            mw = continuous.copy()
+            mw[1:] &= dual_code[1:] & dual_code[:-1]
+            gf = continuous & ~mw
+            checks["mw"] = int(mw.sum())
+            checks["gf"] = int(gf.sum())
+            if checks["mw"]:
+                flags |= mw & detect_slips_mw(
+                    first[:, j],
+                    second[:, j],
+                    p1,
+                    p2,
+                    f1=f1,
+                    f2=f2,
+                    threshold_cycles=threshold_cycles_mw,
+                )
+            if checks["gf"]:
+                flags |= gf & detect_slips_geometry_free(
+                    first[:, j],
+                    second[:, j],
+                    lambda1=_C / f1,
+                    lambda2=_C / f2,
+                    threshold_m=threshold_m_gf,
+                )
+        elif pair.l1 is not None:
+            candidates, checks["phase"] = _phase_candidates(
+                first[:, j], continuous, steps, threshold_cycles_phase, max_phase_step_s
             )
-            method = "mw"
-        elif phi2 is not None:
-            mask = detect_slips_geometry_free(
-                phi1, phi2,
-                threshold_m=threshold_m_gf,
-            )
-            method = "gf"
-        else:
-            mask = detect_slips_phase_only(
-                phi1,
-                threshold_cycles=threshold_cycles_phase,
-            )
-            method = "phase"
+            flags |= candidates
 
-        label = str(sv) if sv is not None else "<single>"
-        slips_by_sv[label] = np.where(mask)[0].tolist()
-        methods_by_sv[label] = method
+        slips_by_sv[label] = np.flatnonzero(flags).tolist()
+        methods_by_sv[label] = next((name for name, count in checks.items() if count), "none")
+        checks_by_sv[label] = checks
+        signals_by_sv[label] = {
+            "l1": pair.l1,
+            "l2": pair.l2,
+            "p1": pair.p1,
+            "p2": pair.p2,
+            "f1_hz": f1,
+            "f2_hz": f2,
+        }
 
-    return {"slips_by_sv": slips_by_sv, "methods_by_sv": methods_by_sv}
+    return {
+        "slips_by_sv": slips_by_sv,
+        "methods_by_sv": methods_by_sv,
+        "checks_by_sv": checks_by_sv,
+        "signals_by_sv": signals_by_sv,
+        "loss_of_lock_by_sv": loss_of_lock,
+    }
 
 
 def mp1(
@@ -349,7 +436,9 @@ def mp1(
     """
     alpha = (f1 / f2) ** 2
     k = 2.0 / (alpha - 1.0)
-    return np.asarray(p1_m, float) - (1.0 + k) * np.asarray(l1_m, float) + k * np.asarray(l2_m, float)
+    return (
+        np.asarray(p1_m, float) - (1.0 + k) * np.asarray(l1_m, float) + k * np.asarray(l2_m, float)
+    )
 
 
 def mp2(
@@ -369,7 +458,9 @@ def mp2(
     """
     alpha = (f1 / f2) ** 2
     k = 2.0 * alpha / (alpha - 1.0)
-    return np.asarray(p2_m, float) - k * np.asarray(l1_m, float) + (k - 1.0) * np.asarray(l2_m, float)
+    return (
+        np.asarray(p2_m, float) - k * np.asarray(l1_m, float) + (k - 1.0) * np.asarray(l2_m, float)
+    )
 
 
 def multipath_rms(mp_m: np.ndarray, slips: np.ndarray | None = None) -> float:
@@ -472,7 +563,9 @@ def hatch_filter(
         else:
             slips_u8 = np.ascontiguousarray(slips, dtype=np.uint8)
         return np.asarray(
-            _native.hatch_filter(np.ascontiguousarray(pr), np.ascontiguousarray(phi), slips_u8, window)
+            _native.hatch_filter(
+                np.ascontiguousarray(pr), np.ascontiguousarray(phi), slips_u8, window
+            )
         )
 
     n = len(pr)
