@@ -2,12 +2,25 @@
 
 #include "crinex_sv_decoder.hpp"
 
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
 namespace rinexpy_native {
 
 namespace {
+
+constexpr double MISSING = std::numeric_limits<double>::quiet_NaN();
+
+inline double indicator(char c) noexcept {
+    return (c >= '0' && c <= '9') ? static_cast<double>(c - '0') : MISSING;
+}
+
+// Distinguish EOF from a legal empty observation record ("\n").
+inline void check_record(const std::string& line) {
+    if (line.empty()) throw std::invalid_argument("truncated CRINEX observation");
+    if (line.size() > 32768) throw std::invalid_argument("overlong CRINEX observation");
+}
 
 // A scaled F14.3 measurement is below 10^13. Even a seventh-order
 // difference is below 2^7 * 10^13, so sixteen digits suffice. Check
@@ -65,17 +78,15 @@ std::string CrinexSVDecoder::decode_line(const std::string& line) {
     // for RINEX 2 output. No rstrip; trailing-space trimming is
     // version-specific.
     std::string out(n_obs_ * 16, ' ');
-    decode_fields(line, out.data());
+    decode_fields<Output::Text>(line, out.data());
     return out;
 }
 
 std::string CrinexSVDecoder::decode_record(const std::string& line) {
-    // Distinguish EOF from a legal empty observation record ("\n").
-    if (line.empty()) throw std::invalid_argument("truncated CRINEX observation");
-    if (line.size() > 32768) throw std::invalid_argument("overlong CRINEX observation");
+    check_record(line);
     std::string out(sv_.size() + n_obs_ * 16 + 1, ' ');
     sv_.copy(out.data(), sv_.size());
-    decode_fields(line, out.data() + sv_.size());
+    decode_fields<Output::Text>(line, out.data() + sv_.size());
     std::size_t len = out.size() - 1;
     while (len > sv_.size() && out[len - 1] == ' ') --len;
     out[len] = '\n';
@@ -83,7 +94,24 @@ std::string CrinexSVDecoder::decode_record(const std::string& line) {
     return out;
 }
 
-void CrinexSVDecoder::decode_fields(const std::string& line, char* out) {
+const std::vector<double>& CrinexSVDecoder::decode_values(const std::string& line,
+                                                          bool indicators) {
+    check_record(line);
+    values_.resize(n_obs_ * (indicators ? 3 : 1));
+    if (indicators) decode_fields<Output::Triples>(line);
+    else decode_fields<Output::Values>(line);
+    return values_;
+}
+
+void CrinexSVDecoder::advance(const std::string& line) {
+    check_record(line);
+    decode_fields<Output::Skip>(line);
+}
+
+template<CrinexSVDecoder::Output output>
+void CrinexSVDecoder::decode_fields(const std::string& line, char* text) {
+    constexpr bool numeric = output == Output::Values || output == Output::Triples;
+    constexpr std::size_t stride = output == Output::Triples ? 3 : 1;
     const char* p = line.data();
     const char* end = p + line.size();
     while (end != p && (end[-1] == '\n' || end[-1] == '\r')) --end;
@@ -96,7 +124,7 @@ void CrinexSVDecoder::decode_fields(const std::string& line, char* out) {
             // A missing channel requires a fresh k& prefix before
             // reuse, so defer clearing its history until that reset.
             filled_[i] = 0;
-            // Out buffer already prefilled with spaces.
+            if constexpr (numeric) values_[i * stride] = MISSING;
         } else {
             // A blank ends this observation's differential series. A
             // returning channel must supply its order and initial value.
@@ -117,7 +145,8 @@ void CrinexSVDecoder::decode_fields(const std::string& line, char* out) {
                 filled_[i] = 0;
                 throw std::invalid_argument("CRINEX observation exceeds F14.3 width");
             }
-            format_f14_3(value, &out[i * 16]);
+            if constexpr (output == Output::Text) format_f14_3(value, &text[i * 16]);
+            if constexpr (numeric) values_[i * stride] = static_cast<double>(value) / 1000.0;
             filled_[i] = 1;
         }
         // Advance p past the space (if any).
@@ -136,18 +165,25 @@ void CrinexSVDecoder::decode_fields(const std::string& line, char* out) {
     for (std::size_t k = 0; k < length && k < flags_.size(); ++k) {
         if (p[k] != ' ') flags_[k] = p[k] == '&' ? ' ' : p[k];
     }
-    // Place flag chars at offsets 14, 15 of each obs. For obs that
-    // are missing at this epoch (filled_[i] == 0), the entire 16-char
-    // slot stays blank regardless of any LLI/SSI state — the encoder
-    // doesn't carry flag values for absent observations.
+    // Keep the flag history for later epochs even when skipping rows.
+    // CRINEX 1 clears that history on a gap. Neither format reports
+    // flags on an absent observation.
+    if constexpr (output == Output::Values || output == Output::Skip) {
+        if (!flags_absolute_) return;
+    }
     for (std::size_t i = 0; i < n_obs_; ++i) {
         if (!filled_[i]) {
             if (flags_absolute_) flags_[2 * i] = flags_[2 * i + 1] = ' ';
-            continue;
+            if constexpr (output == Output::Triples) {
+                values_[3 * i + 1] = values_[3 * i + 2] = MISSING;
+            }
+        } else if constexpr (output == Output::Text) {
+            text[i * 16 + 14] = flags_[2 * i];
+            text[i * 16 + 15] = flags_[2 * i + 1];
+        } else if constexpr (output == Output::Triples) {
+            values_[3 * i + 1] = indicator(flags_[2 * i]);
+            values_[3 * i + 2] = indicator(flags_[2 * i + 1]);
         }
-        const std::size_t base = i * 16 + 14;
-        out[base]     = flags_[2 * i];
-        out[base + 1] = flags_[2 * i + 1];
     }
 }
 

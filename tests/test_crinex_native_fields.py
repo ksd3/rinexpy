@@ -1,5 +1,6 @@
 """Direct tests of the optional native Hatanaka observation channels."""
 
+import numpy as np
 import pytest
 
 decoder = pytest.importorskip("rinexpy_native").CrinexSVDecoder
@@ -86,3 +87,52 @@ def test_full_day_crinex1_matches_reference_including_indicators():
     hatanaka = pytest.importorskip("hatanaka")
     compact = fixture("york0440.15d").read_text()
     assert crx2rnx(compact) == hatanaka.crx2rnx(compact)
+
+
+@pytest.mark.skipif(not hasattr(decoder, "decode_values"), reason="requires numeric CRINEX rows")
+@pytest.mark.parametrize("legacy", [False, True])
+def test_native_crinex_numeric_records_share_state_with_text(legacy):
+    sv = decoder("G01", 4, legacy)
+    head = sv.decode_values("3&1000 2&-1 0&9999999999999 0&-999999999999 12&9&&&&\r\n")
+    sv.advance("100  0 0  7\n")
+    triples = sv.decode_values("1 2&-3 111  0&&&0&\n", True)
+    # The native scratch space can be reused without changing older rows.
+    np.testing.assert_equal(np.frombuffer(head), [1.0, -0.001, 9999999999.999, -999999999.999])
+    np.testing.assert_equal(
+        np.frombuffer(triples).reshape(-1, 3),
+        [
+            [1.201, 0, np.nan],
+            [-0.003, np.nan, np.nan],
+            [0.111, 0, np.nan],
+            [np.nan, np.nan, np.nan],
+        ],
+    )
+    assert sv.decode_line("0 0 -1").split() == ["1.3030", "-.003", "-.0010"]
+
+
+@pytest.mark.skipif(not hasattr(decoder, "decode_values"), reason="requires numeric CRINEX rows")
+@pytest.mark.parametrize("legacy", [False, True])
+def test_native_crinex_numeric_gaps_and_indicators(legacy):
+    sv = decoder("G01", 1, legacy)
+    sv.advance("3&1 12\n")
+    np.testing.assert_equal(np.frombuffer(sv.decode_values("\n", True)), [np.nan] * 3)
+    restored = sv.decode_values("3&0\n", True)
+    np.testing.assert_equal(np.frombuffer(restored), [0, *([np.nan] * 2 if legacy else [1, 2])])
+    np.testing.assert_equal(np.frombuffer(sv.decode_values("0 &?\n", True)), [0, np.nan, np.nan])
+
+
+@pytest.mark.skipif(not hasattr(decoder, "decode_values"), reason="requires numeric CRINEX rows")
+@pytest.mark.parametrize("name", ["decode_values", "advance"])
+@pytest.mark.parametrize(
+    ("line", "error"),
+    [
+        ("", "truncated"),
+        (" " * 32769, "overlong"),
+        ("42", "uninitialized"),
+        ("3&1x", "integer"),
+        ("3&10000000000000", "width"),
+    ],
+)
+def test_native_crinex_numeric_validation_including_skipped_rows(name, line, error):
+    with pytest.raises(ValueError, match=error):
+        getattr(decoder("G01", 1), name)(line)

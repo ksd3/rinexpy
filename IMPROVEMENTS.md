@@ -82,6 +82,7 @@
 24. **Render a full Compact RINEX satellite record per native call.** This reduces conversions between Python and C++ for callers using the text stream. The median CEBR scan improved from 85.4 to 74.0 ms after removing gzip compression and from 118 to 105 ms on the compressed file.
 25. **Repair many dual-frequency slips in one pass.** Each earlier correction cancels when subtracting adjacent measurements. The routine solves the flagged jumps together, skips pairs containing gaps and applies cumulative integer offsets once. An 86,400-epoch synthetic day with 864 slips took 0.405 ms versus 59.1 ms. Tests require agreement to within 0.00000005 cycles to catch even one-cycle residuals.
 26. **Reuse the local slope fit when repairing a single carrier.** A day of one-second samples with a seven-cycle jump every 100 samples took 0.30 ms versus 41.5 ms with a separate least-squares fit per jump. Overlapping fits and gaps are checked against independent fits.
+27. **Decode compact observations into numbers in the native extension.** The same decoder now produces text, numeric samples with optional lock and signal indicators, or advances its state for skipped rows. On 100,000 twelve-signal rows it took 11.7 ms for values or 13.9 ms with indicators versus 28.4 ms to produce text alone.
 
 ## Correctness and interoperability
 

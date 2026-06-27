@@ -15,8 +15,8 @@
 //   - feeds the trailing LLI/SSI string through TextDiff,
 //   - assembles the standard RINEX 3 obs line ("PRN" + n_obs*16 chars).
 //
-// The Python wrapper just keeps one CrinexSVDecoder per SV and calls
-// .decode_line() per epoch.
+// Callers can also read numeric rows directly or advance a skipped
+// satellite without constructing an intermediate RINEX string.
 
 #pragma once
 
@@ -51,12 +51,22 @@ public:
     // complete RINEX 3 record, including PRN and a single LF.
     std::string decode_record(const std::string& crx_line);
 
+    // Reconstruct values or (value, LLI, SSI) triples in a reusable
+    // buffer valid until the next call. Missing cells are NaN.
+    const std::vector<double>& decode_values(const std::string& crx_line,
+                                              bool indicators);
+
+    // Even skipped epochs contribute to later differences.
+    void advance(const std::string& crx_line);
+
     // The PRN this decoder is associated with (returned to callers
     // that need to thread it through metadata).
     const std::string& sv_label() const noexcept { return sv_; }
 
 private:
-    void decode_fields(const std::string& line, char* out);
+    enum class Output { Text, Values, Triples, Skip };
+    template<Output output>
+    void decode_fields(const std::string& line, char* text = nullptr);
 
     std::string sv_;
     std::size_t n_obs_;
@@ -64,6 +74,7 @@ private:
     std::vector<CrinexChannelState> channels_;
     std::vector<std::uint8_t> filled_;  // bool flags per channel
     std::string flags_;  // previous LLI and SSI, updated in place
+    std::vector<double> values_;
 };
 
 }  // namespace rinexpy_native

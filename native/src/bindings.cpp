@@ -694,6 +694,14 @@ NB_MODULE(_ext, m) {
              nb::arg("crx_line"))
         .def("decode_record", &rinexpy_native::CrinexSVDecoder::decode_record,
              nb::arg("crx_line"), "Decode a complete RINEX 3 line with its PRN and newline.")
+        .def("decode_values", [](rinexpy_native::CrinexSVDecoder& self, const std::string& line,
+                                 bool indicators) {
+            const auto& row = self.decode_values(line, indicators);
+            return nb::bytes(row.data(), row.size() * sizeof(double));
+        }, nb::arg("crx_line"), nb::arg("indicators") = false,
+             "Return native float64 bytes for values or (value, LLI, SSI) triples. Gaps are NaN.")
+        .def("advance", &rinexpy_native::CrinexSVDecoder::advance,
+             nb::arg("crx_line"), "Consume a skipped observation, preserving difference state.")
         .def_prop_ro("sv_label", &rinexpy_native::CrinexSVDecoder::sv_label)
         .attr("validated_fields") = true;
 
