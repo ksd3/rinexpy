@@ -583,18 +583,15 @@ def repair_slips_dual(
     At each flagged slip the joint integer pair ``(dN1, dN2)`` is
     solved from
 
-        dN_WL = round(MW[k] - MW[k-1])          # N1 - N2 jump
-        dN_GF = round((GF[k] - GF[k-1]) / lambda_pseudo)
+        dN_WL = round(MW[k] - MW[k-1])
+        dN1 = round((GF[k] - GF[k-1] - lambda2*dN_WL) / (lambda1 - lambda2))
+        dN2 = dN1 - dN_WL
 
-    where the GF combination ``lambda1*phi1 - lambda2*phi2`` gives a
-    second constraint that distinguishes ``(dN1, dN2)`` pairs sharing
-    the same wide-lane difference. The local pseudo-wavelength here
-    is the GF wavelength ``lambda1 - lambda2`` taken as a proxy.
-
-    Reliability: works well when both MW and GF noise levels are at
-    the few-tenths-of-a-cycle scale; ambiguous when the slip is very
-    small (sub-cycle drift) or both signals slipped by very large
-    integers in opposite directions.
+    A missing observation on either side of an event prevents repair at
+    that event. The method assumes the wide-lane jump is distinguishable
+    from code noise and the geometry-free change from ionospheric drift.
+    Noise or drift exceeding half the respective rounding interval can
+    produce an incorrect integer correction.
 
     Parameters
     ----------
@@ -615,45 +612,41 @@ def repair_slips_dual(
     _check_pair(f1, f2)
     first, second, p1, p2 = _series(phi1_cycles, phi2_cycles, p1_m, p2_m)
     slips = _mask(slips, len(first))
-    phi1 = first.copy()
-    phi2 = second.copy()
+    events = np.flatnonzero(slips[1:]) + 1
+    if not events.size:
+        return first.copy(), second.copy()
     lam1 = _C / f1
     lam2 = _C / f2
-    slip_indices = np.flatnonzero(slips)
-    for k in slip_indices:
-        if k < 1:
-            continue
-        # MW at epoch k and k-1 (using current phi1/phi2 so previous
-        # repairs propagate).
-        mw_k = (phi1[k] - phi2[k]) - (f1 - f2) / (f1 + f2) * (p1[k] / lam1 + p2[k] / lam2)
-        mw_p = (phi1[k - 1] - phi2[k - 1]) - (f1 - f2) / (f1 + f2) * (
-            p1[k - 1] / lam1 + p2[k - 1] / lam2
+    # Every prior correction appears on both sides of each new event,
+    # so it cancels in the difference. Calculate the jumps together,
+    # before touching either input, even for consecutive flagged epochs.
+    previous = events - 1
+    with np.errstate(invalid="ignore"):
+        dl1, dl2, dp1, dp2 = (
+            series[events] - series[previous] for series in (first, second, p1, p2)
         )
-        gf_k = lam1 * phi1[k] - lam2 * phi2[k]
-        gf_p = lam1 * phi1[k - 1] - lam2 * phi2[k - 1]
-        if not (np.isfinite(mw_k) and np.isfinite(mw_p) and np.isfinite(gf_k) and np.isfinite(gf_p)):
-            continue
-        dN_WL = round(mw_k - mw_p)
-        # GF jump in cycles of the GF "wavelength" (lam1 - lam2). This is
-        # an approximation; the exact GF integer mapping depends on
-        # ionospheric drift between the bracket epochs.
-        dN_GF_m = gf_k - gf_p
-        # Joint linear inversion for (dN1, dN2):
-        #   dN_WL    = dN1 - dN2
-        #   dN_GF_m  = lam1 * dN1 - lam2 * dN2
-        # Substituting dN2 = dN1 - dN_WL into the second eq:
-        #   dN_GF_m = (lam1 - lam2) * dN1 + lam2 * dN_WL
-        # =>  dN1 = (dN_GF_m - lam2 * dN_WL) / (lam1 - lam2)
-        #     dN2 = dN1 - dN_WL
-        dN1 = round((dN_GF_m - lam2 * dN_WL) / (lam1 - lam2))
-        dN2 = dN1 - dN_WL
-        if dN1 != 0:
-            tail = np.isfinite(phi1[k:])
-            phi1[k:] = np.where(tail, phi1[k:] - dN1, phi1[k:])
-        if dN2 != 0:
-            tail = np.isfinite(phi2[k:])
-            phi2[k:] = np.where(tail, phi2[k:] - dN2, phi2[k:])
-    return phi1, phi2
+        wl = np.rint((dl1 - dl2) - (f1 - f2) / (f1 + f2) * (dp1 / lam1 + dp2 / lam2))
+        gf = lam1 * dl1 - lam2 * dl2
+    valid = np.isfinite(wl) & np.isfinite(gf)
+    events = events[valid]
+    wl = wl[valid]
+    n1 = np.rint((gf[valid] - lam2 * wl) / (lam1 - lam2))
+
+    def apply(phase: np.ndarray, jumps: np.ndarray) -> np.ndarray:
+        if not jumps.any():
+            return phase.copy()
+        if jumps.size == 1:
+            out = phase.copy()
+            out[events[0] :] -= jumps[0]
+            return out
+        # Reuse the output buffer for the cumulative integer correction.
+        out = np.zeros_like(phase)
+        out[events] = jumps
+        np.cumsum(out, out=out)
+        np.subtract(phase, out, out=out)
+        return out
+
+    return apply(first, n1), apply(second, n1 - wl)
 
 
 __all__ = [
