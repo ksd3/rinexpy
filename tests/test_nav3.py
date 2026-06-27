@@ -341,3 +341,19 @@ def test_nav3_corrupt_unicode_cell_does_not_shift_buffered_rows():
     np.testing.assert_array_equal(nav.FreqNum, [np.nan, -5])
     np.testing.assert_array_equal(nav.Z, [17_000, 17_000])
     np.testing.assert_array_equal(nav.X, [10_000, 10_000])
+
+
+def test_nav3_invalid_cells_retry_only_their_blocks(caplog):
+    good = _orbit("G01", *([[1, 2, 3, 4]] * 6), [40])
+    rows = [good] * 193
+    rows[63] = good.replace(f"{-2: .12E}", "x" * 19)
+    rows[64] = good.replace(f"{40: .12E}", "!" * 19)
+    rows[-1] = good.replace(f"{-2: .12E}", "?" * 19)
+    nav = rp.rinexnav3(_nav_text(*rows), records=True)
+    drift = np.full(len(rows), -2.0)
+    drift[[63, -1]] = 0
+    sent = np.full(len(rows), 40.0)
+    sent[64] = np.nan
+    np.testing.assert_array_equal(nav.SVclockDrift, drift)
+    np.testing.assert_array_equal(nav.TransTime, sent)
+    assert caplog.text.count("invalid NAV numeric field") == 1

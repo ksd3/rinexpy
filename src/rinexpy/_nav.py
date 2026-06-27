@@ -125,20 +125,27 @@ class NavBatch:
             [b"nan" if f in self.nullable or f.startswith("spare") else b"0" for f in self.fields]
         )
         np.copyto(raw, defaults, where=raw == b"")
-        try:
-            return raw.astype(float)
-        except ValueError:
-            # Preserve NAV 3's tolerance for malformed numeric fields. Keep
-            # the scalar fallback off the common path for valid products.
-            log.warning("invalid NAV numeric field, using the missing-value default")
-            values = np.zeros(raw.shape)
-            for idx, cell in np.ndenumerate(raw):
-                try:
-                    values[idx] = float(cell)
-                except ValueError:
-                    if self.fields[idx[1]] in self.nullable:
-                        values[idx] = np.nan
-            return values
+        # Failure in one D19.12 cell must not send a full day of valid
+        # records through a Python scalar loop. Convert blocks directly
+        # into the result, retrying just the affected rows.
+        values = np.empty(raw.shape)
+        warned = False
+        block_size = 64
+        for start in range(0, len(raw), block_size):
+            block = raw[start : start + block_size]
+            target = values[start : start + block_size]
+            try:
+                target[:] = block
+            except ValueError:
+                if not warned:
+                    log.warning("invalid NAV numeric field, using the missing-value default")
+                    warned = True
+                for idx, cell in np.ndenumerate(block):
+                    try:
+                        target[idx] = float(cell)
+                    except ValueError:
+                        target[idx] = np.nan if self.fields[idx[1]] in self.nullable else 0.0
+        return values
 
 
 def _datetime64(times: list[datetime], *, repeated: bool = False) -> np.ndarray:

@@ -85,6 +85,7 @@
 27. **Decode compact observations into numbers in the native extension.** The same decoder now produces text, numeric samples with optional lock and signal indicators, or advances its state for skipped rows. On 100,000 twelve-signal rows it took 11.7 ms for values or 13.9 ms with indicators versus 28.4 ms to produce text alone.
 28. **Release packed broadcasts before building the grid.** Grouping the text fields by record layout and freeing each buffer as it is processed cut traced peak memory for BRDC2800 from 853 to 369 kB. The compact DLR RINEX 4 sample went from 33.3 to 22.1 MB.
 29. **Avoid copying uniform navigation messages.** A file with one record layout can expose columns as views of the decoded data. Reusing repeated clock epochs also reduces conversion work. BRDC compact reads took 1.64 ms versus 1.75 ms. Individual columns can be strided.
+30. **Contain bad navigation numbers.** A malformed field now triggers a slower retry for at most 64 broadcasts at a time. On 4,096 simulated GPS records with one damaged drift term, time fell from 29.2 to 13.4 ms. Clean input stayed near 13 ms.
 
 ## Correctness and interoperability
 
