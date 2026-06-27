@@ -72,6 +72,7 @@ from .obs2 import obstime2, rinexobs2
 from .obs3 import obstime3, rinexobs3
 from .positioning import spp_solve
 from .ppp import ppp_solve
+from .sinex import load_sinex, sinex_position
 from .sp3 import load_sp3, stitch_sp3, write_sp3
 from .streaming import iter_obs3_epochs, iter_obs_chunks
 from .writer import to_rinex_obs
@@ -107,6 +108,7 @@ __all__ = [
     "load_ionex",
     "load_met",
     "load_nav4",
+    "load_sinex",
     "load_sp3",
     "navheader2",
     "navheader3",
@@ -128,6 +130,7 @@ __all__ = [
     "rinexobs",
     "rinexobs2",
     "rinexobs3",
+    "sinex_position",
     "slant_tec",
     "spp_solve",
     "stitch_sp3",

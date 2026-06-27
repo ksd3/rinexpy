@@ -25,7 +25,7 @@ log = logging.getLogger(__name__)
 ENC = {"zlib": True, "complevel": 1, "fletcher32": True}
 
 
-_GROUPS = ("OBS", "NAV", "SP3", "CLK")
+_GROUPS = ("OBS", "NAV", "SP3", "CLK", "SINEX")
 
 
 def _restore_clock_header(attrs: dict) -> None:
@@ -116,7 +116,7 @@ def write_dataset(ds: xr.Dataset, path: Path, *, group: str, overwrite: bool = F
     path:
         Output ``.nc`` path. Parent directories are not created.
     group:
-        The HDF5 group name (``"OBS"`` or ``"NAV"``).
+        The HDF5 group name, e.g. ``"OBS"``, ``"SP3"`` or ``"SINEX"``.
     overwrite:
         If True, replace any existing file. If False and the file already
         contains a dataset under ``group``, a ``ValueError`` is raised.

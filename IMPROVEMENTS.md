@@ -5,6 +5,7 @@
 3. Broadcast messages from several satellites can arrive out of time order. A search for a single instant in the bundled `ab422100.18n` file missed all four satellites at that instant.
 4. Precise positioning combines observations, satellite coordinates and clocks from different sources. A mismatch of metres and kilometres can leave the answer at its starting position. Missing clock samples can look like zero errors.
 5. A short data gap or a change in tracking mode can look like a jump in the physical signal. Researchers need to distinguish receiver behaviour from the effect they want to measure.
+6. A RINEX header gives an approximate station position. On two real stations those positions differed from the published daily solutions by 0.21 m and 0.71 m. That can hide or exaggerate a positioning error.
 
 ## New features
 
@@ -51,6 +52,7 @@
 41. **Use each GPS satellite’s own measurements for PPP.** The solver now supports legacy RINEX 2 as well as mixed tracking modes within a RINEX 3 or 4 file. It chooses a stable pair for each satellite, applies its corresponding signal biases and lock indicators, and reports `obs_codes_by_sv`. An explicit `obs_codes` still forces a shared choice. A synthetic receiver split between L2W and L2L now reproduces the complete single-mode solution, including trace values.
 42. **Propagate BeiDou legacy orbits.** This handles BeiDou time, Earth rotation and the inclined frame used for [geostationary broadcasts](https://www.unavco.org/help/glossary/docs/ICD_BeiDou_1.0_%282012%29_en.pdf). RINEX 4 identifies D2 messages. In RINEX 3 the evaluator infers a geostationary satellite from an inclination below 20 degrees and a semi-major axis above 36,000 km. A comparison covered 1,400 records across ELKO, VILL and DLR.
 43. **Propagate BeiDou civil messages.** The evaluator resolves the reference week and the changing orbit in [B1C](https://labsticc.univ-ubs.fr/nb_ldpc/matrices/BeiDou_2017_B1C.pdf) and [B2a](https://labsticc.univ-ubs.fr/nb_ldpc/matrices/BeiDou_2017_B2a.pdf) data. The 2,355 day-100 cases agreed within 0.00000012 m at a fractional epoch with a separate high-precision evaluation. All 20,574 broadcasts from seven systems yielded finite coordinates at their reference times in 2.75 ms from compact data.
+44. **Compare a position with published station coordinates.** `load_sinex(path, stations=["CEBR"])` reads [SINEX 2.x](https://ccivs.bkg.bund.de/data/sinex_v202.pdf#page=32) coordinate estimates, velocities, uncertainties, station IDs and observation periods. `sinex_position(ds, "CEBR")` requires a unique solution. Give a point and solution ID to resolve ambiguity, or an epoch to apply a published velocity. Reading stops before the covariance matrices. I checked six daily and weekly [IGS products](https://igs.org/products/) containing 473–528 solutions each.
 
 ## Speedups and optimizations
 
