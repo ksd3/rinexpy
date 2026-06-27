@@ -203,3 +203,73 @@ def test_index_matches_exhaustive_scan_including_multi_decade_archive(policy, ye
             markers[i] = chosen
     state = broadcast_state(nav, labels, epochs, selection=policy)
     np.testing.assert_array_equal(state["tgd_s"], markers)
+
+
+def _civil(message: str) -> xr.Dataset:
+    # Use the G13 elements at their shared Toe/Toc, plus nonzero rates and
+    # signal corrections sampled from DLR day 100/2024 GPS CNAV fields.
+    nav = rinexnav2(fixture("demo.10n"), records=True).isel(record=[1])
+    nav = nav.drop_vars(["GPSWeek", "Toe"]).assign_coords(message_type=("record", [message]))
+    nav["ADot"] = "record", [0.0028395652771]
+    nav["DeltaNDot"] = "record", [-3.394132032125e-14]
+    nav["TGD"] = "record", [5.122274160385e-9]
+    nav["ISC_L1CA"] = "record", [-2.619344741106e-10]
+    nav["Top"] = "record", [140400]
+    nav["WnOp"] = "record", [1024]
+    return nav
+
+
+@pytest.mark.parametrize("message", ["CNAV", "CNV2"])
+def test_civil_message_derivatives_and_separate_l1ca_bias(message):
+    nav = _civil(message)
+    t = nav.time.values[0] + np.timedelta64(1800250, "ms")
+    result = broadcast_state(nav, "G13", t, message_type=message, selection="available")
+    assert result["valid"]
+    assert result["age_s"] == 1800.25
+    # Independent 50-digit solution of IS-GPS-200N Table 30-II using
+    # a complex orbital plane and a scalar root solve for eccentric anomaly.
+    np.testing.assert_allclose(
+        result["position_m"],
+        [-11828081.851303607, -16826379.245281704, 16882693.000365626],
+        rtol=0.0,
+        atol=1e-5,
+    )
+    assert result["clock_bias_s"] == pytest.approx(0.0004900295328094887, abs=1e-15)
+    assert result["tgd_s"] == 5.122274160385e-9
+    assert result["isc_l1ca_s"] == -2.619344741106e-10
+    assert not broadcast_state(nav, "G13", t)["valid"]
+
+
+@pytest.mark.parametrize(
+    ("message", "health", "flags", "valid"),
+    [
+        ("CNAV", 1, np.nan, True),  # L5 unavailable, L1 usable.
+        ("CNAV", 3, 1, True),
+        ("CNAV", 4, 0, False),
+        ("CNAV", np.nan, 0, False),
+        ("CNAV", 0, 4, False),  # Alert
+        ("CNV2", 1, np.nan, False),  # L1C health is a single bit.
+        ("CNV2", 0, np.nan, True),
+    ],
+)
+def test_civil_health_and_alert_bits(message, health, flags, valid):
+    nav = _civil(message)
+    nav.health.values[:] = health
+    nav["CNAVFlags"] = "record", [flags]
+    eph = BroadcastEphemeris(nav, message_type=message)
+    t = nav.time.values[0]
+    assert eph.state("G13", t)["valid"].item() == valid
+    assert eph.state("G13", t, healthy_only=False)["valid"]
+
+
+def test_message_selection_keeps_simultaneous_uploads_separate():
+    legacy = rinexnav2(fixture("demo.10n"), records=True).isel(record=[1])
+    modern = _civil("CNAV")
+    mix = xr.concat([legacy.assign_coords(message_type=("record", ["LNAV"])), modern], dim="record")
+    t = legacy.time.values[0]
+    assert broadcast_state(mix, "G13", t)["tgd_s"] == 0.0
+    assert broadcast_state(mix, "G13", t, message_type="CNAV")["tgd_s"] == modern.TGD.item()
+    assert not broadcast_state(legacy, "G13", t, message_type="CNAV")["valid"]
+    assert not broadcast_state(modern.drop_vars("ADot"), "G13", t, message_type="CNAV")["valid"]
+    with pytest.raises(ValueError, match="message_type"):
+        BroadcastEphemeris(legacy, message_type="D2")

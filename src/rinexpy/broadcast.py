@@ -1,8 +1,9 @@
 """Select GPS broadcast ephemerides and evaluate them at signal transmit times.
 
-See IS-GPS-200N, Section 20.3.3.3.3.1 and Table 20-IV for the satellite
-clock and position models. RINEX 4.02 Table A9 defines transmission times
-relative to the continuous week of the ephemeris reference epoch (Toe).
+See IS-GPS-200N, Sections 20.3.3.3.3.1 and 30.3.3.3.1.1.1 and Tables
+20-IV and 30-II for the satellite clock and orbit models. See also
+IS-GPS-800J Section 3.5.3.7.1 for CNAV-2 and RINEX 4.02 Tables A9-A11
+for transmission times and health bits.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from .keplerian import _GPS_GM, _WEEK_S, _OrbitRows, _position
 _CLOCK_FIELDS = ("SVclockBias", "SVclockDrift", "SVclockDriftRate")
 _RELATIVITY = -2.0 * np.sqrt(_GPS_GM) / (299_792_458.0**2)
 _Selection = Literal["nearest", "available"]
+_GPSMessage = Literal["LNAV", "CNAV", "CNV2"]
 
 
 def _wide_keys(sv: np.ndarray, times: np.ndarray) -> np.ndarray:
@@ -95,14 +97,19 @@ class _Index:
 
 
 class BroadcastEphemeris:
-    """Index GPS LNAV data once for repeated transmit-time queries.
+    """Index one GPS message family for repeated transmit-time queries.
 
     Parameters
     ----------
     nav:
         Dense or compact NAV dataset from any RINEX version. Duplicate
         satellite suffixes identify different broadcasts of one physical
-        PRN. Mixed inputs are accepted. Only GPS LNAV is used.
+        PRN. Mixed inputs are accepted.
+    message_type:
+        GPS navigation message family. Defaults to ``"LNAV"``.
+        Select ``"CNAV"`` or ``"CNV2"`` for RINEX 4 civil navigation data
+        with semi-major axis and mean motion derivatives. The message
+        family is fixed for the lifetime of the index.
 
     Notes
     -----
@@ -111,7 +118,10 @@ class BroadcastEphemeris:
     for a single call.
     """
 
-    def __init__(self, nav: xr.Dataset) -> None:
+    def __init__(self, nav: xr.Dataset, *, message_type: _GPSMessage = "LNAV") -> None:
+        if message_type not in ("LNAV", "CNAV", "CNV2"):
+            raise ValueError("GPS message_type must be 'LNAV', 'CNAV' or 'CNV2'")
+        self._message_type = message_type
         self._indices: dict[tuple[_Selection, bool], _Index] = {}
         self._empty = True
         if "sqrtA" not in nav:
@@ -121,9 +131,11 @@ class BroadcastEphemeris:
             return
         allowed = np.ones(rows.size, dtype=bool)
         if "message_type" in nav:
-            allowed &= rows.get("message_type") == "LNAV"
+            allowed &= rows.get("message_type") == message_type
             if not allowed.any():
                 return
+        elif message_type != "LNAV":
+            return
 
         self._sv = rows.sv
         self._toc = rows.toc
@@ -131,7 +143,20 @@ class BroadcastEphemeris:
         self._orbit = rows.elements()
         self._clock = tuple(rows.get(name) for name in _CLOCK_FIELDS)
         self._tgd = rows.get("TGD", np.nan)
-        self._healthy = rows.get("health", np.nan) == 0
+        health = rows.get("health", np.nan)
+        if message_type == "CNAV":
+            # RINEX encodes L1, L2 and L5 from MSB to LSB. Bit 2 in
+            # the optional CNAV flags signals a navigation alert.
+            flags = rows.get("CNAVFlags", np.nan)
+            self._healthy = np.isin(health, [0, 1, 2, 3]) & (
+                np.isnan(flags) | np.isin(flags, [0, 1, 2, 3])
+            )
+        else:
+            self._healthy = health == 0
+        if message_type != "LNAV":
+            self._orbit["ADot"] = rows.get("ADot", np.nan)
+            self._orbit["DeltaNDot"] = rows.get("DeltaNDot", np.nan)
+            self._isc = rows.get("ISC_L1CA", np.nan)
         for values in (*self._orbit.values(), *self._clock):
             allowed &= np.isfinite(values)
         # Reject inconsistent calendar/week pairings. Do not fold an old
@@ -166,7 +191,7 @@ class BroadcastEphemeris:
         healthy_only: bool = True,
         selection: _Selection = "nearest",
     ) -> dict[str, np.ndarray]:
-        """Evaluate GPS LNAV at one or more GPST transmit times.
+        """Evaluate GPS broadcasts at one or more GPST transmit times.
 
         Parameters
         ----------
@@ -182,7 +207,9 @@ class BroadcastEphemeris:
             Maximum absolute difference in seconds from the selected
             ephemeris reference epoch (Toe), inclusive.
         healthy_only:
-            Only consider records explicitly marked healthy (health 0).
+            Require health 0 for LNAV or CNV2 (L1C health). For CNAV,
+            require the L1 health bit clear and no reported alert. This
+            does not assess L2 or L5 signal availability.
         selection:
             ``"nearest"`` picks the closest Toe for offline work, preferring
             the earlier epoch on a tie. ``"available"`` picks the most recent
@@ -198,7 +225,9 @@ class BroadcastEphemeris:
             axis. ``clock_bias_s`` is satellite time minus GPST including
             the periodic relativistic correction. The separate ``tgd_s``
             is the broadcast group delay for L1 corrections, NaN if unknown.
-            ``age_s`` is the absolute time since Toe. ``valid`` is a Boolean
+            CNAV and CNV2 additionally return ``isc_l1ca_s``. For L1 C/A use
+            ``clock_bias_s - tgd_s + isc_l1ca_s`` when both corrections are
+            known. ``age_s`` is the absolute time since Toe. ``valid`` is a Boolean
             mask for usable positions and clocks. Unknown PRNs, missing
             ephemerides and stale results have False and NaN outputs.
         """
@@ -221,6 +250,8 @@ class BroadcastEphemeris:
             "age_s": np.full(shape, np.nan),
             "valid": np.zeros(shape, dtype=bool),
         }
+        if self._message_type != "LNAV":
+            result["isc_l1ca_s"] = np.full(shape, np.nan)
         if self._empty or not times.size:
             return result
         index = self._index(selection, healthy_only)
@@ -243,6 +274,8 @@ class BroadcastEphemeris:
         result["position_m"].reshape(-1, 3)[valid] = np.column_stack((x, y, z))
         result["clock_bias_s"].ravel()[valid] = bias
         result["tgd_s"].ravel()[valid] = self._tgd[chosen]
+        if self._message_type != "LNAV":
+            result["isc_l1ca_s"].ravel()[valid] = self._isc[chosen]
         result["age_s"].ravel()[valid] = np.abs(tk[valid])
         result["valid"].ravel()[:] = valid
         return result
@@ -256,14 +289,17 @@ def broadcast_state(
     max_age_s: float = 7200.0,
     healthy_only: bool = True,
     selection: _Selection = "nearest",
+    message_type: _GPSMessage = "LNAV",
 ) -> dict[str, np.ndarray]:
-    """Return ECEF positions, clocks and ages from GPS LNAV at GPST transmit times.
+    """Return ECEF positions, clocks and ages from GPS at GPST transmit times.
+
+    Select ``"LNAV"`` (default), ``"CNAV"`` or ``"CNV2"`` with ``message_type``.
 
     See :meth:`BroadcastEphemeris.state` for input broadcasting, ephemeris
     selection, units and missing values. Reuse a :class:`BroadcastEphemeris`
     when evaluating multiple epochs or refining light times iteratively.
     """
-    return BroadcastEphemeris(nav).state(
+    return BroadcastEphemeris(nav, message_type=message_type).state(
         sv, time, max_age_s=max_age_s, healthy_only=healthy_only, selection=selection
     )
 

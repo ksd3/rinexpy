@@ -150,7 +150,14 @@ def _position(
     """Broadcast position and sin(E) for the relativistic clock term."""
     a = orbit["sqrtA"] ** 2
     e = orbit["Eccentricity"]
-    mean = orbit["M0"] + (np.sqrt(gm / (a * a * a)) + orbit["DeltaN"]) * tk
+    mean_motion = np.sqrt(gm / (a * a * a)) + orbit["DeltaN"]
+    if "ADot" in orbit:
+        # IS-GPS-200N Table 30-II uses A0 for mean motion and the
+        # time-varying semi-major axis for the radius. Integrate the
+        # broadcast motion derivative over the entire interval.
+        mean_motion += 0.5 * orbit["DeltaNDot"] * tk
+        a += orbit["ADot"] * tk
+    mean = orbit["M0"] + mean_motion * tk
     # Three Newton steps suffice at typical GPS eccentricities. Some
     # Galileo vehicles occupy more eccentric orbits and need extra steps.
     eccentric = mean.copy()
