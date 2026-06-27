@@ -81,6 +81,7 @@
 23. **Stop checking RINEX 2 rows once every epoch and satellite is represented.** Testing the underlying arrays avoids building an xarray object for every observation code. A single reusable mask covers all fields. On expanded AB43 with indicators, median read time fell from 1.53 to 1.22 ms across seven batches of 50 reads with the same signal selection.
 24. **Render a full Compact RINEX satellite record per native call.** This reduces conversions between Python and C++ for callers using the text stream. The median CEBR scan improved from 85.4 to 74.0 ms after removing gzip compression and from 118 to 105 ms on the compressed file.
 25. **Repair many dual-frequency slips in one pass.** Each earlier correction cancels when subtracting adjacent measurements. The routine solves the flagged jumps together, skips pairs containing gaps and applies cumulative integer offsets once. An 86,400-epoch synthetic day with 864 slips took 0.405 ms versus 59.1 ms. Tests require agreement to within 0.00000005 cycles to catch even one-cycle residuals.
+26. **Reuse the local slope fit when repairing a single carrier.** A day of one-second samples with a seven-cycle jump every 100 samples took 0.30 ms versus 41.5 ms with a separate least-squares fit per jump. Overlapping fits and gaps are checked against independent fits.
 
 ## Correctness and interoperability
 

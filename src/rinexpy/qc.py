@@ -495,6 +495,22 @@ def hatch_filter(
     return out
 
 
+def _apply_jumps(phase: np.ndarray, events: np.ndarray, jumps: np.ndarray) -> np.ndarray:
+    """Subtract cumulative integer corrections, writing each epoch once."""
+    if not jumps.any():
+        return phase.copy()
+    if jumps.size == 1:
+        out = phase.copy()
+        out[events[0] :] -= jumps[0]
+        return out
+    # Reuse the output buffer for the cumulative integer correction.
+    out = np.zeros_like(phase)
+    out[events] = jumps
+    np.cumsum(out, out=out)
+    np.subtract(phase, out, out=out)
+    return out
+
+
 def repair_slips(
     phase_cycles: np.ndarray,
     slips: np.ndarray,
@@ -543,29 +559,56 @@ def repair_slips(
     (phase,) = _series(phase_cycles)
     slips = _mask(slips, len(phase))
     fit_window = _window(fit_window, name="fit_window", minimum=2)
-    phi = phase.copy()
-    if phi.size == 0:
-        return phi
-    slip_indices = np.flatnonzero(slips)
-    for k in slip_indices:
-        if k < 2:
-            continue
-        pre_end = int(k) - 1
-        pre_start = max(0, pre_end - fit_window + 1)
-        x = np.arange(pre_start, pre_end + 1, dtype=float)
-        y = phi[pre_start : pre_end + 1]
-        finite = np.isfinite(y)
-        if finite.sum() < 2:
-            continue
-        slope, intercept = np.polyfit(x[finite], y[finite], 1)
-        if not np.isfinite(phi[k]):
-            continue
-        predicted = slope * k + intercept
-        delta = round(phi[k] - predicted)
-        if delta != 0:
-            tail = np.isfinite(phi[k:])
-            phi[k:] = np.where(tail, phi[k:] - delta, phi[k:])
-    return phi
+    events = np.flatnonzero(slips[2:]) + 2
+    events = events[np.isfinite(phase[events])]
+    if not events.size:
+        return phase.copy()
+
+    # For a line fitted on epochs 0..w-1, the least-squares prediction
+    # at w is a fixed weighted sum. Center the phase locally to avoid
+    # fitting a very large intercept to sub-cycle changes.
+    w = min(fit_window, int(events[-1]))
+    weights = -2.0 / w + np.arange(w) * (6.0 / (w * (w - 1)))
+    if events[0] >= w and np.all(np.diff(events) >= w):
+        # No previous jump occurs inside a fit window. A constant phase
+        # offset cancels in every residual, so all fits are independent.
+        windows = np.lib.stride_tricks.sliding_window_view(phase, w)[events - w]
+        if np.isfinite(windows).all():
+            origins = windows[:, -1]
+            predicted = np.einsum("ij,j->i", windows - origins[:, None], weights)
+            jumps = np.rint((phase[events] - origins) - predicted)
+            return _apply_jumps(phase, events, jumps)
+
+    # Overlapping fits need the preceding corrected samples. Finalize
+    # each segment up to the next event instead of rewriting every tail.
+    out = phase.copy()
+    offset = 0
+    start = 0
+    for k in events.tolist():
+        if offset:
+            out[start:k] -= offset
+        start = k
+        y = out[max(0, k - w) : k]
+        valid = np.isfinite(y)
+        if len(y) == w and valid.all():
+            origin = y[-1]
+            estimate = weights @ (y - origin)
+        else:
+            # An early event or missing observations change the fit
+            # weights. Keep the original epoch spacing of valid samples.
+            if valid.sum() < 2:
+                continue
+            x = np.arange(-len(y), 0, dtype=float)[valid]
+            y = y[valid]
+            origin = y[-1]
+            dy = y - origin
+            x_mean = x.mean()
+            x -= x_mean
+            estimate = dy.mean() - x_mean * (x @ dy) / (x @ x)
+        offset += round((phase[k] - offset - origin) - estimate)
+    if offset:
+        out[start:] -= offset
+    return out
 
 
 def repair_slips_dual(
@@ -632,21 +675,7 @@ def repair_slips_dual(
     wl = wl[valid]
     n1 = np.rint((gf[valid] - lam2 * wl) / (lam1 - lam2))
 
-    def apply(phase: np.ndarray, jumps: np.ndarray) -> np.ndarray:
-        if not jumps.any():
-            return phase.copy()
-        if jumps.size == 1:
-            out = phase.copy()
-            out[events[0] :] -= jumps[0]
-            return out
-        # Reuse the output buffer for the cumulative integer correction.
-        out = np.zeros_like(phase)
-        out[events] = jumps
-        np.cumsum(out, out=out)
-        np.subtract(phase, out, out=out)
-        return out
-
-    return apply(first, n1), apply(second, n1 - wl)
+    return _apply_jumps(first, events, n1), _apply_jumps(second, events, n1 - wl)
 
 
 __all__ = [

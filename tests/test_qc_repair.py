@@ -5,7 +5,38 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from rinexpy.qc import repair_slips_dual
+from rinexpy.qc import repair_slips, repair_slips_dual
+
+
+@pytest.mark.parametrize("window", [2, 3, 7, 30])
+@pytest.mark.parametrize("spacing", [1, 32])
+def test_single_repairs_preserve_cycle_precision_for_overlapping_and_disjoint_fits(window, spacing):
+    t = np.arange(4096)
+    truth = 1.2e8 + 3_648.12345 * t + np.sin(t / 5) * 0.005
+    flags = (t >= 32) & (t % spacing == 0)
+    jumps = np.random.default_rng(457).integers(-20, 21, len(t)) * flags
+    observed = truth + jumps.cumsum()
+    fixed = repair_slips(observed, flags, fit_window=window)
+    np.testing.assert_allclose(fixed, truth, rtol=0, atol=5e-8)
+    np.testing.assert_equal(observed, truth + jumps.cumsum())
+
+
+def test_single_actual_epoch_spacing_matches_independent_lstsq_with_missing_values():
+    t = np.arange(113)
+    truth = 1.1e8 + 2_112.123 * t + 0.013 * t**2
+    flags = np.isin(t, [0, 1, 2, 5, 7, 10, 11, 12, 18, 20, 44, 78, 100, 111, 112])
+    measured = truth + np.cumsum(np.where(flags, (t % 5) - 2, 0))
+    measured[[4, 5, 6, 7, 49, 98, 109]] = np.nan
+    expected = measured.copy()
+    for k in np.flatnonzero(flags & np.isfinite(measured)):
+        indices = np.flatnonzero((k - 6 <= t) & (t < k) & np.isfinite(expected))
+        if indices.size < 2:
+            continue
+        design = np.column_stack((indices - k, np.ones(len(indices))))
+        prediction = np.linalg.lstsq(design, expected[indices], rcond=None)[0][1]
+        expected[k:] -= round(expected[k] - prediction)
+    actual = repair_slips(measured, flags, fit_window=6)
+    np.testing.assert_equal(actual, expected)
 
 
 @pytest.mark.parametrize(
@@ -67,6 +98,6 @@ def test_no_events_returns_independent_arrays(n):
     phase = np.arange(n, dtype=float)
     flags = np.zeros(n, dtype=bool)
     fixed1, fixed2 = repair_slips_dual(phase, phase, phase, phase, flags)
-    for fixed in (fixed1, fixed2):
+    for fixed in (fixed1, fixed2, repair_slips(phase, flags)):
         assert not np.shares_memory(fixed, phase)
         np.testing.assert_equal(fixed, phase)
