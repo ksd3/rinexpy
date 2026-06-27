@@ -47,11 +47,17 @@ public:
     // for v3; wrapped at 5 obs per line for v2).
     std::string decode_line(const std::string& crx_line);
 
+    // Accept the original line including its terminator and return a
+    // complete RINEX 3 record, including PRN and a single LF.
+    std::string decode_record(const std::string& crx_line);
+
     // The PRN this decoder is associated with (returned to callers
     // that need to thread it through metadata).
     const std::string& sv_label() const noexcept { return sv_; }
 
 private:
+    void decode_fields(const std::string& line, char* out);
+
     std::string sv_;
     std::size_t n_obs_;
     bool flags_absolute_;

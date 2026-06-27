@@ -65,9 +65,28 @@ std::string CrinexSVDecoder::decode_line(const std::string& line) {
     // for RINEX 2 output. No rstrip; trailing-space trimming is
     // version-specific.
     std::string out(n_obs_ * 16, ' ');
+    decode_fields(line, out.data());
+    return out;
+}
 
+std::string CrinexSVDecoder::decode_record(const std::string& line) {
+    // Distinguish EOF from a legal empty observation record ("\n").
+    if (line.empty()) throw std::invalid_argument("truncated CRINEX observation");
+    if (line.size() > 32768) throw std::invalid_argument("overlong CRINEX observation");
+    std::string out(sv_.size() + n_obs_ * 16 + 1, ' ');
+    sv_.copy(out.data(), sv_.size());
+    decode_fields(line, out.data() + sv_.size());
+    std::size_t len = out.size() - 1;
+    while (len > sv_.size() && out[len - 1] == ' ') --len;
+    out[len] = '\n';
+    out.resize(len + 1);
+    return out;
+}
+
+void CrinexSVDecoder::decode_fields(const std::string& line, char* out) {
     const char* p = line.data();
     const char* end = p + line.size();
+    while (end != p && (end[-1] == '\n' || end[-1] == '\r')) --end;
 
     for (std::size_t i = 0; i < n_obs_; ++i) {
         // Find next space (or end).
@@ -130,7 +149,6 @@ std::string CrinexSVDecoder::decode_line(const std::string& line) {
         out[base]     = flags_[2 * i];
         out[base + 1] = flags_[2 * i + 1];
     }
-    return out;
 }
 
 }  // namespace rinexpy_native

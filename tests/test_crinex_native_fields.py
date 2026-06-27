@@ -65,6 +65,19 @@ def test_crinex3_padded_fields_and_indicator_inheritance():
     assert sv.decode_line("0 0 0 0 0 0    &") == line.replace(".001 7", ".001  ")
 
 
+@pytest.mark.skipif(not hasattr(decoder, "decode_record"), reason="requires native record method")
+def test_crinex3_prefixed_records_and_terminators():
+    sv = decoder("G01", 2)
+    assert sv.decode_record("3&1000 3&2000 &712\r\n") == "G01         1.000 7         2.00012\n"
+    assert sv.decode_record("200\n") == "G01         1.200 7\n"
+    assert sv.decode_record("\n") == "G01\n"
+    assert sv.decode_record("3&-5  &&") == "G01         -.005\n"
+    with pytest.raises(ValueError, match="truncated"):
+        sv.decode_record("")
+    with pytest.raises(ValueError, match="overlong"):
+        sv.decode_record(" " * 32769)
+
+
 def test_full_day_crinex1_matches_reference_including_indicators():
     from rinexpy.crinex import crx2rnx
 

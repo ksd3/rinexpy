@@ -692,6 +692,8 @@ NB_MODULE(_ext, m) {
              nb::arg("flags_are_absolute") = false)
         .def("decode_line", &rinexpy_native::CrinexSVDecoder::decode_line,
              nb::arg("crx_line"))
+        .def("decode_record", &rinexpy_native::CrinexSVDecoder::decode_record,
+             nb::arg("crx_line"), "Decode a complete RINEX 3 line with its PRN and newline.")
         .def_prop_ro("sv_label", &rinexpy_native::CrinexSVDecoder::sv_label)
         .attr("validated_fields") = true;
 

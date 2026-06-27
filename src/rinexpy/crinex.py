@@ -197,6 +197,8 @@ def _iter_crinex(stream: IO[str]) -> Iterator[str]:
     native = _has_native_decoder()
     text = _native.TextDiffState() if native else _EpochText()
     make_decoder = _native.CrinexSVDecoder if native else _Satellite
+    complete = modern and native and hasattr(make_decoder, "decode_record")
+    records: list[Callable[[str], str]] = []
     satellites: dict[str, Any] = {}
     last_ids = ""
     clock: _Series | None = None
@@ -211,6 +213,7 @@ def _iter_crinex(stream: IO[str]) -> Iterator[str]:
         if line[0] == marker:
             text.reset()
             satellites.clear()
+            records.clear()
             last_ids = ""
             clock = None
             initialized = True
@@ -233,6 +236,7 @@ def _iter_crinex(stream: IO[str]) -> Iterator[str]:
                 _update_layout(event, layouts, modern)
                 yield event + "\n"
             satellites.clear()
+            records.clear()
             last_ids = ""
             clock = None
             initialized = False
@@ -243,6 +247,8 @@ def _iter_crinex(stream: IO[str]) -> Iterator[str]:
             raise ValueError("incomplete CRINEX satellite list")
         if ids != last_ids:
             satellites = _satellites(ids, layouts, satellites, modern, make_decoder)
+            if complete:
+                records = [decoder.decode_record for decoder in satellites.values()]
             last_ids = ids
 
         # The clock line is present even when blank. Consuming all blank
@@ -256,6 +262,10 @@ def _iter_crinex(stream: IO[str]) -> Iterator[str]:
         else:
             clock = None
         yield head.rstrip() + "\n"
+        if complete:
+            for decode in records:
+                yield decode(readline(_LINE_LIMIT + 1))
+            continue
         if not modern:
             for start in range(36, len(ids), 36):
                 yield " " * 32 + ids[start : start + 36] + "\n"
