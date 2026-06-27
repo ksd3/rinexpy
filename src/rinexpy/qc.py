@@ -23,6 +23,9 @@ on which variables are in the dataset.
 
 from __future__ import annotations
 
+import math
+from numbers import Real
+
 import numpy as np
 
 from . import _native
@@ -32,6 +35,47 @@ _F_L1 = 1575.42e6
 _F_L2 = 1227.60e6
 _LAMBDA_L1 = _C / _F_L1
 _LAMBDA_L2 = _C / _F_L2
+
+
+def _series(*values: np.ndarray) -> tuple[np.ndarray, ...]:
+    """Require aligned epoch series before differencing or stepping a filter."""
+    arrays = tuple(np.asarray(value, dtype=float) for value in values)
+    if any(array.ndim != 1 for array in arrays):
+        raise ValueError("observation series must be one-dimensional")
+    if any(array.shape != arrays[0].shape for array in arrays[1:]):
+        raise ValueError("observation series must match shape")
+    return arrays
+
+
+def _mask(slips: np.ndarray, n: int) -> np.ndarray:
+    """Accept boolean and binary numeric flags without coercing NaN to True."""
+    mask = np.asarray(slips)
+    if mask.shape != (n,):
+        raise ValueError(f"slips must match shape ({n},), got {mask.shape}")
+    if mask.dtype.kind == "b":
+        return mask
+    if mask.dtype.kind not in "iuf" or not np.all((mask == 0) | (mask == 1)):
+        raise ValueError("slips must contain boolean or binary flags")
+    return mask.astype(bool)
+
+
+def _window(value: int, *, name: str = "window", minimum: int = 1) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or value < minimum:
+        raise ValueError(f"{name} must be an integer >= {minimum}")
+    return int(value)
+
+
+def _threshold(value: float) -> None:
+    if isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(value) or value < 0:
+        raise ValueError("threshold must be finite and nonnegative")
+
+
+def _check_pair(first: float, second: float, quantity: str = "frequencies") -> None:
+    for x in (first, second):
+        if isinstance(x, bool) or not isinstance(x, Real) or not math.isfinite(x) or x <= 0:
+            raise ValueError(f"carrier {quantity} must be positive and finite")
+    if first == second:
+        raise ValueError(f"carrier {quantity} must be distinct")
 
 
 def detect_slips_phase_only(
@@ -61,7 +105,8 @@ def detect_slips_phase_only(
     ndarray of bool, shape ``(n_epoch,)``
         True at epoch indices where a slip is detected.
     """
-    phi = np.asarray(phi_cycles, dtype=float)
+    _threshold(threshold_cycles)
+    (phi,) = _series(phi_cycles)
     n = len(phi)
     out = np.zeros(n, dtype=bool)
     if n < 3:
@@ -102,8 +147,9 @@ def detect_slips_geometry_free(
     ndarray of bool, shape ``(n_epoch,)``
         True where a slip is detected.
     """
-    phi1 = np.asarray(phi1_cycles, dtype=float)
-    phi2 = np.asarray(phi2_cycles, dtype=float)
+    _threshold(threshold_m)
+    _check_pair(lambda1, lambda2, "wavelengths")
+    phi1, phi2 = _series(phi1_cycles, phi2_cycles)
     gf = lambda1 * phi1 - lambda2 * phi2
     n = len(gf)
     out = np.zeros(n, dtype=bool)
@@ -154,10 +200,9 @@ def detect_slips_mw(
     ndarray of bool, shape ``(n_epoch,)``
         True where a slip is detected.
     """
-    phi1 = np.asarray(phi1_cycles, dtype=float)
-    phi2 = np.asarray(phi2_cycles, dtype=float)
-    p1 = np.asarray(p1_m, dtype=float)
-    p2 = np.asarray(p2_m, dtype=float)
+    _threshold(threshold_cycles)
+    _check_pair(f1, f2)
+    phi1, phi2, p1, p2 = _series(phi1_cycles, phi2_cycles, p1_m, p2_m)
     lam1 = _C / f1
     lam2 = _C / f2
     mw = (phi1 - phi2) - (f1 - f2) / (f1 + f2) * (p1 / lam1 + p2 / lam2)
@@ -231,7 +276,7 @@ def detect_slips(
     methods_by_sv: dict[str, str] = {}
 
     for sv in sv_iter:
-        def _get(name):
+        def _get(name, sv=sv):
             if name is None:
                 return None
             arr = obs[name]
@@ -330,7 +375,7 @@ def mp2(
 def multipath_rms(mp_m: np.ndarray, slips: np.ndarray | None = None) -> float:
     """Per-arc RMS of an MP series, averaged across arcs.
 
-    Splits ``mp_m`` at the ``slips`` indices (or treats the whole series
+    Splits ``mp_m`` at True entries in ``slips`` (or treats the whole series
     as a single arc when ``slips`` is None), subtracts each arc's mean,
     and returns the average RMS across arcs. NaN samples are dropped.
     Arcs shorter than 2 valid samples are skipped.
@@ -348,12 +393,12 @@ def multipath_rms(mp_m: np.ndarray, slips: np.ndarray | None = None) -> float:
     float
         Arc-averaged RMS in meters. NaN if no arc has enough samples.
     """
-    mp = np.asarray(mp_m, float)
+    (mp,) = _series(mp_m)
     n = len(mp)
     if slips is None:
         boundaries = [0, n]
     else:
-        slip_idx = np.flatnonzero(np.asarray(slips, bool)).tolist()
+        slip_idx = np.flatnonzero(_mask(slips, n)).tolist()
         boundaries = [0, *slip_idx, n]
     rms: list[float] = []
     for i in range(len(boundaries) - 1):
@@ -412,25 +457,23 @@ def hatch_filter(
     Raises
     ------
     ValueError
-        If ``pr_m`` and ``phase_m`` differ in shape, or ``window < 1``.
+        If observations or flags are misaligned, a flag is nonbinary,
+        or ``window`` is not a positive integer.
     """
-    pr = np.ascontiguousarray(pr_m, dtype=float)
-    phi = np.ascontiguousarray(phase_m, dtype=float)
-    if pr.shape != phi.shape:
-        raise ValueError(
-            f"pr_m and phase_m must match shape; got {pr.shape} vs {phi.shape}"
-        )
-    if window < 1:
-        raise ValueError(f"window must be >= 1, got {window}")
+    pr, phi = _series(pr_m, phase_m)
+    # Longer windows have the same effect and may exceed the C++ range.
+    window = min(_window(window), max(len(pr), 1))
+    if slips is not None:
+        slips = _mask(slips, len(pr))
 
     if _native.have_hatch_filter():
         if slips is None:
             slips_u8 = np.empty(0, dtype=np.uint8)
         else:
-            slips_u8 = np.ascontiguousarray(
-                np.asarray(slips).astype(bool), dtype=np.uint8,
-            )
-        return np.asarray(_native.hatch_filter(pr, phi, slips_u8, window))
+            slips_u8 = np.ascontiguousarray(slips, dtype=np.uint8)
+        return np.asarray(
+            _native.hatch_filter(np.ascontiguousarray(pr), np.ascontiguousarray(phi), slips_u8, window)
+        )
 
     n = len(pr)
     out = np.full(n, np.nan)
@@ -497,15 +540,17 @@ def repair_slips(
         pattern as the input; finite epochs after a detected slip are
         shifted by an integer.
     """
-    phi = np.asarray(phase_cycles, dtype=float).copy()
+    (phase,) = _series(phase_cycles)
+    slips = _mask(slips, len(phase))
+    fit_window = _window(fit_window, name="fit_window", minimum=2)
+    phi = phase.copy()
     if phi.size == 0:
         return phi
-    slips = np.asarray(slips, dtype=bool)
     slip_indices = np.flatnonzero(slips)
     for k in slip_indices:
         if k < 2:
             continue
-        pre_end = k - 1
+        pre_end = int(k) - 1
         pre_start = max(0, pre_end - fit_window + 1)
         x = np.arange(pre_start, pre_end + 1, dtype=float)
         y = phi[pre_start : pre_end + 1]
@@ -567,11 +612,11 @@ def repair_slips_dual(
     (phi1_repaired, phi2_repaired):
         Both shaped ``(n_epoch,)`` and unit-matched to the inputs.
     """
-    phi1 = np.asarray(phi1_cycles, dtype=float).copy()
-    phi2 = np.asarray(phi2_cycles, dtype=float).copy()
-    p1 = np.asarray(p1_m, dtype=float)
-    p2 = np.asarray(p2_m, dtype=float)
-    slips = np.asarray(slips, dtype=bool)
+    _check_pair(f1, f2)
+    first, second, p1, p2 = _series(phi1_cycles, phi2_cycles, p1_m, p2_m)
+    slips = _mask(slips, len(first))
+    phi1 = first.copy()
+    phi2 = second.copy()
     lam1 = _C / f1
     lam2 = _C / f2
     slip_indices = np.flatnonzero(slips)
