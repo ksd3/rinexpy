@@ -331,3 +331,13 @@ def test_transmission_time_zero_is_distinct_from_absent_or_unknown(version, tmp_
     reread = rp.rinexnav3(out, records=True)
     assert np.isnan(reread.TransTime.values).all()
     np.testing.assert_array_equal(reread.health.values, nav.health.values)
+
+
+def test_nav3_corrupt_unicode_cell_does_not_shift_buffered_rows():
+    rows = [[10, 2, 3, 0], [14, 5, 6, -5], [17, 8, 9, 0]]
+    damaged = _orbit("R01", *rows).replace(f"{-5: .12E}", "?" * 18 + "\ufffd")
+    valid = _orbit("R02", *rows)
+    nav = rp.rinexnav3(_nav_text(damaged, valid), records=True)
+    np.testing.assert_array_equal(nav.FreqNum, [np.nan, -5])
+    np.testing.assert_array_equal(nav.Z, [17_000, 17_000])
+    np.testing.assert_array_equal(nav.X, [10_000, 10_000])

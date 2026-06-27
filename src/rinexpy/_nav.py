@@ -61,10 +61,11 @@ def pack_nav(head: str, body: list[str], start: int) -> str:
     """Keep each field in place even when a receiver trims trailing blanks."""
     # The clock polynomial has three columns. Continuations have four.
     # NUL pads an omitted field in the fixed-width NumPy byte array.
-    raw = head[start + 19 : start + 76].rstrip().ljust(57, "\0")
+    end = start + 76
+    rows = [head[start + 19 : end].rstrip().ljust(57, "\0")]
     for line in body:
-        raw += line[start : start + 76].rstrip().ljust(76, "\0")
-    return raw.replace("D", "E").replace("d", "e")
+        rows.append(line[start:end].rstrip().ljust(76, "\0"))
+    return "".join(rows).replace("D", "E").replace("d", "e")
 
 
 @dataclass
@@ -76,13 +77,18 @@ class NavBatch:
     nullable: frozenset[str] = frozenset()
     times: list[datetime] = field(default_factory=list)
     svs: list[str] = field(default_factory=list)
-    raws: list[str] = field(default_factory=list)
+    raw: bytearray = field(default_factory=bytearray)
     positions: list[int] = field(default_factory=list)
     # Shared across layouts in NAV 4, where the same PRN can transmit
     # distinct message types for the same clock epoch.
     counts: dict[tuple[str, datetime], int] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        self._width = len(self.fields) * 19
+        self._labels: dict[str, str] = {}
+
     def add(self, sv: str, epoch: datetime, raw: str, *, record: int | None) -> None:
+        sv = self._labels.setdefault(sv, sv)
         if record is None:
             # Dense grids need distinct satellite labels for simultaneous
             # broadcasts. A record axis can keep the physical PRN unaltered.
@@ -95,12 +101,18 @@ class NavBatch:
             self.positions.append(record)
         self.svs.append(sv)
         self.times.append(epoch)
-        self.raws.append(raw)
+        # NAV 2 omits spare columns, and GLONASS 3.05 records may lack
+        # the extension. Keep one fixed-width row in both cases.
+        if len(raw) != self._width:
+            raw = raw[: self._width].ljust(self._width, "\0")
+        # Keep damaged non-ASCII cells at their original width. Numeric
+        # conversion applies the same fallback as for corrupt ASCII.
+        self.raw += raw.encode("ascii", "replace")
 
     def decode(self) -> np.ndarray:
-        """Cast all D19.12 cells in a single pass, including adjacent signs."""
-        width = len(self.fields)
-        raw = np.asarray(self.raws, dtype=f"S{width * 19}").view("S19").reshape(-1, width)
+        """Consume the fixed-width bytes once, without copying the text."""
+        raw = np.frombuffer(self.raw, dtype="S19").reshape(-1, len(self.fields))
+        self.raw = bytearray()
         if not self.zero_missing:
             raw[(raw == b"") | (raw == b" " * 19)] = b"nan"
             return raw.astype(float)
@@ -145,6 +157,12 @@ def nav_dataset(
     shape: tuple[int, ...]
     coords: dict[str, Any]
     indices: dict[str, tuple[np.ndarray, ...]] = {}
+    decoded: dict[str, np.ndarray] = {}
+    for system, batch in batches.items():
+        # Release the input as each layout is decoded, before allocating
+        # the output grid. Duplicate counters are no longer needed.
+        batch.counts.clear()
+        decoded[system] = batch.decode()
     if records:
         n = sum(len(batch.times) for batch in batches.values())
         dims = ("record",)
@@ -183,7 +201,7 @@ def nav_dataset(
     for key, batch in batches.items():
         if message_types:
             messages[indices[key]] = key[1:]
-        for name, values in zip(batch.fields, batch.decode().T, strict=True):
+        for name, values in zip(batch.fields, decoded.pop(key).T, strict=True):
             if not name:
                 continue
             if key[0] in {"R", "S"} and name in KM_FIELDS:
