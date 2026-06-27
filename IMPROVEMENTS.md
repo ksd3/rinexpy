@@ -86,6 +86,7 @@
 28. **Release packed broadcasts before building the grid.** Grouping the text fields by record layout and freeing each buffer as it is processed cut traced peak memory for BRDC2800 from 853 to 369 kB. The compact DLR RINEX 4 sample went from 33.3 to 22.1 MB.
 29. **Avoid copying uniform navigation messages.** A file with one record layout can expose columns as views of the decoded data. Reusing repeated clock epochs also reduces conversion work. BRDC compact reads took 1.64 ms versus 1.75 ms. Individual columns can be strided.
 30. **Contain bad navigation numbers.** A malformed field now triggers a slower retry for at most 64 broadcasts at a time. On 4,096 simulated GPS records with one damaged drift term, time fell from 29.2 to 13.4 ms. Clean input stayed near 13 ms.
+31. **Keep compact observations numeric through to the output arrays.** With the updated optional native extension, bulk and chunk readers skip rewriting and reparsing RINEX text. Warm medians on compressed CEBR went from 253 to 123 ms, or 300 to 169 ms with indicators. YORK took 19.6 ms versus 68.4 ms. The text fallback covers older wheels and pre-opened text streams. We checked exact dataset equality across 21 file and filter combinations.
 
 ## Correctness and interoperability
 

@@ -3,12 +3,32 @@
 from __future__ import annotations
 
 import io
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Container, Iterator
+from functools import partial
 from typing import IO
 
-from .crinex import _LINE_LIMIT
+from . import _native
+from ._types import FileLike
+from .crinex import _LINE_LIMIT, _CompactRows, _has_native_decoder, _iter_crinex
 
 _PROBE_LIMIT = 1024  # first_nonblank_line reads up to ten 86-character header records
+
+
+def numeric_rows(
+    stream: IO[str], source: FileLike, systems: Container[str], indicators: bool
+) -> _CompactRows | None:
+    """Allow private readers to consume numeric blocks after the text header.
+
+    An explicitly supplied, already opened text stream must remain readable
+    and seekable in character offsets, even after a partial observation read.
+    """
+    if stream is source or not isinstance(stream, RecordStream):
+        return None
+    compact = stream._compact
+    if compact is not None:
+        compact.systems = systems
+        compact.indicators = indicators
+    return compact
 
 
 def borrowed_records(source: IO[str]) -> Iterator[str]:
@@ -31,6 +51,14 @@ class RecordStream(io.TextIOBase):
     def __init__(self, source: IO[str], decode: Callable[[IO[str]], Iterator[str]]) -> None:
         super().__init__()
         self._source = source
+        self._compact = None
+        if (
+            decode is _iter_crinex
+            and _has_native_decoder()
+            and hasattr(_native.CrinexSVDecoder, "decode_values")
+        ):
+            self._compact = _CompactRows(source)
+            decode = partial(_iter_crinex, compact=self._compact)
         self._decode = decode
         self._lines = decode(source)
         self._tail = ""
@@ -102,7 +130,7 @@ class RecordStream(io.TextIOBase):
         try:
             self._finish()
         finally:
-            del self._source
+            del self._source, self._decode, self._compact
             super().close()
 
     def seek(self, offset: int, whence: int = io.SEEK_SET, /) -> int:

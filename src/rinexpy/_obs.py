@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Hashable, Mapping, Sequence
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import xarray as xr
@@ -102,11 +102,12 @@ class ObservationRows:
     def __init__(
         self,
         names: list[str],
-        indices: Sequence[int],
+        indices: Sequence[int] | np.ndarray,
         indicators: dict[str, int],
         *,
         use_native: bool,
         use_jit: bool,
+        numeric: bool = False,
     ) -> None:
         self.names = [*names, *indicators]
         self.satellites: dict[str, int] = {}
@@ -114,23 +115,27 @@ class ObservationRows:
         self._indicators = list(indicators.values())
         self._use_native = use_native
         self._use_jit = use_jit
+        self._numeric = numeric
 
         # Decode a contiguous prefix/suffix selection without ever packing
         # the rest of the line. For a sparse mask gather only chosen cells.
         first = int(indices[0]) if len(indices) else 0
         span = int(indices[-1]) + 1 - first if len(indices) else 0
-        self._start = first * _CELL.itemsize
-        self._width = span * _CELL.itemsize
+        # Compact RINEX can arrive as binary float64 rows in native byte
+        # order. The same prefix/suffix selection works in either layout.
+        size = (24 if indicators else 8) if numeric else _CELL.itemsize
+        self._start = first * size
+        self._width = span * size
         self._select = None if span == len(indices) else np.asarray(indices, dtype=np.intp) - first
         self._stop = self._start + self._width
         # Limit row overhead as well as total text for narrow selections.
         self._batch_size = min(8192, max(1, _BATCH_BYTES // max(self._width, 1)))
         self._times: list[int] = []
         self._svs: list[int] = []
-        self._lines: list[str] = []
+        self._lines: list[str | bytes] = []
         self._batches: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
 
-    def append(self, epoch: int, sv: str, raw: str) -> None:
+    def append(self, epoch: int, sv: str, raw: str | bytes) -> None:
         """Record a row, retaining its SV even if no signal matched."""
         index = self.satellites.setdefault(sv, len(self.satellites))
         if not self._fields:
@@ -141,10 +146,30 @@ class ObservationRows:
         if len(self._lines) >= self._batch_size:
             self._flush()
 
+    def _decode_numeric(self, n: int, width: int) -> np.ndarray:
+        """Select signal and indicator columns from native float64 rows."""
+        rows = cast(list[bytes], self._lines)
+        packed = b"".join(rows)
+        if len(packed) < n * width:
+            # Match text padding when a receiver declares fewer fields
+            # in the signal count than it lists in the header.
+            missing = np.float64(np.nan).tobytes()
+            packed = b"".join(row + missing * ((width - len(row)) // 8) for row in rows)
+        values = np.frombuffer(packed, dtype=np.float64).reshape(n, -1)
+        if not self._indicators:
+            return values if self._select is None else values.take(self._select, axis=1)
+        selected = np.array([*range(0, self._fields * 3, 3), *self._indicators])
+        if self._select is not None:
+            selected = self._select[selected // 3] * 3 + selected % 3
+        return values[:, selected]
+
     def _decode(self) -> np.ndarray:
         n = len(self._lines)
         width = self._width
-        text = "".join(row.ljust(width) for row in self._lines)
+        if self._numeric:
+            return self._decode_numeric(n, width)
+
+        text = "".join(row.ljust(width) for row in cast(list[str], self._lines))
         # Receivers often omit trailing blanks. In particular, a line may
         # end at a completely missing observation or between LLI and SSI.
         flat = text.replace("\n", " ").replace("\r", " ").encode("ascii", errors="replace")

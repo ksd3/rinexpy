@@ -10,6 +10,7 @@ import numpy as np
 import xarray as xr
 
 from . import _jit, _native
+from ._crinex_io import numeric_rows
 from ._io import opener, probe_source
 from ._time import normalize_interval, normalize_tlim
 from ._types import FileLike, MeasSelection, SystemSelection, TimeLimit
@@ -35,8 +36,13 @@ def _iter_obs3_chunks(
         hdr = obsheader3(f, use=systems, meas=meas)
         if hdr["rinextype"] != "obs" or int(hdr["version"]) not in (3, 4):
             raise ValueError("expected a RINEX 3 or 4 observation file")
+        compact = numeric_rows(f, fn, hdr["fields"], useindicators) if not jit else None
         epochs = _iter_obs3_epochs(
-            f, hdr, tlim=normalize_tlim(tlim), interval=normalize_interval(interval)
+            f,
+            hdr,
+            tlim=normalize_tlim(tlim),
+            interval=normalize_interval(interval),
+            compact=compact,
         )
         while True:
             # One iterator owns the decimation state for the entire file.
@@ -46,6 +52,7 @@ def _iter_obs3_chunks(
                 useindicators=useindicators,
                 use_native=native,
                 use_jit=jit,
+                numeric=compact is not None,
             )
             count = chunk.sizes["time"]
             if count:

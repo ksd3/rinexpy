@@ -8,7 +8,7 @@ using the union of the observed satellite labels.
 from __future__ import annotations
 
 import logging
-from collections.abc import Hashable, Iterable, Iterator, Mapping
+from collections.abc import Hashable, Iterable, Iterator, Mapping, Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import IO, Any
@@ -18,6 +18,7 @@ import xarray as xr
 
 from . import _jit, _native
 from ._common import determine_time_system
+from ._crinex_io import numeric_rows
 from ._io import opener
 from ._obs import (
     ObservationRows,
@@ -28,6 +29,7 @@ from ._obs import (
 )
 from ._time import normalize_interval, normalize_tlim, observation_bounds, parse_obs3_epoch_ns
 from ._types import FileLike, MeasSelection, SystemSelection, TimeLimit
+from .crinex import _CompactRows
 from .headers import obsheader3
 
 log = logging.getLogger(__name__)
@@ -89,7 +91,9 @@ def rinexobs3(
         installs ``rinexpy-native``). When ``True``
         and ``rinexpy_native`` is missing, raises ``ImportError``.
         ``None`` (default) follows the ``RINEXPY_USE_NATIVE`` env var.
-        Takes precedence over ``use_jit`` when both are enabled.
+        Takes precedence over ``use_jit`` when both are enabled. The optional
+        Compact RINEX decoder can deliver numeric rows directly by default.
+        Explicit ``False`` keeps the intermediate RINEX text representation.
 
     Returns
     -------
@@ -118,8 +122,7 @@ def rinexobs3(
     """
     interval = normalize_interval(interval)
 
-    if isinstance(use, str):
-        use = {use}
+    systems = {use} if isinstance(use, str) else (set(use) if use is not None else None)
     if isinstance(meas, str):
         meas = [meas]
     if not meas or not meas[0].strip():
@@ -144,18 +147,30 @@ def rinexobs3(
     else:
         jit = bool(use_jit) and _jit.is_available()
     with opener(fn) as f:
-        hdr = obsheader3(f, use=use, meas=meas)
-        epochs = _iter_obs3_epochs(f, hdr, tlim=tlim, interval=interval, verbose=verbose)
+        hdr = obsheader3(f, use=systems, meas=meas)
+        compact = (
+            numeric_rows(f, fn, hdr["fields"], useindicators)
+            if use_native is not False and not jit
+            else None
+        )
+        epochs = _iter_obs3_epochs(
+            f, hdr, tlim=tlim, interval=interval, verbose=verbose, compact=compact
+        )
         data = _assemble_obs3(
-            epochs, hdr, useindicators=useindicators, use_jit=jit, use_native=native
+            epochs,
+            hdr,
+            useindicators=useindicators,
+            use_jit=jit,
+            use_native=native,
+            numeric=compact is not None,
         )
     _attach_obs3_attrs(data, hdr, fn=fn)
     return data
 
 
-# Timestamp (ns), SV names, fixed-width measurements, receiver clock (s),
+# Timestamp (ns), SV names, text or float64 rows, receiver clock (s),
 # optional sub-nanosecond remainder (ps), epoch flag.
-_Epoch = tuple[int, list[str], list[str], float | None, int | None, int]
+_Epoch = tuple[int, list[str], Sequence[str | bytes], float | None, int | None, int]
 
 
 def _extra_digits(line: str) -> tuple[int, int | None]:
@@ -175,6 +190,7 @@ def _iter_obs3_epochs(
     tlim: tuple[datetime, datetime] | None = None,
     interval: timedelta | None = None,
     verbose: bool = False,
+    compact: _CompactRows | None = None,
 ) -> Iterator[_Epoch]:
     """Yield the observation records shared by the bulk and streaming readers.
 
@@ -249,6 +265,11 @@ def _iter_obs3_epochs(
         # early after a two-character satellite count.
         offset = receiver_offset(line[40:56])
 
+        if compact is not None:
+            labels, values = compact.read()
+            yield t_ns, labels, values, offset, residual, int(flag)
+            continue
+
         svs: list[str] = []
         raws: list[str] = []
         for _ in range(count):
@@ -270,6 +291,7 @@ def _assemble_obs3(
     useindicators: bool = False,
     use_jit: bool = False,
     use_native: bool = False,
+    numeric: bool = False,
 ) -> xr.Dataset:
     """Assemble a whole file or a chunk of selected epochs."""
     systems: dict[str, ObservationRows] = {}
@@ -290,7 +312,7 @@ def _assemble_obs3(
                 ssi.append(f"{label}ssi")
                 indicators[f"{label}ssi"] = i * 3 + 2
         systems[system] = ObservationRows(
-            labels, indices, indicators, use_native=use_native, use_jit=use_jit
+            labels, indices, indicators, use_native=use_native, use_jit=use_jit, numeric=numeric
         )
         # A variable can be shared by several constellations. Inferring
         # this from finite values loses signals in short or sparse slices.

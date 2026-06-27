@@ -11,7 +11,7 @@ https://www.gsi.go.jp/common/000045517.pdf
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Container, Iterator
 from io import StringIO
 from typing import IO, Any
 
@@ -168,7 +168,69 @@ def _satellites(
     return current
 
 
-def _iter_crinex(stream: IO[str]) -> Iterator[str]:
+class _CompactRows:
+    """Pass numeric rows to observation readers while their epoch header is current.
+
+    Signals are differential across epochs. If the reader moves on without
+    taking a block (for example after decimation), advance all its channels.
+    Satellite membership changes much less often than measurements, so
+    cache the ordered methods and normalized names until the list changes.
+    """
+
+    def __init__(self, stream: IO[str]) -> None:
+        self.systems: Container[str] | None = None
+        self.indicators = False
+        self.pending = False
+        self._readline = stream.readline
+        self._svs: list[str] = []
+        self._decoders: list[Any] = []
+        self._advance: list[Callable[[str], None]] = []
+
+    def bind(self, satellites: dict[str, Any], modern: bool) -> None:
+        assert self.systems is not None
+        self._svs = []
+        self._decoders = []
+        self._advance = []
+        for sv, decoder in satellites.items():
+            if modern:
+                sv = sv.replace(" ", "0")
+            else:
+                sv = (sv[0].strip() or "G") + sv[1:].strip().zfill(2)
+            self._advance.append(decoder.advance)
+            if sv[0] in self.systems:
+                self._svs.append(sv)
+                self._decoders.append(decoder.decode_values)
+            else:
+                self._decoders.append(None)
+
+    def read(self) -> tuple[list[str], list[bytes]]:
+        """Consume one selected block, advancing any unwanted satellites."""
+        if not self.pending:
+            raise ValueError("no pending CRINEX observations")
+        self.pending = False
+        readline = self._readline
+        indicators = self.indicators
+        if len(self._svs) == len(self._decoders):
+            rows = [decode(readline(_LINE_LIMIT + 1), indicators) for decode in self._decoders]
+        else:
+            rows = []
+            for decode, skip in zip(self._decoders, self._advance):
+                line = readline(_LINE_LIMIT + 1)
+                if decode is None:
+                    skip(line)
+                else:
+                    rows.append(decode(line, indicators))
+        return self._svs, rows
+
+    def skip(self) -> None:
+        """Validate differences and update state without emitting a row."""
+        self.pending = False
+        readline = self._readline
+        for advance in self._advance:
+            advance(readline(_LINE_LIMIT + 1))
+
+
+def _iter_crinex(stream: IO[str], *, compact: _CompactRows | None = None) -> Iterator[str]:
     """Yield newline-terminated RINEX lines while retaining one epoch of state."""
     first = _record(stream, "header")
     for _ in range(9):
@@ -195,12 +257,16 @@ def _iter_crinex(stream: IO[str]) -> Iterator[str]:
     first_sv = 41 if modern else 32
     decimals = 12 if modern else 9
     native = _has_native_decoder()
+    # Only private observation readers opt into numeric blocks. Normal
+    # opener() calls always see the complete RINEX text stream.
+    if compact is not None and compact.systems is None:
+        compact = None
     text = _native.TextDiffState() if native else _EpochText()
     make_decoder = _native.CrinexSVDecoder if native else _Satellite
     complete = modern and native and hasattr(make_decoder, "decode_record")
     records: list[Callable[[str], str]] = []
     satellites: dict[str, Any] = {}
-    last_ids = ""
+    last_ids: str | None = None
     clock: _Series | None = None
     initialized = False
     readline = stream.readline
@@ -214,7 +280,7 @@ def _iter_crinex(stream: IO[str]) -> Iterator[str]:
             text.reset()
             satellites.clear()
             records.clear()
-            last_ids = ""
+            last_ids = None
             clock = None
             initialized = True
         elif not initialized:
@@ -237,7 +303,7 @@ def _iter_crinex(stream: IO[str]) -> Iterator[str]:
                 yield event + "\n"
             satellites.clear()
             records.clear()
-            last_ids = ""
+            last_ids = None
             clock = None
             initialized = False
             continue
@@ -247,7 +313,9 @@ def _iter_crinex(stream: IO[str]) -> Iterator[str]:
             raise ValueError("incomplete CRINEX satellite list")
         if ids != last_ids:
             satellites = _satellites(ids, layouts, satellites, modern, make_decoder)
-            if complete:
+            if compact is not None:
+                compact.bind(satellites, modern)
+            elif complete:
                 records = [decoder.decode_record for decoder in satellites.values()]
             last_ids = ids
 
@@ -261,6 +329,12 @@ def _iter_crinex(stream: IO[str]) -> Iterator[str]:
             head = head.ljust(41 if modern else 68) + _fixed(clock.step(token), decimals)
         else:
             clock = None
+        if compact is not None:
+            compact.pending = True
+            yield head.rstrip() + "\n"
+            if compact.pending:
+                compact.skip()
+            continue
         yield head.rstrip() + "\n"
         if complete:
             for decode in records:

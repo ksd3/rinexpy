@@ -18,6 +18,7 @@ import xarray as xr
 
 from . import _jit, _native
 from ._common import check_ram, check_unique_times, determine_time_system
+from ._crinex_io import numeric_rows
 from ._io import opener
 from ._obs import (
     ObservationRows,
@@ -148,16 +149,23 @@ def _iter_obs2_chunks(
         trailing = nl_sv - stop
         needed = stop - leading
         native = _native.is_enabled()
+        jit = not native and _jit.is_enabled()
+        compact = numeric_rows(f, fn, systems, bool(indicators)) if not jit else None
         readline = f.readline
-        epochs = _epoch_headers(f, nl_sv, tlim, spacing) if fields else iter(())
+        epochs = (
+            _epoch_headers(f, nl_sv, tlim, spacing, numeric=compact is not None)
+            if fields
+            else iter(())
+        )
         while True:
             batch = epochs if chunk_size is None else islice(epochs, chunk_size)
             group = ObservationRows(
                 fields,
-                indices - leading * 5,
+                indices if compact is not None else indices - leading * 5,
                 indicators,
                 use_native=native,
-                use_jit=not native and _jit.is_enabled(),
+                use_jit=jit,
+                numeric=compact is not None,
             )
             times: list[int] = []
             offsets: list[float | None] = []
@@ -165,6 +173,15 @@ def _iter_obs2_chunks(
             for t_ns, line, count in batch:
                 if verbose:
                     print(np.datetime64(t_ns, "ns"), end="\r")
+                epoch = len(times)
+                times.append(t_ns)
+                flags.append(int(line[28]))
+                offsets.append(receiver_offset(line[68:80]))
+                if compact is not None:
+                    labels, rows = compact.read()
+                    for sv, row in zip(labels, rows):
+                        group.append(epoch, sv, row)
+                    continue
                 svs = _read_sv_list(f, line, count)
                 for sv in svs:
                     if sv[0] not in systems:
@@ -184,13 +201,10 @@ def _iter_obs2_chunks(
                         raw = readline()[:80].ljust(80) + readline()[:80].ljust(80) + readline()
                     else:
                         raw = "".join(readline()[:80].ljust(80) for _ in range(needed))
-                    group.append(len(times), sv, raw)
+                    group.append(epoch, sv, raw)
                     if trailing:
                         for _ in range(trailing):
                             readline()
-                times.append(t_ns)
-                flags.append(int(line[28]))
-                offsets.append(receiver_offset(line[68:80]))
 
             if not times and chunk_size is not None:
                 return
@@ -385,6 +399,8 @@ def _epoch_headers(
     nl_sv: int,
     tlim: tuple[datetime, datetime] | None = None,
     interval: timedelta | None = None,
+    *,
+    numeric: bool = False,
 ) -> Iterator[tuple[int, str, int]]:
     """Yield selected headers. The caller consumes each corresponding block."""
     bounds = observation_bounds(tlim, resolution_ps=1000)
@@ -424,7 +440,10 @@ def _epoch_headers(
         if (bounds is not None and t_ns < bounds[0]) or (
             spacing and last_kept is not None and t_ns - last_kept < spacing
         ):
-            _skip_block(f, count, nl_sv)
+            # Compact rows are advanced by the decoder automatically
+            # when the next header is requested.
+            if not numeric:
+                _skip_block(f, count, nl_sv)
             continue
         last_kept = t_ns
         yield t_ns, line, count
