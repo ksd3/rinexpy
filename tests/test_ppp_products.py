@@ -184,3 +184,78 @@ def test_missing_header_position_starts_from_dual_code(prior):
         ppp_solve(obs.isel(sv=slice(0, 3)), sp3, clk)
     with pytest.raises(ValueError, match="three finite"):
         ppp_solve(obs, sp3, clk, initial_position_ecef=(0, 1, np.nan))
+
+
+def test_ppp_selects_each_gps_signal_pair_and_its_own_lock_flags():
+    obs, sp3, clk, _ = _synth_session(n_epochs=24)
+    reference = ppp_solve(obs, sp3, clk)
+    # Half the receiver channels track L2C long code rather than P(Y).
+    for first, second in (("C2W", "C2L"), ("L2W", "L2L")):
+        obs[second] = obs[first].copy(deep=True)
+        obs[first].values[:, 1::2] = np.nan
+        obs[second].values[:, ::2] = np.nan
+    actual = ppp_solve(obs, sp3, clk)
+    assert actual["obs_codes_by_sv"]["G01"] == ("C1C", "C2W", "L1C", "L2W")
+    assert actual["obs_codes_by_sv"]["G02"] == ("C1C", "C2L", "L1C", "L2L")
+    assert actual["trace"] == reference["trace"]
+    forced = ppp_solve(obs, sp3, clk, obs_codes=("C1C", "C2W", "L1C", "L2W"))
+    assert forced["trace"][0]["n_used"] < actual["trace"][0]["n_used"]
+    lli = np.zeros_like(obs.L2L.values)
+    lli[4] = 1
+    obs["L2Llli"] = (("time", "sv"), lli)
+    # Include every synthetic satellite to isolate the lock-flag selection.
+    groups = ppp_solve(obs, sp3, clk, elevation_mask_deg=-90)["trace"][4]["ambiguity_resets"]
+    assert groups == obs.sv.values[1::2].tolist()
+
+
+def test_ppp_does_not_pick_empty_first_choice_or_use_undeclared_flags():
+    obs, sp3, clk, _ = _synth_session(n_epochs=12)
+    reference = ppp_solve(obs, sp3, clk)
+    obs["L2X"] = obs["L2W"].copy()
+    obs["C2X"] = obs["C2W"].copy()
+    obs["L2W"].values[:] = np.nan
+    obs["L2Wlli"] = (("time", "sv"), np.full_like(obs.L1C.values, 2))
+    result = ppp_solve(obs, sp3, clk)
+    assert result["obs_codes"] == ("C1C", "C2X", "L1C", "L2X")
+    assert result["trace"] == reference["trace"]
+    with pytest.raises(ValueError, match="obs_codes"):
+        ppp_solve(obs, sp3, clk, obs_codes=("C1C", "C2X", "L1C", "L5Z"))
+
+
+def test_ppp_rinex2_pair_and_wavelength_flag_transitions():
+    obs, sp3, clk, _ = _synth_session(n_epochs=12)
+    reference = ppp_solve(obs, sp3, clk)
+    old = obs.rename({"C1C": "C1", "C2W": "P2", "L1C": "L1", "L2W": "L2"})
+    old.attrs["version"] = 2.11
+    actual = ppp_solve(old, sp3, clk)
+    assert actual["trace"] == reference["trace"]
+    assert actual["obs_codes"] == ("C1", "P2", "L1", "L2")
+    lli = np.zeros_like(old.L2.values)
+    lli[2:5, :] = 2
+    old["L2lli"] = (("time", "sv"), lli)
+    trace = ppp_solve(old, sp3, clk)["trace"]
+    assert [i for i, row in enumerate(trace) if row["ambiguity_resets"]] == [2, 5]
+
+
+def test_ppp_bias_keys_follow_each_selected_code():
+    obs, sp3, clk, _ = _synth_session(n_epochs=8)
+    reference = ppp_solve(obs, sp3, clk)
+    for first, second in (("C2W", "C2L"), ("L2W", "L2L")):
+        obs[second] = obs[first].copy()
+        obs[first].values[:, 1] = np.nan
+        obs[second].values[:, [j for j in range(obs.sizes["sv"]) if j != 1]] = np.nan
+    obs["C2L"].values[:, 1] += 30.0
+    from rinexpy.ssr import SSRCorrections
+
+    ssr = SSRCorrections()
+    seen = set()
+
+    def correction(sv, code):
+        seen.add((sv, code))
+        return 30.0 if (sv, code) == ("G02", "C2L") else 0.0
+
+    ssr.code_bias_m = correction
+    result = ppp_solve(obs, sp3, clk, ssr=ssr)
+    assert ("G02", "C2L") in seen
+    assert ("G02", "C2W") not in seen
+    np.testing.assert_allclose(result["position"], reference["position"], rtol=0, atol=1e-7)

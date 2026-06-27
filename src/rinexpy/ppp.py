@@ -23,12 +23,9 @@ For each obs epoch, the driver:
 The output is the final converged static position estimate plus a
 per-epoch trace of position / clock bias values.
 
-The function is deliberately liberal about which observation codes it
-pulls from the obs Dataset - it walks a priority list of (L1-band,
-L2-band) code/phase pairs (``C1C/C2W``, ``C1W/C2W``, ``C1C/C2L``,
-``C1P/C2P``...) and uses the first complete pair it finds. Pass
-``obs_codes={"code1", "code2", "phase1", "phase2"}`` to force a
-specific combination.
+The default chooses a stable L1/L2 code and carrier combination per GPS
+satellite, using joint measurement coverage. Pass
+``obs_codes=("C1C", "C2W", "L1C", "L2W")`` to force one combination.
 """
 
 from __future__ import annotations
@@ -41,6 +38,7 @@ from typing import Any
 import numpy as np
 import xarray as xr
 
+from ._signals import SignalPair, phase_arcs, select_signals, signal_values
 from .antex import apply_antex_pcv
 from .clk import interpolate_clocks
 from .dcb import get_bias
@@ -54,33 +52,56 @@ from .positioning import _OMEGA_EARTH, spp_solve
 log = logging.getLogger(__name__)
 
 _C = 299_792_458.0
-_ALPHA_IF = F1 ** 2 / (F1 ** 2 - F2 ** 2)
-_BETA_IF = F2 ** 2 / (F1 ** 2 - F2 ** 2)
+_ALPHA_IF = F1**2 / (F1**2 - F2**2)
+_BETA_IF = F2**2 / (F1**2 - F2**2)
 #: Iono-free L1/L2 carrier wavelength in meters. The IF combination
 #: ``alpha * L1 - beta * L2`` carries an effective wavelength of
 #: ``c / (alpha * f1 - beta * f2)``, used to convert cycles of wind-up
 #: into a phase-observable correction in meters.
 _LAMBDA_IF_M = _C / (_ALPHA_IF * F1 - _BETA_IF * F2)
 
-#: Priority list of (code-L1, code-L2, phase-L1, phase-L2) GPS RINEX 3
-#: observation codes. Tried in order; first all-present quadruple wins.
+# If a satellite has no simultaneous phase/code sample, preserve the
+# ability to update with code alone or phase alone using a known layout.
 _DEFAULT_CODE_PRIORITY = (
     ("C1C", "C2W", "L1C", "L2W"),
     ("C1W", "C2W", "L1W", "L2W"),
     ("C1C", "C2L", "L1C", "L2L"),
     ("C1C", "C2X", "L1C", "L2X"),
     ("C1P", "C2P", "L1P", "L2P"),
+    ("C1", "P2", "L1", "L2"),
+    ("P1", "P2", "L1", "L2"),
+    ("C1", "C2", "L1", "L2"),
 )
 
+_Codes = tuple[str, str, str, str]
 
-def _pick_obs_codes(obs: xr.Dataset) -> tuple[str, str, str, str] | None:
-    """Return the first observation-code quadruple where every variable
-    exists in the obs Dataset, or None."""
-    have = set(obs.data_vars)
-    for codes in _DEFAULT_CODE_PRIORITY:
-        if all(c in have for c in codes):
-            return codes
-    return None
+
+def _gps_signals(
+    obs: xr.Dataset, requested: _Codes | None
+) -> tuple[list[SignalPair], dict[str, _Codes]]:
+    """Keep one code/phase choice per GPS satellite for the entire solution."""
+    fallback: _Codes | None
+    if requested is not None:
+        if len(requested) != 4 or not all(key in obs.data_vars for key in requested):
+            raise ValueError("obs_codes must identify four available code and phase variables")
+        pairs = [SignalPair(str(sv)) for sv in obs.sv.values]
+        fallback = requested
+    else:
+        pairs = select_signals(obs, bands=(1, 2), require_code=True)
+        fallback = next(
+            (codes for codes in _DEFAULT_CODE_PRIORITY if all(c in obs for c in codes)), None
+        )
+    choices: dict[str, _Codes] = {}
+    for j, pair in enumerate(pairs):
+        if pair.p1 and pair.p2 and pair.l1 and pair.l2:
+            choices[pair.sv] = (pair.p1, pair.p2, pair.l1, pair.l2)
+        elif fallback is not None:
+            p1, p2, l1, l2 = fallback
+            pairs[j] = SignalPair(pair.sv, l1, l2, p1, p2, F1, F2)
+            choices[pair.sv] = fallback
+    if not choices:
+        raise ValueError("No usable L1/L2 obs-code quadruple in the dataset, supply obs_codes")
+    return pairs, choices
 
 
 def _iono_free_code(p1: np.ndarray, p2: np.ndarray) -> np.ndarray:
@@ -148,7 +169,9 @@ def _aligned_products(
     for start in range(0, selected.size, _PRODUCT_BLOCK):
         indices = selected[start : start + _PRODUCT_BLOCK]
         epochs = times[indices]
-        pos = interpolate_sp3(orbit, epochs, extrapolate=False, max_gap=max_orbit_gap).position.values
+        pos = interpolate_sp3(
+            orbit, epochs, extrapolate=False, max_gap=max_orbit_gap
+        ).position.values
         if clk is None:
             clocks = np.full(pos.shape[:2], np.nan)
         else:
@@ -203,8 +226,10 @@ def _coarse_position(
         keep = (
             np.isfinite(xyz).all(axis=1)
             & np.isfinite(clocks)
-            & np.isfinite(p1) & (p1 > 0)
-            & np.isfinite(p2) & (p2 > 0)
+            & np.isfinite(p1)
+            & (p1 > 0)
+            & np.isfinite(p2)
+            & (p2 > 0)
         )
         if keep.sum() < 4:
             continue
@@ -225,7 +250,9 @@ def _coarse_position(
         design = np.column_stack((los / distance[:, None], np.ones(distance.size)))
         if np.linalg.matrix_rank(design) == 4:
             return guess
-    raise ValueError("initial position requires at least four independent GPS code pairs with clocks and orbits")
+    raise ValueError(
+        "initial position requires at least four independent GPS code pairs with clocks and orbits"
+    )
 
 
 def ppp_solve(
@@ -274,9 +301,10 @@ def ppp_solve(
         With a missing or all-zero prior, initialize from the first
         epoch with four independent clock-corrected dual-code observations.
     obs_codes:
-        ``(code1, code2, phase1, phase2)`` to use. If omitted, the
-        first all-present quadruple from :data:`_DEFAULT_CODE_PRIORITY`
-        is picked.
+        ``(code1, code2, phase1, phase2)`` to force on every GPS satellite.
+        The default maximizes simultaneous L1/L2 phase and code coverage
+        separately per satellite in the selected epochs. Matching tracking
+        modes are preferred on ties. Both 2- and 3-character codes work.
     sigma_code, sigma_phase:
         Iono-free code and phase 1-sigma measurement noise (m). Defaults
         1.0 m and 5 mm.
@@ -344,7 +372,9 @@ def ppp_solve(
         ``{"position": (x, y, z) ECEF in m, "lla": (lat, lon, alt),
         "clock_bias_s": float, "position_sigma_m": (sx, sy, sz),
         "n_epochs": int, "trace": list[dict] | None,
-        "obs_codes": tuple, "filter": StaticPPPFilter}``. Each entry
+        "obs_codes": tuple, "obs_codes_by_sv": dict, "filter": StaticPPPFilter}``.
+        ``obs_codes`` reports the first selected tuple for compatibility.
+        Consult ``obs_codes_by_sv`` for the exact per-satellite choices. Each entry
         of ``trace`` contains ``epoch``, ``position``, ``clock_bias_s`` and
         ``n_used`` (satellites contributing measurements), plus
         ``ambiguity_resets`` listing interrupted tracks. Epochs without
@@ -357,16 +387,10 @@ def ppp_solve(
         if the SP3 / CLK time ranges do not overlap the obs window,
         or if no initial station position can be determined.
     """
-    codes = obs_codes or _pick_obs_codes(obs)
-    if codes is None:
-        raise ValueError(
-            "No usable L1/L2 obs-code quadruple in the dataset; supply obs_codes=..."
-        )
     if clk is None and ssr is None:
         raise ValueError("PPP requires CLK or SSR clock corrections")
     if sp3.sizes["time"] == 0:
         raise ValueError("empty SP3 orbit time axis")
-    code1_name, code2_name, _, _ = codes
 
     # Restrict to GPS SVs - the iono-free L1/L2 frequencies above are
     # GPS-specific. Multi-GNSS PPP is a separate module.
@@ -383,7 +407,7 @@ def ppp_solve(
         if approx is None:
             approx = obs.attrs.get("approx_position")
         if approx is not None and len(approx) == 3:
-            initial_position_ecef = tuple(float(x) for x in approx)
+            initial_position_ecef = (float(approx[0]), float(approx[1]), float(approx[2]))
         else:
             initial_position_ecef = (0.0, 0.0, 0.0)
 
@@ -414,45 +438,53 @@ def ppp_solve(
     if max_epochs is not None and max_epochs <= 0:
         raise ValueError("max_epochs must be positive")
     subset = obs.isel(time=slice(max_epochs), sv=gps_indices)
-    c1, c2, l1, l2 = (subset[name].transpose("time", "sv").values for name in codes)
+    pairs, choices = _gps_signals(subset, obs_codes)
+    c1, c2, l1, l2 = (signal_values(subset, pairs, role) for role in ("p1", "p2", "l1", "l2"))
     times = subset.time.values.astype("datetime64[ns]", copy=False)
     if np.isnat(times).any() or (times[1:] < times[:-1]).any():
         raise ValueError("observation times must be valid and in chronological order")
+    if max_phase_gap is not None and (max_phase_gap <= 0 or not np.isfinite(max_phase_gap)):
+        raise ValueError("max_phase_gap must be positive and finite")
+    arcs = phase_arcs(subset, pairs, max_gap_s=max_phase_gap, phases=(l1, l2))
+    bias_keys = [
+        (j, sv, choices[sv][0], choices[sv][1]) for j, sv in enumerate(gps_svs) if sv in choices
+    ]
     if not prior.any():
         # The coarse pass runs without elevation masking. Once initialized,
         # the real pass starts over, now using the correct receiver frame
         # for flight time and elevation in the very first update.
         approximate = _aligned_products(
-            sp3, clk, times, gps_svs, scale, ssr, max_clock_gap, max_orbit_gap,
-            receiver=flt, light_time=False, relativity=False,
+            sp3,
+            clk,
+            times,
+            gps_svs,
+            scale,
+            ssr,
+            max_clock_gap,
+            max_orbit_gap,
+            receiver=flt,
+            light_time=False,
+            relativity=False,
         )
         flt.x[:3] = _coarse_position(approximate, c1, c2)
         del approximate
-    if max_phase_gap is None:
-        steps = np.diff(times) / np.timedelta64(1, "s")
-        steps = steps[steps > 0]
-        max_phase_gap = float(1.5 * np.median(steps)) if steps.size else np.inf
-    elif max_phase_gap <= 0 or not np.isfinite(max_phase_gap):
-        raise ValueError("max_phase_gap must be positive and finite")
-
-    slips = np.zeros((times.size, n_sv), dtype=bool)
-    if "epoch_flag" in subset:
-        slips[subset["epoch_flag"].values == 1] = True
-    half_cycle = np.zeros_like(slips)
-    for phase in codes[2:]:
-        if phase + "lli" in subset:
-            lli = subset[phase + "lli"].transpose("time", "sv").values
-            bits = np.where(np.isfinite(lli), lli, 0).astype(np.uint8)
-            slips |= (bits & 1) != 0
-            half_cycle |= (bits & 2) != 0
     tracking = np.zeros(n_sv, dtype=bool)
     last_index = -1
     trace: list[dict[str, Any]] = []
     last_time: np.datetime64 | None = None
     wind_up_cycles: dict[int, float] = {}
     for k, epoch, sv_ecef, sat_clock_s in _aligned_products(
-        sp3, clk, times, gps_svs, scale, ssr, max_clock_gap, max_orbit_gap,
-        receiver=flt, light_time=apply_light_time, relativity=apply_relativity,
+        sp3,
+        clk,
+        times,
+        gps_svs,
+        scale,
+        ssr,
+        max_clock_gap,
+        max_orbit_gap,
+        receiver=flt,
+        light_time=apply_light_time,
+        relativity=apply_relativity,
     ):
         # Per-band raw observations (m).
         pr1 = c1[k].astype(float)
@@ -464,8 +496,7 @@ def ppp_solve(
         # observations. Exclude them before biases turn them nonzero.
         pr1[pr1 <= 0] = np.nan
         pr2[pr2 <= 0] = np.nan
-        ph1_m[(ph1_m == 0) | half_cycle[k]] = np.nan
-        ph2_m[ph2_m == 0] = np.nan
+        ph1_m[~arcs.valid[k]] = np.nan
 
         # Geometry at the current iterate.
         rx_guess = np.array(flt.position)
@@ -492,22 +523,26 @@ def ppp_solve(
         # band's pseudorange (RTCM 1059-style; sign convention is
         # pr_precise = pr_raw + bias, so subtracting cancels it back).
         if ssr is not None:
-            for j, sv in enumerate(gps_svs):
+            for j, sv, code1_name, code2_name in bias_keys:
                 pr1[j] -= ssr.code_bias_m(sv, code1_name)
                 pr2[j] -= ssr.code_bias_m(sv, code2_name)
 
         # DCB: add satellite (and optional receiver) OSB to each band.
         if dcb_records is not None:
-            for j, sv in enumerate(gps_svs):
+            for j, sv, code1_name, code2_name in bias_keys:
                 b_sv1 = get_bias(dcb_records, prn=sv, obs1=code1_name, epoch=epoch) or 0.0
                 b_sv2 = get_bias(dcb_records, prn=sv, obs1=code2_name, epoch=epoch) or 0.0
                 pr1[j] += b_sv1
                 pr2[j] += b_sv2
                 if station_id:
-                    b_rx1 = get_bias(dcb_records, station=station_id,
-                                     obs1=code1_name, epoch=epoch) or 0.0
-                    b_rx2 = get_bias(dcb_records, station=station_id,
-                                     obs1=code2_name, epoch=epoch) or 0.0
+                    b_rx1 = (
+                        get_bias(dcb_records, station=station_id, obs1=code1_name, epoch=epoch)
+                        or 0.0
+                    )
+                    b_rx2 = (
+                        get_bias(dcb_records, station=station_id, obs1=code2_name, epoch=epoch)
+                        or 0.0
+                    )
                     pr1[j] += b_rx1
                     pr2[j] += b_rx2
 
@@ -521,7 +556,11 @@ def ppp_solve(
                 sat_x, sat_y = _nominal_sat_body_axes(sv_ecef[j], sun_unit)
                 los = sv_ecef[j] - rx_guess
                 wind_up_cycles[j] = phase_wind_up_correction(
-                    sat_x, sat_y, rx_x, rx_y, los,
+                    sat_x,
+                    sat_y,
+                    rx_x,
+                    rx_y,
+                    los,
                     previous_cycles=wind_up_cycles.get(j, 0.0),
                 )
             # Wind-up affects only the phase observation; apply to each
@@ -543,17 +582,14 @@ def ppp_solve(
                 w = gpt2w(gpt2w_grid, lat, lon, epoch, altitude_m=alt)
                 # ZHD: Saastamoinen-Davis hydrostatic delay at zenith.
                 cos_2lat = np.cos(2 * np.deg2rad(lat))
-                zhd = 0.0022768 * w["pressure_hpa"] / (
-                    1.0 - 0.00266 * cos_2lat - 0.00028e-3 * alt
-                )
+                zhd = 0.0022768 * w["pressure_hpa"] / (1.0 - 0.00266 * cos_2lat - 0.00028e-3 * alt)
                 # ZWD: Saastamoinen wet at zenith, using GPT2w's e_hpa.
                 zwd = 0.002277 * (1255.0 / w["temperature_k"] + 0.05) * w["e_hpa"]
                 doy = epoch.timetuple().tm_yday
                 for j in range(n_sv):
                     if not np.isfinite(elev_deg[j]) or elev_deg[j] <= 0:
                         continue
-                    m_h, m_w = vmf1(w["a_h"], w["a_w"], float(elev_deg[j]),
-                                    lat, alt, doy)
+                    m_h, m_w = vmf1(w["a_h"], w["a_w"], float(elev_deg[j]), lat, alt, doy)
                     tropo_m[j] = m_h * zhd + m_w * zwd
             else:
                 for j in range(n_sv):
@@ -579,10 +615,10 @@ def ppp_solve(
         # A phase ambiguity only remains valid on one continuous arc.
         # Reset at the first missing phase as well as on an explicit slip.
         active_phase = np.isfinite(ph_if)
-        if dt > max_phase_gap or k > last_index + 1:
+        if k > last_index + 1:
             reset = np.flatnonzero(tracking)
         else:
-            reset = np.flatnonzero(tracking & (slips[k] | ~active_phase))
+            reset = np.flatnonzero(tracking & (arcs.start[k] | ~active_phase))
         if reset.size:
             flt.reset_ambiguities(reset)
         tracking = active_phase
@@ -591,13 +627,15 @@ def ppp_solve(
         flt.update(sv_ecef, sat_clock_s, pr_if, ph_if, tropo_m=tropo_m)
 
         last_time = times[k]
-        trace.append({
-            "epoch": epoch,
-            "n_used": int(usable.sum()),
-            "ambiguity_resets": [gps_svs[j] for j in reset],
-            "position": flt.position,
-            "clock_bias_s": flt.clock_bias_s,
-        })
+        trace.append(
+            {
+                "epoch": epoch,
+                "n_used": int(usable.sum()),
+                "ambiguity_resets": [gps_svs[j] for j in reset],
+                "position": flt.position,
+                "clock_bias_s": flt.clock_bias_s,
+            }
+        )
 
     if not trace:
         raise ValueError("no usable observations with overlapping SP3 orbit and CLK or SSR clock")
@@ -614,7 +652,8 @@ def ppp_solve(
         "position_sigma_m": tuple(float(x) for x in sigma),
         "n_epochs": len(trace),
         "trace": trace,
-        "obs_codes": codes,
+        "obs_codes": next(iter(choices.values())),
+        "obs_codes_by_sv": choices,
         "filter": flt,
     }
 
@@ -633,11 +672,13 @@ def _epoch_seconds_of_week(epoch: datetime) -> float:
     # Python: Monday=0; GPS week starts Sunday 00:00 UTC. Shift to make
     # Sunday=0.
     weekday = (epoch.weekday() + 1) % 7
-    return (weekday * 86400.0
-            + epoch.hour * 3600.0
-            + epoch.minute * 60.0
-            + epoch.second
-            + epoch.microsecond * 1e-6)
+    return (
+        weekday * 86400.0
+        + epoch.hour * 3600.0
+        + epoch.minute * 60.0
+        + epoch.second
+        + epoch.microsecond * 1e-6
+    )
 
 
 def _sun_ecef_unit(epoch: datetime) -> np.ndarray:
@@ -662,14 +703,18 @@ def _sun_ecef_unit(epoch: datetime) -> np.ndarray:
     gmst_h = (18.697374558 + 24.06570982441908 * d) % 24.0
     gmst = gmst_h * np.pi / 12.0
     cg, sg = np.cos(gmst), np.sin(gmst)
-    return np.array([
-        cg * eci[0] + sg * eci[1],
-        -sg * eci[0] + cg * eci[1],
-        eci[2],
-    ])
+    return np.array(
+        [
+            cg * eci[0] + sg * eci[1],
+            -sg * eci[0] + cg * eci[1],
+            eci[2],
+        ]
+    )
 
 
-def _nominal_sat_body_axes(sat_pos: np.ndarray, sun_unit: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def _nominal_sat_body_axes(
+    sat_pos: np.ndarray, sun_unit: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
     """Return (e_x, e_y) of the nominal-yaw satellite body frame in ECEF.
 
     Body z points to Earth, y is along the solar-panel axis (perpendicular
