@@ -130,8 +130,8 @@ class BroadcastEphemeris:
         if not rows.size:
             return
         allowed = np.ones(rows.size, dtype=bool)
-        if "message_type" in nav:
-            allowed &= rows.get("message_type") == message_type
+        if rows.message is not None:
+            allowed &= rows.message == message_type
             if not allowed.any():
                 return
         elif message_type != "LNAV":

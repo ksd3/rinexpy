@@ -187,3 +187,34 @@ def test_beidou_ecef_including_geostationary_rotation(path, sv, message, at_cloc
     shifted = selected.assign_coords(time=selected.time + np.timedelta64(423125, "ms"))
     for row in (shifted, shifted.assign_coords(message_type=message)):
         np.testing.assert_allclose(keplerian2ecef(row), later, atol=1e-5, rtol=0)
+
+
+@pytest.mark.parametrize("message", ["CNV1", "CNV2", "CNV3"])
+def test_beidou_civil_derivatives_and_week_resolution(message):
+    path = fixture("ELKO00USA_R_20182100000_01D_MN.rnx.gz")
+    nav = rp.rinexnav3(path, records=True)
+    legacy = nav.isel(record=np.flatnonzero(nav.sv.values == "C07")[0])
+    modern = legacy.drop_vars("BDTWeek").assign_coords(
+        message_type=message, time=legacy.time + np.timedelta64(423125, "ms")
+    )
+    modern["ADot"] = -0.002301692962646
+    modern["DeltaNDot"] = 2.644240305053e-14
+    # Some DLR CNV2 uploads of the same orbit have contradictory SatType
+    # values. These civil data use the MEO/IGSO equations.
+    modern["SatType"] = 1.0
+    # 50-digit scalar calculation of BDS-SIS-ICD-B1C-1.0 Table 7-9.
+    np.testing.assert_allclose(
+        keplerian2ecef(modern),
+        [-16712856.212989949, 21421054.032370042, 32279243.34447696],
+        rtol=0,
+        atol=1e-5,
+    )
+
+    # Saturday's Toe with a clock one second into Sunday, week 656.
+    previous = legacy.assign_coords(time=np.datetime64("2018-07-29T00:00:01", "ns"))
+    previous["Toe"] = 604799.0
+    previous["BDTWeek"] = 655.0
+    shared = previous.drop_vars("BDTWeek").assign_coords(message_type=message)
+    shared["ADot"] = 0.0
+    shared["DeltaNDot"] = 0.0
+    np.testing.assert_array_equal(keplerian2ecef(shared), keplerian2ecef(previous))

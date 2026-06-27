@@ -18,6 +18,8 @@ References
   https://files.igs.org/pub/data/format/rinex_4.02.pdf
 - BDS-SIS-ICD-B1I-1.0, pp. 33-34 (MEO, IGSO and GEO transformations)
   https://www.unavco.org/help/glossary/docs/ICD_BeiDou_1.0_%282012%29_en.pdf
+- BDS-SIS-ICD-B1C-1.0, Table 7-9 (modern MEO/IGSO)
+  https://labsticc.univ-ubs.fr/nb_ldpc/matrices/BeiDou_2017_B1C.pdf
 - ASCE manual chapter Ap03:
   https://ascelibrary.org/doi/pdf/10.1061/9780784411506.ap03
 - Schwarz (2014), Keplerian Orbit Elements -> Cartesian State Vectors:
@@ -101,6 +103,10 @@ class _OrbitRows:
             self._axes = {key: idx[gps] for key, idx in self._axes.items()}
         self.index = tuple(self._axes.values())
         self.toc = self.get("time").astype("datetime64[ns]", copy=False)
+        self.message = self.get("message_type") if "message_type" in self._variables else None
+        self.modern_bds = None
+        if self.message is not None and not gps_only:
+            self.modern_bds = (self.system == "C") & np.isin(self.message, ("CNV1", "CNV2", "CNV3"))
 
     def get(self, name: str, default: float | None = None) -> np.ndarray:
         """Read a data field or coordinate in broadcast order."""
@@ -135,11 +141,11 @@ class _OrbitRows:
             + week[valid].astype("timedelta64[W]")
             + np.rint(toe[valid] * 1e9).astype("timedelta64[ns]")
         )
-        if "message_type" in self._variables:
+        if self.message is not None:
             # CNAV/CNAV-2 store Top and WnOp, which describe prediction
             # time. Toe is the clock epoch. NavIC L1NV likewise uses one
             # shared clock/orbit epoch and stores IODEC in the Toe slot.
-            message = self.get("message_type")
+            message = self.message
             shared = (
                 ((self.system == "G") | (self.system == "J"))
                 & ((message == "CNAV") | (message == "CNV2"))
@@ -147,6 +153,15 @@ class _OrbitRows:
             ref[shared] = self.toc[shared]
             within_week = (ref[shared] - _GPS_EPOCH) % np.timedelta64(7, "D")
             toe[shared] = within_week / np.timedelta64(1, "s")
+        if self.modern_bds is not None:
+            # A BeiDou civil message carries Toe but no continuous BDT
+            # week. Resolve it to the week nearest the BDT clock epoch.
+            civil = self.modern_bds & (toe >= 0) & (toe <= _WEEK_S) & ~np.isnat(self.toc)
+            within_week = (self.toc[civil] - _GPS_EPOCH) % np.timedelta64(7, "D")
+            delta = toe[civil] - within_week / np.timedelta64(1, "s")
+            delta[delta > _WEEK_S / 2] -= _WEEK_S
+            delta[delta < -_WEEK_S / 2] += _WEEK_S
+            ref[civil] = self.toc[civil] + np.rint(delta * 1e9).astype("timedelta64[ns]")
         return ref, toe
 
 
@@ -227,8 +242,9 @@ def keplerian2ecef(
         a NAV reader. GPS, Galileo, QZSS and NavIC legacy messages use the
         Keplerian elements and continuous RINEX week. GPS/QZSS CNAV and
         CNV2, and NavIC L1NV, share one clock and orbit epoch. GLONASS
-        and SBAS report ECEF directly. BeiDou D1 and D2 use BDT and
-        CGCS2000. RINEX 3 lacks the D1/D2 tag, so low-inclination
+        and SBAS report ECEF directly. BeiDou D1, D2 and CNV1/2/3 use
+        BDT and the BeiDou rotation rate. Civil BeiDou messages use
+        the MEO/IGSO orbit model. RINEX 3 lacks the D1/D2 tag, so low-inclination
         orbits (below 20 degrees) with a semi-major axis above
         36,000 km use the BeiDou geostationary transformation.
         The ``sv`` coordinate identifies each system in a mixed file.
@@ -279,10 +295,15 @@ def keplerian2ecef(
         # Use the orbital family when message tags are absent. Individual
         # PRNs can be reassigned to a different spacecraft over time.
         geo = bds & (orbit["sqrtA"] > 6000) & (np.abs(orbit["Io"]) < np.deg2rad(20))
-        if "message_type" in sv:
-            message = rows.get("message_type")
-            geo[message == "D1"] = False
-            geo[message == "D2"] = True
+        if rows.message is not None:
+            geo[rows.message == "D1"] = False
+            geo[rows.message == "D2"] = True
+        if rows.modern_bds is not None and rows.modern_bds.any():
+            # Civil BDS messages describe MEO/IGSO orbits, even when
+            # receivers disagree on the SatType of a duplicate record.
+            geo[rows.modern_bds] = False
+            for name in ("ADot", "DeltaNDot"):
+                orbit[name] = np.where(rows.modern_bds, rows.get(name, np.nan), 0.0)
     x, y, z, _ = _position(orbit, tk, toe, gm, earth_rate, geo)
 
     def component(name: str, values: np.ndarray) -> xr.DataArray:
