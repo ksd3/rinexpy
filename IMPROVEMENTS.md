@@ -73,6 +73,7 @@
 20. **Stream the optional RNXCMP decoder.** Without an updated native wheel, file inputs can pass through the compressor package’s decoder in bounded blocks. On CEBR this cut time to the first chunk from 184 to 2.88 ms and traced Python allocations from 92.7 to 0.42 MiB. External process memory is outside that measurement. Stopping 120 readers early across four workers left no child processes, worker threads or extra open descriptors.
 21. **Skip repeated file detection.** `load` now passes the detected version directly to the same helpers as `rinexobs` and `rinexnav`. This removes a redundant open, seek and compression check. Repeated reads of the small AB43 ZIP fell from 1.67 to 1.59 ms.
 22. **Update compact satellite fields in place in the native extension.** Reusing character and decimal storage reduced an expanded CEBR stream scan from 93.6 to 85.4 ms. A filtered GPS C1C load from the gzip archive fell from 148 to 138 ms. These are seven-run warm medians.
+23. **Stop checking RINEX 2 rows once every epoch and satellite is represented.** Testing the underlying arrays avoids building an xarray object for every observation code. A single reusable mask covers all fields. On expanded AB43 with indicators, median read time fell from 1.53 to 1.22 ms across seven batches of 50 reads with the same signal selection.
 
 ## Correctness and interoperability
 

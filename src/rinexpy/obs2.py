@@ -216,11 +216,20 @@ def _assemble_obs2(
         obs = assemble_observations([group], times, names)
         # Only keep epochs and satellites containing a selected value.
         # In particular, a narrow signal mask can remove a constellation.
-        seen = np.zeros((len(times), len(group.satellites)), dtype=bool)
-        for variable in obs.data_vars.values():
-            seen |= ~np.isnan(variable.values)
-        keep_time = seen.any(axis=1)
-        keep_sv = seen.any(axis=0)
+        # Direct access avoids building a DataArray and coordinate map
+        # for every field. Once both axes are populated no later field
+        # can change the selection.
+        arrays = obs.variables
+        keep_time = np.zeros(len(times), dtype=bool)
+        keep_sv = np.zeros(len(group.satellites), dtype=bool)
+        valid = np.empty((keep_time.size, keep_sv.size), dtype=bool)
+        for name in dict.fromkeys(names):
+            np.isnan(arrays[name].values, out=valid)
+            np.logical_not(valid, out=valid)
+            keep_time |= valid.any(axis=1)
+            keep_sv |= valid.any(axis=0)
+            if keep_time.all() and keep_sv.all():
+                break
         if not keep_time.all() or not keep_sv.all():
             obs = obs.isel(time=keep_time, sv=keep_sv)
         # Keep receiver metadata aligned with the actual output times,
