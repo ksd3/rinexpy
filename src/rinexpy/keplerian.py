@@ -16,6 +16,8 @@ References
   https://www.isro.gov.in/media_isro/pdf/SateliteNavigation/NavIC_SPS_ICD_L1_final.pdf
 - RINEX 4.02, Tables A10-A11, A20-A21 and A31 (modern clock epochs)
   https://files.igs.org/pub/data/format/rinex_4.02.pdf
+- BDS-SIS-ICD-B1I-1.0, pp. 33-34 (MEO, IGSO and GEO transformations)
+  https://www.unavco.org/help/glossary/docs/ICD_BeiDou_1.0_%282012%29_en.pdf
 - ASCE manual chapter Ap03:
   https://ascelibrary.org/doi/pdf/10.1061/9780784411506.ap03
 - Schwarz (2014), Keplerian Orbit Elements -> Cartesian State Vectors:
@@ -28,9 +30,11 @@ import numpy as np
 import xarray as xr
 
 # Gravitational parameters are specific to each broadcast model, in m³/s².
-_GM = 3.986004418e14  # Galileo
+_GM = 3.986004418e14  # Galileo and BeiDou
 _GPS_GM = 3.986005e14  # GPS
 _OMEGA_E = 7.2921151467e-5  # [rad s^-1]    Earth's mean angular velocity
+_BDS_OMEGA_E = 7.2921150e-5  # CGCS2000
+_BDS_GEO_TILT = np.deg2rad(5)
 _GPS_EPOCH = np.datetime64("1980-01-06", "ns")
 _WEEK_S = 604800
 _ORBIT_FIELDS = (
@@ -118,6 +122,11 @@ class _OrbitRows:
             if name in self._variables:
                 selected = self.system == code
                 week[selected] = self.get(name)[selected]
+        if "BDTWeek" in self._variables:
+            # BeiDou time labels and Toe both use BDT. Its calendar
+            # origin, 1 January 2006, is 1356 weeks after 6 January 1980.
+            bds = self.system == "C"
+            week[bds] = self.get("BDTWeek")[bds] + 1356
         toe = self.get("Toe", np.nan).astype(float, copy=False)
         valid = (week >= 0) & (week < 15000) & (toe >= 0) & (toe <= _WEEK_S)
         ref = np.full(week.shape, np.datetime64("NaT", "ns"))
@@ -146,6 +155,8 @@ def _position(
     tk: np.ndarray,
     toe: np.ndarray,
     gm: float | np.ndarray = _GPS_GM,
+    earth_rate: float | np.ndarray = _OMEGA_E,
+    geo: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Broadcast position and sin(E) for the relativistic clock term."""
     a = orbit["sqrtA"] ** 2
@@ -177,7 +188,12 @@ def _position(
     u = phi + orbit["Cuc"] * cos2p + orbit["Cus"] * sin2p
     i = orbit["Io"] + orbit["IDOT"] * tk + orbit["Cic"] * cos2p + orbit["Cis"] * sin2p
     r = a * (1 - e * cos_e) + orbit["Crc"] * cos2p + orbit["Crs"] * sin2p
-    node = orbit["Omega0"] + (orbit["OmegaDot"] - _OMEGA_E) * tk - _OMEGA_E * toe
+    node_rate = orbit["OmegaDot"] - earth_rate
+    if geo is not None:
+        # BeiDou GEO elements first define an inertial frame. Its
+        # rotation to CGCS2000 is applied after the orbital plane tilt.
+        node_rate[geo] = orbit["OmegaDot"][geo]
+    node = orbit["Omega0"] + node_rate * tk - earth_rate * toe
     x_orbit = r * np.cos(u)
     y_orbit = r * np.sin(u)
     y_cos_i = y_orbit * np.cos(i)
@@ -186,6 +202,16 @@ def _position(
     x = x_orbit * cos_node - y_cos_i * sin_node
     y = x_orbit * sin_node + y_cos_i * cos_node
     z = y_orbit * np.sin(i)
+    if geo is not None:
+        # Rz(omega_e * tk) Rx(-5 degrees), BDS-SIS-ICD-B1I-1.0, p. 34.
+        angle = _BDS_OMEGA_E * tk[geo]
+        cos_t, sin_t = np.cos(angle), np.sin(angle)
+        cos_i, sin_i = np.cos(_BDS_GEO_TILT), np.sin(_BDS_GEO_TILT)
+        local_x = x[geo]
+        tilted_y = y[geo] * cos_i - z[geo] * sin_i
+        z[geo] = y[geo] * sin_i + z[geo] * cos_i
+        x[geo] = local_x * cos_t + tilted_y * sin_t
+        y[geo] = tilted_y * cos_t - local_x * sin_t
     return x, y, z, sin_e
 
 
@@ -201,7 +227,10 @@ def keplerian2ecef(
         a NAV reader. GPS, Galileo, QZSS and NavIC legacy messages use the
         Keplerian elements and continuous RINEX week. GPS/QZSS CNAV and
         CNV2, and NavIC L1NV, share one clock and orbit epoch. GLONASS
-        and SBAS report ECEF directly.
+        and SBAS report ECEF directly. BeiDou D1 and D2 use BDT and
+        CGCS2000. RINEX 3 lacks the D1/D2 tag, so low-inclination
+        orbits (below 20 degrees) with a semi-major axis above
+        36,000 km use the BeiDou geostationary transformation.
         The ``sv`` coordinate identifies each system in a mixed file.
         If missing, a single-system ``svtype`` attribute is required.
 
@@ -218,7 +247,7 @@ def keplerian2ecef(
         If a satellite system is unsupported or cannot be identified.
     """
     systems = _systems(sv)
-    unsupported = systems.difference("GERSJI")
+    unsupported = systems.difference("GERSJIC")
     if unsupported:
         raise ValueError(f"unsupported satellite system {sorted(unsupported)}")
     if not systems and not sv.data_vars and 0 in sv.sizes.values():
@@ -240,8 +269,21 @@ def keplerian2ecef(
     rows = _OrbitRows(sv)
     ref, toe = rows.reference()
     tk = (rows.toc - ref) / np.timedelta64(1, "s")
-    gm = np.where(rows.system == "E", _GM, _GPS_GM)
-    x, y, z, _ = _position(rows.elements(), tk, toe, gm)
+    orbit = rows.elements()
+    bds = rows.system == "C"
+    gm = np.where((rows.system == "E") | bds, _GM, _GPS_GM)
+    earth_rate: float | np.ndarray = _OMEGA_E
+    geo = None
+    if "C" in systems:
+        earth_rate = np.where(bds, _BDS_OMEGA_E, _OMEGA_E)
+        # Use the orbital family when message tags are absent. Individual
+        # PRNs can be reassigned to a different spacecraft over time.
+        geo = bds & (orbit["sqrtA"] > 6000) & (np.abs(orbit["Io"]) < np.deg2rad(20))
+        if "message_type" in sv:
+            message = rows.get("message_type")
+            geo[message == "D1"] = False
+            geo[message == "D2"] = True
+    x, y, z, _ = _position(orbit, tk, toe, gm, earth_rate, geo)
 
     def component(name: str, values: np.ndarray) -> xr.DataArray:
         if name in sv:

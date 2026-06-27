@@ -156,3 +156,34 @@ def test_modern_shared_clock_epoch_is_not_prediction_time(system, message):
     np.testing.assert_array_equal(keplerian2ecef(modern), expected)
     mixed = xr.concat([gps.assign_coords(message_type=("record", ["LNAV"])), modern], dim="record")
     np.testing.assert_array_equal(keplerian2ecef(mixed), np.repeat(expected, 2, axis=1))
+
+
+@pytest.mark.parametrize(
+    ("path", "sv", "message", "at_clock", "later"),
+    [
+        (
+            "ELKO00USA_R_20182100000_01D_MN.rnx.gz",
+            "C07",
+            "D1",
+            [-16206737.48440348, 21418425.57299966, 32549205.71736988],
+            [-16712856.50947586, 21421054.56528415, 32279244.11190501],
+        ),
+        (
+            "VILL00ESP_R_20181700000_01D_MN.rnx.gz",
+            "C05",
+            "D2",
+            [21894312.31505702, 36011834.5928688, -988006.2255585329],
+            [21893221.28691176, 36011650.7792098, -999403.7692040615],
+        ),
+    ],
+)
+def test_beidou_ecef_including_geostationary_rotation(path, sv, message, at_clock, later):
+    """RTKLIB 71db0ffa eph2pos at Toc and Toc+423.125 s, using BDT clock labels."""
+    nav = rp.rinexnav3(fixture(path), records=True)
+    xyz = np.stack(keplerian2ecef(nav), axis=1)
+    idx = np.flatnonzero(nav.sv.values == sv)[0]
+    np.testing.assert_allclose(xyz[idx], at_clock, atol=1e-5, rtol=0)
+    selected = nav.isel(record=idx)
+    shifted = selected.assign_coords(time=selected.time + np.timedelta64(423125, "ms"))
+    for row in (shifted, shifted.assign_coords(message_type=message)):
+        np.testing.assert_allclose(keplerian2ecef(row), later, atol=1e-5, rtol=0)
