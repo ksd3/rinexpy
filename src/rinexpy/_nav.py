@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -141,9 +141,26 @@ class NavBatch:
             return values
 
 
-def _datetime64(times: list[datetime]) -> np.ndarray:
-    ns = np.fromiter(map(datetime_to_ns, times), np.int64, count=len(times))
+def _datetime64(times: list[datetime], *, repeated: bool = False) -> np.ndarray:
+    convert: Callable[[datetime], int] = datetime_to_ns
+    if repeated and len(times) >= 32:
+        # A GPS file may have hundreds of messages but only a few dozen
+        # clock epochs. A sparse SBAS stream can have one epoch per record.
+        unique = set(times)
+        if len(unique) * 3 < len(times) * 2:
+            convert = {epoch: datetime_to_ns(epoch) for epoch in unique}.__getitem__
+    ns = np.fromiter(map(convert, times), np.int64, count=len(times))
     return ns.view("datetime64[ns]")
+
+
+def _columns(system: str, batch: NavBatch) -> dict[str, np.ndarray]:
+    """Expose named fields as views, scaling GLONASS/SBAS motion once."""
+    columns = dict(zip(batch.fields, batch.decode().T, strict=True))
+    columns.pop("", None)
+    if system[0] in {"R", "S"}:
+        for name in KM_FIELDS:
+            columns[name] *= 1000.0
+    return columns
 
 
 def nav_dataset(
@@ -157,12 +174,26 @@ def nav_dataset(
     shape: tuple[int, ...]
     coords: dict[str, Any]
     indices: dict[str, tuple[np.ndarray, ...]] = {}
-    decoded: dict[str, np.ndarray] = {}
+    decoded: dict[str, dict[str, np.ndarray]] = {}
     for system, batch in batches.items():
         # Release the input as each layout is decoded, before allocating
         # the output grid. Duplicate counters are no longer needed.
         batch.counts.clear()
-        decoded[system] = batch.decode()
+        decoded[system] = _columns(system, batch)
+    if records and len(batches) == 1:
+        # With a single layout, file order is already the result order.
+        # Every column can share the one decoded allocation.
+        system, batch = next(iter(batches.items()))
+        coords = {
+            "time": ("record", _datetime64(batch.times, repeated=True)),
+            "sv": ("record", np.asarray(batch.svs, dtype="U3")),
+        }
+        if message_types:
+            coords["message_type"] = ("record", np.full(len(batch.times), system[1:], dtype=object))
+        return xr.Dataset(
+            {name: ("record", v) for name, v in decoded[system].items()}, coords=coords
+        )
+
     if records:
         n = sum(len(batch.times) for batch in batches.values())
         dims = ("record",)
@@ -172,7 +203,7 @@ def nav_dataset(
         for system, batch in batches.items():
             idx = np.asarray(batch.positions, dtype=np.intp)
             indices[system] = (idx,)
-            epoch_coord[idx] = _datetime64(batch.times)
+            epoch_coord[idx] = _datetime64(batch.times, repeated=True)
             sv_coord[idx] = batch.svs
         coords = {"time": ("record", epoch_coord), "sv": ("record", sv_coord)}
     else:
@@ -190,7 +221,7 @@ def nav_dataset(
 
     # Unnamed padding slots preserve the physical layout without
     # allocating entire grid variables for reserved columns.
-    fields = list(dict.fromkeys(f for key in sorted(batches) for f in batches[key].fields if f))
+    fields = list(dict.fromkeys(name for key in sorted(decoded) for name in decoded[key]))
     buffer = np.full((len(fields), *shape), np.nan)
     data = dict(zip(fields, buffer, strict=True))
     if message_types:
@@ -198,14 +229,10 @@ def nav_dataset(
         # one of a small number of shared strings, including the empty one.
         messages = np.full(shape, "", dtype=object)
         coords["message_type"] = (dims, messages)
-    for key, batch in batches.items():
+    for key in batches:
         if message_types:
             messages[indices[key]] = key[1:]
-        for name, values in zip(batch.fields, decoded.pop(key).T, strict=True):
-            if not name:
-                continue
-            if key[0] in {"R", "S"} and name in KM_FIELDS:
-                values *= 1000.0
+        for name, values in decoded.pop(key).items():
             data[name][indices[key]] = values
 
     return xr.Dataset({name: (dims, values) for name, values in data.items()}, coords=coords)

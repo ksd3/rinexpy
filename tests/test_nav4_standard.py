@@ -383,3 +383,18 @@ def test_direct_nav4_normalizes_bounds_for_both_entry_points(reader):
     assert nav.time.values[0] == dt
     empty = reader(text, tlim=("2024-04-09T02:03:04.000000000001", "2024-04-09T03"))
     assert empty.sizes["time"] == 0
+
+
+def test_single_message_layout_preserves_columns_units_and_duplicate_records():
+    raw = _file(*(_eph("R02", "L1OC", 9) for _ in range(40)))
+    nav = rinexnav4(raw, records=True)
+    assert nav.sizes == {"record": 40}
+    assert "" not in nav
+    assert np.unique(nav.time.values).size == 1
+    assert nav.message_type.values.tolist() == ["L1OC"] * 40
+    assert nav.sv.values.tolist() == ["R02"] * 40
+    np.testing.assert_array_equal(nav.X.values, [4000.0] * 40)
+    np.testing.assert_array_equal(nav.PCX.values, [29.0] * 40)
+    nav.X.values[0] = 123.0
+    assert nav.X.values[1] == 4000.0
+    assert nav.Y.values[0] == 8000.0

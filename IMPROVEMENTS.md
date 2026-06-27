@@ -84,6 +84,7 @@
 26. **Reuse the local slope fit when repairing a single carrier.** A day of one-second samples with a seven-cycle jump every 100 samples took 0.30 ms versus 41.5 ms with a separate least-squares fit per jump. Overlapping fits and gaps are checked against independent fits.
 27. **Decode compact observations into numbers in the native extension.** The same decoder now produces text, numeric samples with optional lock and signal indicators, or advances its state for skipped rows. On 100,000 twelve-signal rows it took 11.7 ms for values or 13.9 ms with indicators versus 28.4 ms to produce text alone.
 28. **Release packed broadcasts before building the grid.** Grouping the text fields by record layout and freeing each buffer as it is processed cut traced peak memory for BRDC2800 from 853 to 369 kB. The compact DLR RINEX 4 sample went from 33.3 to 22.1 MB.
+29. **Avoid copying uniform navigation messages.** A file with one record layout can expose columns as views of the decoded data. Reusing repeated clock epochs also reduces conversion work. BRDC compact reads took 1.64 ms versus 1.75 ms. Individual columns can be strided.
 
 ## Correctness and interoperability
 
