@@ -50,18 +50,19 @@ _MAGIC_LZW = b"\x1f\x9d"
 _LARGE_FILE_THRESHOLD_BYTES = 100_000_000
 
 
-def _is_crinex_stream(stream: IO[str]) -> bool:
-    """Peek at ``stream`` and return whether it begins with a CRINEX header.
+def _compact_version(stream: IO[str]) -> float | None:
+    """Peek at the Compact RINEX version, if present.
 
     The stream is rewound to position 0 on return, so this is non-destructive.
     """
     stream.seek(0)
     try:
-        _, is_crinex = rinex_version(first_nonblank_line(stream))
+        version, is_crinex = rinex_version(first_nonblank_line(stream))
     except ValueError:
-        is_crinex = False
-    stream.seek(0)
-    return is_crinex
+        return None
+    finally:
+        stream.seek(0)
+    return float(version) if is_crinex else None
 
 
 def _decode_crinex(stream: IO[str], *, external: bool = False) -> IO[str]:
@@ -125,7 +126,7 @@ def opener(fn: FileLike, *, header: bool = False) -> Iterator[IO[str]]:
                     fn = cast(IO[str], wrapped)
             if header:
                 fn.seek(0)
-            elif _is_crinex_stream(fn):
+            elif _compact_version(fn) is not None:
                 fn = stack.enter_context(_decode_crinex(fn))
             yield fn
         return
@@ -158,8 +159,10 @@ def opener(fn: FileLike, *, header: bool = False) -> Iterator[IO[str]]:
             binary = raw
 
         stream = stack.enter_context(io.TextIOWrapper(binary, encoding="ascii", errors="ignore"))
-        if not header and _is_crinex_stream(stream):
-            yield stack.enter_context(_decode_crinex(stream, external=True))
+        if not header and (version := _compact_version(stream)) is not None:
+            # Older RNXCMP executables cannot restore the 3.1 picosecond
+            # record. Keep those files in the in-tree decoder.
+            yield stack.enter_context(_decode_crinex(stream, external=version in (1.0, 3.0)))
         else:
             yield stream
 

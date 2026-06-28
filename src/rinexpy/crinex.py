@@ -1,4 +1,4 @@
-"""Decode Compact RINEX 1 and 3 into RINEX observation records.
+"""Decode Compact RINEX 1.0, 3.0 and 3.1 into RINEX observation records.
 
 The character differences describe epoch headers, satellite lists and
 indicators. Numeric differences track receiver clocks and each observation
@@ -7,6 +7,8 @@ channel independently. Only the previous epoch's state is required.
 Y. Hatanaka (2008), A Compression Format and Tools for GNSS Observation
 Data, Appendix 1, Eq. 3 and Appendix 2, Tables A1-A3.
 https://www.gsi.go.jp/common/000045517.pdf
+GSI RNXCMP 4.2.0 release notes, Compact RINEX 3.1 (2025-07-30).
+https://terras.gsi.go.jp/ja/crx2rnx/CHANGES.txt
 """
 
 from __future__ import annotations
@@ -268,6 +270,10 @@ def _iter_crinex(stream: IO[str], *, compact: _CompactRows | None = None) -> Ite
     satellites: dict[str, Any] = {}
     last_ids: str | None = None
     clock: _Series | None = None
+    # The five extra RINEX 4.02 digits are a separate character
+    # difference, independent of the clock. RNXCMP 4.2.0 carries them
+    # across events and full '>' epoch resets, including its -e output.
+    picoseconds = _EpochText() if modern and float(version) == 3.1 else None
     initialized = False
     readline = stream.readline
     while line := readline(_LINE_LIMIT + 1):
@@ -321,7 +327,18 @@ def _iter_crinex(stream: IO[str], *, compact: _CompactRows | None = None) -> Ite
 
         # The clock line is present even when blank. Consuming all blank
         # lines here would silently shift an empty satellite onto its neighbour.
-        token = _record(stream, "receiver clock").strip()
+        token = _record(stream, "receiver clock")
+        if picoseconds is not None:
+            # Only the first space separates the two fields. A leading
+            # space means the clock is absent. Further spaces copy digits.
+            token, _, delta = token.partition(" ")
+            if len(delta) > 5:
+                raise ValueError("overlong CRINEX 3.1 picosecond record")
+            stamp = picoseconds.step(delta)
+            if stamp.strip() and (len(stamp) != 5 or not stamp.isdecimal()):
+                raise ValueError(f"invalid CRINEX 3.1 picosecond record: {stamp!r}")
+        else:
+            token = token.strip()
         head = epoch[:41] if modern else epoch[:32] + ids[:36]
         if token:
             if clock is None:
@@ -329,6 +346,8 @@ def _iter_crinex(stream: IO[str], *, compact: _CompactRows | None = None) -> Ite
             head = head.ljust(41 if modern else 68) + _fixed(clock.step(token), decimals)
         else:
             clock = None
+        if picoseconds is not None and stamp.strip():
+            head = head.ljust(57) + stamp
         if compact is not None:
             compact.pending = True
             yield head.rstrip() + "\n"
