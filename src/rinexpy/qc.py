@@ -500,22 +500,35 @@ def multipath_rms(mp_m: np.ndarray, slips: np.ndarray | None = None) -> float:
         Arc-averaged RMS in meters. NaN if no arc has enough samples.
     """
     (mp,) = _series(mp_m)
-    n = len(mp)
-    if slips is None:
-        boundaries = [0, n]
-    else:
-        slip_idx = np.flatnonzero(_mask(slips, n)).tolist()
-        boundaries = [0, *slip_idx, n]
-    rms: list[float] = []
-    for i in range(len(boundaries) - 1):
-        arc = mp[boundaries[i] : boundaries[i + 1]]
-        arc = arc[np.isfinite(arc)]
-        if arc.size < 2:
-            continue
-        rms.append(float(np.std(arc - arc.mean())))
-    if not rms:
+    starts = np.array([0], dtype=np.intp)
+    if slips is not None:
+        flags = _mask(slips, len(mp))
+        starts = np.r_[0, np.flatnonzero(flags[1:]) + 1]
+    finite = np.isfinite(mp)
+    if not finite.all():
+        # A slip on a missing epoch still separates the observations
+        # before and after it. Drop empty arcs after remapping the starts.
+        keep = np.flatnonzero(finite)
+        mp = mp[keep]
+        starts = np.unique(np.searchsorted(keep, starts))
+        starts = starts[starts < len(mp)]
+    if len(mp) < 2:
         return float("nan")
-    return float(np.mean(rms))
+    if starts.size == 1:
+        return float(np.std(mp - mp[0]))
+
+    counts = np.diff(np.r_[starts, len(mp)])
+    usable = counts >= 2
+    if not usable.any():
+        return float("nan")
+    # Center first on a nearby observation. Directly subtracting squared
+    # moments can lose sub-meter variations on a large ambiguity offset.
+    residual = mp - np.repeat(mp[starts], counts)
+    means = np.add.reduceat(residual, starts) / counts
+    residual -= np.repeat(means, counts)
+    np.square(residual, out=residual)
+    sums = np.add.reduceat(residual, starts)
+    return float(np.sqrt(sums[usable] / counts[usable]).mean())
 
 
 def hatch_filter(

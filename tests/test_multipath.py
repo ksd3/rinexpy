@@ -85,6 +85,30 @@ def test_multipath_rms_returns_nan_on_empty():
     assert np.isnan(multipath_rms(s))
 
 
+def test_multipath_rms_remaps_boundaries_over_missing_epochs_and_empty_arcs():
+    # The two usable arcs have values [1, 3] and [6, 7, 8]. A singleton
+    # and all-empty arcs do not contribute to their equal-weight average.
+    series = np.array([np.nan, 1, 3, np.nan, np.inf, 55, np.nan, 6, 7, 8, np.nan])
+    flags = np.isin(np.arange(len(series)), [0, 3, 4, 6, 10])
+    expected = (1 + np.sqrt(2 / 3)) / 2
+    assert multipath_rms(series, slips=flags) == approx(expected, abs=1e-12)
+    assert np.isnan(multipath_rms(series, slips=np.ones(len(series), dtype=bool)))
+
+
+def test_multipath_rms_large_offsets_matches_independent_arc_statistics():
+    rng = np.random.default_rng(2018)
+    flags = rng.random(50_000) < 0.03
+    offsets = np.where(flags.cumsum() % 2 == 0, -1e12, 1e12)
+    series = offsets + rng.normal(0, 0.005, len(flags))
+    series[rng.random(len(flags)) < 0.4] = np.nan
+    rms = []
+    for arc in np.split(series, np.flatnonzero(flags)):
+        values = arc[np.isfinite(arc)]
+        if len(values) >= 2:
+            rms.append(np.std(values - values[0]))
+    np.testing.assert_allclose(multipath_rms(series, flags), np.mean(rms), atol=1e-14, rtol=0)
+
+
 def test_mp_formulae_match_expected_constants():
     """Spot-check the GPS L1/L2 weight constants vs the textbook values."""
     p1, p2, l1, l2 = _make_synthetic(n=1, code_rms=0, phase_rms=0)
