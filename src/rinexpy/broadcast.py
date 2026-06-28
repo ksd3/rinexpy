@@ -190,6 +190,7 @@ class BroadcastEphemeris:
         max_age_s: float = 7200.0,
         healthy_only: bool = True,
         selection: _Selection = "nearest",
+        velocity: bool = False,
     ) -> dict[str, np.ndarray]:
         """Evaluate GPS broadcasts at one or more GPST transmit times.
 
@@ -217,6 +218,9 @@ class BroadcastEphemeris:
             unknown transmission times. For identical search keys the
             first eligible row in input order wins. Both policies filter
             invalid or disallowed records before checking the selected age.
+        velocity:
+            Return analytic ECEF velocity and the time derivative of the
+            relativistic satellite clock model, using the same ephemeris.
 
         Returns
         -------
@@ -230,6 +234,10 @@ class BroadcastEphemeris:
             known. ``age_s`` is the absolute time since Toe. ``valid`` is a Boolean
             mask for usable positions and clocks. Unknown PRNs, missing
             ephemerides and stale results have False and NaN outputs.
+            With ``velocity=True``, ``velocity_m_per_s`` has the same trailing
+            XYZ axis as position. ``clock_drift_s_per_s`` is in seconds per
+            second. Both rates are local to a single broadcast, so changes
+            between messages do not produce velocity spikes.
         """
         if selection not in ("nearest", "available"):
             raise ValueError("selection must be 'nearest' or 'available'")
@@ -250,6 +258,9 @@ class BroadcastEphemeris:
             "age_s": np.full(shape, np.nan),
             "valid": np.zeros(shape, dtype=bool),
         }
+        if velocity:
+            result["velocity_m_per_s"] = np.full((*shape, 3), np.nan)
+            result["clock_drift_s_per_s"] = np.full(shape, np.nan)
         if self._message_type != "LNAV":
             result["isc_l1ca_s"] = np.full(shape, np.nan)
         if self._empty or not times.size:
@@ -265,11 +276,17 @@ class BroadcastEphemeris:
             return result
         chosen = rows[valid]
         orbit = {name: values[chosen] for name, values in self._orbit.items()}
-        x, y, z, sin_e = _position(orbit, tk[valid], self._toe[chosen])
+        (x, y, z, sin_e), rates = _position(orbit, tk[valid], self._toe[chosen], velocity=velocity)
         dt = (times[valid] - self._toc[chosen]) / np.timedelta64(1, "s")
         af0, af1, af2 = self._clock
         bias = af0[chosen] + dt * (af1[chosen] + dt * af2[chosen])
-        bias += _RELATIVITY * orbit["Eccentricity"] * orbit["sqrtA"] * sin_e
+        relativity = _RELATIVITY * orbit["Eccentricity"] * orbit["sqrtA"]
+        bias += relativity * sin_e
+        if rates is not None:
+            vx, vy, vz, sin_rate = rates
+            drift = af1[chosen] + 2 * dt * af2[chosen] + relativity * sin_rate
+            result["velocity_m_per_s"].reshape(-1, 3)[valid] = np.column_stack((vx, vy, vz))
+            result["clock_drift_s_per_s"].ravel()[valid] = drift
 
         result["position_m"].reshape(-1, 3)[valid] = np.column_stack((x, y, z))
         result["clock_bias_s"].ravel()[valid] = bias
@@ -290,17 +307,24 @@ def broadcast_state(
     healthy_only: bool = True,
     selection: _Selection = "nearest",
     message_type: _GPSMessage = "LNAV",
+    velocity: bool = False,
 ) -> dict[str, np.ndarray]:
     """Return ECEF positions, clocks and ages from GPS at GPST transmit times.
 
     Select ``"LNAV"`` (default), ``"CNAV"`` or ``"CNV2"`` with ``message_type``.
+    Set ``velocity=True`` for ECEF velocity and satellite clock drift.
 
     See :meth:`BroadcastEphemeris.state` for input broadcasting, ephemeris
     selection, units and missing values. Reuse a :class:`BroadcastEphemeris`
     when evaluating multiple epochs or refining light times iteratively.
     """
     return BroadcastEphemeris(nav, message_type=message_type).state(
-        sv, time, max_age_s=max_age_s, healthy_only=healthy_only, selection=selection
+        sv,
+        time,
+        max_age_s=max_age_s,
+        healthy_only=healthy_only,
+        selection=selection,
+        velocity=velocity,
     )
 
 

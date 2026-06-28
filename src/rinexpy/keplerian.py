@@ -165,6 +165,9 @@ class _OrbitRows:
         return ref, toe
 
 
+_OrbitVector = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+
+
 def _position(
     orbit: dict[str, np.ndarray],
     tk: np.ndarray,
@@ -172,8 +175,10 @@ def _position(
     gm: float | np.ndarray = _GPS_GM,
     earth_rate: float | np.ndarray = _OMEGA_E,
     geo: np.ndarray | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Broadcast position and sin(E) for the relativistic clock term."""
+    *,
+    velocity: bool = False,
+) -> tuple[_OrbitVector, _OrbitVector | None]:
+    """ECEF x, y, z, sin(E) and optionally their four time derivatives."""
     a = orbit["sqrtA"] ** 2
     e = orbit["Eccentricity"]
     mean_motion = np.sqrt(gm / (a * a * a)) + orbit["DeltaN"]
@@ -195,39 +200,75 @@ def _position(
         eccentric -= (eccentric - e * np.sin(eccentric) - mean) / (1.0 - e * np.cos(eccentric))
     sin_e = np.sin(eccentric)
     cos_e = np.cos(eccentric)
-    true_anomaly = np.arctan2(np.sqrt(1 - e * e) * sin_e, cos_e - e)
+    beta = np.sqrt(1 - e * e)
+    true_anomaly = np.arctan2(beta * sin_e, cos_e - e)
 
     phi = true_anomaly + orbit["omega"]
     cos2p = np.cos(2 * phi)
     sin2p = np.sin(2 * phi)
     u = phi + orbit["Cuc"] * cos2p + orbit["Cus"] * sin2p
     i = orbit["Io"] + orbit["IDOT"] * tk + orbit["Cic"] * cos2p + orbit["Cis"] * sin2p
-    r = a * (1 - e * cos_e) + orbit["Crc"] * cos2p + orbit["Crs"] * sin2p
+    q = 1 - e * cos_e
+    r = a * q + orbit["Crc"] * cos2p + orbit["Crs"] * sin2p
     node_rate = orbit["OmegaDot"] - earth_rate
     if geo is not None:
         # BeiDou GEO elements first define an inertial frame. Its
         # rotation to CGCS2000 is applied after the orbital plane tilt.
         node_rate[geo] = orbit["OmegaDot"][geo]
     node = orbit["Omega0"] + node_rate * tk - earth_rate * toe
-    x_orbit = r * np.cos(u)
-    y_orbit = r * np.sin(u)
-    y_cos_i = y_orbit * np.cos(i)
+    cos_u, sin_u = np.cos(u), np.sin(u)
+    cos_i, sin_i = np.cos(i), np.sin(i)
+    x_orbit = r * cos_u
+    y_orbit = r * sin_u
+    y_cos_i = y_orbit * cos_i
     cos_node = np.cos(node)
     sin_node = np.sin(node)
     x = x_orbit * cos_node - y_cos_i * sin_node
     y = x_orbit * sin_node + y_cos_i * cos_node
-    z = y_orbit * np.sin(i)
+    z = y_orbit * sin_i
+    rates = None
+    if velocity:
+        # IS-GPS-200N Tables 20-IV and 30-II, sheet 3. Differentiate
+        # M0 + (n + 0.5 * DeltaNDot * tk) * tk for the instantaneous rate.
+        if "DeltaNDot" in orbit:
+            mean_motion += 0.5 * orbit["DeltaNDot"] * tk
+        eccentric_rate = mean_motion / q
+        anomaly_rate = eccentric_rate * beta / q
+        twice = 2 * anomaly_rate
+        i_rate = orbit["IDOT"] + twice * (orbit["Cis"] * cos2p - orbit["Cic"] * sin2p)
+        u_rate = anomaly_rate + twice * (orbit["Cus"] * cos2p - orbit["Cuc"] * sin2p)
+        r_rate = a * e * sin_e * eccentric_rate + twice * (
+            orbit["Crs"] * cos2p - orbit["Crc"] * sin2p
+        )
+        if "ADot" in orbit:
+            r_rate += orbit["ADot"] * q
+        vx_orbit = r_rate * cos_u - y_orbit * u_rate
+        vy_orbit = r_rate * sin_u + x_orbit * u_rate
+        vy_projected = vy_orbit * cos_i - z * i_rate
+        vx = vx_orbit * cos_node - vy_projected * sin_node - y * node_rate
+        vy = vx_orbit * sin_node + vy_projected * cos_node + x * node_rate
+        vz = vy_orbit * sin_i + y_cos_i * i_rate
+        rates = vx, vy, vz, cos_e * eccentric_rate
+
     if geo is not None:
         # Rz(omega_e * tk) Rx(-5 degrees), BDS-SIS-ICD-B1I-1.0, p. 34.
         angle = _BDS_OMEGA_E * tk[geo]
         cos_t, sin_t = np.cos(angle), np.sin(angle)
-        cos_i, sin_i = np.cos(_BDS_GEO_TILT), np.sin(_BDS_GEO_TILT)
-        local_x = x[geo]
-        tilted_y = y[geo] * cos_i - z[geo] * sin_i
-        z[geo] = y[geo] * sin_i + z[geo] * cos_i
-        x[geo] = local_x * cos_t + tilted_y * sin_t
-        y[geo] = tilted_y * cos_t - local_x * sin_t
-    return x, y, z, sin_e
+        cos_tilt, sin_tilt = np.cos(_BDS_GEO_TILT), np.sin(_BDS_GEO_TILT)
+
+        def rotate(axis_x: np.ndarray, axis_y: np.ndarray, axis_z: np.ndarray) -> None:
+            local_x = axis_x[geo]
+            tilted_y = axis_y[geo] * cos_tilt - axis_z[geo] * sin_tilt
+            axis_z[geo] = axis_y[geo] * sin_tilt + axis_z[geo] * cos_tilt
+            axis_x[geo] = local_x * cos_t + tilted_y * sin_t
+            axis_y[geo] = tilted_y * cos_t - local_x * sin_t
+
+        rotate(x, y, z)
+        if rates is not None:
+            rotate(vx, vy, vz)
+            vx[geo] += _BDS_OMEGA_E * y[geo]
+            vy[geo] -= _BDS_OMEGA_E * x[geo]
+    return (x, y, z, sin_e), rates
 
 
 def keplerian2ecef(
@@ -304,7 +345,7 @@ def keplerian2ecef(
             geo[rows.modern_bds] = False
             for name in ("ADot", "DeltaNDot"):
                 orbit[name] = np.where(rows.modern_bds, rows.get(name, np.nan), 0.0)
-    x, y, z, _ = _position(orbit, tk, toe, gm, earth_rate, geo)
+    (x, y, z, _), _ = _position(orbit, tk, toe, gm, earth_rate, geo)
 
     def component(name: str, values: np.ndarray) -> xr.DataArray:
         if name in sv:

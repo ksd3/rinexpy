@@ -273,3 +273,76 @@ def test_message_selection_keeps_simultaneous_uploads_separate():
     assert not broadcast_state(modern.drop_vars("ADot"), "G13", t, message_type="CNAV")["valid"]
     with pytest.raises(ValueError, match="message_type"):
         BroadcastEphemeris(legacy, message_type="D2")
+
+
+@pytest.mark.parametrize(
+    ("message", "expected_velocity", "expected_drift"),
+    [
+        (
+            "LNAV",
+            [2019.1193232317307, 681.0395365851189, 2092.6382998486324],
+            2.7129996059175823e-12,
+        ),
+        (
+            "CNAV",
+            [2019.1169981998507, 681.0378995692764, 2092.639766085783],
+            2.7129993285560683e-12,
+        ),
+        (
+            "CNV2",
+            [2019.1169981998507, 681.0378995692764, 2092.639766085783],
+            2.7129993285560683e-12,
+        ),
+    ],
+)
+def test_analytic_velocity_and_clock_drift(message, expected_velocity, expected_drift):
+    # Independent 50-digit scalar orbits using the complex orbital plane.
+    # Centered differences at +/-1 ns avoid round-off in the reference.
+    nav = rinexnav2(fixture("demo.10n")) if message == "LNAV" else _civil(message)
+    t = np.datetime64("1999-09-02T19:30:00.25")
+    result = broadcast_state(nav, "G13", t, message_type=message, velocity=True)
+    assert result["velocity_m_per_s"].shape == (3,)
+    assert result["clock_drift_s_per_s"].shape == ()
+    np.testing.assert_allclose(result["velocity_m_per_s"], expected_velocity, rtol=0, atol=1e-9)
+    np.testing.assert_allclose(result["clock_drift_s_per_s"], expected_drift, rtol=0, atol=1e-23)
+    positions_only = broadcast_state(nav, "G13", t, message_type=message)
+    assert "velocity_m_per_s" not in positions_only
+    for name, values in positions_only.items():
+        np.testing.assert_array_equal(result[name], values)
+
+
+def test_receiver_range_rate_with_satellite_clock_drift():
+    nav = rinexnav2(fixture("demo.10n"), records=True)
+    nav.SVclockDriftRate.values[:] = [1e-18, -4e-18]
+    eph = BroadcastEphemeris(nav)
+    times = nav.time.values[:1] + np.arange(-3000, 3001, 60, dtype="timedelta64[s]")[:, None]
+    labels = ["G06", "G13", "G99"]
+    state = eph.state(labels, times, velocity=True)
+    # A fixed receiver on Earth's surface. The negative clock sign
+    # corresponds to observed code range with receiver clock held fixed.
+    rx = np.array([-1268265.0, -4725384.0, 4075610.0])
+    c = 299792458.0
+
+    def path_length(t):
+        output = eph.state(labels, t)
+        return np.linalg.norm(output["position_m"] - rx, axis=-1) - c * output["clock_bias_s"]
+
+    step = np.timedelta64(125, "ms")
+    finite_difference = (path_length(times + step) - path_length(times - step)) / 0.25
+    los = state["position_m"] - rx
+    los /= np.linalg.norm(los, axis=-1, keepdims=True)
+    radial = np.sum(los * state["velocity_m_per_s"], axis=-1)
+    calculated = radial - c * state["clock_drift_s_per_s"]
+    assert np.isfinite(calculated[:, :2]).all()
+    assert not np.isfinite(calculated[:, 2]).any()
+    np.testing.assert_allclose(calculated, finite_difference, atol=1e-6, rtol=0.0)
+
+
+def test_velocity_does_not_differentiate_across_an_upload():
+    nav = _two_broadcasts()
+    nav.M0.values[1] += 0.5  # Discontinuous ephemerides at the selection boundary.
+    t = _EPOCH + np.timedelta64(3600, "s")
+    both = broadcast_state(nav, "G13", t, velocity=True)
+    first = broadcast_state(nav.isel(record=0), "G13", t, velocity=True)
+    np.testing.assert_array_equal(both["velocity_m_per_s"], first["velocity_m_per_s"])
+    assert 1000 < np.linalg.norm(both["velocity_m_per_s"]) < 6000
