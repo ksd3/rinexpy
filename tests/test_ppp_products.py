@@ -259,3 +259,34 @@ def test_ppp_bias_keys_follow_each_selected_code():
     assert ("G02", "C2L") in seen
     assert ("G02", "C2W") not in seen
     np.testing.assert_allclose(result["position"], reference["position"], rtol=0, atol=1e-7)
+
+
+@pytest.mark.parametrize(
+    "codes",
+    [
+        ("C1C", "C5Q", "L1C", "L5Q"),
+        ("C2W", "C1C", "L1C", "L2W"),
+        ("C1C", "C2W", "L1Clli", "L2W"),
+        ("C1C", "C2W", "C1C", "L2W"),
+        ("C1C", "C2W", "L1C", "D2W"),
+    ],
+)
+def test_forced_signal_order_and_carrier_frequencies(codes):
+    obs, sp3, clk, _ = _synth_session(n_epochs=24)
+    obs["C5Q"] = obs.C2W
+    obs["L5Q"] = obs.L2W * (1176.45 / 1227.6)
+    obs["L1Clli"] = obs.L1C.copy()
+    obs["D2W"] = obs.L2W.copy()
+    with pytest.raises(ValueError, match="obs_codes"):
+        ppp_solve(obs, sp3, clk, obs_codes=codes)
+
+
+def test_custom_names_and_system_metadata_on_explicit_signals():
+    obs, sp3, clk, _ = _synth_session(n_epochs=24)
+    original = ppp_solve(obs, sp3, clk)
+    aliases = ("pseudorange_a", "pseudorange_b", "carrier_a", "carrier_b")
+    renamed = obs.rename(dict(zip(original["obs_codes"], aliases, strict=True)))
+    assert ppp_solve(renamed, sp3, clk, obs_codes=aliases)["trace"] == original["trace"]
+    renamed["carrier_b"].attrs["systems"] = "E"
+    with pytest.raises(ValueError, match="not declared for GPS"):
+        ppp_solve(renamed, sp3, clk, obs_codes=aliases)

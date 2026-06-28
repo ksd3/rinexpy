@@ -31,6 +31,7 @@ satellite, using joint measurement coverage. Pass
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Iterator
 from datetime import datetime
 from typing import Any
@@ -84,6 +85,22 @@ def _gps_signals(
     if requested is not None:
         if len(requested) != 4 or not all(key in obs.data_vars for key in requested):
             raise ValueError("obs_codes must identify four available code and phase variables")
+        # A wrong wavelength can give a plausible-looking solution many
+        # kilometres away. Keep custom array aliases, but validate names
+        # with a RINEX measurement prefix (including indicator columns).
+        expected = (r"C1[A-Z]?|P1", r"C2[A-Z]?|P2", r"L1[A-Z]?", r"L2[A-Z]?")
+        for key, role in zip(requested, expected, strict=True):
+            if re.fullmatch(r"[CLDSPXI][0-9][A-Z]?(?:lli|ssi)?", key) and not re.fullmatch(
+                role, key
+            ):
+                raise ValueError(
+                    "obs_codes must be GPS L1 code, L2 code, L1 phase, L2 phase in order"
+                )
+            systems = obs[key].attrs.get("systems")
+            if systems and "G" not in systems:
+                raise ValueError(f"obs_codes variable {key} is not declared for GPS")
+        if len(set(requested)) != 4:
+            raise ValueError("obs_codes must identify four distinct variables")
         pairs = [SignalPair(str(sv)) for sv in obs.sv.values]
         fallback = requested
     else:
@@ -305,6 +322,8 @@ def ppp_solve(
         The default maximizes simultaneous L1/L2 phase and code coverage
         separately per satellite in the selected epochs. Matching tracking
         modes are preferred on ties. Both 2- and 3-character codes work.
+        Custom aliases must represent GPS L1 and L2 code in metres and
+        GPS L1 and L2 phase in cycles, respectively.
     sigma_code, sigma_phase:
         Iono-free code and phase 1-sigma measurement noise (m). Defaults
         1.0 m and 5 mm.
