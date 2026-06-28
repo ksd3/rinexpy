@@ -88,6 +88,7 @@
 29. **Avoid copying uniform navigation messages.** A file with one record layout can expose columns as views of the decoded data. Reusing repeated clock epochs also reduces conversion work. BRDC compact reads took 1.64 ms versus 1.75 ms. Individual columns can be strided.
 30. **Contain bad navigation numbers.** A malformed field now triggers a slower retry for at most 64 broadcasts at a time. On 4,096 simulated GPS records with one damaged drift term, time fell from 29.2 to 13.4 ms. Clean input stayed near 13 ms.
 31. **Keep compact observations numeric through to the output arrays.** With the updated optional native extension, bulk and chunk readers skip rewriting and reparsing RINEX text. Warm medians on compressed CEBR went from 253 to 123 ms, or 300 to 169 ms with indicators. YORK took 19.6 ms versus 68.4 ms. The text fallback covers older wheels and pre-opened text streams. We checked exact dataset equality across 21 file and filter combinations.
+32. **Smooth code with carrier phase in bounded blocks.** Reusing a buffer and preserving the filter state across blocks cuts the pure Python Hatch filter from 116 ms to 8.81 ms on 86,400 samples with 864 resets. The optional native path still takes about 0.38 ms.
 
 ## Correctness and interoperability
 

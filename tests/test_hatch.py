@@ -91,3 +91,45 @@ def test_shape_mismatch_raises():
 def test_window_zero_raises():
     with pytest.raises(ValueError, match="window must be"):
         hatch_filter(np.zeros(5), np.zeros(5), window=0)
+
+
+@pytest.mark.parametrize("window", [1, 2, 37, 25_000])
+@pytest.mark.parametrize("with_slips", [False, True])
+def test_fallback_recursion_continues_across_blocks_and_resets_after_outages(
+    monkeypatch, window, with_slips
+):
+    from rinexpy import _native
+
+    rng = np.random.default_rng(392)
+    n = 5_163
+    rho = 22_000_000 + np.linspace(0, 120_000, n)
+    code = rho + rng.normal(0.0, 1.0, n)
+    carrier = rho + rng.normal(0.0, 0.004, n)
+    code[[0, 2047, 4000]] = np.nan
+    carrier[[85, 3072]] = np.inf
+    flags = np.zeros(n, dtype=bool)
+    if with_slips:
+        flags[[300, 2048, 3001, 4095, 4096]] = True
+    slips = flags if with_slips else None
+
+    # Scalar recurrence with no batching, including the final partial block.
+    expected = np.full(n, np.nan)
+    age = 0
+    for k in range(n):
+        if not (np.isfinite(code[k]) and np.isfinite(carrier[k])):
+            age = 0
+            continue
+        if flags[k] or not age:
+            expected[k] = code[k]
+            age = 1
+        else:
+            age = min(window, age + 1)
+            propagated = expected[k - 1] + (carrier[k] - carrier[k - 1])
+            expected[k] = (code[k] + (age - 1) * propagated) / age
+
+    if _native.have_hatch_filter():
+        actual = hatch_filter(code, carrier, window=window, slips=slips)
+        np.testing.assert_allclose(actual, expected, atol=5e-7, rtol=0)
+    monkeypatch.setattr(_native, "have_hatch_filter", lambda: False)
+    fallback = hatch_filter(code, carrier, window=window, slips=slips)
+    np.testing.assert_equal(fallback, expected)

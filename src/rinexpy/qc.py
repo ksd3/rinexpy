@@ -583,23 +583,38 @@ def hatch_filter(
             )
         )
 
-    n = len(pr)
-    out = np.full(n, np.nan)
+    if window == 1:
+        return np.where(np.isfinite(pr) & np.isfinite(phi), pr, np.nan)
+
+    # The recursion is inherently serial. Convert small blocks to Python
+    # floats once, avoiding NumPy scalar dispatch at every arithmetic
+    # operation while keeping the same operation order as the C++ kernel.
+    out = np.empty_like(pr)
+    block = 1024
+    finite = math.isfinite
+    previous = prev_phi = 0.0
     m = 0
-    prev_phi = np.nan
-    for k in range(n):
-        if not np.isfinite(pr[k]) or not np.isfinite(phi[k]):
-            m = 0
-            prev_phi = np.nan
-            continue
-        slip_here = slips is not None and bool(slips[k])
-        if m == 0 or slip_here or not np.isfinite(prev_phi):
-            out[k] = pr[k]
-            m = 1
-        else:
-            m = min(m + 1, window)
-            out[k] = (pr[k] + (m - 1) * (out[k - 1] + (phi[k] - prev_phi))) / m
-        prev_phi = phi[k]
+    for start in range(0, len(pr), block):
+        stop = start + block
+        code = pr[start:stop].tolist()
+        phase = phi[start:stop].tolist()
+        reset = slips[start:stop].tolist() if slips is not None else [False] * len(phase)
+        for i, carrier in enumerate(phase):
+            raw = code[i]
+            if not (finite(carrier) and finite(raw)):
+                m = 0
+                code[i] = math.nan
+                continue
+            if not m or reset[i]:
+                m = 1
+                previous = raw
+            else:
+                if m < window:
+                    m += 1
+                previous = (raw + (m - 1) * (previous + (carrier - prev_phi))) / m
+                code[i] = previous
+            prev_phi = carrier
+        out[start:stop] = code
     return out
 
 
