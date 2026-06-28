@@ -5,6 +5,11 @@ Examples (from a checkout with uv):
     uv run --with georinex==1.16.2 python benchmarks/bench_readers.py --reader georinex
     uv run --with 'git+https://github.com/geumjin99/PyRINEX.git@55aaa5b3e288cb4c2a5a06103e17e4535b5e9db3' python benchmarks/bench_readers.py --reader pyrinex
 
+To check an archive of local files, pass --files followed by paths, e.g.
+``--reader georinex --files /data/*_MO.crx.gz``. Each path gets its own
+temporary directory, so identically named files cannot contaminate one
+another. All files are checked and a failure sets a nonzero exit status.
+
 GeoRinex produces comparable numeric grids. Its full-day cases may take
 several minutes per read. PyRINEX produces nested dictionaries of strings.
 Give both readers plain files for the PyRINEX comparison, enable indicators
@@ -149,9 +154,12 @@ def _compare_text(ours: xr.Dataset, other: dict) -> str:
     return f"{checked:,} numeric fields and indicators checked, different output formats"
 
 
-def compare(name: str, args: argparse.Namespace, directory: Path) -> None:
-    case, kwargs = EXTRA.get(name, (name, {}))
-    if case == "vill":
+def compare(name: str | Path, args: argparse.Namespace, directory: Path) -> None:
+    case, kwargs = EXTRA.get(name, (name, {})) if isinstance(name, str) else (name, {})
+    if isinstance(case, Path):
+        source = case
+        plain = "expanded.rnx"
+    elif case == "vill":
         source = DATA / "VILL00ESP_R_20181700000_01D_MN.rnx.gz"
         plain = "vill.rnx"
     else:
@@ -177,6 +185,8 @@ def compare(name: str, args: argparse.Namespace, directory: Path) -> None:
         t2, other = _measure(lambda: georinex.load(path, **kwargs), args.repeat)
         note = _compare_numeric(ours, other)
     ratio = f"  {t2 / t1:.2f}x" if not note else ""
+    if isinstance(name, Path):
+        print(f"  {dict(ours.sizes)}, {len(ours)} variables", flush=True)
     print(
         f"  rinexpy {t1 * 1000:.3f} ms  {args.reader} {t2 * 1000:.3f} ms{ratio}  {note or 'matched'}",
         flush=True,
@@ -186,7 +196,11 @@ def compare(name: str, args: argparse.Namespace, directory: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reader", choices=("georinex", "pyrinex"), required=True)
-    parser.add_argument("--case", choices=[*CASES, *EXTRA], action="append")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--case", choices=[*CASES, *EXTRA], action="append")
+    selection.add_argument(
+        "--files", type=Path, nargs="+", help="Compare complete observations from local files"
+    )
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument(
         "--expanded", action="store_true", help="Use the same plain text input for both readers"
@@ -196,14 +210,25 @@ def main() -> None:
         parser.error("--repeat must be positive")
     if args.reader == "pyrinex" and set(args.case or []) & EXTRA.keys():
         parser.error("the PyRINEX comparison uses complete observation files")
-    cases = args.case or (list(CASES) if args.reader == "pyrinex" else [*CASES, *EXTRA])
+    cases = (
+        args.files or args.case or (list(CASES) if args.reader == "pyrinex" else [*CASES, *EXTRA])
+    )
     print(
         f"Python {platform.python_version()}, NumPy {np.__version__}, xarray {xr.__version__}, "
         f"{args.reader} {version(args.reader)}, median of {args.repeat} after one warm-up"
     )
-    with tempfile.TemporaryDirectory() as tmp:
-        for name in cases:
-            compare(name, args, Path(tmp))
+    failures = 0
+    for name in cases:
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                compare(name, args, Path(tmp))
+            except Exception as error:
+                if not args.files:
+                    raise
+                failures += 1
+                print(f"  FAILED {type(error).__name__} {error}", flush=True)
+    if failures:
+        raise SystemExit(f"{failures}/{len(cases)} comparisons failed")
 
 
 if __name__ == "__main__":
