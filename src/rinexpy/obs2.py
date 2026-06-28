@@ -464,12 +464,14 @@ def obstime2(
     flags: list[int] = []
     with opener(fn) as f:
         hdr = obsheader2(f)
-        for t_ns, line, count in _epoch_headers(f, hdr["Nl_sv"]):
+        compact = numeric_rows(f, fn, (), False)
+        for t_ns, line, count in _epoch_headers(f, hdr["Nl_sv"], numeric=compact is not None):
             times.append(t_ns)
             if precise:
                 offsets.append(receiver_offset(line[68:80]))
                 flags.append(int(line[28]))
-            _skip_block(f, count, hdr["Nl_sv"])
+            if compact is None:
+                _skip_block(f, count, hdr["Nl_sv"])
     arr = np.asarray(times, dtype=np.int64).view("datetime64[ns]")
     check_unique_times(arr)
     if precise:

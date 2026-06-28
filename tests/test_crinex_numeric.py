@@ -145,3 +145,41 @@ def test_explicit_text_backend_and_open_stream_positions(monkeypatch):
         offset = stream.tell()
         assert 0 < offset < len(restored)
         assert stream.read() == restored[offset:]
+
+
+@pytest.mark.parametrize("file", [_P433, _YORK])
+@pytest.mark.parametrize("precise", [False, True])
+def test_numeric_gettime_only_advances_difference_state(file, precise, monkeypatch):
+    from rinexpy.crinex import _CompactRows
+
+    path = fixture(file)
+    with rp.opener(path) as stream:
+        expected = rp.gettime(stream, precise=precise)
+    skipped = []
+    original = _CompactRows.skip
+
+    def record_skip(rows):
+        skipped.append(1)
+        original(rows)
+
+    monkeypatch.setattr(_CompactRows, "skip", record_skip)
+    monkeypatch.setattr(_CompactRows, "read", _no_text)
+    actual = rp.gettime(path, precise=precise)
+    assert len(skipped) == len(expected)
+    if precise:
+        xr.testing.assert_identical(actual, expected)
+    else:
+        np.testing.assert_equal(actual, expected)
+
+
+def test_numeric_gettime_preserves_clocks_and_validates_truncation():
+    text = compact3(
+        "> 2019 07 19 00 00 00.0000001  1  1      G01\n3&-2\n3&1000\n"
+        "                    1\n3\n0\n"
+    )
+    time = rp.gettime(StringIO(text), precise=True)
+    np.testing.assert_equal(time.receiver_clock_offset.values, [-2e-12, 1e-12])
+    np.testing.assert_equal(time.epoch_flag.values, [1, 1])
+    np.testing.assert_equal(time.values.astype(np.int64) % 1000, [100, 100])
+    with pytest.raises(ValueError, match="truncated"):
+        rp.gettime(StringIO(text[:-2]))

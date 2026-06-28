@@ -432,6 +432,9 @@ def obstime3(
     flags: list[int] = []
     with opener(fn) as f:
         has_ps = precise and obsheader3(f)["version"] >= 4.02
+        # A compact stream can advance each observation's differential
+        # state without formatting or allocating any measurement rows.
+        numeric_rows(f, fn, (), False)
         for line in f:
             if not line.startswith("> ") or line[31:32] not in ("0", "1"):
                 continue
