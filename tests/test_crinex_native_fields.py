@@ -1,9 +1,13 @@
 """Direct tests of the optional native Hatanaka observation channels."""
 
+from math import comb
+from random import Random
+
 import numpy as np
 import pytest
 
-decoder = pytest.importorskip("rinexpy_native").CrinexSVDecoder
+native = pytest.importorskip("rinexpy_native")
+decoder = native.CrinexSVDecoder
 pytestmark = pytest.mark.skipif(
     not getattr(decoder, "validated_fields", False), reason="needs updated native CRINEX decoder"
 )
@@ -136,3 +140,19 @@ def test_native_crinex_numeric_gaps_and_indicators(legacy):
 def test_native_crinex_numeric_validation_including_skipped_rows(name, line, error):
     with pytest.raises(ValueError, match=error):
         getattr(decoder("G01", 1), name)(line)
+
+
+def test_all_orders_recover_integer_differences_after_resets():
+    """Generate forward differences by the binomial identity independently."""
+    rng = Random(147)
+    channel = native.CrinexChannel()
+    row = decoder("G01", 1)
+    for order in (7, 0, 3, 1, 6, 2, 4, 5, 7):
+        channel.reset(order)
+        samples = [rng.randrange(-999_999_999_999, 9_999_999_999_999) for _ in range(180)]
+        for i, expected in enumerate(samples):
+            k = min(i, order)
+            delta = sum((-1) ** j * comb(k, j) * samples[i - j] for j in range(k + 1))
+            assert channel.step(delta) == expected
+            token = f"{order}&{delta}" if i == 0 else str(delta)
+            assert float(row.decode_line(token)) == expected / 1000.0

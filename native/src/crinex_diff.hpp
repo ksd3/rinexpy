@@ -23,31 +23,30 @@
 
 namespace rinexpy_native {
 
-// State for one numeric channel.
-//
-// CRINEX uses progressively-higher-order Pascal forward differences:
-// epoch 1 transmits the absolute value; epoch n in [2, k+1] transmits
-// the (n-1)-th forward difference; epoch n > k+1 transmits the k-th
-// forward difference. The decoder mirrors this by tracking the last
-// k reconstructed values and applying the matching Pascal-coefficient
-// inverse formula at each step.
+// One state per observation channel. sums[i] holds the previous i-th
+// difference, with sums[0] the previous absolute measurement.
 struct CrinexChannelState {
     static constexpr int MAX_ORDER = 7;
-    // prev[0] = v_{n-1}, prev[1] = v_{n-2}, ..., prev[k-1] = v_{n-k}.
-    std::int64_t prev[MAX_ORDER] = { 0, 0, 0, 0, 0, 0, 0 };
-    int order = 0;          // active differencing order (k)
-    int filled = 0;         // how many epochs have been seen (0..k+1)
+    std::int64_t sums[MAX_ORDER] = {};
+    int order = 0;
+    int active = 0;
 };
 
-// Reset the channel state. Called when the encoder sends an
-// initialization marker (e.g. for a fresh SV or after a reset `&`).
+// Reset on an explicit order prefix.
 void crinex_channel_reset(CrinexChannelState* state, int order) noexcept;
 
-// Push one transmitted (signed) integer delta through the state and
-// return the reconstructed absolute integer value at the current epoch.
-// For the first `order` epochs after reset, the delta IS the absolute
-// value; thereafter it's a k-th order forward difference.
-std::int64_t crinex_channel_step(CrinexChannelState* state,
-                                 std::int64_t delta) noexcept;
+// The first value is absolute. Each subsequent input increases the
+// difference order by one until order k. Restore the lower differences
+// from highest to lowest in place (Hatanaka 2008, Appendix 1, Eq. 3).
+// For order zero the input is already the reconstructed measurement.
+inline std::int64_t crinex_channel_step(CrinexChannelState* state,
+                                         std::int64_t delta) noexcept {
+    if (state->active < state->order) ++state->active;
+    for (int i = state->active - 1; i >= 0; --i) {
+        delta += state->sums[i];
+        state->sums[i] = delta;
+    }
+    return delta;
+}
 
 }  // namespace rinexpy_native
