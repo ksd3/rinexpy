@@ -132,6 +132,7 @@
 33. **Use the directional calibration in real antenna files.** [ANTEX](https://files.igs.org/pub/data/format/antex20.pdf#page=15) defines a separate angle grid per antenna. Reading the azimuth step there enabled 1,694 directional grids in `igs14.atx`. Previously all fell back to their direction-independent averages. Satellite grids retain their own angular extent. Writing two different calibrations preserves both grids and their date ranges.
 34. **Reject the wrong carrier wavelength in GPS PPP.** An explicit L1/L5 request used to be processed with L1/L2 wavelengths. A synthetic station then appeared over 77,000 km away. RINEX names now have to match the expected code, band, phase and constellation. Custom array names remain supported.
 35. **Ignore negative pseudoranges when selecting signals.** A bad code channel could win on sample count even when no ranges were usable. Negative carrier phase remains valid because its ambiguity can move it below zero.
+36. **Choose fully resolved phase measurements first.** RINEX 3 and 4 half-cycle flags are considered when scoring signal coverage. An equally populated clean carrier now wins over one that would be rejected at every epoch. RINEX 2 wavelength switches retain their separate meaning.
 
 ## Measurements and verification
 

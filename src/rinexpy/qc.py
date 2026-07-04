@@ -332,7 +332,7 @@ def detect_slips(
     ):
         raise ValueError("detect_slips requires a carrier-phase variable such as L1C or L1")
 
-    pairs = select_signals(obs, nav=nav, bands=bands)
+    pairs = select_signals(obs, nav=nav, bands=bands, reject_half_cycle=reject_half_cycle)
     first, second, code1, code2 = (
         signal_values(obs, pairs, role) for role in ("l1", "l2", "p1", "p2")
     )

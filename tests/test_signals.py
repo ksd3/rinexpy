@@ -66,6 +66,41 @@ def test_negative_pseudoranges_are_missing_and_signed_phases_remain_valid():
     np.testing.assert_equal(signal_values(obs, pairs, "p2")[:, 0], [np.nan, 23e6, 24e6])
 
 
+@pytest.mark.parametrize("flag", [2, 3, 6, 7])
+def test_select_clean_phase_in_preference_to_a_full_but_ambiguous_track(flag):
+    obs = _single(
+        L1C=[1, 2, 3, 4],
+        L2W=[2, 3, 4, 5],
+        L2Wlli=[flag] * 4,
+        L2L=[0, 5, 6, 7],
+        C1C=[22e6] * 4,
+        C2W=[23e6] * 4,
+        C2L=[24e6] * 4,
+    )
+    for require_code in (False, True):
+        pairs = select_signals(obs, require_code=require_code)
+        assert (pairs[0].l2, pairs[0].p2) == ("L2L", "C2L")
+        assert (
+            select_signals(obs, reject_half_cycle=False, require_code=require_code)[0].l2 == "L2W"
+        )
+    ambiguous = _single(L1C=[1, 2], L1Clli=[flag, flag])
+    arcs = phase_arcs(ambiguous, select_signals(ambiguous))
+    assert arcs.half_cycle.all()
+    assert not arcs.valid.any()
+
+
+def test_rinex2_opposite_wavelength_factor_does_not_disqualify_a_frequency():
+    obs = _single(
+        version=2.11,
+        L1=[1, 2],
+        L2=[2, 3],
+        L2lli=[2, 2],
+        C1=[22e6, 22e6],
+        P2=[23e6, 23e6],
+    )
+    assert select_signals(obs, require_code=True)[0].l2 == "L2"
+
+
 def test_signal_choice_stays_fixed_instead_of_switching_between_biases():
     obs = _single(
         L1C=[1, 2, 3, 4, 5, 6, 7, 8, 9, 10],

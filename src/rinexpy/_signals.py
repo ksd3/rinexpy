@@ -66,7 +66,9 @@ def _values(obs: xr.Dataset, name: str) -> np.ndarray:
     raise ValueError(f"{name} must have time and sv dimensions")
 
 
-def _coverage(obs: xr.Dataset, labels: list[str], bands: str | None) -> list[dict[str, int]]:
+def _coverage(
+    obs: xr.Dataset, labels: list[str], bands: str | None, reject_half_cycle: bool
+) -> list[dict[str, int]]:
     """Encode valid epochs as bit sets, one per observed signal and satellite.
 
     Intersections and population counts then score all candidate pairs
@@ -91,10 +93,17 @@ def _coverage(obs: xr.Dataset, labels: list[str], bands: str | None) -> list[dic
         # Pseudoranges must be positive. A carrier reference, by contrast,
         # can produce legitimately negative cycle counts.
         valid = np.isfinite(data) & ((data != 0) if name.startswith("L") else (data > 0))
+        present = None
+        if reject_half_cycle and name.startswith("L") and name + "lli" in obs:
+            flags = _values(obs, name + "lli")[:, columns].T
+            present = valid.any(axis=1)
+            valid &= ~((flags == 2) | (flags == 3) | (flags == 6) | (flags == 7))
         packed = np.packbits(valid, axis=1, bitorder="little")
-        for j, row in zip(columns, packed, strict=True):
+        for i, (j, row) in enumerate(zip(columns, packed, strict=True)):
             coverage = int.from_bytes(row, "little")
-            if coverage:
+            # Retain a lone flagged phase so phase_arcs can explain its
+            # exclusion even if there are no other available signals.
+            if coverage or (present is not None and present[i]):
                 masks[j][name] = coverage
     return masks
 
@@ -190,6 +199,7 @@ def select_signals(
     bands: tuple[int, int] | None = None,
     require_code: bool = False,
     prefer_tec: bool = False,
+    reject_half_cycle: bool = True,
 ) -> list[SignalPair]:
     """Choose one signal pair per satellite in OBS order.
 
@@ -200,8 +210,9 @@ def select_signals(
     and returning an empty pair for an SV with no usable quadruple.
 
     Blank and zero observations and negative pseudoranges count as
-    missing. Tracking codes stay fixed over the selected time range to
-    avoid changes of bias.
+    missing. By default, half-cycle flags in RINEX 3/4 exclude a sample
+    when ranking phase coverage. Tracking codes stay fixed over the
+    selected time range to avoid changes of bias.
 
     For ionospheric rates, ``prefer_tec=True`` ranks phase pairs by
     ``n_adjacent * (f1**-2 - f2**-2)**2`` under an equal, independent
@@ -226,14 +237,14 @@ def select_signals(
             raise ValueError("bands must be two distinct RINEX band numbers")
         order = f"{bands[0]}{bands[1]}"
     labels = _labels(obs)
-    masks = _coverage(obs, labels, order)
+    version = float(obs.attrs.get("version", 3))
+    masks = _coverage(obs, labels, order, reject_half_cycle and version >= 3)
     glonass = [
         sv
         for sv, mask in zip(labels, masks)
         if sv.startswith("R") and any(name[:2] in ("L1", "L2") for name in mask)
     ]
     slots = _slot_assignments(obs, glonass, nav) if glonass else {}
-    version = float(obs.attrs.get("version", 3))
     result = []
     for sv, mask in zip(labels, masks):
         system = sv[:1] if sv != "<single>" else "G"
