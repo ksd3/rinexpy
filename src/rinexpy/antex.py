@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import math
+from collections.abc import Iterable
 from datetime import datetime
 from typing import Any
 
@@ -27,13 +28,20 @@ from ._types import FileLike
 log = logging.getLogger(__name__)
 
 
-def load_antex(fn: FileLike) -> list[dict[str, Any]]:
+def load_antex(
+    fn: FileLike, *, models: str | Iterable[str] | None = None
+) -> list[dict[str, Any]]:
     """Read an ANTEX file into a list of antenna entries.
 
     Parameters
     ----------
     fn:
         Path or open text stream of an ``.atx`` file.
+    models:
+        Optional exact model name or iterable of names, including the
+        radome when present. Trailing spaces are ignored. Other grids
+        are skipped before decoding, preserving all dates and serial
+        numbers for the selected models.
 
     Returns
     -------
@@ -44,6 +52,9 @@ def load_antex(fn: FileLike) -> list[dict[str, Any]]:
         where ``noazi`` is a 1-D ndarray of zenith-angle PCV values and
         ``pcv`` (when present) is a 2-D ``(azi, zen)`` ndarray.
     """
+    wanted = None
+    if models is not None:
+        wanted = {model.rstrip() for model in ([models] if isinstance(models, str) else models)}
     entries: list[dict[str, Any]] = []
     with opener(fn) as f:
         # Some older writers put the azimuth step in the header. A
@@ -80,6 +91,8 @@ def load_antex(fn: FileLike) -> list[dict[str, Any]]:
             elif label == "TYPE / SERIAL NO":
                 cur["type"] = line[:20].strip()
                 cur["serial"] = line[20:40].strip()
+                if wanted is not None and cur["type"] not in wanted:
+                    cur = None
             elif label == "VALID FROM":
                 cur["valid_from"] = _parse_atx_epoch(line)
             elif label == "VALID UNTIL":
@@ -93,7 +106,7 @@ def load_antex(fn: FileLike) -> list[dict[str, Any]]:
             elif label == "ZEN1 / ZEN2 / DZEN":
                 # Accept legacy writers that omitted the first two spaces.
                 zen1, zen2, dzen = map(float, line[:20].split())
-                if dzen <= 0 or zen2 < zen1:
+                if not 0.1 <= dzen <= 180 or not 0 <= zen1 <= zen2 <= 180:
                     raise ValueError("invalid ANTEX zenith grid")
                 zen_axis = np.linspace(zen1, zen2, round((zen2 - zen1) / dzen) + 1)
             elif label == "# OF FREQUENCIES":
@@ -105,8 +118,12 @@ def load_antex(fn: FileLike) -> list[dict[str, Any]]:
                 f_entry = cur["frequencies"][cur_freq]
                 if zen_axis is not None:
                     f_entry["zenith_deg"] = zen_axis.copy()
-                if f_entry["pcv_rows"]:
-                    f_entry["pcv"] = np.array(f_entry["pcv_rows"])
+                if f_entry["pcv_rows"] and zen_axis is not None:
+                    # Each numeric cell is exactly eight bytes, including
+                    # negative fields with no intervening whitespace.
+                    width = zen_axis.size
+                    packed = np.asarray(f_entry["pcv_rows"], dtype=f"S{8 * width}")
+                    f_entry["pcv"] = packed.view("S8").reshape(-1, width).astype(float)
                     # Build the azimuth axis from DAZI: rows are at
                     # 0, DAZI, 2*DAZI, ... 360 (the spec wraps; we keep
                     # both endpoints so callers can interp without modulo).
@@ -138,9 +155,7 @@ def load_antex(fn: FileLike) -> list[dict[str, Any]]:
                         continue
                     if zen_axis is None:
                         continue
-                    n = zen_axis.size
-                    vals = [fortran_float(line[8 + i * 8 : 16 + i * 8]) for i in range(n)]
-                    cur["frequencies"][cur_freq]["pcv_rows"].append(vals)
+                    cur["frequencies"][cur_freq]["pcv_rows"].append(line[8:].replace("D", "E"))
 
     return entries
 

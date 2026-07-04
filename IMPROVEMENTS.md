@@ -93,6 +93,7 @@
 32. **Smooth code with carrier phase in bounded blocks.** Reusing a buffer and preserving the filter state across blocks cuts the pure Python Hatch filter from 116 ms to 8.81 ms on 86,400 samples with 864 resets. The optional native path still takes about 0.38 ms.
 33. **Measure multipath across many tracking intervals.** Grouped sums retain equal weighting by arc, handle missing epochs and centre samples before summation so large carrier ambiguities do not erase millimetre changes. An 86,400-sample run took 0.51 ms versus 5.73 ms.
 34. **Extract compact timestamps without rebuilding each observation.** Advancing the numerical state and validating skipped rows took 67.8 ms versus 108 ms on compressed CEBR and 12.1 ms versus 38.2 ms on YORK. The precise timestamp mode benefits as well.
+35. **Load only the required antenna calibrations.** `load_antex(path, models="SEPCHOKE_MC     NONE")` skips unrelated receiver and satellite grids, taking 14.2 ms on the 23 MB IGS14 file. Batched fixed-width conversion also cut full reads from 298 to 156 ms. All 745 entries matched the scalar reader after correcting the grid axes.
 
 ## Correctness and interoperability
 

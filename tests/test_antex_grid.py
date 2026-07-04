@@ -83,3 +83,20 @@ def test_write_per_antenna_grid_and_period(tmp_path):
 def test_rejects_invalid_zenith_grids(bad):
     with pytest.raises(ValueError, match="zenith grid"):
         load_antex(StringIO(_FILE.replace("     0.0  60.0  30.0", bad)))
+
+
+def test_select_models_before_converting_grids():
+    damaged = _FILE.replace("    4.00    8.00", "    4.00 invalid")
+    with pytest.raises(ValueError):
+        load_antex(StringIO(damaged))
+    assert not load_antex(StringIO(_FILE), models=[])
+    selected = load_antex(StringIO(damaged), models="CAL-B           NONE  ")
+    assert [a["type"] for a in selected] == ["CAL-B           NONE"]
+    requested = [a["type"] for a in reversed(load_antex(StringIO(_FILE)))]
+    assert [a["type"] for a in load_antex(StringIO(_FILE), models=requested)] == requested[::-1]
+
+
+def test_azimuth_grid_includes_adjacent_fixed_width_and_fortran_values():
+    packed = _FILE.replace("    4.00    8.00", " 4.0D+00-1234.56")
+    a, _ = load_antex(StringIO(packed))
+    np.testing.assert_array_equal(a["frequencies"]["G01"]["pcv"][1], [0, 4, -1234.56])
