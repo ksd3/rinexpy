@@ -94,6 +94,7 @@
 33. **Measure multipath across many tracking intervals.** Grouped sums retain equal weighting by arc, handle missing epochs and centre samples before summation so large carrier ambiguities do not erase millimetre changes. An 86,400-sample run took 0.51 ms versus 5.73 ms.
 34. **Extract compact timestamps without rebuilding each observation.** Advancing the numerical state and validating skipped rows took 67.8 ms versus 108 ms on compressed CEBR and 12.1 ms versus 38.2 ms on YORK. The precise timestamp mode benefits as well.
 35. **Load only the required antenna calibrations.** `load_antex(path, models="SEPCHOKE_MC     NONE")` skips unrelated receiver and satellite grids, taking 14.2 ms on the 23 MB IGS14 file. Batched fixed-width conversion also cut full reads from 298 to 156 ms. All 745 entries matched the scalar reader after correcting the grid axes.
+36. **Bin antenna residuals in one pass.** Building the directional calibration table from 86,400 synthetic residuals took 1.34 ms versus 30.9 ms. The fit filters missing and out-of-range samples, preserves the azimuth wrap and reports `sample_count` per fitted cell so users can distinguish measured and filled values.
 
 ## Correctness and interoperability
 

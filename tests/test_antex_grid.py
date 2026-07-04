@@ -100,3 +100,42 @@ def test_azimuth_grid_includes_adjacent_fixed_width_and_fortran_values():
     packed = _FILE.replace("    4.00    8.00", " 4.0D+00-1234.56")
     a, _ = load_antex(StringIO(packed))
     np.testing.assert_array_equal(a["frequencies"]["G01"]["pcv"][1], [0, 4, -1234.56])
+
+
+def test_calibration_counts_only_observed_cells():
+    entry = calibrate_pcv(
+        np.array([1, 5, 6, 8, 10, np.nan, 50, 30, 40], dtype=float) / 1000,
+        np.deg2rad([80, 80, 80, 30, 60, 60, 5, 95, np.nan]),
+        np.deg2rad([20, 20, -90, 360, np.nan, 20, 12, 68, 140]),
+        antenna_type="TEST",
+        zen_max_deg=60,
+        dazi_deg=90,
+        dzen_deg=30,
+    )
+    freq = entry["frequencies"]["G01"]
+    np.testing.assert_array_equal(freq["sample_count"], [[2, 1], [0, 0], [0, 0], [1, 0]])
+    np.testing.assert_allclose(freq["noazi"], [4, 8, 8])
+    np.testing.assert_allclose(freq["pcv"], [[3, 8, 8], [4, 8, 8], [4, 8, 8], [6, 8, 8], [3, 8, 8]])
+
+
+def test_empty_session_and_invalid_bin_sizes():
+    entry = calibrate_pcv([], [], [], antenna_type="TEST")
+    assert not entry["frequencies"]["G01"]["pcv"].any()
+    for kwargs in ({"dazi_deg": 0}, {"dzen_deg": 7}, {"zen_max_deg": -1}, {"dazi_deg": 0.01}):
+        with pytest.raises(ValueError):
+            calibrate_pcv([], [], [], antenna_type="TEST", **kwargs)
+
+
+def test_calibration_matches_scalar_accumulation():
+    rng = np.random.default_rng(80)
+    n = 86_400
+    r, el, az = rng.normal(0, 0.005, n), rng.uniform(0, 90, n), rng.uniform(-360, 360, n)
+    entry = calibrate_pcv(r, np.deg2rad(el), np.deg2rad(az), antenna_type="TEST")
+    actual = entry["frequencies"]["G01"]
+    counts, sums = np.zeros((72, 18), dtype=int), np.zeros((72, 18))
+    for residual, elev, azi in zip(r, el, az, strict=True):
+        cell = (int((azi % 360) // 5), int((90 - elev) // 5))
+        sums[cell] += residual * 1000
+        counts[cell] += 1
+    np.testing.assert_array_equal(actual["sample_count"], counts)
+    np.testing.assert_allclose(actual["pcv"][:-1, :-1], sums / counts, rtol=0, atol=1e-12)

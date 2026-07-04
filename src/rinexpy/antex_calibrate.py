@@ -5,9 +5,9 @@ elevation and azimuth, this module fits a 2-D phase-center-variation
 (PCV) table on the standard ANTEX grid and writes out a valid ``.atx``
 record that round-trips through :func:`rinexpy.antex.load_antex`.
 
-The fit is a simple binning + averaging: each observation falls into
-one (azimuth, zenith) cell of size ``dazi_deg`` × ``dzen_deg``; the
-cell value is the mean of the residuals in that cell, in millimetres.
+Each valid observation contributes to an azimuth and zenith cell with
+sides ``dazi_deg`` and ``dzen_deg``. The cell value is the mean of its
+residuals in millimetres.
 Empty cells fall back to the corresponding NOAZI (azimuth-averaged)
 value at the same zenith. NOAZI itself is the mean residual per zenith
 bin across all azimuths.
@@ -34,7 +34,7 @@ an ``.atx`` file that the existing reader can consume.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -78,12 +78,16 @@ def calibrate_pcv(
     dazi_deg, dzen_deg:
         Azimuth and zenith bin sizes (default 5 deg).
     zen_max_deg:
-        Maximum zenith angle to fit (default 90 deg).
+        Maximum zenith angle to fit (default 90 deg). Points outside
+        the fitted range and non-finite inputs are excluded. Bin sizes
+        must divide the full grid and be representable in 0.1 degrees.
 
     Returns
     -------
     dict
-        ANTEX-shaped entry ready for :func:`write_antex`.
+        ANTEX-shaped entry ready for :func:`write_antex`. The returned
+        frequency also holds ``sample_count``, one count per fitted cell
+        (without repeated grid endpoints). Counts are not stored in ANTEX.
     """
     r = np.asarray(residuals_m, dtype=float)
     elev = np.asarray(elevation_rad, dtype=float)
@@ -91,47 +95,43 @@ def calibrate_pcv(
     if r.shape != elev.shape or r.shape != azi.shape or r.ndim != 1:
         raise ValueError("residuals_m, elevation_rad, azimuth_rad must be matched 1-D arrays")
 
+    if not 0 < zen_max_deg <= 90:
+        raise ValueError("zen_max_deg must be between 0 and 90 degrees")
+    for step, extent in ((dazi_deg, 360.0), (dzen_deg, zen_max_deg)):
+        if not 0.1 <= step <= extent or step != round(step, 1):
+            raise ValueError("ANTEX bin widths must be positive in steps of 0.1 degrees")
+        if abs(extent / step - round(extent / step)) > 1e-9:
+            raise ValueError("ANTEX bin widths must divide their angle range")
+
     zen_deg = 90.0 - np.rad2deg(elev)
-    azi_deg = np.rad2deg(azi) % 360.0
+    valid = np.isfinite(r) & np.isfinite(azi) & (zen_deg >= 0) & (zen_deg <= zen_max_deg)
+    azi_deg = np.rad2deg(azi[valid]) % 360.0
+    n_az = round(360.0 / dazi_deg)
+    n_zen = round(zen_max_deg / dzen_deg)
+    azimuth_axis = np.linspace(0.0, 360.0, n_az + 1)
+    zenith_axis = np.linspace(0.0, zen_max_deg, n_zen + 1)
 
-    n_az = int(round(360.0 / dazi_deg)) + 1
-    azimuth_axis = np.linspace(0.0, 360.0, n_az)
-    n_zen = int(round(zen_max_deg / dzen_deg)) + 1
-    zenith_axis = np.linspace(0.0, zen_max_deg, n_zen)
+    # Flatten each pair of cell indices once. The maximum zenith angle
+    # belongs to the last fitted interval. Azimuth wraps to the first.
+    azi_bin = (azi_deg / dazi_deg).astype(np.intp) % n_az
+    zen_bin = np.minimum((zen_deg[valid] / dzen_deg).astype(np.intp), n_zen - 1)
+    cells = azi_bin * n_zen + zen_bin
+    size = n_az * n_zen
+    sums = np.bincount(cells, weights=r[valid] * 1000.0, minlength=size).reshape(n_az, n_zen)
+    counts = np.bincount(cells, minlength=size).reshape(n_az, n_zen)
 
-    pcv_mm = np.zeros((n_az, n_zen), dtype=float)
-    azi_bin = np.clip(np.floor(azi_deg / dazi_deg).astype(int), 0, n_az - 2)
-    zen_bin = np.clip(np.floor(zen_deg / dzen_deg).astype(int), 0, n_zen - 2)
-
-    # Per-cell mean, in millimetres.
-    sums = np.zeros((n_az - 1, n_zen - 1))
-    counts = np.zeros((n_az - 1, n_zen - 1), dtype=int)
-    for ai, zi, val in zip(azi_bin, zen_bin, r):
-        if 0 <= zi < n_zen - 1:
-            sums[ai, zi] += val * 1000.0
-            counts[ai, zi] += 1
-    mean = np.where(counts > 0, sums / np.maximum(counts, 1), 0.0)
-
-    # NOAZI = azimuth-averaged PCV at each zenith.
-    noazi_mm = np.zeros(n_zen)
-    for zi in range(n_zen - 1):
-        nz = counts[:, zi].sum()
-        noazi_mm[zi] = (sums[:, zi].sum() / nz) if nz > 0 else 0.0
-    # Last zenith bin (== 90) just mirrors the previous to keep the axis
-    # well-defined.
+    # Empty cells inherit the sample-weighted azimuth mean. The last
+    # azimuth and zenith rows are interpolation endpoints only.
+    noazi_mm = np.empty(n_zen + 1)
+    noazi_mm[:-1] = sums.sum(axis=0) / np.maximum(counts.sum(axis=0), 1)
     noazi_mm[-1] = noazi_mm[-2]
-
-    # Fill the 2-D table from the bin means, with empty cells falling
-    # back to NOAZI. The last azimuth row (== 360) matches row 0 for
-    # the wrap-around.
-    for ai in range(n_az - 1):
-        for zi in range(n_zen - 1):
-            pcv_mm[ai, zi] = mean[ai, zi] if counts[ai, zi] > 0 else noazi_mm[zi]
+    pcv_mm = np.broadcast_to(noazi_mm, (n_az + 1, n_zen + 1)).copy()
+    np.divide(sums, counts, out=pcv_mm[:-1, :-1], where=counts > 0)
     pcv_mm[:, -1] = pcv_mm[:, -2]
     pcv_mm[-1, :] = pcv_mm[0, :]
 
     if valid_from is None:
-        valid_from = datetime.now(timezone.utc).replace(microsecond=0, tzinfo=None)
+        valid_from = datetime.now(UTC).replace(microsecond=0, tzinfo=None)
     return {
         "type": antenna_type[:20],
         "serial": serial[:20],
@@ -144,6 +144,7 @@ def calibrate_pcv(
                 "up": 0.0,
                 "noazi": noazi_mm,
                 "pcv": pcv_mm,
+                "sample_count": counts,
                 "azimuth_deg": azimuth_axis,
                 "zenith_deg": zenith_axis,
             },
