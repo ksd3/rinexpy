@@ -51,6 +51,21 @@ def test_positioning_selects_joint_coverage_and_supports_tracking_code_fallback(
     assert select_signals(missing, bands=(1, 2), require_code=True) == [SignalPair("G01")]
 
 
+def test_negative_pseudoranges_are_missing_and_signed_phases_remain_valid():
+    obs = _single(
+        L1C=[-1, -2, -3],
+        L2W=[-3, -4, -5],
+        L2L=[-6, -7, -8],
+        C1C=[22e6] * 3,
+        C2W=[-1] * 3,
+        C2L=[-2, 23e6, 24e6],
+    )
+    pairs = select_signals(obs, bands=(1, 2), require_code=True)
+    assert (pairs[0].l2, pairs[0].p2) == ("L2L", "C2L")
+    np.testing.assert_equal(signal_values(obs, pairs, "l2")[:, 0], [-6, -7, -8])
+    np.testing.assert_equal(signal_values(obs, pairs, "p2")[:, 0], [np.nan, 23e6, 24e6])
+
+
 def test_signal_choice_stays_fixed_instead_of_switching_between_biases():
     obs = _single(
         L1C=[1, 2, 3, 4, 5, 6, 7, 8, 9, 10],

@@ -131,6 +131,7 @@
 32. **Check slips on signals that each satellite actually tracks.** `qc.detect_slips` reports per-satellite coverage, codes and loss of lock. It uses the phase combination during code gaps and avoids comparisons across restarts. Single-carrier tests default to intervals up to one second because orbit curvature dominates longer intervals. Use `max_phase_step_s=None` to lift that limit. On CEBR the method checked 74,386 dual-frequency transitions across 84 satellites. Treat jumps as candidates and tune thresholds to receiver noise.
 33. **Use the directional calibration in real antenna files.** [ANTEX](https://files.igs.org/pub/data/format/antex20.pdf#page=15) defines a separate angle grid per antenna. Reading the azimuth step there enabled 1,694 directional grids in `igs14.atx`. Previously all fell back to their direction-independent averages. Satellite grids retain their own angular extent. Writing two different calibrations preserves both grids and their date ranges.
 34. **Reject the wrong carrier wavelength in GPS PPP.** An explicit L1/L5 request used to be processed with L1/L2 wavelengths. A synthetic station then appeared over 77,000 km away. RINEX names now have to match the expected code, band, phase and constellation. Custom array names remain supported.
+35. **Ignore negative pseudoranges when selecting signals.** A bad code channel could win on sample count even when no ranges were usable. Negative carrier phase remains valid because its ambiguity can move it below zero.
 
 ## Measurements and verification
 

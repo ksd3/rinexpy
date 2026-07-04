@@ -88,7 +88,9 @@ def _coverage(obs: xr.Dataset, labels: list[str], bands: str | None) -> list[dic
         # Gather only the declared systems, contiguous along time for
         # bit packing. A mixed file has many wholly empty columns.
         data = _values(obs, name)[:, columns].T
-        valid = np.isfinite(data) & (data != 0)
+        # Pseudoranges must be positive. A carrier reference, by contrast,
+        # can produce legitimately negative cycle counts.
+        valid = np.isfinite(data) & ((data != 0) if name.startswith("L") else (data > 0))
         packed = np.packbits(valid, axis=1, bitorder="little")
         for j, row in zip(columns, packed, strict=True):
             coverage = int.from_bytes(row, "little")
@@ -197,8 +199,9 @@ def select_signals(
     for GPS L1/L2 positioning, maximizing joint code and phase coverage
     and returning an empty pair for an SV with no usable quadruple.
 
-    Both blank and zero observations count as missing. Tracking codes
-    stay fixed over the selected time range to avoid changes of bias.
+    Blank and zero observations and negative pseudoranges count as
+    missing. Tracking codes stay fixed over the selected time range to
+    avoid changes of bias.
 
     For ionospheric rates, ``prefer_tec=True`` ranks phase pairs by
     ``n_adjacent * (f1**-2 - f2**-2)**2`` under an equal, independent
@@ -261,7 +264,9 @@ def signal_values(obs: xr.Dataset, pairs: Sequence[SignalPair], role: str) -> np
         for j in columns:
             out[:, j] = data[:, j]
     out[~np.isfinite(out)] = np.nan
-    if not role.endswith("lli"):
+    if role.startswith("p"):
+        out[out <= 0] = np.nan
+    elif not role.endswith("lli"):
         out[out == 0] = np.nan
     return out
 
