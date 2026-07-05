@@ -30,6 +30,7 @@ import numpy as np
 import xarray as xr
 
 from . import _native
+from ._adaptive import SlipDiagnostics, gf_predictor, sample_steps
 from ._signals import epoch_steps, phase_arcs, select_signals, signal_values
 
 _C = 299_792_458.0
@@ -165,6 +166,88 @@ def detect_slips_geometry_free(
     dgf = np.diff(gf)
     out[1:] = np.isfinite(dgf) & (np.abs(dgf) > threshold_m)
     return out
+
+
+def detect_slips_gf_polynomial(
+    phi1_cycles: np.ndarray,
+    phi2_cycles: np.ndarray,
+    *,
+    time: float | np.ndarray | xr.DataArray = 1.0,
+    lambda1: float = _LAMBDA_L1,
+    lambda2: float = _LAMBDA_L2,
+    window: int = 10,
+    threshold_m: float | None = None,
+    time_constant_s: float = 60,
+    max_gap_s: float | None = 60,
+    resets: np.ndarray | None = None,
+    return_diagnostics: bool = False,
+) -> np.ndarray | SlipDiagnostics:
+    """Detect phase jumps against a moving quadratic geometry-free fit.
+
+    This implements the predictor and sampling-dependent threshold from
+    Sanz Subirana, Juan Zornoza and Hernández-Pajares (2011), *Detector
+    based in carrier phase data: The geometry-free combination*, ESA
+    Navipedia. Here gaps restart the history without declaring a slip.
+
+    Parameters
+    ----------
+    phi1_cycles, phi2_cycles:
+        Two aligned phase series, in full cycles.
+    time:
+        Positive sample interval in seconds, or the actual observation
+        times as numeric seconds, datetime64 values or ``obs.time``.
+    lambda1, lambda2:
+        Wavelengths in meters. Defaults are GPS L1 and L2.
+    window:
+        Previous samples in the least-squares prediction, at least three.
+        The first ``window`` samples of each arc cannot be tested.
+    threshold_m:
+        Optional fixed threshold. Otherwise use
+        ``1.5 * abs(lambda2-lambda1) * (1 - exp(-dt/time_constant_s)/2)``.
+    time_constant_s:
+        Positive time scale of the sampling-dependent threshold.
+    max_gap_s:
+        Restart after gaps larger than this, or None to disable the limit.
+        A missing phase always breaks the arc.
+    resets:
+        Optional boolean mask of known arc starts, such as loss of lock.
+    return_diagnostics:
+        If True, return a :class:`SlipDiagnostics` with residuals and
+        thresholds in meters. Otherwise return a boolean slip mask.
+
+    Notes
+    -----
+    Fast ionospheric variation may resemble a slip. Pairs of integer
+    jumps with nearly equal changes in meters may be missed.
+    """
+    first, second = _series(phi1_cycles, phi2_cycles)
+    _check_pair(lambda1, lambda2, "wavelengths")
+    window = _window(window, minimum=3)
+    if threshold_m is not None:
+        _threshold(threshold_m)
+    if (
+        isinstance(time_constant_s, bool)
+        or not isinstance(time_constant_s, Real)
+        or not math.isfinite(time_constant_s)
+        or time_constant_s <= 0
+    ):
+        raise ValueError("time_constant_s must be positive and finite")
+    steps = sample_steps(time, len(first), max_gap_s)
+    if resets is not None:
+        resets = _mask(resets, len(first))
+    with np.errstate(invalid="ignore"):
+        gf = lambda1 * first - lambda2 * second
+    result = gf_predictor(
+        gf,
+        steps=steps,
+        window=window,
+        resets=resets,
+        max_gap_s=max_gap_s,
+        threshold_m=threshold_m,
+        maximum_m=1.5 * abs(lambda2 - lambda1),
+        time_constant_s=time_constant_s,
+    )
+    return result if return_diagnostics else result.slips
 
 
 def detect_slips_mw(
@@ -815,8 +898,10 @@ def repair_slips_dual(
 
 
 __all__ = [
+    "SlipDiagnostics",
     "detect_slips",
     "detect_slips_geometry_free",
+    "detect_slips_gf_polynomial",
     "detect_slips_mw",
     "detect_slips_phase_only",
     "hatch_filter",

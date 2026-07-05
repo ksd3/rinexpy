@@ -1,0 +1,162 @@
+"""Arc-local predictors for observation quality control."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from functools import lru_cache
+from numbers import Real
+
+import numpy as np
+import xarray as xr
+
+from ._signals import epoch_steps
+
+
+@dataclass(frozen=True, slots=True)
+class SlipDiagnostics:
+    """One detector result. Diagnostics are NaN at untested epochs.
+
+    ``residual`` is observed minus predicted. The absolute value must
+    exceed ``threshold`` for a candidate slip. ``units`` applies to both.
+    """
+
+    slips: np.ndarray
+    residual: np.ndarray
+    threshold: np.ndarray
+    units: str
+
+    @property
+    def tested(self) -> np.ndarray:
+        """Epochs with a valid prediction and observation."""
+        return np.isfinite(self.residual)
+
+
+def sample_steps(
+    time: float | np.ndarray | xr.DataArray, n: int, max_gap_s: float | None
+) -> np.ndarray:
+    """Accept regular sampling periods or the precise observation time axis."""
+    if max_gap_s is not None and (
+        isinstance(max_gap_s, bool)
+        or not isinstance(max_gap_s, Real)
+        or not np.isfinite(max_gap_s)
+        or max_gap_s <= 0
+    ):
+        raise ValueError("max_gap_s must be positive and finite")
+    if isinstance(time, Real):
+        if isinstance(time, bool) or not np.isfinite(time) or time <= 0:
+            raise ValueError("sampling interval must be positive and finite")
+        return np.full(max(0, n - 1), float(time))
+    values = np.asarray(time)
+    if values.shape != (n,):
+        raise ValueError("time must be a sampling interval or match the measurement shape")
+    axis = xr.Dataset(coords={"time": values})
+    if isinstance(time, xr.DataArray) and "time_residual_ps" in time.coords:
+        axis.coords["time_residual_ps"] = ("time", time.coords["time_residual_ps"].values)
+    return epoch_steps(axis)
+
+
+def _starts(
+    valid: np.ndarray,
+    steps: np.ndarray,
+    resets: np.ndarray | None,
+    max_gap_s: float | None,
+) -> np.ndarray:
+    """Start a new prediction history after every interruption."""
+    starts = valid.copy()
+    starts[1:] &= ~valid[:-1]
+    if resets is not None:
+        starts |= resets
+    if max_gap_s is not None:
+        starts[1:] |= steps > max_gap_s
+    return starts
+
+
+@lru_cache(maxsize=16)
+def _regular_weights(window: int) -> np.ndarray:
+    """Quadratic least-squares prediction at zero for uniformly spaced samples."""
+    x = np.arange(-window, 0, dtype=float) / window
+    return np.linalg.pinv(np.column_stack((np.ones(window), x, x * x)))[0]
+
+
+def _irregular_predictions(
+    series: np.ndarray,
+    steps: np.ndarray,
+    window: int,
+    candidates: np.ndarray,
+    residual: np.ndarray,
+) -> None:
+    """Fit only windows with unequal steps, bounding the batched SVD memory."""
+    frames = np.lib.stride_tricks.sliding_window_view(series, window + 1)
+    spans = np.lib.stride_tricks.sliding_window_view(steps, window)
+    batch = max(1, 65536 // window)
+    for start in range(0, len(candidates), batch):
+        rows = candidates[start : start + batch]
+        # Distances before the current sample, scaled to [0, 1].
+        x = np.cumsum(spans[rows, ::-1], axis=1)[:, ::-1]
+        x /= x[:, :1]
+        design = np.stack((np.ones_like(x), x, x * x), axis=2)
+        u, s, vh = np.linalg.svd(design, full_matrices=False)
+        good = s[:, -1] > s[:, 0] * window * np.finfo(float).eps
+        # Evaluate the fitted intercept at x=0. Rank-deficient windows
+        # have no trustworthy prediction.
+        keep = rows[good]
+        weights = np.einsum("bi,bji->bj", vh[good, :, 0] / s[good], u[good])
+        predicted = np.einsum("ij,ij->i", frames[keep, :-1], weights)
+        residual[keep + window] = series[keep + window] - predicted
+
+
+def gf_predictor(
+    gf: np.ndarray,
+    *,
+    steps: np.ndarray,
+    window: int,
+    resets: np.ndarray | None,
+    max_gap_s: float | None,
+    threshold_m: float | None,
+    maximum_m: float,
+    time_constant_s: float,
+) -> SlipDiagnostics:
+    """Test against the previous full quadratic window of each continuous arc."""
+    n = len(gf)
+    residual = np.full(n, np.nan)
+    threshold = np.full(n, np.nan)
+    slips = np.zeros(n, dtype=bool)
+    result = SlipDiagnostics(slips, residual, threshold, "m")
+    if n <= window:
+        return result
+
+    finite = np.isfinite(gf)
+    starts = _starts(finite, steps, resets, max_gap_s)
+    i = np.arange(n)
+    last_start = np.maximum.accumulate(np.where(starts, i, 0))
+    tested = finite & (i - last_start >= window)
+    if not tested.any():
+        return result
+
+    # Reuse the same coefficients at every cadence. A window spanning
+    # multiple cadences requires its own fit at the actual sample times.
+    changed = np.r_[0, np.cumsum(steps[1:] != steps[:-1])]
+    regular = changed[window - 1 :] == changed[: n - window]
+    if np.any(regular & tested[window:]):
+        frames = np.lib.stride_tricks.sliding_window_view(np.where(finite, gf, 0.0), window + 1)
+        predicted = np.einsum("ij,j->i", frames[:, :-1], _regular_weights(window))
+        residual[window:] = np.where(regular & tested[window:], gf[window:] - predicted, np.nan)
+    irregular = np.flatnonzero(~regular & tested[window:])
+    if irregular.size:
+        _irregular_predictions(gf, steps, window, irregular, residual)
+    if threshold_m is None:
+        threshold[1:] = maximum_m * (1 - 0.5 * np.exp(-steps / time_constant_s))
+    else:
+        threshold.fill(threshold_m)
+    threshold[~np.isfinite(residual)] = np.nan
+
+    # The flagged sample starts the next history. Suppress only the
+    # following windows that still reach across this discontinuity.
+    next_test = 0
+    for k in np.flatnonzero(np.abs(residual) > threshold).tolist():
+        if k >= next_test:
+            slips[k] = True
+            next_test = k + window
+            residual[k + 1 : next_test] = np.nan
+            threshold[k + 1 : next_test] = np.nan
+    return result
