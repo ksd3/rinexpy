@@ -61,19 +61,6 @@ _BETA_IF = F2**2 / (F1**2 - F2**2)
 #: into a phase-observable correction in meters.
 _LAMBDA_IF_M = _C / (_ALPHA_IF * F1 - _BETA_IF * F2)
 
-# If a satellite has no simultaneous phase/code sample, preserve the
-# ability to update with code alone or phase alone using a known layout.
-_DEFAULT_CODE_PRIORITY = (
-    ("C1C", "C2W", "L1C", "L2W"),
-    ("C1W", "C2W", "L1W", "L2W"),
-    ("C1C", "C2L", "L1C", "L2L"),
-    ("C1C", "C2X", "L1C", "L2X"),
-    ("C1P", "C2P", "L1P", "L2P"),
-    ("C1", "P2", "L1", "L2"),
-    ("P1", "P2", "L1", "L2"),
-    ("C1", "C2", "L1", "L2"),
-)
-
 _Codes = tuple[str, str, str, str]
 
 
@@ -81,7 +68,6 @@ def _gps_signals(
     obs: xr.Dataset, requested: _Codes | None
 ) -> tuple[list[SignalPair], dict[str, _Codes]]:
     """Keep one code/phase choice per GPS satellite for the entire solution."""
-    fallback: _Codes | None
     if requested is not None:
         if len(requested) != 4 or not all(key in obs.data_vars for key in requested):
             raise ValueError("obs_codes must identify four available code and phase variables")
@@ -101,21 +87,14 @@ def _gps_signals(
                 raise ValueError(f"obs_codes variable {key} is not declared for GPS")
         if len(set(requested)) != 4:
             raise ValueError("obs_codes must identify four distinct variables")
-        pairs = [SignalPair(str(sv)) for sv in obs.sv.values]
-        fallback = requested
+        p1, p2, l1, l2 = requested
+        pairs = [SignalPair(str(sv), l1, l2, p1, p2, F1, F2) for sv in obs.sv.values]
     else:
-        pairs = select_signals(obs, bands=(1, 2), require_code=True)
-        fallback = next(
-            (codes for codes in _DEFAULT_CODE_PRIORITY if all(c in obs for c in codes)), None
-        )
+        pairs = select_signals(obs, bands=(1, 2), require_code=True, allow_partial=True)
     choices: dict[str, _Codes] = {}
-    for j, pair in enumerate(pairs):
+    for pair in pairs:
         if pair.p1 and pair.p2 and pair.l1 and pair.l2:
             choices[pair.sv] = (pair.p1, pair.p2, pair.l1, pair.l2)
-        elif fallback is not None:
-            p1, p2, l1, l2 = fallback
-            pairs[j] = SignalPair(pair.sv, l1, l2, p1, p2, F1, F2)
-            choices[pair.sv] = fallback
     if not choices:
         raise ValueError("No usable L1/L2 obs-code quadruple in the dataset, supply obs_codes")
     return pairs, choices
@@ -320,8 +299,10 @@ def ppp_solve(
     obs_codes:
         ``(code1, code2, phase1, phase2)`` to force on every GPS satellite.
         The default maximizes simultaneous L1/L2 phase and code coverage
-        separately per satellite in the selected epochs. Matching tracking
-        modes are preferred on ties. Both 2- and 3-character codes work.
+        separately per satellite in the selected epochs. Where the four
+        signals are declared but never complete, the filter can still
+        use code-only or phase-only pairs. Matching tracking modes are
+        preferred on ties. Both 2- and 3-character codes work.
         Custom aliases must represent GPS L1 and L2 code in metres and
         GPS L1 and L2 phase in cycles, respectively.
     sigma_code, sigma_phase:

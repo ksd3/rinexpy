@@ -290,3 +290,24 @@ def test_custom_names_and_system_metadata_on_explicit_signals():
     renamed["carrier_b"].attrs["systems"] = "E"
     with pytest.raises(ValueError, match="not declared for GPS"):
         ppp_solve(renamed, sp3, clk, obs_codes=aliases)
+
+
+@pytest.mark.parametrize("keep", ["code", "phase"])
+def test_partial_coverage_still_uses_the_right_satellite_channel(keep):
+    obs, sp3, clk, _ = _synth_session(n_epochs=24)
+    for code in ("L2W",) if keep == "code" else ("C2W",):
+        obs[code].values[:, 1] = np.nan
+    reference = ppp_solve(obs, sp3, clk, elevation_mask_deg=-90)
+    for original, new in (("C2W", "C2L"), ("L2W", "L2L")):
+        obs[new] = obs[original].copy()
+        obs[original].values[:, 1] = np.nan
+        obs[new].values[:, np.arange(obs.sizes["sv"]) != 1] = np.nan
+    result = ppp_solve(obs, sp3, clk, elevation_mask_deg=-90)
+    assert result["obs_codes_by_sv"]["G02"] == ("C1C", "C2L", "L1C", "L2L")
+    assert result["trace"] == reference["trace"]
+    assert result["trace"][0]["n_used"] == obs.sizes["sv"]
+    obs["C2L"].values[:, 1] = np.nan
+    obs["L2L"].values[:, 1] = np.nan
+    absent = ppp_solve(obs, sp3, clk, elevation_mask_deg=-90)
+    assert "G02" not in absent["obs_codes_by_sv"]
+    assert absent["trace"][0]["n_used"] == obs.sizes["sv"] - 1

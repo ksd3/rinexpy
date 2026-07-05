@@ -51,6 +51,49 @@ def test_positioning_selects_joint_coverage_and_supports_tracking_code_fallback(
     assert select_signals(missing, bands=(1, 2), require_code=True) == [SignalPair("G01")]
 
 
+def test_positioning_keeps_code_only_and_phase_only_updates_per_satellite():
+    obs = xr.Dataset(
+        {
+            "L1C": (("time", "sv"), np.ones((4, 5))),
+            "C1C": (("time", "sv"), np.full((4, 5), 22e6)),
+            "L2W": (("time", "sv"), [[1, 0, 0, 0, 0]] * 4),
+            "C2W": (("time", "sv"), [[2, 0, 0, 0, 0]] * 4),
+            "L2L": (("time", "sv"), [[0, 0, 3, 4, 0]] * 2 + [[0, 0, 3, 0, 0]] * 2),
+            "C2L": (("time", "sv"), [[0, 5, 0, 0, 0]] * 2 + [[0, 5, 0, 6, 0]] * 2),
+        },
+        coords={"sv": ["G01", "G02", "G03", "G04", "G05"]},
+    )
+    strict = select_signals(obs, bands=(1, 2), require_code=True)
+    assert [p.l2 for p in strict] == ["L2W", None, None, None, None]
+    pairs = select_signals(obs, bands=(1, 2), require_code=True, allow_partial=True)
+    assert [p.l2 for p in pairs] == ["L2W", "L2L", "L2L", "L2L", None]
+    assert [p.p2 for p in pairs] == ["C2W", "C2L", "C2L", "C2L", None]
+    second = signal_values(obs, pairs, "l2")
+    code = signal_values(obs, pairs, "p2")
+    assert np.isfinite(second).sum(axis=0).tolist() == [4, 0, 4, 2, 0]
+    assert np.isfinite(code).sum(axis=0).tolist() == [4, 4, 0, 2, 0]
+
+
+def test_partial_selection_keeps_complete_samples_first_and_respects_declarations():
+    obs = _single(
+        L1C=[1, 2, 3, 4],
+        C1C=[1, 2, 3, 4],
+        L2W=[2, 0, 0, 0],
+        C2W=[3, 0, 0, 0],
+        C2L=[0, 2, 3, 4],
+        L2L=[0, 0, 0, 0],
+        L2P=[0, 0, 0, 0],
+        C2P=[0, 2, 3, 4],
+    )
+    obs["L2P"].attrs["systems"] = "R"
+    obs["C2P"].attrs["systems"] = "R"
+    assert select_signals(obs, allow_partial=True)[0].p2 == "C2W"
+    obs["C2W"].values[:] = 0
+    assert select_signals(obs, allow_partial=True)[0].p2 == "C2L"
+    missing = obs.drop_vars(["C2W", "C2L"])
+    assert select_signals(missing, allow_partial=True) == [SignalPair("G01")]
+
+
 def test_negative_pseudoranges_are_missing_and_signed_phases_remain_valid():
     obs = _single(
         L1C=[-1, -2, -3],

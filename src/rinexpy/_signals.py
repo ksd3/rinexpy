@@ -67,7 +67,11 @@ def _values(obs: xr.Dataset, name: str) -> np.ndarray:
 
 
 def _coverage(
-    obs: xr.Dataset, labels: list[str], bands: str | None, reject_half_cycle: bool
+    obs: xr.Dataset,
+    labels: list[str],
+    bands: str | None,
+    reject_half_cycle: bool,
+    include_empty: bool,
 ) -> list[dict[str, int]]:
     """Encode valid epochs as bit sets, one per observed signal and satellite.
 
@@ -103,7 +107,7 @@ def _coverage(
             coverage = int.from_bytes(row, "little")
             # Retain a lone flagged phase so phase_arcs can explain its
             # exclusion even if there are no other available signals.
-            if coverage or (present is not None and present[i]):
+            if include_empty or coverage or (present is not None and present[i]):
                 masks[j][name] = coverage
     return masks
 
@@ -126,6 +130,7 @@ def _choose(
     bands: str | None,
     require_code: bool,
     prefer_tec: bool,
+    allow_partial: bool,
 ) -> SignalPair:
     """Maximize simultaneous coverage, then prefer matching tracking codes."""
     order = bands or "".join(frequencies)
@@ -155,7 +160,7 @@ def _choose(
         if f1 is None or f2 is None or f1 == f2:
             continue
         both = mask[first] & mask[second]
-        if not both:
+        if not both and not allow_partial:
             continue
         steps = (both & (both >> 1)).bit_count()
         if steps < min_steps:
@@ -169,14 +174,21 @@ def _choose(
         secondary: Sequence[str | None] = codes[second] or (None,)
         for code1 in primary:
             for code2 in secondary:
-                complete = both & mask[code1] & mask[code2] if code1 and code2 else 0
-                if require_code and not complete:
+                if require_code and not (code1 and code2):
+                    continue
+                coded = mask[code1] & mask[code2] if code1 and code2 else 0
+                complete = both & coded
+                if require_code and not complete and not (allow_partial and (both or coded)):
                     continue
                 joint = complete.bit_count()
                 consecutive = (complete & (complete >> 1)).bit_count()
                 matched = int(code1 == "C" + first[1:]) + int(code2 == "C" + second[1:])
+                score: tuple[float, ...]
                 if require_code:
-                    score = (0.0, joint, consecutive, matched, steps, n)
+                    # Prioritize complete observations, then the epochs
+                    # usable for at least one of the two filter updates.
+                    coverage = (both | coded).bit_count() if allow_partial else 0
+                    score = (joint, consecutive, coverage, matched, steps, n)
                 else:
                     score = (weight, steps, n, consecutive, joint, matched)
                 if score > best_score:
@@ -200,6 +212,7 @@ def select_signals(
     require_code: bool = False,
     prefer_tec: bool = False,
     reject_half_cycle: bool = True,
+    allow_partial: bool = False,
 ) -> list[SignalPair]:
     """Choose one signal pair per satellite in OBS order.
 
@@ -208,6 +221,9 @@ def select_signals(
     permits a single-phase fallback. Use ``bands=(1, 2), require_code=True``
     for GPS L1/L2 positioning, maximizing joint code and phase coverage
     and returning an empty pair for an SV with no usable quadruple.
+    With ``allow_partial=True``, require all four variables to be declared
+    but accept a usable pair of codes or phases on its own when no
+    simultaneous quadruple is available for that satellite.
 
     Blank and zero observations and negative pseudoranges count as
     missing. By default, half-cycle flags in RINEX 3/4 exclude a sample
@@ -222,6 +238,7 @@ def select_signals(
     """
     if "time" not in obs.dims:
         raise ValueError("observations require a time dimension")
+    require_code = require_code or allow_partial
     if prefer_tec and require_code:
         raise ValueError("prefer_tec and require_code are mutually exclusive")
     order = None
@@ -238,7 +255,7 @@ def select_signals(
         order = f"{bands[0]}{bands[1]}"
     labels = _labels(obs)
     version = float(obs.attrs.get("version", 3))
-    masks = _coverage(obs, labels, order, reject_half_cycle and version >= 3)
+    masks = _coverage(obs, labels, order, reject_half_cycle and version >= 3, allow_partial)
     glonass = [
         sv
         for sv, mask in zip(labels, masks)
@@ -249,7 +266,9 @@ def select_signals(
     for sv, mask in zip(labels, masks):
         system = sv[:1] if sv != "<single>" else "G"
         frequencies = _frequencies(system, version, slots.get(sv))
-        result.append(_choose(sv, mask, frequencies, order, require_code, prefer_tec))
+        result.append(
+            _choose(sv, mask, frequencies, order, require_code, prefer_tec, allow_partial)
+        )
     return result
 
 
