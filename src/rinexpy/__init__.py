@@ -49,6 +49,7 @@ from .antex import (
     load_antex,
     pcv_corrections_for_observations,
     receiver_antenna,
+    receiver_offset_enu,
 )
 from .api import batch_convert, gettime, load, rinexnav, rinexobs
 from .broadcast import BroadcastEphemeris, broadcast_state
@@ -129,6 +130,7 @@ __all__ = [
     "pcv_corrections_for_observations",
     "ppp_solve",
     "receiver_antenna",
+    "receiver_offset_enu",
     "rinexheader",
     "rinexinfo",
     "rinexnav",

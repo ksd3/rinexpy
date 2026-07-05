@@ -275,6 +275,54 @@ def receiver_antenna(
     return find_antenna(entries, model, serial="", epoch=epoch)
 
 
+def receiver_offset_enu(
+    obs: xr.Dataset, antenna: dict[str, Any] | None = None, freq_id: str | None = None
+) -> np.ndarray:
+    """Return the offset from station marker to antenna in local ENU metres.
+
+    Parameters
+    ----------
+    obs:
+        RINEX observations with a surveyed ``ANTENNA: DELTA H/E/N``.
+    antenna, freq_id:
+        If both are provided, add the selected frequency's ANTEX
+        phase centre offset. The antenna must be level and aligned to
+        north. An example frequency identifier is ``"G01"`` for GPS L1.
+
+    Returns
+    -------
+    ndarray
+        East, north and up in metres from the station marker to the
+        antenna reference point, or to its calibrated mean phase centre
+        when a frequency is supplied. Directional variations are separate.
+
+    Raises
+    ------
+    ValueError
+        If the survey or requested calibration is missing or non-finite.
+    """
+    raw = obs.attrs.get("antenna_delta_hen")
+    if isinstance(raw, str):
+        # Adjacent negative values can fill both fixed-width fields.
+        raw = [raw[i : i + 14] for i in (0, 14, 28)] if len(raw.rstrip()) == 42 else raw.split()
+    try:
+        hen = np.asarray(raw, dtype=float)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("invalid ANTENNA: DELTA H/E/N") from exc
+    if hen.shape != (3,) or not np.isfinite(hen).all():
+        raise ValueError("expected three finite ANTENNA: DELTA H/E/N values in metres")
+    enu = hen[[1, 2, 0]]
+    if (antenna is None) != (freq_id is None):
+        raise ValueError("antenna and freq_id must be supplied together")
+    if antenna is not None:
+        freq = antenna.get("frequencies", {}).get(freq_id, {})
+        pco = np.asarray([freq.get(key) for key in ("east", "north", "up")], dtype=float)
+        if not np.isfinite(pco).all():
+            raise ValueError(f"missing or invalid ANTEX offsets for {freq_id}")
+        enu += pco * 1e-3
+    return enu
+
+
 def apply_antex_pcv(
     entry: dict[str, Any],
     freq_id: str,
@@ -461,4 +509,5 @@ __all__ = [
     "load_antex",
     "pcv_corrections_for_observations",
     "receiver_antenna",
+    "receiver_offset_enu",
 ]

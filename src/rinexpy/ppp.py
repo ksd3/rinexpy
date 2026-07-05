@@ -40,7 +40,7 @@ import numpy as np
 import xarray as xr
 
 from ._signals import SignalPair, phase_arcs, select_signals, signal_values
-from .antex import apply_antex_pcv
+from .antex import _pcv_array, receiver_offset_enu
 from .clk import interpolate_clocks
 from .dcb import get_bias
 from .geodesy import azimuth_elevation, ecef_to_lla, phase_wind_up_correction, saastamoinen, vmf1
@@ -269,6 +269,7 @@ def ppp_solve(
     apply_relativity: bool | None = None,
     apply_tropo: bool = True,
     antenna: dict[str, Any] | None = None,
+    apply_marker_offset: bool = False,
     gpt2w_grid: dict[str, Any] | None = None,
     dcb_records: list[dict[str, Any]] | None = None,
     station_id: str = "",
@@ -341,6 +342,12 @@ def ppp_solve(
         :func:`rinexpy.antex.find_antenna`). When supplied, per-SV PCV
         corrections are subtracted from L1 / L2 code and phase before
         the iono-free combination.
+    apply_marker_offset:
+        Estimate coordinates at the station monument. Requires surveyed
+        antenna height, east and north offsets in the RINEX header. If
+        ``antenna`` is supplied, include its north-aligned GPS L1/L2
+        phase centre offsets. With no calibration only the survey is
+        applied. Defaults to False to preserve existing PCV-only usage.
     gpt2w_grid:
         Optional GPT2w grid (from :func:`rinexpy.load_gpt2w_grid`). When
         supplied, the tropospheric slant delay uses VMF1 mapping over a
@@ -468,6 +475,15 @@ def ppp_solve(
         )
         flt.x[:3] = _coarse_position(approximate, c1, c2)
         del approximate
+    offset_enu = None
+    if apply_marker_offset:
+        if antenna is None:
+            offset_enu = receiver_offset_enu(obs)
+        else:
+            offset_enu = _iono_free_code(
+                receiver_offset_enu(obs, antenna, "G01"),
+                receiver_offset_enu(obs, antenna, "G02"),
+            )
     tracking = np.zeros(n_sv, dtype=bool)
     last_index = -1
     trace: list[dict[str, Any]] = []
@@ -505,19 +521,6 @@ def ppp_solve(
         except (ValueError, ZeroDivisionError):
             lat = lon = alt = 0.0
         azi_deg, elev_deg = azimuth_elevation(rx_guess, sv_ecef)
-
-        # ANTEX PCV: subtract from each band's code and phase.
-        if antenna is not None:
-            for j in range(n_sv):
-                if not np.isfinite(elev_deg[j]) or elev_deg[j] <= 0:
-                    continue
-                az = float(azi_deg[j]) if np.isfinite(azi_deg[j]) else None
-                pcv1 = apply_antex_pcv(antenna, "G01", float(elev_deg[j]), az_deg=az)
-                pcv2 = apply_antex_pcv(antenna, "G02", float(elev_deg[j]), az_deg=az)
-                pr1[j] -= pcv1
-                pr2[j] -= pcv2
-                ph1_m[j] -= pcv1
-                ph2_m[j] -= pcv2
 
         # SSR code bias: subtracts a per-(sv, obs_code) bias from each
         # band's pseudorange (RTCM 1059-style; sign convention is
@@ -574,6 +577,23 @@ def ppp_solve(
         # Iono-free code (m) and phase (m).
         pr_if = _iono_free_code(pr1, pr2)
         ph_if = _iono_free_phase(ph1_m, ph2_m)
+
+        # The antenna is closer to the satellite by the projection
+        # of its ENU displacement. Undo that shortening and subtract the
+        # directional variation (ANTEX 2.0, equations 2 and 4).
+        if offset_enu is not None:
+            az, el = np.deg2rad(azi_deg), np.deg2rad(elev_deg)
+            east, north, up = offset_enu
+            projection = (east * np.sin(az) + north * np.cos(az)) * np.cos(el) + up * np.sin(el)
+            pr_if += projection
+            ph_if += projection
+        if antenna is not None:
+            pcv = _iono_free_code(
+                _pcv_array(antenna, "G01", azi_deg, elev_deg),
+                _pcv_array(antenna, "G02", azi_deg, elev_deg),
+            )
+            pr_if -= pcv
+            ph_if -= pcv
 
         # Tropospheric slant delay.
         tropo_m = np.zeros(n_sv)
