@@ -28,9 +28,7 @@ from ._types import FileLike
 log = logging.getLogger(__name__)
 
 
-def load_antex(
-    fn: FileLike, *, models: str | Iterable[str] | None = None
-) -> list[dict[str, Any]]:
+def load_antex(fn: FileLike, *, models: str | Iterable[str] | None = None) -> list[dict[str, Any]]:
     """Read an ANTEX file into a list of antenna entries.
 
     Parameters
@@ -315,51 +313,91 @@ def _bilinear(x_axis, y_axis, grid, x: float, y: float) -> float:
     return float(v0 * (1 - wx) + v1 * wx)
 
 
+def _weights(axis: np.ndarray, points: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Find bracketing grid points and linear weights, clamping at the limits."""
+    if axis.size == 1:
+        idx = np.zeros(points.shape, dtype=np.intp)
+        return idx, idx, np.zeros_like(points)
+    upper = np.searchsorted(axis, points).clip(1, axis.size - 1)
+    lower = upper - 1
+    start = axis[lower]
+    weight = ((points - start) / (axis[upper] - start)).clip(0.0, 1.0)
+    return lower, upper, weight
+
+
+def _pcv_array(entry: dict[str, Any], freq_id: str, az: np.ndarray, el: np.ndarray) -> np.ndarray:
+    """Apply the same angular and missing-data conventions as apply_antex_pcv."""
+    freq = entry.get("frequencies", {}).get(freq_id)
+    result = np.zeros_like(el, dtype=float)
+    if not freq:
+        return result
+    zen = 90.0 - el
+    visible = (zen >= 0) & (zen <= 90)
+    result[~np.isfinite(el)] = np.nan
+    zen_axis = freq.get("zenith_deg")
+    az_axis = freq.get("azimuth_deg")
+    grid = freq.get("pcv")
+    if (
+        grid is not None
+        and zen_axis is not None
+        and az_axis is not None
+        and az_axis.size
+        and zen_axis.size
+        and grid.shape == (az_axis.size, zen_axis.size)
+    ):
+        use = visible & np.isfinite(az)
+        a0, a1, wa = _weights(az_axis, az[use] % 360.0)
+        z0, z1, wz = _weights(zen_axis, zen[use])
+        low = grid[a0, z0] * (1.0 - wz) + grid[a0, z1] * wz
+        high = grid[a1, z0] * (1.0 - wz) + grid[a1, z1] * wz
+        result[use] = (low * (1.0 - wa) + high * wa) * 1e-3
+        visible &= ~use
+    if "noazi" in freq and visible.any():
+        row = freq["noazi"]
+        if zen_axis is None:
+            zen_axis = np.linspace(0.0, 90.0, row.size)
+        result[visible] = np.interp(zen[visible], zen_axis, row) * 1e-3
+    return result
+
+
 def pcv_corrections_for_observations(
     entry: dict[str, Any],
     freq_id: str,
     sv_ecef: np.ndarray,
     station_ecef: np.ndarray,
 ) -> np.ndarray:
-    """Per-satellite ANTEX PCV correction array for a single epoch.
-
-    For each satellite, computes the elevation and azimuth at the
-    station, looks up the ANTEX PCV for that geometry, and returns
-    a vector that can be subtracted from the pseudorange / carrier
-    phase to remove the antenna phase-center variation.
+    """Return receiver antenna phase variations at a fixed station.
 
     Parameters
     ----------
     entry:
-        ANTEX antenna entry (output of :func:`find_antenna`).
+        ANTEX antenna entry from :func:`find_antenna`.
     freq_id:
-        Frequency label, e.g. ``"G01"``, ``"G02"`` for GPS L1 / L2.
+        Frequency label such as ``"G01"`` or ``"G02"``.
     sv_ecef:
-        ``(n_sv, 3)`` satellite ECEF positions in meters.
+        Satellite ECEF positions in metres with shape ``(..., 3)``.
+        For example a full day can have shape ``(time, sv, 3)``.
     station_ecef:
-        ``(3,)`` station ECEF position in meters.
+        Fixed station ECEF coordinates in metres, shape ``(3,)``.
 
     Returns
     -------
     ndarray
-        ``(n_sv,)`` PCV correction in meters. Subtract from each
-        observation: ``pr_corr = pr - pcv``.
+        Metres to subtract from each observation, preserving all leading
+        dimensions. A single satellite returns a one-element array.
+        Below-horizon and unknown-frequency corrections are zero.
+        Phase centre offsets are separate from these variations.
     """
-    from .geodesy import ecef_to_enu
+    from .geodesy import azimuth_elevation
 
     sv = np.asarray(sv_ecef, dtype=float)
     station = np.asarray(station_ecef, dtype=float)
+    if station.shape != (3,) or sv.shape[-1:] != (3,):
+        raise ValueError("expected (..., 3) satellite and (3,) station ECEF coordinates")
     if sv.ndim == 1:
         sv = sv.reshape(1, 3)
-    out = np.zeros(sv.shape[0])
-    for i, p in enumerate(sv):
-        enu = ecef_to_enu(p, station)
-        e, n, u = float(enu[0]), float(enu[1]), float(enu[2])
-        hor = math.hypot(e, n)
-        el = math.degrees(math.atan2(u, hor))
-        az = math.degrees(math.atan2(e, n)) % 360.0
-        out[i] = apply_antex_pcv(entry, freq_id, el, az_deg=az)
-    return out
+    az, el = azimuth_elevation(station, sv)
+    return _pcv_array(entry, freq_id, az, el)
 
 
 __all__ = [

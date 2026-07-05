@@ -139,3 +139,28 @@ def test_calibration_matches_scalar_accumulation():
         counts[cell] += 1
     np.testing.assert_array_equal(actual["sample_count"], counts)
     np.testing.assert_allclose(actual["pcv"][:-1, :-1], sums / counts, rtol=0, atol=1e-12)
+
+
+def test_batched_pcv_for_multiple_epochs_and_missing_positions():
+    from rinexpy import pcv_corrections_for_observations
+    from rinexpy.geodesy import azimuth_elevation
+
+    rng = np.random.default_rng(11)
+    sv = rng.normal(size=(80, 12, 3)) * 26e6
+    station = np.array([4846664.8, -370195.0, 4116929.6])
+    sv[0, 3, 2] = np.nan
+    az, el = azimuth_elevation(station, sv)
+    for ant in load_antex(StringIO(_FILE)):
+        for signal in ("G01", "G02"):
+            actual = pcv_corrections_for_observations(ant, signal, sv, station)
+            expected = np.array(
+                [
+                    apply_antex_pcv(ant, signal, e, az_deg=a)
+                    for e, a in zip(el.ravel(), az.ravel(), strict=True)
+                ]
+            ).reshape(el.shape)
+            np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-12)
+    assert pcv_corrections_for_observations(ant, "G01", sv[1, 0], station).shape == (1,)
+    assert pcv_corrections_for_observations(ant, "G01", sv[:0], station).shape == (0, 12)
+    with pytest.raises(ValueError, match="station ECEF"):
+        pcv_corrections_for_observations(ant, "G01", sv[:, :, :2], station)
