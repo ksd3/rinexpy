@@ -19,6 +19,25 @@ log = logging.getLogger(__name__)
 KM_FIELDS = frozenset({"X", "Y", "Z", "dX", "dY", "dZ", "dX2", "dY2", "dZ2"})
 
 
+def utc_week_seconds(times: np.ndarray) -> np.ndarray:
+    """UTC seconds since Sunday midnight, on the NAV epoch's civil time scale."""
+    elapsed = times - np.datetime64("1980-01-06")
+    return (elapsed % np.timedelta64(7, "D")) / np.timedelta64(1, "s")
+
+
+def glonass_frame_offset(tow: np.ndarray, frames: np.ndarray, *, version: float) -> np.ndarray:
+    """Seconds from Toc to the nearest occurrence of GLONASS frame time.
+
+    RINEX 2.11 uses seconds of the UTC day. RINEX 3.05 Table A10 and
+    RINEX 4.02 Table A15 use seconds of the UTC week. A frame on the
+    other side of midnight can belong to the adjacent day or week.
+    """
+    period = 86400 if version < 3 else 604800
+    valid = (frames >= 0) & (frames < period)
+    elapsed = np.where(valid, frames, np.nan) - tow
+    return (elapsed + period / 2) % period - period / 2
+
+
 def nav_blocks(stream: Iterable[str]) -> Iterator[tuple[str, list[str]]]:
     """Split NAV 2/3 records at each new PRN, including after a short record."""
     head = ""

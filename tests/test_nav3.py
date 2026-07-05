@@ -357,3 +357,22 @@ def test_nav3_invalid_cells_retry_only_their_blocks(caplog):
     np.testing.assert_array_equal(nav.SVclockDrift, drift)
     np.testing.assert_array_equal(nav.TransTime, sent)
     assert caplog.text.count("invalid NAV numeric field") == 1
+
+
+@pytest.mark.parametrize("version", [3.04, 3.05, 4.0])
+def test_glonass_message_frame_zero_is_distinct_from_unknown(version, tmp_path):
+    from rinexpy.nav_writer import write_nav3
+
+    records = []
+    for sv, frame in (("R01", " " * 19), ("R02", f"{0: .12E}"), ("R03", "?" * 19)):
+        record = _orbit(sv, [10, 2, 3, 0], [14, 5, 6, 2], [17, 8, 9, 0])
+        record = record[:61] + frame + record[80:]
+        if version >= 3.05:
+            record += "\n    " + f"{179: .12E}"
+        if version >= 4:
+            record = f"> EPH {sv} FDMA\n" + record
+        records.append(record)
+    nav = rp.rinexnav3(_nav_text(*records, version=version), records=True)
+    np.testing.assert_array_equal(nav.MessageFrameTime.values, [np.nan, 0, np.nan])
+    out = write_nav3(nav.drop_vars("MessageFrameTime"), tmp_path / "trimmed.rnx")
+    assert np.isnan(rp.rinexnav3(out).MessageFrameTime.values).all()

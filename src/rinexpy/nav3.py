@@ -237,7 +237,9 @@ _GLONASS_EXTRA = ["StatusFlags", "DeltaTauN", "URAI", "HealthFlags"]
 # Zero is a real FDMA channel, health status, group delay and Sunday
 # transmission epoch. Treating blank fields as zero can cause an orbit
 # selector to use unverified data before they were broadcast.
-_NAV_NULLABLE = frozenset({"FreqNum", "health", "SatH1", "TransTime", "TGD", *_GLONASS_EXTRA})
+_NAV_NULLABLE = frozenset(
+    {"FreqNum", "health", "SatH1", "TransTime", "MessageFrameTime", "TGD", *_GLONASS_EXTRA}
+)
 
 
 def _system_fields(system: str, version: float) -> list[str]:

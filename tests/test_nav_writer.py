@@ -106,3 +106,35 @@ def test_nav_writer_rejects_unknown_labels_or_fractional_clocks(tmp_path):
     with pytest.raises(ValueError, match="whole-second"):
         write_nav3(src.assign_coords(time=src.time + np.timedelta64(1, "ms")), path)
     assert not path.exists()
+
+
+@pytest.mark.parametrize("records", [True, False])
+def test_nav2_glonass_frame_day_to_week(tmp_path, records):
+    src = rp.rinexnav2(fixture("p1462100.18g"), records=records)
+    out = write_nav3(src, tmp_path / "glonass.rnx")
+    nav = rp.rinexnav3(out)
+    # Saturday night and the next Sunday morning.
+    assert nav.MessageFrameTime.sel(time="2018-07-28T23:45", sv="R22").item() == 604770
+    assert nav.MessageFrameTime.sel(time="2018-07-29T00:15", sv="R22").item() == 0
+    xr.testing.assert_allclose(
+        nav.drop_vars("MessageFrameTime"),
+        rp.rinexnav2(fixture("p1462100.18g")).drop_vars("MessageFrameTime"),
+        rtol=2e-12,
+        atol=0,
+    )
+
+
+def test_nav2_glonass_frames_straddle_midnight(tmp_path):
+    epochs = ["2024-01-07T00:00", "2024-01-08T23:45", "2024-01-09T12:00", "2024-01-10T12:00"]
+    src = xr.Dataset(
+        {"MessageFrameTime": ("record", [86370, 30, np.nan, 999999])},
+        coords={
+            "sv": ("record", ["R01"] * 4),
+            "time": ("record", np.array(epochs, "datetime64[ns]")),
+        },
+        attrs={"version": 2.11},
+    )
+    out = write_nav3(src, tmp_path / "frames.rnx")
+    nav = rp.rinexnav3(out, records=True)
+    np.testing.assert_array_equal(nav.MessageFrameTime.values, [604770, 172830, np.nan, 999999])
+    np.testing.assert_array_equal(src.MessageFrameTime.values, [86370, 30, np.nan, 999999])

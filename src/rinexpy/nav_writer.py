@@ -10,7 +10,7 @@ from tempfile import NamedTemporaryFile
 import numpy as np
 import xarray as xr
 
-from ._nav import KM_FIELDS
+from ._nav import KM_FIELDS, glonass_frame_offset, utc_week_seconds
 from .nav3 import _FIELDS_BY_SYS, _GLONASS_EXTRA, _NAV_NULLABLE, _system_fields
 
 _SV = re.compile(r"([A-Z][0-9]{2})(?:_([1-9][0-9]*))?")
@@ -72,6 +72,7 @@ def _blocks(ds: xr.Dataset, version: float) -> Iterator[str]:
     # Resolve each xarray variable and field layout once. Missing ordinary
     # values have historically defaulted to zero. Leave spare cells and
     # unknown GLONASS extension fields blank.
+    source_version = float(ds.attrs.get("version", 3.04))
     layouts = {}
     zero = np.broadcast_to(0.0, shape)
     blank = np.broadcast_to(np.nan, shape)
@@ -85,6 +86,11 @@ def _blocks(ds: xr.Dataset, version: float) -> Iterator[str]:
                 values = ds.variables[name].transpose(*dims).values
             else:
                 values = blank if name.startswith("spare") or name in _NAV_NULLABLE else zero
+            if system == "R" and name == "MessageFrameTime" and source_version < 3:
+                tow = utc_week_seconds(times if compact else times[:, None])
+                delta = glonass_frame_offset(tow, values, version=source_version)
+                # Preserve blank fields and out-of-range sentinel values.
+                values = np.where(np.isfinite(delta), (tow + delta) % 604800, values)
             scale = 0.001 if system in {"R", "S"} and name in KM_FIELDS else 1.0
             columns.append((values, scale))
         n_lines = (len(fields) - 3) // 4
@@ -111,7 +117,9 @@ def write_nav3(ds: xr.Dataset, outpath: Path | str) -> Path:
         The dense ``(time, sv)`` or compact ``(record,)`` layout from
         :func:`rinexpy.nav3.rinexnav3`. GLONASS and SBAS coordinates use SI
         units in memory. Slots with a NaN clock bias are skipped. Duplicate
-        satellite suffixes are converted back to repeated PRNs.
+        satellite suffixes are converted back to repeated PRNs. RINEX 2
+        GLONASS frame times are converted from seconds of the UTC day
+        to seconds of the UTC week using the dataset's version attribute.
     outpath:
         Destination for the uncompressed ASCII file. Only replaced after
         the complete file has been formatted successfully.
