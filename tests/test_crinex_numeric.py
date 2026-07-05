@@ -1,5 +1,6 @@
 """The compact row path must preserve all decisions made by the text reader."""
 
+import sys
 from io import StringIO
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -15,13 +16,19 @@ from rinexpy.obs3 import rinexobs3
 from .conftest import fixture
 from .test_crinex_records import compact3
 
-pytestmark = pytest.mark.skipif(
-    not hasattr(_native.CrinexSVDecoder, "decode_values"), reason="requires numeric CRINEX rows"
-)
-
 _P433 = "P43300USA_R_20190012056_17M_15S_MO.crx"
 _CEBR = "CEBR00ESP_R_20182000000_01D_30S_MO.crx.gz"
 _YORK = "york0440.15d"
+
+
+@pytest.fixture(autouse=True, params=["native", "portable"])
+def backend(request, monkeypatch):
+    if request.param == "portable":
+        monkeypatch.setattr(_native, "CrinexSVDecoder", None)
+        monkeypatch.setattr(_native, "TextDiffState", None)
+        monkeypatch.setitem(sys.modules, "hatanaka", None)
+    elif not hasattr(_native.CrinexSVDecoder, "decode_values"):
+        pytest.skip("requires native numeric CRINEX rows")
 
 
 def _no_text(*args, **kwargs):
@@ -121,12 +128,16 @@ def test_numeric_selection_handles_absent_and_short_headers():
     assert np.isnan(padded.L1C.item()) and np.isnan(padded.L1Cssi.item())
 
 
-def test_bad_numeric_differences_still_fail_in_skipped_epoch():
+@pytest.mark.parametrize(
+    ("delta", "message"),
+    [("not-a-delta", "integer"), ("3&10000000000000", "F14.3"), ("3&-1000000000000", "F14.3")],
+)
+def test_bad_numeric_differences_still_fail_in_skipped_epoch(delta, message):
     text = compact3(
         "> 2019 07 19 00 00 00.0000000  0  1      G01\n\n3&1000\n"
-        "                    1\n\nnot-a-delta\n"
+        f"                    1\n\n{delta}\n"
     )
-    with pytest.raises(ValueError, match="integer"):
+    with pytest.raises(ValueError, match=message):
         rp.load(StringIO(text), interval=60)
 
 
@@ -174,8 +185,7 @@ def test_numeric_gettime_only_advances_difference_state(file, precise, monkeypat
 
 def test_numeric_gettime_preserves_clocks_and_validates_truncation():
     text = compact3(
-        "> 2019 07 19 00 00 00.0000001  1  1      G01\n3&-2\n3&1000\n"
-        "                    1\n3\n0\n"
+        "> 2019 07 19 00 00 00.0000001  1  1      G01\n3&-2\n3&1000\n                    1\n3\n0\n"
     )
     time = rp.gettime(StringIO(text), precise=True)
     np.testing.assert_equal(time.receiver_clock_offset.values, [-2e-12, 1e-12])

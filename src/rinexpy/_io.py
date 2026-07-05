@@ -26,6 +26,7 @@ import logging
 import zipfile
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
+from importlib.util import find_spec
 from pathlib import Path
 from typing import IO, cast
 
@@ -76,7 +77,7 @@ def _decode_crinex(stream: IO[str], *, external: bool = False) -> IO[str]:
     from .crinex import _has_native_decoder, _iter_crinex
 
     decoder: Callable[[IO[str]], Iterator[str]] = _iter_crinex
-    if external and not _has_native_decoder():
+    if external and not _has_native_decoder() and find_spec("hatanaka") is not None:
         from ._crinex_process import reference_records
 
         decoder = reference_records

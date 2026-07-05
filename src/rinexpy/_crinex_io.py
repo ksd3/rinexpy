@@ -52,10 +52,8 @@ class RecordStream(io.TextIOBase):
         super().__init__()
         self._source = source
         self._compact = None
-        if (
-            decode is _iter_crinex
-            and _has_native_decoder()
-            and hasattr(_native.CrinexSVDecoder, "decode_values")
+        if decode is _iter_crinex and (
+            not _has_native_decoder() or hasattr(_native.CrinexSVDecoder, "decode_values")
         ):
             self._compact = _CompactRows(source)
             decode = partial(_iter_crinex, compact=self._compact)

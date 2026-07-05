@@ -15,6 +15,8 @@ from __future__ import annotations
 
 from collections.abc import Callable, Container, Iterator
 from io import StringIO
+from math import nan
+from struct import Struct
 from typing import IO, Any
 
 from . import _native
@@ -22,6 +24,7 @@ from . import _native
 # A record for 999 signals, even with 16-digit signed differences,
 # order prefixes and flags, is shorter than 22,000 characters.
 _LINE_LIMIT = 32768
+_INDICATORS = {str(i): float(i) for i in range(10)}
 
 
 def _has_native_decoder() -> bool:
@@ -30,13 +33,16 @@ def _has_native_decoder() -> bool:
     return bool(getattr(_native.CrinexSVDecoder, "validated_fields", False))
 
 
-def _record(stream: IO[str], kind: str) -> str:
-    line = stream.readline(_LINE_LIMIT + 1)
+def _checked(line: str, kind: str) -> str:
     if not line:
         raise ValueError(f"truncated CRINEX {kind}")
     if len(line) > _LINE_LIMIT:
         raise ValueError(f"overlong CRINEX {kind}")
     return line.rstrip("\r\n")
+
+
+def _record(stream: IO[str], kind: str) -> str:
+    return _checked(stream.readline(_LINE_LIMIT + 1), kind)
 
 
 class _Series:
@@ -103,10 +109,13 @@ class _Satellite:
     def __init__(self, sv: str, n: int, legacy: bool) -> None:
         self.channels: list[_Series | None] = [None] * n
         self.flags = [" "] * (2 * n)
+        self.values: list[int | None] = [None] * n
         self.legacy = legacy
+        self._numbers = Struct(f"{n}d")
+        self._triples = Struct(f"{3 * n}d")
 
-    def decode_line(self, line: str) -> str:
-        channels, flags = self.channels, self.flags
+    def _restore(self, line: str) -> None:
+        channels, flags, values = self.channels, self.flags, self.values
         n = len(channels)
         # The first n spaces are separators, including successive spaces
         # for missing values. The entire suffix is one indicator difference.
@@ -116,19 +125,45 @@ class _Satellite:
             for j, c in enumerate(suffix[: 2 * n]):
                 if c != " ":
                     flags[j] = " " if c == "&" else c
-        fields = []
         for j, channel in enumerate(channels):
-            a = 2 * j
             if j >= len(parts) or not parts[j]:
                 channels[j] = None
+                values[j] = None
                 if self.legacy:
-                    flags[a] = flags[a + 1] = " "
-                fields.append(" " * 16)
+                    flags[2 * j] = flags[2 * j + 1] = " "
             else:
                 if channel is None:
                     channels[j] = channel = _Series()
-                fields.append(_fixed(channel.step(parts[j]), 3) + flags[a] + flags[a + 1])
+                value = channel.step(parts[j])
+                if not -1_000_000_000_000 < value < 10_000_000_000_000:
+                    raise ValueError("CRINEX observation exceeds F14.3 width")
+                values[j] = value
+
+    def decode_line(self, line: str) -> str:
+        self._restore(line)
+        flags = self.flags
+        fields = [
+            " " * 16 if v is None else _fixed(v, 3) + flags[2 * j] + flags[2 * j + 1]
+            for j, v in enumerate(self.values)
+        ]
         return "".join(fields)
+
+    def advance(self, line: str) -> None:
+        self._restore(_checked(line, "observation"))
+
+    def decode_values(self, line: str, indicators: bool) -> bytes:
+        """Provide the same packed float64 rows as the optional native decoder."""
+        self.advance(line)
+        if not indicators:
+            return self._numbers.pack(*[nan if v is None else v / 1000 for v in self.values])
+        out = [nan] * (3 * len(self.values))
+        flags = self.flags
+        for j, v in enumerate(self.values):
+            if v is not None:
+                out[3 * j] = v / 1000
+                out[3 * j + 1] = _INDICATORS.get(flags[2 * j], nan)
+                out[3 * j + 2] = _INDICATORS.get(flags[2 * j + 1], nan)
+        return self._triples.pack(*out)
 
 
 def _update_layout(line: str, layouts: dict[str, int], modern: bool) -> None:

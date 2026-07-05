@@ -91,8 +91,8 @@ def rinexobs3(
         installs ``rinexpy-native``). When ``True``
         and ``rinexpy_native`` is missing, raises ``ImportError``.
         ``None`` (default) follows the ``RINEXPY_USE_NATIVE`` env var.
-        Takes precedence over ``use_jit`` when both are enabled. The optional
-        Compact RINEX decoder can deliver numeric rows directly by default.
+        Takes precedence over ``use_jit`` when both are enabled. The in-tree
+        Compact RINEX decoder delivers numeric rows directly by default.
         Explicit ``False`` keeps the intermediate RINEX text representation.
 
     Returns
