@@ -100,6 +100,7 @@
 37. **Integrate compact differences in place.** Integer sums now replace coefficient multiplication and history shifts. For 100,000 twelve-signal rows the native decoder went from 10.6 to 9.0 ms at order three and from 17.5 to 10.0 ms at order seven. The compressed CEBR end-to-end gain was smaller at about 2 ms.
 38. **Apply receiver phase variations to whole observation grids.** `pcv_corrections_for_observations` accepts `(time, sv, 3)` coordinates and computes the local geometry and interpolation weights in batches. On 86,400 synthetic satellite positions using the measured CEBR antenna grid, time fell from 586 to 8.34 ms. Values agreed to within 10⁻¹² m with scalar interpolation.
 39. **Read compact observations directly with pure Python.** Without either the native extension or the external Hatanaka executable, avoiding the intermediate text reduced CEBR from 1.16 s to 601 ms, YORK from 206 to 104 ms and P433 from 21.7 to 11.4 ms. A GPS-only C1C read of CEBR took 523 ms versus 1.02 s.
+40. **Restore compact numbers from scaled integers.** Placing the decimal point in an integer string avoids rounding and repeated floating-point formatting when a user needs plain text. Restoring the P433 sample without add-ons fell from 18.2 to 15.1 ms.
 
 ## Correctness and interoperability
 

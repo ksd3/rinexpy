@@ -78,9 +78,10 @@ class _Series:
 
 def _fixed(value: int, decimals: int) -> str:
     """Write the RNXCMP spelling of a scaled integer, e.g. -.004."""
-    whole, frac = divmod(abs(value), 10**decimals)
-    sign = "-" if value < 0 else ""
-    field = f"{sign}{whole or ''}.{frac:0{decimals}d}"
+    # zfill leaves the sign in place. Pad only the fractional digits
+    # to preserve RNXCMP's omitted leading zero on sub-unit values.
+    digits = str(value).zfill(decimals + (value < 0))
+    field = digits[:-decimals] + "." + digits[-decimals:]
     width = 14 if decimals == 3 else decimals + 3
     if len(field) > width:
         raise ValueError(f"CRINEX value exceeds F{width}.{decimals} width")

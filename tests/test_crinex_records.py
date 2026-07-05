@@ -133,3 +133,20 @@ def test_missing_numeric_channel_expires_legacy_flags():
     np.testing.assert_equal(actual.L1.values[:, 0], [-0.012, np.nan, 1.234])
     np.testing.assert_equal(actual.L1lli.values[:, 0], [1, np.nan, np.nan])
     np.testing.assert_equal(actual.C1ssi.values[:, 0], [7, 7, 7])
+
+
+def test_subunit_decimals_and_full_width_values():
+    encoded = compact3(
+        "> 2019 07 19 00 00 00.0000000  0  5      G01G02G03G04G05\n"
+        "3&-1\n3&0\n3&-2\n3&9\n3&-999999999999\n3&9999999999999\n"
+    )
+    epoch, *rows = crx2rnx(encoded).splitlines()[-6:]
+    assert epoch[41:] == " -.000000000001"
+    expected = [".000", "-.002", ".009", "-999999999.999", "9999999999.999"]
+    assert [row[3:] for row in rows] == [value.rjust(14) for value in expected]
+
+
+def test_clock_that_overflows_rinex_width_is_not_truncated():
+    encoded = compact3("> 2019 07 19 00 00 00.0000000  0  1      G01\n3&100000000000000\n3&0\n")
+    with pytest.raises(ValueError, match=r"F15\.12 width"):
+        crx2rnx(encoded)
