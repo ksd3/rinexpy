@@ -55,7 +55,7 @@ class _Series:
         self.state: list[int] = []
 
     def step(self, token: str) -> int:
-        if token[1:2] == "&":
+        if len(token) > 1 and token[1] == "&":
             if token[0] not in "01234567":
                 raise ValueError("unsupported CRINEX difference order")
             self.order = int(token[0])
@@ -63,13 +63,23 @@ class _Series:
             token = token[2:]
         elif self.order < 0:
             raise ValueError("uninitialized CRINEX difference")
-        digits = token[1:] if token[:1] in ("+", "-") else token
+        digits = token[1:] if token and token[0] in "+-" else token
         if len(digits) > 16 or not digits.isdecimal():
             raise ValueError("invalid CRINEX integer")
         delta = int(token)
         state = self.state
         if len(state) < self.order:
             state.append(0)
+        # Most reference-encoded records use third differences. Integrate
+        # those three accumulators without a range and iterator per cell.
+        if len(state) == 3:
+            delta += state[2]
+            state[2] = delta
+            delta += state[1]
+            state[1] = delta
+            delta += state[0]
+            state[0] = delta
+            return delta
         for i in range(len(state) - 1, -1, -1):
             delta += state[i]
             state[i] = delta
@@ -126,8 +136,9 @@ class _Satellite:
             for j, c in enumerate(suffix[: 2 * n]):
                 if c != " ":
                     flags[j] = " " if c == "&" else c
+        present = len(parts)
         for j, channel in enumerate(channels):
-            if j >= len(parts) or not parts[j]:
+            if j >= present or not parts[j]:
                 channels[j] = None
                 values[j] = None
                 if self.legacy:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from io import StringIO
+from math import comb
 
 import numpy as np
 import pytest
@@ -150,3 +151,26 @@ def test_clock_that_overflows_rinex_width_is_not_truncated():
     encoded = compact3("> 2019 07 19 00 00 00.0000000  0  1      G01\n3&100000000000000\n3&0\n")
     with pytest.raises(ValueError, match=r"F15\.12 width"):
         crx2rnx(encoded)
+
+
+def test_mixed_orders_and_ramp_up_after_a_differencing_reset():
+    # Each satellite uses a different difference order, including order
+    # zero. Reinitialize all eight series on a differential epoch.
+    body = []
+    expected = []
+    for i in range(20):
+        header = (
+            "> 2019 07 19 00 00 00.0000000  0  8      " + "".join(f"G{s:02d}" for s in range(1, 9))
+            if i == 0
+            else f"{i:21d}"
+        )
+        body.extend([header, ""])
+        value = 2_345_678_901 + (-1) ** i * (i**3 + i)
+        expected.append(value)
+        for order in range(8):
+            k = min(i % 10, order)
+            delta = sum((-1) ** j * comb(k, j) * expected[i - j] for j in range(k + 1))
+            body.append(f"{order}&{delta}" if i % 10 == 0 else str(delta))
+    data = rp.load(StringIO(compact3("\n".join(body) + "\n")))
+    values = np.repeat(np.array(expected)[:, None] / 1000, 8, axis=1)
+    np.testing.assert_equal(data.C1C.values, values)
