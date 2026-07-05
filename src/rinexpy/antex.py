@@ -16,14 +16,17 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Iterable
-from datetime import datetime
-from typing import Any
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from ._common import fortran_float
 from ._io import opener
 from ._types import FileLike
+
+if TYPE_CHECKING:
+    import xarray as xr
 
 log = logging.getLogger(__name__)
 
@@ -194,9 +197,10 @@ def find_antenna(
         Optional serial number; ``""`` matches the generic (non-IGS-cal)
         entry. ``None`` (the default) returns the first match by type.
     epoch:
-        If given, prefer an entry whose ``valid_from`` <= epoch <=
-        ``valid_until``; ignore unbounded entries when a bounded match
-        exists.
+        Select a calibration covering this time. A matching dated
+        entry takes precedence over a generic undated calibration.
+        Naive times are compared as supplied. Aware times are converted
+        to UTC before comparison. No GNSS time-scale conversion is made.
 
     Returns
     -------
@@ -210,14 +214,65 @@ def find_antenna(
         return None
     if epoch is None:
         return candidates[0]
-    bounded = [
-        e
-        for e in candidates
-        if e.get("valid_from")
-        and e["valid_from"] <= epoch
-        and (e.get("valid_until") is None or e["valid_until"] >= epoch)
-    ]
-    return (bounded or candidates)[0]
+    target = _naive_time(epoch)
+    undated = None
+    for entry in candidates:
+        start = entry.get("valid_from")
+        end = entry.get("valid_until")
+        if start is None and end is None:
+            if undated is None:
+                undated = entry
+        elif (start is None or _naive_time(start) <= target) and (
+            end is None or target <= _naive_time(end)
+        ):
+            return entry
+    return undated
+
+
+def _naive_time(value: datetime) -> datetime:
+    if value.tzinfo is not None:
+        return value.astimezone(UTC).replace(tzinfo=None)
+    return value
+
+
+def receiver_antenna(
+    entries: list[dict[str, Any]],
+    obs: xr.Dataset,
+    *,
+    epoch: datetime | None = None,
+) -> dict[str, Any] | None:
+    """Find the calibration matching a RINEX receiver antenna and radome.
+
+    Parameters
+    ----------
+    entries:
+        Calibrations returned by :func:`load_antex`.
+    obs:
+        RINEX observations with the ``ANT # / TYPE`` header retained in
+        the ``antenna`` attribute. An exact serial match takes precedence
+        over a generic calibration. The radome must also agree.
+    epoch:
+        Observation time for calibration selection. Defaults to the
+        first sample. A session spanning equipment or calibration changes
+        should be split before applying the selected calibration.
+
+    Returns
+    -------
+    dict | None
+        Matching entry or ``None`` for a missing antenna or calibration.
+    """
+    header = obs.attrs.get("antenna", "")
+    serial = header[:20].strip()
+    model = header[20:40].strip()
+    if not model:
+        return None
+    if epoch is None and obs.sizes.get("time", 0):
+        epoch = obs.time.values[0].astype("datetime64[us]").astype(object)
+    if serial:
+        match = find_antenna(entries, model, serial=serial, epoch=epoch)
+        if match is not None:
+            return match
+    return find_antenna(entries, model, serial="", epoch=epoch)
 
 
 def apply_antex_pcv(
@@ -405,4 +460,5 @@ __all__ = [
     "find_antenna",
     "load_antex",
     "pcv_corrections_for_observations",
+    "receiver_antenna",
 ]

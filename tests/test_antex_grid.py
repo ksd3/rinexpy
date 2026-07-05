@@ -164,3 +164,33 @@ def test_batched_pcv_for_multiple_epochs_and_missing_positions():
     assert pcv_corrections_for_observations(ant, "G01", sv[:0], station).shape == (0, 12)
     with pytest.raises(ValueError, match="station ECEF"):
         pcv_corrections_for_observations(ant, "G01", sv[:, :, :2], station)
+
+
+def test_receiver_matches_model_radome_and_valid_serial_at_start():
+    from datetime import UTC, timedelta, timezone
+
+    import xarray as xr
+
+    from rinexpy import find_antenna, receiver_antenna
+
+    model = "CAL-A           NONE"
+    start, end = datetime(2018, 1, 1), datetime(2019, 1, 1)
+    generic = {"type": model, "serial": ""}
+    other = {"type": "CAL-A           DOME", "serial": "42"}
+    bounded = {"type": model, "serial": "42", "valid_from": start, "valid_until": end}
+    expired = {"type": model, "serial": "42", "valid_until": datetime(2016, 1, 1)}
+    rows = [other, expired, generic, bounded]
+    obs = xr.Dataset(coords={"time": [np.datetime64("2018-07-19")]})
+    assert receiver_antenna(rows, obs) is None
+    obs.attrs["antenna"] = f"{'42':20s}{model}"
+    assert receiver_antenna(rows, obs) is bounded
+    assert receiver_antenna(rows, obs, epoch=end) is bounded
+    assert receiver_antenna(rows, obs, epoch=start.replace(tzinfo=UTC)) is bounded
+    earlier = start.replace(tzinfo=timezone(timedelta(hours=1)))
+    assert receiver_antenna(rows, obs, epoch=earlier) is generic
+    assert receiver_antenna([other, expired], obs) is None
+    assert find_antenna([expired], model, epoch=start) is None
+    assert find_antenna([expired], model, epoch=datetime(2015, 1, 1)) is expired
+    obs.attrs["antenna"] = f"{'':20s}{model}"
+    assert receiver_antenna(rows, obs) is generic
+    assert receiver_antenna([other, expired, bounded], obs) is None

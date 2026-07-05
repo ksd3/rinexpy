@@ -43,7 +43,13 @@ __version__ = "0.1.0"
 from ._common import globber
 from ._io import opener
 from ._time import to_datetime
-from .antex import apply_antex_pcv, find_antenna, load_antex, pcv_corrections_for_observations
+from .antex import (
+    apply_antex_pcv,
+    find_antenna,
+    load_antex,
+    pcv_corrections_for_observations,
+    receiver_antenna,
+)
 from .api import batch_convert, gettime, load, rinexnav, rinexobs
 from .broadcast import BroadcastEphemeris, broadcast_state
 from .clk import interpolate_clk, interpolate_clocks, load_clk
@@ -122,6 +128,7 @@ __all__ = [
     "opener",
     "pcv_corrections_for_observations",
     "ppp_solve",
+    "receiver_antenna",
     "rinexheader",
     "rinexinfo",
     "rinexnav",
