@@ -26,7 +26,7 @@ from ._nav import NavBatch, nav_dataset, nav_times, pack_nav
 from ._time import normalize_tlim, parse_nav3_epoch
 from ._types import FileLike, TimeLimit
 from .headers import navheader3
-from .nav3 import _NAV_NULLABLE, _system_fields
+from .nav3 import _nullable_fields, _system_fields
 
 log = logging.getLogger(__name__)
 _KINDS = ("EPH", "STO", "EOP", "ION")
@@ -486,7 +486,7 @@ def _read_nav4(
         if key not in batches:
             # Blank flags and inter-signal corrections in civil navigation
             # messages denote missing values, distinct from a measured zero.
-            nullable = frozenset(_LAYOUTS[key]) if key in _MODERN else _NAV_NULLABLE
+            nullable = frozenset(_LAYOUTS[key]) if key in _MODERN else _nullable_fields(key[0])
             batches[key] = NavBatch(
                 _LAYOUTS[key], zero_missing=True, nullable=nullable, counts=counts
             )
@@ -546,7 +546,7 @@ def rinexnav4(
         units. The ``PCX``, ``PCY`` and ``PCZ`` phase-center offsets are in
         metres in the manufacturer frame. NavIC L1NV retains the reference
         signal flag (``RSF``) and its corresponding group delays. The clock
-        epoch is in ``time``. Blank modern fields remain NaN. Unknown layouts
+        epoch is in ``time``. Blank FDMA and modern fields remain NaN. Unknown layouts
         are logged and skipped. Use :func:`load_nav4` for their raw data
         and for STO, EOP and ION system messages.
 

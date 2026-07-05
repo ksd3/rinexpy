@@ -234,12 +234,6 @@ _FIELDS_BY_SYS: dict[str, list[str]] = {
 
 # IGS RINEX 3.05 Table A10 adds a fourth GLONASS broadcast orbit line.
 _GLONASS_EXTRA = ["StatusFlags", "DeltaTauN", "URAI", "HealthFlags"]
-# Zero is a real FDMA channel, health status, group delay and Sunday
-# transmission epoch. Treating blank fields as zero can cause an orbit
-# selector to use unverified data before they were broadcast.
-_NAV_NULLABLE = frozenset(
-    {"FreqNum", "health", "SatH1", "TransTime", "MessageFrameTime", "TGD", *_GLONASS_EXTRA}
-)
 
 
 def _system_fields(system: str, version: float) -> list[str]:
@@ -247,6 +241,15 @@ def _system_fields(system: str, version: float) -> list[str]:
     if system == "R" and version >= 3.05:
         return fields + _GLONASS_EXTRA
     return fields
+
+
+def _nullable_fields(system: str) -> frozenset[str]:
+    # In FDMA even a single missing coordinate or velocity silently
+    # interpreted as zero would change the integrated orbit. Likewise
+    # health, group delays and frame times can legitimately be zero.
+    if system == "R":
+        return frozenset(_system_fields("R", 3.05))
+    return frozenset({"health", "SatH1", "TransTime", "MessageFrameTime", "TGD"})
 
 
 def rinexnav3(
@@ -289,10 +292,9 @@ def rinexnav3(
     as zero, per the RINEX 3.04 spec.
 
     RINEX 3.05 adds GLONASS ``StatusFlags``, ``DeltaTauN`` (seconds),
-    ``URAI`` and ``HealthFlags``. Blank or absent extension fields are NaN.
-    Missing or malformed FDMA channels (``FreqNum``), health, transmission
-    time and ``TGD`` fields remain NaN. Numerical unknown codes in the file
-    are retained verbatim.
+    ``URAI`` and ``HealthFlags``. Missing or malformed GLONASS FDMA fields
+    remain NaN, as do missing health, transmission time and ``TGD`` fields
+    in other systems. Numerical unknown codes are retained verbatim.
     """
     tlim = normalize_tlim(tlim)
     if isinstance(fn, (str, Path)):
@@ -348,7 +350,7 @@ def _read_ephemerides(
             continue
         if system not in batches:
             fields = _system_fields(system, header["version"])
-            batches[system] = NavBatch(fields, zero_missing=True, nullable=_NAV_NULLABLE)
+            batches[system] = NavBatch(fields, zero_missing=True, nullable=_nullable_fields(system))
         batch = batches[system]
         # Some BeiDou writers omit the spare *before* BDTWeek as
         # well as the trailing one on line 5. Restore its column before

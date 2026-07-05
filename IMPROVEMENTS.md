@@ -142,6 +142,7 @@
 35. **Ignore negative pseudoranges when selecting signals.** A bad code channel could win on sample count even when no ranges were usable. Negative carrier phase remains valid because its ambiguity can move it below zero.
 36. **Choose fully resolved phase measurements first.** RINEX 3 and 4 half-cycle flags are considered when scoring signal coverage. An equally populated clean carrier now wins over one that would be rejected at every epoch. RINEX 2 wavelength switches retain their separate meaning.
 37. **Keep GLONASS frame times in the right day or week.** [RINEX 2.11](https://files.igs.org/pub/data/format/rinex211.txt) counts seconds of the UTC day and [3.05](https://files.igs.org/pub/data/format/rinex305.pdf) uses seconds of the week. Converting Saturday’s R22 frame from 86,370 to 604,770 preserves its real transmission time. Missing newer frame times stay unknown.
+38. **Distinguish missing GLONASS motion from a true zero.** Blank or damaged FDMA positions, velocities, accelerations and clock fields stay NaN in RINEX 3 and 4 and write back as blanks. Orbit propagation can now reject a missing component.
 
 ## Measurements and verification
 

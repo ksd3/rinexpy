@@ -11,7 +11,7 @@ import numpy as np
 import xarray as xr
 
 from ._nav import KM_FIELDS, glonass_frame_offset, utc_week_seconds
-from .nav3 import _FIELDS_BY_SYS, _GLONASS_EXTRA, _NAV_NULLABLE, _system_fields
+from .nav3 import _FIELDS_BY_SYS, _GLONASS_EXTRA, _nullable_fields, _system_fields
 
 _SV = re.compile(r"([A-Z][0-9]{2})(?:_([1-9][0-9]*))?")
 _BLANK = " " * 19
@@ -80,12 +80,13 @@ def _blocks(ds: xr.Dataset, version: float) -> Iterator[str]:
         if system not in _FIELDS_BY_SYS:
             raise ValueError(f"unsupported NAV satellite system {system!r}")
         fields = _system_fields(system, version)
+        nullable = _nullable_fields(system)
         columns = []
         for name in fields:
             if name in ds.data_vars:
                 values = ds.variables[name].transpose(*dims).values
             else:
-                values = blank if name.startswith("spare") or name in _NAV_NULLABLE else zero
+                values = blank if name.startswith("spare") or name in nullable else zero
             if system == "R" and name == "MessageFrameTime" and source_version < 3:
                 tow = utc_week_seconds(times if compact else times[:, None])
                 delta = glonass_frame_offset(tow, values, version=source_version)

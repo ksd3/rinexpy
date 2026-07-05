@@ -376,3 +376,22 @@ def test_glonass_message_frame_zero_is_distinct_from_unknown(version, tmp_path):
     np.testing.assert_array_equal(nav.MessageFrameTime.values, [np.nan, 0, np.nan])
     out = write_nav3(nav.drop_vars("MessageFrameTime"), tmp_path / "trimmed.rnx")
     assert np.isnan(rp.rinexnav3(out).MessageFrameTime.values).all()
+
+
+@pytest.mark.parametrize("version", [3.04, 3.05, 4.0])
+def test_incomplete_glonass_motion_does_not_invent_zeroes(version, tmp_path):
+    from rinexpy.nav_writer import write_nav3
+
+    record = _orbit("R01", [None, 2, 0, 0], [14, 999, 6, 2], [17, 8, None, 0])
+    record = record.replace(f"{999: .12E}", "?" * 19).replace(f"{-2: .12E}", " " * 19)
+    if version >= 3.05:
+        record += "\n    " + f"{179: .12E}"
+    if version >= 4:
+        record = "> EPH R01 FDMA\n" + record
+    nav = rp.rinexnav3(_nav_text(record, version=version), records=True)
+    path = write_nav3(nav.drop_vars("dZ2"), tmp_path / "incomplete.rnx")
+    for dataset in (nav, rp.rinexnav3(path, records=True)):
+        for field in ("X", "dY", "dZ2", "SVrelFreqBias"):
+            assert np.isnan(dataset[field].item())
+        assert dataset.dX2.item() == 0
+        assert dataset.health.item() == 0
