@@ -218,3 +218,20 @@ def test_beidou_civil_derivatives_and_week_resolution(message):
     shared["ADot"] = 0.0
     shared["DeltaNDot"] = 0.0
     np.testing.assert_array_equal(keplerian2ecef(shared), keplerian2ecef(previous))
+
+
+def test_sparse_mask_aligns_independently_transposed_orbit_fields():
+    nav = rp.load(fixture("brdc2800.15n"))
+    mixed = nav.assign(Eccentricity=nav.Eccentricity.T, Io=nav.Io.T)
+    expected = keplerian2ecef(nav)
+    for actual, reference in zip(keplerian2ecef(mixed), expected, strict=True):
+        xr.testing.assert_identical(actual, reference)
+
+    # A user may substitute one eccentricity per satellite on a dense grid.
+    eccentricity = nav.Eccentricity.mean("time")
+    reference_grid = nav.assign(Eccentricity=eccentricity.broadcast_like(nav.sqrtA))
+    per_satellite = nav.assign(Eccentricity=eccentricity)
+    for actual, reference in zip(
+        keplerian2ecef(per_satellite), keplerian2ecef(reference_grid), strict=True
+    ):
+        xr.testing.assert_identical(actual, reference)

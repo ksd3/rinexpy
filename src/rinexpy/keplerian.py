@@ -71,20 +71,13 @@ def _systems(nav: xr.Dataset) -> set[str]:
     return advertised
 
 
-class _OrbitRows:
-    """Gather only populated Keplerian cells, matching coordinates by dimension.
+class _NavRows:
+    """Gather populated NAV cells and coordinates by dimension name."""
 
-    On a mixed NAV grid fewer than one cell in a hundred may be populated.
-    Both the trigonometric work and intermediate arrays scale with the
-    number of ephemerides. Record arrays and scalar slices work as well.
-    """
-
-    def __init__(self, nav: xr.Dataset, *, gps_only: bool = False) -> None:
+    def __init__(
+        self, nav: xr.Dataset, template: xr.Variable, present: np.ndarray, system: str | None
+    ) -> None:
         self._variables = nav.variables
-        template = self._variables["sqrtA"]
-        roots = template.values
-        ecc = self._variables["Eccentricity"].values
-        present = np.isfinite(roots) & (roots > 0) & (ecc >= 0) & (ecc < 1)
         indices = np.nonzero(np.atleast_1d(present))
         self.size = indices[0].size
         self._axes = dict(zip(template.dims, indices))
@@ -95,18 +88,15 @@ class _OrbitRows:
         )
         self.sv = labels.astype("U3", copy=False)
         self.system = self.sv.astype("U1")
-        if gps_only:
-            gps = self.system == "G"
-            self.sv = self.sv[gps]
-            self.system = self.system[gps]
+        if system is not None:
+            keep = self.system == system
+            self.sv = self.sv[keep]
+            self.system = self.system[keep]
             self.size = self.sv.size
-            self._axes = {key: idx[gps] for key, idx in self._axes.items()}
+            self._axes = {key: idx[keep] for key, idx in self._axes.items()}
         self.index = tuple(self._axes.values())
         self.toc = self.get("time").astype("datetime64[ns]", copy=False)
         self.message = self.get("message_type") if "message_type" in self._variables else None
-        self.modern_bds = None
-        if self.message is not None and not gps_only:
-            self.modern_bds = (self.system == "C") & np.isin(self.message, ("CNV1", "CNV2", "CNV3"))
 
     def get(self, name: str, default: float | None = None) -> np.ndarray:
         """Read a data field or coordinate in broadcast order."""
@@ -116,6 +106,28 @@ class _OrbitRows:
         if not var.dims:
             return np.full(self.size, var.values[()])
         return var.values[tuple(self._axes[dim] for dim in var.dims)]
+
+
+class _OrbitRows(_NavRows):
+    """Gather only populated Keplerian cells, matching coordinates by dimension.
+
+    On a mixed NAV grid fewer than one cell in a hundred may be populated.
+    Both the trigonometric work and intermediate arrays scale with the
+    number of ephemerides. Record arrays and scalar slices work as well.
+    """
+
+    def __init__(self, nav: xr.Dataset, *, gps_only: bool = False) -> None:
+        template = nav.variables["sqrtA"]
+        roots = template.values
+        eccentricity = nav.variables["Eccentricity"]
+        if eccentricity.dims != template.dims:
+            eccentricity = eccentricity.set_dims(template.sizes)
+        ecc = eccentricity.values
+        present = np.isfinite(roots) & (roots > 0) & (ecc >= 0) & (ecc < 1)
+        super().__init__(nav, template, present, "G" if gps_only else None)
+        self.modern_bds = None
+        if self.message is not None and not gps_only:
+            self.modern_bds = (self.system == "C") & np.isin(self.message, ("CNV1", "CNV2", "CNV3"))
 
     def elements(self) -> dict[str, np.ndarray]:
         return {field: self.get(field).astype(float, copy=False) for field in _ORBIT_FIELDS}

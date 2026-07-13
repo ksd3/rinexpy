@@ -145,6 +145,7 @@
 36. **Choose fully resolved phase measurements first.** RINEX 3 and 4 half-cycle flags are considered when scoring signal coverage. An equally populated clean carrier now wins over one that would be rejected at every epoch. RINEX 2 wavelength switches retain their separate meaning.
 37. **Keep GLONASS frame times in the right day or week.** [RINEX 2.11](https://files.igs.org/pub/data/format/rinex211.txt) counts seconds of the UTC day and [3.05](https://files.igs.org/pub/data/format/rinex305.pdf) uses seconds of the week. Converting Saturday’s R22 frame from 86,370 to 604,770 preserves its real transmission time. Missing newer frame times stay unknown.
 38. **Distinguish missing GLONASS motion from a true zero.** Blank or damaged FDMA positions, velocities, accelerations and clock fields stay NaN in RINEX 3 and 4 and write back as blanks. Orbit propagation can now reject a missing component.
+39. **Align independently arranged navigation fields.** A transposed eccentricity or one value per satellite now follows its labelled dimensions before selecting valid orbit rows. Both arrangements give the same BRDC2800 positions as the original dense grid.
 
 ## Measurements and verification
 
