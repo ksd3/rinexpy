@@ -606,16 +606,13 @@ def ppp_solve(
                 # ZWD: Saastamoinen wet at zenith, using GPT2w's e_hpa.
                 zwd = 0.002277 * (1255.0 / w["temperature_k"] + 0.05) * w["e_hpa"]
                 doy = epoch.timetuple().tm_yday
-                for j in range(n_sv):
-                    if not np.isfinite(elev_deg[j]) or elev_deg[j] <= 0:
-                        continue
-                    m_h, m_w = vmf1(w["a_h"], w["a_w"], float(elev_deg[j]), lat, alt, doy)
-                    tropo_m[j] = m_h * zhd + m_w * zwd
+                m_h, m_w = vmf1(w["a_h"], w["a_w"], elev_deg, lat, alt, doy)
+                tropo_m = m_h * zhd + m_w * zwd
             else:
-                for j in range(n_sv):
-                    if not np.isfinite(elev_deg[j]) or elev_deg[j] <= 0:
-                        continue
-                    tropo_m[j] = saastamoinen(float(elev_deg[j]), alt)
+                tropo_m = saastamoinen(elev_deg, alt)
+            # Preserve uncorrected synthetic observations when a caller
+            # explicitly allows below-horizon data for testing.
+            tropo_m[elev_deg <= 0] = 0.0
 
         masked = (
             ~np.isfinite(elev_deg)

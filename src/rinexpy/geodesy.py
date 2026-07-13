@@ -10,6 +10,9 @@ Three independent groups of functions:
 
 from __future__ import annotations
 
+import math
+from typing import Any, overload
+
 import numpy as np
 
 # WGS-84 ellipsoid
@@ -234,18 +237,85 @@ def standard_atmosphere(
     return T, P, e
 
 
+# Niell (1996), tables 3 and 4, at 15, 30, 45, 60 and 75 degrees.
+# Three hydrostatic means, three seasonal amplitudes and three wet terms.
+_NIELL = np.array(
+    [
+        [1.2769934e-3, 1.2683230e-3, 1.2465397e-3, 1.2196049e-3, 1.2045996e-3],
+        [2.9153695e-3, 2.9152299e-3, 2.9288445e-3, 2.9022565e-3, 2.9024912e-3],
+        [62.610505e-3, 62.837393e-3, 63.721774e-3, 63.824265e-3, 64.258455e-3],
+        [0.0, 1.2709626e-5, 2.6523662e-5, 3.4000452e-5, 4.1202191e-5],
+        [0.0, 2.1414979e-5, 3.0160779e-5, 7.2562722e-5, 11.723375e-5],
+        [0.0, 9.0128400e-5, 4.3497037e-5, 84.795348e-5, 170.37206e-5],
+        [5.8021897e-4, 5.6794847e-4, 5.8118019e-4, 5.9727542e-4, 6.1641693e-4],
+        [1.4275268e-3, 1.5138625e-3, 1.4572752e-3, 1.5007428e-3, 1.7599082e-3],
+        [4.3472961e-2, 4.6729510e-2, 4.3908931e-2, 4.4626982e-2, 5.4736038e-2],
+    ]
+).T.copy()
+
+
+def _mapping_pair(
+    el_deg: float | np.ndarray,
+    altitude_m: float,
+    dry: tuple[float, float, float],
+    wet: tuple[float, float, float],
+) -> tuple[Any, Any]:
+    """Evaluate the two mapping functions and Niell's height correction."""
+    sine: float | np.ndarray
+    scalar = np.isscalar(el_deg)
+    if scalar:
+        if el_deg <= 0:
+            return math.inf, math.inf
+        sine = math.sin(math.radians(float(el_deg)))
+    else:
+        angles = np.asarray(el_deg, dtype=float)
+        hidden = angles <= 0
+        sine = np.sin(np.deg2rad(angles))
+        # Use a safe placeholder in both continued fractions.
+        sine = np.where(hidden, 1.0, sine)
+
+    def mapping(a: float, b: float, c: float) -> Any:
+        return (1 + a / (1 + b / (1 + c))) / (sine + a / (sine + b / (sine + c)))
+
+    dm = 1 / sine - mapping(2.53e-5, 5.49e-3, 1.14e-3)
+    m_h = mapping(*dry) + dm * (altitude_m / 1000.0)
+    m_w = mapping(*wet)
+    if scalar:
+        return float(m_h), float(m_w)
+    return np.where(hidden, np.inf, m_h), np.where(hidden, np.inf, m_w)
+
+
+@overload
 def niell_mapping(
     el_deg: float,
     lat_deg: float,
     altitude_m: float,
     doy: int,
-) -> tuple[float, float]:
+) -> tuple[float, float]: ...
+
+
+@overload
+def niell_mapping(
+    el_deg: np.ndarray,
+    lat_deg: float,
+    altitude_m: float,
+    doy: int,
+) -> tuple[np.ndarray, np.ndarray]: ...
+
+
+def niell_mapping(
+    el_deg: float | np.ndarray,
+    lat_deg: float,
+    altitude_m: float,
+    doy: int,
+) -> tuple[float, float] | tuple[np.ndarray, np.ndarray]:
     """Niell (1996) hydrostatic + wet mapping functions.
 
     Parameters
     ----------
     el_deg:
-        Satellite elevation in degrees (must be > 0).
+        One elevation in degrees or an array of elevations at this
+        station. Each result has the same shape as the input.
     lat_deg:
         Receiver latitude in degrees.
     altitude_m:
@@ -256,7 +326,7 @@ def niell_mapping(
 
     Returns
     -------
-    m_dry, m_wet : float
+    m_dry, m_wet : float or ndarray
         Dimensionless mapping factors. Multiply zenith dry/wet delays by
         these to get slant delays. Returns ``(inf, inf)`` at or below the
         horizon.
@@ -268,58 +338,21 @@ def niell_mapping(
     radio wavelengths", JGR 101 (B2), 1996. Independent of any external
     weather grid, accurate to ~few mm at zenith and a few cm at el=5°.
     """
-    if el_deg <= 0:
-        return float("inf"), float("inf")
-
-    # Latitude grid for hydrostatic coefficients (15° to 75°).
-    lat_grid = np.array([15.0, 30.0, 45.0, 60.0, 75.0])
-    # Average hydrostatic a, b, c (Niell Table 3).
-    a_avg = np.array([1.2769934e-3, 1.2683230e-3, 1.2465397e-3, 1.2196049e-3, 1.2045996e-3])
-    b_avg = np.array([2.9153695e-3, 2.9152299e-3, 2.9288445e-3, 2.9022565e-3, 2.9024912e-3])
-    c_avg = np.array([62.610505e-3, 62.837393e-3, 63.721774e-3, 63.824265e-3, 64.258455e-3])
-    # Amplitude (seasonal variation).
-    a_amp = np.array([0.0, 1.2709626e-5, 2.6523662e-5, 3.4000452e-5, 4.1202191e-5])
-    b_amp = np.array([0.0, 2.1414979e-5, 3.0160779e-5, 7.2562722e-5, 11.723375e-5])
-    c_amp = np.array([0.0, 9.0128400e-5, 4.3497037e-5, 84.795348e-5, 170.37206e-5])
-    # Wet coefficients (Niell Table 4).
-    aw = np.array([5.8021897e-4, 5.6794847e-4, 5.8118019e-4, 5.9727542e-4, 6.1641693e-4])
-    bw = np.array([1.4275268e-3, 1.5138625e-3, 1.4572752e-3, 1.5007428e-3, 1.7599082e-3])
-    cw = np.array([4.3472961e-2, 4.6729510e-2, 4.3908931e-2, 4.4626982e-2, 5.4736038e-2])
-
-    abs_lat = abs(lat_deg)
-    # Cosine seasonal factor: phase 28 (Northern hemisphere); subtract
-    # 0.5 yr for the Southern hemisphere.
-    phase = (doy - 28) / 365.25 * 2 * np.pi
-    if lat_deg < 0:
-        phase += np.pi
-    cos_phase = np.cos(phase)
-
-    a = np.interp(abs_lat, lat_grid, a_avg) - cos_phase * np.interp(abs_lat, lat_grid, a_amp)
-    b = np.interp(abs_lat, lat_grid, b_avg) - cos_phase * np.interp(abs_lat, lat_grid, b_amp)
-    c = np.interp(abs_lat, lat_grid, c_avg) - cos_phase * np.interp(abs_lat, lat_grid, c_amp)
-
-    el_rad = np.radians(el_deg)
-    sin_e = np.sin(el_rad)
-    m_dry_no_h = (1 + a / (1 + b / (1 + c))) / (sin_e + a / (sin_e + b / (sin_e + c)))
-
-    # Height correction (Niell §4): 6378.137 km Earth radius, 6378137 m
-    # height-correction coefficients.
-    a_h = 2.53e-5
-    b_h = 5.49e-3
-    c_h = 1.14e-3
-    dm = 1 / sin_e - (
-        (1 + a_h / (1 + b_h / (1 + c_h))) / (sin_e + a_h / (sin_e + b_h / (sin_e + c_h)))
-    )
-    m_dry = m_dry_no_h + dm * (altitude_m / 1000.0)
-
-    a_w = float(np.interp(abs_lat, lat_grid, aw))
-    b_w = float(np.interp(abs_lat, lat_grid, bw))
-    c_w = float(np.interp(abs_lat, lat_grid, cw))
-    m_wet = (1 + a_w / (1 + b_w / (1 + c_w))) / (sin_e + a_w / (sin_e + b_w / (sin_e + c_w)))
-
-    return float(m_dry), float(m_wet)
+    # Interpolate all nine coefficients once per station instead of
+    # repeatedly allocating and searching the same five-point grid.
+    if not math.isfinite(lat_deg):
+        raise ValueError("receiver latitude must be finite")
+    bin_pos = min(max(abs(lat_deg) / 15.0 - 1, 0), 4)
+    lower = min(int(bin_pos), 3)
+    left = _NIELL[lower]
+    values = left + (bin_pos - lower) * (_NIELL[lower + 1] - left)
+    phase = (doy - 28) / 365.25 * math.tau
+    season = math.cos(phase) * (-1 if lat_deg < 0 else 1)
+    a, b, c = values[:3] - season * values[3:6]
+    return _mapping_pair(el_deg, altitude_m, (a, b, c), (values[6], values[7], values[8]))
 
 
+@overload
 def vmf1(
     a_h: float,
     a_w: float,
@@ -327,7 +360,28 @@ def vmf1(
     lat_deg: float,
     altitude_m: float,
     doy: int,
-) -> tuple[float, float]:
+) -> tuple[float, float]: ...
+
+
+@overload
+def vmf1(
+    a_h: float,
+    a_w: float,
+    el_deg: np.ndarray,
+    lat_deg: float,
+    altitude_m: float,
+    doy: int,
+) -> tuple[np.ndarray, np.ndarray]: ...
+
+
+def vmf1(
+    a_h: float,
+    a_w: float,
+    el_deg: float | np.ndarray,
+    lat_deg: float,
+    altitude_m: float,
+    doy: int,
+) -> tuple[float, float] | tuple[np.ndarray, np.ndarray]:
     """Vienna Mapping Function 1 (Boehm 2006) hydrostatic + wet mapping.
 
     Parameters
@@ -336,7 +390,8 @@ def vmf1(
         Hydrostatic and wet ``a`` coefficients at the receiver, typically
         from :func:`rinexpy.gpt2w` or the official VMF1 grid file.
     el_deg:
-        Satellite elevation angle in degrees.
+        One elevation in degrees or an array of elevations at this
+        station. Each result has the same shape as the input.
     lat_deg:
         Receiver latitude in degrees (used in the seasonal ``c_h`` term).
     altitude_m:
@@ -347,7 +402,7 @@ def vmf1(
 
     Returns
     -------
-    m_h, m_w : float
+    m_h, m_w : float or ndarray
         Dimensionless mapping factors. Multiply zenith dry/wet delays
         by these to get slant delays. Returns ``(inf, inf)`` at or
         below the horizon.
@@ -360,15 +415,6 @@ def vmf1(
     global constants except for the latitudinal+seasonal ``c_h`` term
     (Boehm et al., 2006, eq. 4-7).
     """
-    if el_deg <= 0:
-        return float("inf"), float("inf")
-    el_rad = np.radians(el_deg)
-    sin_e = np.sin(el_rad)
-
-    b_h = 0.0029
-    b_w = 0.00146
-    c_w = 0.04391
-
     # Latitudinal + seasonal c_h (eq. 7).
     if lat_deg < 0:
         psi = np.pi
@@ -382,21 +428,10 @@ def vmf1(
     cos_phase = np.cos((doy - 28) / 365.25 * 2 * np.pi + psi)
     c_h = c0_h + ((cos_phase + 1) * c11_h / 2 + c10_h) * (1 - np.cos(np.radians(lat_deg)))
 
-    def _cf(a: float, b: float, c: float) -> float:
-        """Marini-style continued-fraction mapping evaluator."""
-        return (1 + a / (1 + b / (1 + c))) / (sin_e + a / (sin_e + b / (sin_e + c)))
-
-    m_h = _cf(a_h, b_h, c_h)
-
-    # Hydrostatic height correction (Niell §4 / Boehm §3).
-    a_ht, b_ht, c_ht = 2.53e-5, 5.49e-3, 1.14e-3
-    dm = 1 / sin_e - _cf(a_ht, b_ht, c_ht)
-    m_h += dm * (altitude_m / 1000.0)
-
-    m_w = _cf(a_w, b_w, c_w)
-    return float(m_h), float(m_w)
+    return _mapping_pair(el_deg, altitude_m, (a_h, 0.0029, c_h), (a_w, 0.00146, 0.04391))
 
 
+@overload
 def saastamoinen(
     el_deg: float,
     altitude_m: float,
@@ -404,13 +439,35 @@ def saastamoinen(
     pressure_hpa: float | None = None,
     temperature_k: float | None = None,
     humidity_e_hpa: float | None = None,
-) -> float:
+) -> float: ...
+
+
+@overload
+def saastamoinen(
+    el_deg: np.ndarray,
+    altitude_m: float,
+    *,
+    pressure_hpa: float | None = None,
+    temperature_k: float | None = None,
+    humidity_e_hpa: float | None = None,
+) -> np.ndarray: ...
+
+
+def saastamoinen(
+    el_deg: float | np.ndarray,
+    altitude_m: float,
+    *,
+    pressure_hpa: float | None = None,
+    temperature_k: float | None = None,
+    humidity_e_hpa: float | None = None,
+) -> float | np.ndarray:
     """Saastamoinen tropospheric delay model in meters.
 
     Parameters
     ----------
     el_deg:
-        Satellite elevation angle in degrees (must be > 0).
+        One elevation in degrees or an array of elevations at this
+        station. Each result has the same shape as the input.
     altitude_m:
         Receiver altitude in meters above the WGS-84 ellipsoid.
     pressure_hpa, temperature_k, humidity_e_hpa:
@@ -420,7 +477,7 @@ def saastamoinen(
 
     Returns
     -------
-    float
+    float or ndarray
         Slant tropospheric delay in meters. Returns ``inf`` for elevations
         at or below the horizon (the cot z term blows up).
 
@@ -430,22 +487,23 @@ def saastamoinen(
 
         d = (0.002277 / cos z) * [P + (1255/T + 0.05) * e - tan^2 z]
 
-    where z = 90 - el. Accurate to ~1 cm for el >= 15 degrees; the
-    elevation-mapping degenerates near the horizon (use Niell or VMF1
-    for el < 5 degrees in production).
+    Here z = 90 - el. This approximation degenerates near the
+    horizon. Consider Niell or VMF1 for low-elevation observations.
     """
-    if el_deg <= 0:
-        return float("inf")
-    T0, P0, e0 = standard_atmosphere(altitude_m)
-    P = pressure_hpa if pressure_hpa is not None else P0
-    T = temperature_k if temperature_k is not None else T0
-    e = humidity_e_hpa if humidity_e_hpa is not None else e0
-    z = np.radians(90.0 - el_deg)
-    cos_z = np.cos(z)
-    if cos_z <= 0:
-        return float("inf")
-    tan_z2 = np.tan(z) ** 2
-    return float(0.002277 / cos_z * (P + (1255.0 / T + 0.05) * e - tan_z2))
+    t0, p0, e0 = standard_atmosphere(altitude_m)
+    pressure = pressure_hpa if pressure_hpa is not None else p0
+    temperature = temperature_k if temperature_k is not None else t0
+    vapor = humidity_e_hpa if humidity_e_hpa is not None else e0
+    zenith = pressure + (1255.0 / temperature + 0.05) * vapor
+    if isinstance(el_deg, (int, float, np.integer, np.floating)):
+        if el_deg <= 0:
+            return math.inf
+        zenith_rad = math.radians(90.0 - float(el_deg))
+        return float(0.002277 / math.cos(zenith_rad) * (zenith - math.tan(zenith_rad)**2))
+    angles = np.asarray(el_deg, dtype=float)
+    z = np.deg2rad(np.where(angles <= 0, 0.0, 90.0 - angles))
+    delays = 0.002277 / np.cos(z) * (zenith - np.tan(z)**2)
+    return np.where(angles <= 0, np.inf, delays)
 
 
 def _enu_rotation(lat_rad: float, lon_rad: float) -> np.ndarray:
