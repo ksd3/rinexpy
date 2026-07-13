@@ -11,6 +11,7 @@ from rinexpy.qc import (
     detect_slips_geometry_free,
     detect_slips_gf_polynomial,
     detect_slips_mw,
+    detect_slips_mw_adaptive,
 )
 
 L1 = 299_792_458 / 1575.42e6
@@ -148,3 +149,86 @@ def test_short_arcs_remain_untested(n):
 def test_bad_sampling_or_predictor_parameters(kwargs):
     with pytest.raises(ValueError):
         detect_slips_gf_polynomial(np.ones(5), np.ones(5), **kwargs)
+
+
+def _mw_test_series(ambiguity, **kwargs):
+    # Isolate the wide-lane term with zero synthetic code.
+    zeros = np.zeros(len(ambiguity))
+    return detect_slips_mw_adaptive(
+        np.asarray(ambiguity), zeros, zeros, zeros, return_diagnostics=True, **kwargs
+    )
+
+
+def test_adaptive_mw_uses_prior_scatter_and_restarts_at_the_slip():
+    result = _mw_test_series([10, 10.25, 10.125, 14, 14.5], minimum_threshold_cycles=0)
+    assert result.units == "cycles"
+    variance2 = (0.5**2 + 0.25**2) / 2
+    variance3 = 2 * variance2 / 3
+    expected = np.sqrt([np.nan, 0.5**2, variance2, variance3, 0.5**2])
+    np.testing.assert_allclose(result.sigma, expected, atol=1e-14, rtol=0)
+    np.testing.assert_allclose(result.threshold, 4 * expected, atol=1e-14, rtol=0)
+    np.testing.assert_equal(result.residual, [np.nan, 0.25, 0, 3.875, 0.5])
+    np.testing.assert_equal(np.flatnonzero(result.slips), [3])
+
+
+def test_adaptive_mw_warmup_gap_and_missing_data_do_not_report_false_events():
+    t = np.arange(20)
+    offsets = 10 * ((t >= 5).astype(int) + (t >= 9) + (t >= 15))
+    series = offsets.astype(float)
+    series[8] = np.nan
+    result = _mw_test_series(series, time=t + 90 * (t >= 5), min_history=3, resets=t == 15)
+    assert not result.slips.any()
+    np.testing.assert_equal(np.flatnonzero(result.tested), [3, 4, 12, 13, 14, 18, 19])
+
+
+def test_adaptive_mw_threshold_floor_and_strict_comparison():
+    values = np.zeros(6000)
+    values[2048] = 0.5
+    values[4096:] = 0.75
+    result = _mw_test_series(values)
+    assert result.threshold[2048] == 0.5
+    assert not result.slips[2048]
+    np.testing.assert_equal(np.flatnonzero(result.slips), [4096])
+    assert result.threshold[4097] == 2
+
+
+def test_adaptive_mw_suppresses_noise_candidates_but_finds_known_wide_lane_jumps():
+    rng = np.random.default_rng(284)
+    n = 6000
+    t = np.arange(n)
+    rho = 22e6 + 80 * t
+    ion1 = 4 + np.sin(t / 120)
+    ion2 = ion1 * (L2 / L1) ** 2
+    phase1 = (rho - ion1) / L1 + 500 + (t >= 1500) * 4
+    phase2 = (rho - ion2) / L2 - 100 + (t >= 4500) * 5
+    p1 = rho + ion1 + rng.normal(0, 0.3, n)
+    p2 = rho + ion2 + rng.normal(0, 0.3, n)
+    raw = detect_slips_mw(phase1, phase2, p1, p2)
+    adaptive = detect_slips_mw_adaptive(phase1, phase2, p1, p2, min_history=5)
+    assert raw.sum() > 500
+    assert adaptive[1500] and adaptive[4500]
+    assert adaptive.sum() <= 5
+
+
+@pytest.mark.parametrize("n", [0, 1])
+def test_short_mw_series_stay_untested(n):
+    result = _mw_test_series(np.ones(n))
+    assert not result.tested.any()
+    assert not result.slips.any()
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"sigma_multiplier": -1},
+        {"initial_sigma_cycles": 0},
+        {"minimum_threshold_cycles": np.inf},
+        {"min_history": True},
+        {"min_history": 0},
+        {"resets": [0, 1]},
+        {"time": np.nan},
+    ],
+)
+def test_bad_mw_parameters(kwargs):
+    with pytest.raises(ValueError):
+        _mw_test_series([1, 2, 3], **kwargs)

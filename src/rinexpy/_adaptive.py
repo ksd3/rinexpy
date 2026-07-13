@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from functools import lru_cache
 from numbers import Real
@@ -17,13 +18,16 @@ class SlipDiagnostics:
     """One detector result. Diagnostics are NaN at untested epochs.
 
     ``residual`` is observed minus predicted. The absolute value must
-    exceed ``threshold`` for a candidate slip. ``units`` applies to both.
+    exceed ``threshold`` for a candidate slip. If available, ``sigma``
+    gives the estimated scatter before testing the current sample.
+    ``units`` applies to all three quantities.
     """
 
     slips: np.ndarray
     residual: np.ndarray
     threshold: np.ndarray
     units: str
+    sigma: np.ndarray | None = None
 
     @property
     def tested(self) -> np.ndarray:
@@ -160,3 +164,57 @@ def gf_predictor(
             residual[k + 1 : next_test] = np.nan
             threshold[k + 1 : next_test] = np.nan
     return result
+
+
+def mw_running(
+    cycles: np.ndarray,
+    *,
+    steps: np.ndarray,
+    resets: np.ndarray | None,
+    max_gap_s: float | None,
+    sigma_multiplier: float,
+    initial_sigma_cycles: float,
+    minimum_threshold_cycles: float,
+    min_history: int,
+) -> SlipDiagnostics:
+    """Track the wide-lane ambiguity mean and innovation scatter within each arc."""
+    n = len(cycles)
+    starts = _starts(np.isfinite(cycles), steps, resets, max_gap_s)
+    slips = np.zeros(n, dtype=bool)
+    residual = np.full(n, np.nan)
+    threshold = np.full(n, np.nan)
+    sigma = np.full(n, np.nan)
+    count = 0
+    mean = variance = 0.0
+    initial_variance = float(initial_sigma_cycles) ** 2
+
+    # Avoid NumPy scalar arithmetic in the serial recursion and bound
+    # the Python float conversion to a small piece of a long session.
+    block = 2048
+    for start in range(0, n, block):
+        values = cycles[start : start + block].tolist()
+        restart = starts[start : start + block].tolist()
+        for i, value in enumerate(values):
+            if not math.isfinite(value):
+                count = 0
+                continue
+            if count == 0 or restart[i]:
+                count, mean, variance = 1, value, initial_variance
+                continue
+            delta = value - mean
+            if count >= min_history:
+                k = start + i
+                scatter = math.sqrt(variance)
+                limit = max(minimum_threshold_cycles, sigma_multiplier * scatter)
+                sigma[k] = scatter
+                residual[k] = delta
+                threshold[k] = limit
+                if abs(delta) > limit:
+                    slips[k] = True
+                    count, mean, variance = 1, value, initial_variance
+                    continue
+            # Use the previous mean in both updates, per Navipedia eq. 2.
+            count += 1
+            mean += delta / count
+            variance += (delta * delta - variance) / count
+    return SlipDiagnostics(slips, residual, threshold, "cycles", sigma)

@@ -30,7 +30,7 @@ import numpy as np
 import xarray as xr
 
 from . import _native
-from ._adaptive import SlipDiagnostics, gf_predictor, sample_steps
+from ._adaptive import SlipDiagnostics, gf_predictor, mw_running, sample_steps
 from ._signals import epoch_steps, phase_arcs, select_signals, signal_values
 
 _C = 299_792_458.0
@@ -84,6 +84,16 @@ def _check_pair(first: float, second: float, quantity: str = "frequencies") -> N
             raise ValueError(f"carrier {quantity} must be positive and finite")
     if first == second:
         raise ValueError(f"carrier {quantity} must be distinct")
+
+
+def _positive(value: float, name: str) -> None:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, Real)
+        or not math.isfinite(value)
+        or value <= 0
+    ):
+        raise ValueError(f"{name} must be positive and finite")
 
 
 def detect_slips_phase_only(
@@ -225,13 +235,7 @@ def detect_slips_gf_polynomial(
     window = _window(window, minimum=3)
     if threshold_m is not None:
         _threshold(threshold_m)
-    if (
-        isinstance(time_constant_s, bool)
-        or not isinstance(time_constant_s, Real)
-        or not math.isfinite(time_constant_s)
-        or time_constant_s <= 0
-    ):
-        raise ValueError("time_constant_s must be positive and finite")
+    _positive(time_constant_s, "time_constant_s")
     steps = sample_steps(time, len(first), max_gap_s)
     if resets is not None:
         resets = _mask(resets, len(first))
@@ -248,6 +252,23 @@ def detect_slips_gf_polynomial(
         time_constant_s=time_constant_s,
     )
     return result if return_diagnostics else result.slips
+
+
+def _mw_cycles(
+    phi1_cycles: np.ndarray,
+    phi2_cycles: np.ndarray,
+    p1_m: np.ndarray,
+    p2_m: np.ndarray,
+    f1: float,
+    f2: float,
+) -> np.ndarray:
+    """Melbourne-Wuebbena ambiguity in wide-lane cycles."""
+    _check_pair(f1, f2)
+    phi1, phi2, p1, p2 = _series(phi1_cycles, phi2_cycles, p1_m, p2_m)
+    lam1 = _C / f1
+    lam2 = _C / f2
+    with np.errstate(invalid="ignore"):
+        return (phi1 - phi2) - (f1 - f2) / (f1 + f2) * (p1 / lam1 + p2 / lam2)
 
 
 def detect_slips_mw(
@@ -268,10 +289,8 @@ def detect_slips_mw(
 
     cancels geometry and most of the ionosphere, leaving
     ``N_WL = N1 - N2`` plus noise dominated by the code term. The
-    first-difference noise scales linearly with code RMS: a 0.05 m
-    geodetic receiver gives ~0.05 cycles RMS, while a 0.3 m consumer
-    receiver gives ~0.65 cycles RMS and benefits from running-mean
-    smoothing of MW before this function is called.
+    first-difference noise scales linearly with code RMS. For noisy
+    code measurements see :func:`detect_slips_mw_adaptive`.
 
     Parameters
     ----------
@@ -291,11 +310,7 @@ def detect_slips_mw(
         True where a slip is detected.
     """
     _threshold(threshold_cycles)
-    _check_pair(f1, f2)
-    phi1, phi2, p1, p2 = _series(phi1_cycles, phi2_cycles, p1_m, p2_m)
-    lam1 = _C / f1
-    lam2 = _C / f2
-    mw = (phi1 - phi2) - (f1 - f2) / (f1 + f2) * (p1 / lam1 + p2 / lam2)
+    mw = _mw_cycles(phi1_cycles, phi2_cycles, p1_m, p2_m, f1, f2)
     n = len(mw)
     out = np.zeros(n, dtype=bool)
     if n < 2:
@@ -303,6 +318,85 @@ def detect_slips_mw(
     dmw = np.diff(mw)
     out[1:] = np.isfinite(dmw) & (np.abs(dmw) > threshold_cycles)
     return out
+
+
+def detect_slips_mw_adaptive(
+    phi1_cycles: np.ndarray,
+    phi2_cycles: np.ndarray,
+    p1_m: np.ndarray,
+    p2_m: np.ndarray,
+    *,
+    time: float | np.ndarray | xr.DataArray = 1.0,
+    f1: float = _F_L1,
+    f2: float = _F_L2,
+    sigma_multiplier: float = 4.0,
+    initial_sigma_cycles: float = 0.5,
+    minimum_threshold_cycles: float = 0.5,
+    min_history: int = 1,
+    max_gap_s: float | None = 60,
+    resets: np.ndarray | None = None,
+    return_diagnostics: bool = False,
+) -> np.ndarray | SlipDiagnostics:
+    """Detect jumps in the Melbourne-Wuebbena wide-lane ambiguity.
+
+    The running mean and scatter follow equation 2 of Sanz Subirana,
+    Juan Zornoza and Hernández-Pajares (2011), *Detector based in code
+    and carrier phase data: The Melbourne-Wübbena combination*, ESA
+    Navipedia. Each sample is compared to the preceding arc statistics
+    before updating the mean. A detected jump restarts the estimate at
+    the current sample. Gaps reset the history without declaring a slip.
+
+    Parameters
+    ----------
+    phi1_cycles, phi2_cycles:
+        Aligned phases in full cycles.
+    p1_m, p2_m:
+        Corresponding code pseudoranges in meters.
+    time:
+        Sample interval in seconds or the observation time axis.
+    f1, f2:
+        Carrier frequencies in Hz, default GPS L1 and L2.
+    sigma_multiplier, initial_sigma_cycles:
+        Positive threshold multiplier and initial scatter in wide-lane
+        cycles. The default limit on the second epoch is two cycles.
+    minimum_threshold_cycles:
+        Lower limit in wide-lane cycles, guarding against estimates
+        that approach zero on quiet arcs. Set to zero for no floor.
+    min_history:
+        Previous samples needed for a comparison. Increase above one
+        to allow more time to learn the noise of a new arc.
+    max_gap_s, resets:
+        Restart after time gaps exceeding this limit (None disables it)
+        and at True entries in this optional boolean mask. Missing data
+        always restart the history.
+    return_diagnostics:
+        If True, return a :class:`SlipDiagnostics` with residuals, limits
+        and scatter in wide-lane cycles. Otherwise return a boolean mask.
+
+    Notes
+    -----
+    Equal integer jumps on the two carriers cancel. Strong multipath at
+    acquisition can distort the running mean and hide small slips.
+    """
+    _positive(sigma_multiplier, "sigma_multiplier")
+    _positive(initial_sigma_cycles, "initial_sigma_cycles")
+    _threshold(minimum_threshold_cycles)
+    min_history = _window(min_history, name="min_history")
+    cycles = _mw_cycles(phi1_cycles, phi2_cycles, p1_m, p2_m, f1, f2)
+    steps = sample_steps(time, len(cycles), max_gap_s)
+    if resets is not None:
+        resets = _mask(resets, len(cycles))
+    result = mw_running(
+        cycles,
+        steps=steps,
+        resets=resets,
+        max_gap_s=max_gap_s,
+        sigma_multiplier=sigma_multiplier,
+        initial_sigma_cycles=initial_sigma_cycles,
+        minimum_threshold_cycles=minimum_threshold_cycles,
+        min_history=min_history,
+    )
+    return result if return_diagnostics else result.slips
 
 
 def _phase_candidates(
@@ -402,13 +496,8 @@ def detect_slips(
     """
     for threshold in (threshold_cycles_mw, threshold_m_gf, threshold_cycles_phase):
         _threshold(threshold)
-    if max_phase_step_s is not None and (
-        isinstance(max_phase_step_s, bool)
-        or not isinstance(max_phase_step_s, Real)
-        or not math.isfinite(max_phase_step_s)
-        or max_phase_step_s <= 0
-    ):
-        raise ValueError("max_phase_step_s must be positive and finite")
+    if max_phase_step_s is not None:
+        _positive(max_phase_step_s, "max_phase_step_s")
     if not any(
         isinstance(name, str) and name.startswith("L") and 2 <= len(name) <= 3 and name[1].isdigit()
         for name in obs.data_vars
@@ -903,6 +992,7 @@ __all__ = [
     "detect_slips_geometry_free",
     "detect_slips_gf_polynomial",
     "detect_slips_mw",
+    "detect_slips_mw_adaptive",
     "detect_slips_phase_only",
     "hatch_filter",
     "mp1",
