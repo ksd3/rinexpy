@@ -52,7 +52,7 @@ from .antex import (
     receiver_offset_enu,
 )
 from .api import batch_convert, gettime, load, rinexnav, rinexobs
-from .broadcast import BroadcastEphemeris, broadcast_state
+from .broadcast import BroadcastEphemeris, GlonassEphemeris, broadcast_state, glonass_state
 from .clk import interpolate_clk, interpolate_clocks, load_clk
 from .eop import interp_eop, load_eop
 from .glonass import glonass_channels, glonass_dual_phase
@@ -87,6 +87,7 @@ from .writer import to_rinex_obs
 
 __all__ = [
     "BroadcastEphemeris",
+    "GlonassEphemeris",
     "__version__",
     "apply_antex_pcv",
     "batch_convert",
@@ -96,6 +97,7 @@ __all__ = [
     "globber",
     "glonass_channels",
     "glonass_dual_phase",
+    "glonass_state",
     "gpt2w",
     "interp_eop",
     "interp_tec",

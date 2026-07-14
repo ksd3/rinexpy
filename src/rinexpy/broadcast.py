@@ -1,20 +1,23 @@
-"""Select GPS broadcast ephemerides and evaluate them at signal transmit times.
+"""Select GPS or GLONASS broadcast ephemerides and evaluate them at signal transmit times.
 
 See IS-GPS-200N, Sections 20.3.3.3.3.1 and 30.3.3.3.1.1.1 and Tables
 20-IV and 30-II for the satellite clock and orbit models. See also
 IS-GPS-800J Section 3.5.3.7.1 for CNAV-2 and RINEX 4.02 Tables A9-A11
-for transmission times and health bits.
+for transmission times and health bits. GLONASS FDMA uses RINEX 4.02
+Section 5.4.4 and Table A15 and GLONASS L1/L2 ICD 5.1 Appendix A.3.1.2.
 """
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Literal, NamedTuple
 
 import numpy as np
 import xarray as xr
 from numpy.typing import ArrayLike
 
-from .keplerian import _GPS_GM, _WEEK_S, _OrbitRows, _position
+from ._glonass_orbit import EARTH_RADIUS_M, MAX_AGE_S, propagate
+from ._nav import glonass_frame_offset, utc_week_seconds
+from .keplerian import _GPS_GM, _WEEK_S, _NavRows, _OrbitRows, _position
 
 _CLOCK_FIELDS = ("SVclockBias", "SVclockDrift", "SVclockDriftRate")
 _RELATIVITY = -2.0 * np.sqrt(_GPS_GM) / (299_792_458.0**2)
@@ -96,7 +99,98 @@ class _Index:
         return self.rows[i], valid
 
 
-class BroadcastEphemeris:
+class _Query(NamedTuple):
+    """A full-sized validity mask plus compacted valid ephemeris queries."""
+
+    valid: np.ndarray
+    rows: np.ndarray
+    times: np.ndarray
+    offset_s: np.ndarray
+
+    def outputs(self, *fields: str, velocity: bool) -> dict[str, np.ndarray]:
+        shape = self.valid.shape
+        result = {
+            "position_m": np.full((*shape, 3), np.nan),
+            "clock_bias_s": np.full(shape, np.nan),
+            "age_s": np.full(shape, np.nan),
+            "valid": self.valid,
+        }
+        result["age_s"].ravel()[self.valid.ravel()] = np.abs(self.offset_s)
+        if velocity:
+            result["velocity_m_per_s"] = np.full((*shape, 3), np.nan)
+            result["clock_drift_s_per_s"] = np.full(shape, np.nan)
+        for field in fields:
+            result[field] = np.full(shape, np.nan)
+        return result
+
+
+class _Ephemeris:
+    """Shared selection policy and indexing for each constellation's own time scale."""
+
+    def __init__(self) -> None:
+        self._indices: dict[tuple[_Selection, bool], _Index] = {}
+        self._empty = True
+
+    def _prepare(
+        self,
+        sv: np.ndarray,
+        reference: np.ndarray,
+        offset: np.ndarray,
+        allowed: np.ndarray,
+        healthy: np.ndarray,
+    ) -> None:
+        self._sv = sv
+        self._reference = reference
+        self._healthy = healthy
+        self._allowed = allowed & ~np.isnat(reference)
+        self._empty = not self._allowed.any()
+        known = np.abs(offset) <= _WEEK_S / 2
+        self._transmission = np.full(reference.size, np.datetime64("NaT", "ns"))
+        self._transmission[known] = self._reference[known] + np.rint(offset[known] * 1e9).astype(
+            "timedelta64[ns]"
+        )
+
+    def _index(self, selection: _Selection, healthy_only: bool) -> _Index:
+        key = selection, healthy_only
+        if key not in self._indices:
+            allowed = self._allowed & self._healthy if healthy_only else self._allowed
+            epoch = self._transmission if selection == "available" else self._reference
+            self._indices[key] = _Index(self._sv, epoch, allowed)
+        return self._indices[key]
+
+    def _select(
+        self,
+        sv: ArrayLike,
+        time: ArrayLike,
+        max_age_s: float,
+        healthy_only: bool,
+        selection: _Selection,
+    ) -> _Query:
+        if selection not in ("nearest", "available"):
+            raise ValueError("selection must be 'nearest' or 'available'")
+        if not np.isfinite(max_age_s) or max_age_s < 0:
+            raise ValueError("max_age_s must be finite and nonnegative")
+        times = np.asarray(time)
+        if times.size and times.dtype.kind not in "MUSO":
+            raise TypeError("time must contain datetimes, datetime64 values or ISO strings")
+        labels, times = np.broadcast_arrays(
+            np.asarray(sv, dtype=str), times.astype("datetime64[ns]", copy=False)
+        )
+        shape = times.shape
+        labels, times = labels.ravel(), times.ravel()
+        index = None if self._empty or not times.size else self._index(selection, healthy_only)
+        if index is None or not index.rows.size:
+            return _Query(
+                np.zeros(shape, dtype=bool), np.empty(0, dtype=np.intp), times[:0], np.empty(0)
+            )
+
+        rows, valid = index.select(labels, times, selection)
+        dt = (times - self._reference[rows]) / np.timedelta64(1, "s")
+        valid &= np.abs(dt) <= max_age_s
+        return _Query(valid.reshape(shape), rows[valid], times[valid], dt[valid])
+
+
+class BroadcastEphemeris(_Ephemeris):
     """Index one GPS message family for repeated transmit-time queries.
 
     Parameters
@@ -122,8 +216,7 @@ class BroadcastEphemeris:
         if message_type not in ("LNAV", "CNAV", "CNV2"):
             raise ValueError("GPS message_type must be 'LNAV', 'CNAV' or 'CNV2'")
         self._message_type = message_type
-        self._indices: dict[tuple[_Selection, bool], _Index] = {}
-        self._empty = True
+        super().__init__()
         if "sqrtA" not in nav:
             return
         rows = _OrbitRows(nav, gps_only=True)
@@ -137,9 +230,8 @@ class BroadcastEphemeris:
         elif message_type != "LNAV":
             return
 
-        self._sv = rows.sv
         self._toc = rows.toc
-        self._reference, self._toe = rows.reference()
+        reference, self._toe = rows.reference()
         self._orbit = rows.elements()
         self._clock = tuple(rows.get(name) for name in _CLOCK_FIELDS)
         self._tgd = rows.get("TGD", np.nan)
@@ -148,11 +240,11 @@ class BroadcastEphemeris:
             # RINEX encodes L1, L2 and L5 from MSB to LSB. Bit 2 in
             # the optional CNAV flags signals a navigation alert.
             flags = rows.get("CNAVFlags", np.nan)
-            self._healthy = np.isin(health, [0, 1, 2, 3]) & (
+            healthy = np.isin(health, [0, 1, 2, 3]) & (
                 np.isnan(flags) | np.isin(flags, [0, 1, 2, 3])
             )
         else:
-            self._healthy = health == 0
+            healthy = health == 0
         if message_type != "LNAV":
             self._orbit["ADot"] = rows.get("ADot", np.nan)
             self._orbit["DeltaNDot"] = rows.get("DeltaNDot", np.nan)
@@ -161,26 +253,12 @@ class BroadcastEphemeris:
             allowed &= np.isfinite(values)
         # Reject inconsistent calendar/week pairings. Do not fold an old
         # ephemeris into the current week by taking time differences modulo 7d.
-        age = (self._toc - self._reference) / np.timedelta64(1, "s")
-        self._allowed = allowed & (np.abs(age) <= _WEEK_S / 2)
-        self._empty = not self._allowed.any()
-
+        age = (self._toc - reference) / np.timedelta64(1, "s")
+        allowed &= np.abs(age) <= _WEEK_S / 2
         # Negative times and values just past the week end are legal.
         # Blanks and the RINEX unknown code 999999999.999 are not dates.
         offset = rows.get("TransTime", np.nan) - self._toe
-        known = np.abs(offset) <= _WEEK_S / 2
-        self._transmission = np.full(rows.size, np.datetime64("NaT", "ns"))
-        self._transmission[known] = self._reference[known] + np.rint(offset[known] * 1e9).astype(
-            "timedelta64[ns]"
-        )
-
-    def _index(self, selection: _Selection, healthy_only: bool) -> _Index:
-        key = selection, healthy_only
-        if key not in self._indices:
-            allowed = self._allowed & self._healthy if healthy_only else self._allowed
-            epoch = self._transmission if selection == "available" else self._reference
-            self._indices[key] = _Index(self._sv, epoch, allowed)
-        return self._indices[key]
+        self._prepare(rows.sv, reference, offset, allowed, healthy)
 
     def state(
         self,
@@ -239,45 +317,19 @@ class BroadcastEphemeris:
             second. Both rates are local to a single broadcast, so changes
             between messages do not produce velocity spikes.
         """
-        if selection not in ("nearest", "available"):
-            raise ValueError("selection must be 'nearest' or 'available'")
-        if not np.isfinite(max_age_s) or max_age_s < 0:
-            raise ValueError("max_age_s must be finite and nonnegative")
-        times = np.asarray(time)
-        if times.size and times.dtype.kind not in "MUSO":
-            raise TypeError("time must contain datetimes, datetime64 values or ISO strings")
-        labels, times = np.broadcast_arrays(
-            np.asarray(sv, dtype=str), times.astype("datetime64[ns]", copy=False)
-        )
-        shape = times.shape
-        labels, times = labels.ravel(), times.ravel()
-        result = {
-            "position_m": np.full((*shape, 3), np.nan),
-            "clock_bias_s": np.full(shape, np.nan),
-            "tgd_s": np.full(shape, np.nan),
-            "age_s": np.full(shape, np.nan),
-            "valid": np.zeros(shape, dtype=bool),
-        }
-        if velocity:
-            result["velocity_m_per_s"] = np.full((*shape, 3), np.nan)
-            result["clock_drift_s_per_s"] = np.full(shape, np.nan)
+        query = self._select(sv, time, max_age_s, healthy_only, selection)
+        result = query.outputs("tgd_s", velocity=velocity)
         if self._message_type != "LNAV":
-            result["isc_l1ca_s"] = np.full(shape, np.nan)
-        if self._empty or not times.size:
+            result["isc_l1ca_s"] = np.full(query.valid.shape, np.nan)
+        if not query.rows.size:
             return result
-        index = self._index(selection, healthy_only)
-        if not index.rows.size:
-            return result
-
-        rows, valid = index.select(labels, times, selection)
-        tk = (times - self._reference[rows]) / np.timedelta64(1, "s")
-        valid &= np.abs(tk) <= max_age_s
-        if not valid.any():
-            return result
-        chosen = rows[valid]
+        chosen = query.rows
+        valid = query.valid.ravel()
         orbit = {name: values[chosen] for name, values in self._orbit.items()}
-        (x, y, z, sin_e), rates = _position(orbit, tk[valid], self._toe[chosen], velocity=velocity)
-        dt = (times[valid] - self._toc[chosen]) / np.timedelta64(1, "s")
+        (x, y, z, sin_e), rates = _position(
+            orbit, query.offset_s, self._toe[chosen], velocity=velocity
+        )
+        dt = (query.times - self._toc[chosen]) / np.timedelta64(1, "s")
         af0, af1, af2 = self._clock
         bias = af0[chosen] + dt * (af1[chosen] + dt * af2[chosen])
         relativity = _RELATIVITY * orbit["Eccentricity"] * orbit["sqrtA"]
@@ -293,8 +345,6 @@ class BroadcastEphemeris:
         result["tgd_s"].ravel()[valid] = self._tgd[chosen]
         if self._message_type != "LNAV":
             result["isc_l1ca_s"].ravel()[valid] = self._isc[chosen]
-        result["age_s"].ravel()[valid] = np.abs(tk[valid])
-        result["valid"].ravel()[:] = valid
         return result
 
 
@@ -328,4 +378,174 @@ def broadcast_state(
     )
 
 
-__all__ = ["BroadcastEphemeris", "broadcast_state"]
+def _glonass_healthy(rows: _NavRows) -> np.ndarray:
+    """GLONASS ICD 5.1 Table 5.1 and RINEX 4.02 Table A15."""
+    health = rows.get("health", np.nan)
+    flags = rows.get("HealthFlags", np.nan)
+    status = rows.get("StatusFlags", np.nan)
+    # AC=1 requires almanac health C=1. String 3 l(3) must be zero
+    # only for GLO-M/K (bits 7-8 of the status word equal 01).
+    modern = (status >= 128) & (status < 256)
+    clear = np.isnan(flags) | np.isin(flags, [0, 1, 3])
+    clear |= ~modern & np.isin(flags, [4, 5, 7])
+    return (health == 0) & clear
+
+
+class GlonassEphemeris(_Ephemeris):
+    """Index GLONASS FDMA broadcasts for repeated state queries in UTC.
+
+    Parameters
+    ----------
+    nav:
+        Mixed or single-system NAV dataset, either dense or compact.
+        GLONASS positions, velocities and accelerations must be in SI
+        units, as returned by the RINEX readers. The dataset's version
+        attribute distinguishes RINEX 2 frame times (seconds of UTC day)
+        from RINEX 3 and 4 (seconds of UTC week).
+
+    Notes
+    -----
+    The index is a snapshot. Rebuild it after editing the dataset.
+    RINEX 4 CDMA messages (L1OC and L3OC) are excluded. Use
+    :func:`glonass_state` for a single call.
+    """
+
+    def __init__(self, nav: xr.Dataset) -> None:
+        super().__init__()
+        if "X" not in nav:
+            return
+        template = nav.variables["X"]
+        if template.ndim < len(nav.dims):
+            # A scalar or single-axis component can be shared by several rows.
+            sizes = dict(template.sizes)
+            for coord in ("time", "sv"):
+                if coord in nav.coords:
+                    sizes.update(nav.variables[coord].sizes)
+            template = template.set_dims(sizes)
+        rows = _NavRows(nav, template, np.isfinite(template.values), "R")
+        if not rows.size:
+            return
+        self._state = np.array(
+            [rows.get(name, np.nan) for name in ("X", "Y", "Z", "dX", "dY", "dZ")], dtype=float
+        )
+        self._acc = np.array(
+            [rows.get(name, np.nan) for name in ("dX2", "dY2", "dZ2")], dtype=float
+        )
+        self._bias = rows.get("SVclockBias", np.nan)
+        self._drift = rows.get("SVrelFreqBias", np.nan)
+        channel = rows.get("FreqNum", np.nan)
+        self._channel = np.where(np.isin(channel, np.arange(-7, 14)), channel, np.nan)
+
+        # Reject nonfinite, missing, or unencodable values before integration.
+        # ICD 5.1 Table 4.5 specifies sign-magnitude widths and scale factors.
+        allowed = (
+            np.all(np.abs(self._state[:3]) < 1000 * 2 ** (26 - 11), axis=0)
+            & np.all(np.abs(self._state[3:]) < 1000 * 2 ** (23 - 20), axis=0)
+            & np.all(np.abs(self._acc) < 1000 * 2 ** (4 - 30), axis=0)
+            & (np.abs(self._bias) < 2**-9)
+            & (np.abs(self._drift) < 2**-30)
+            & (np.hypot.reduce(self._state[:3], axis=0) > EARTH_RADIUS_M)
+        )
+        if rows.message is not None:
+            allowed &= rows.message == "FDMA"
+
+        version = float(nav.attrs.get("version", 3))
+        offset = glonass_frame_offset(
+            utc_week_seconds(rows.toc), rows.get("MessageFrameTime", np.nan), version=version
+        )
+        self._prepare(rows.sv, rows.toc, offset, allowed, _glonass_healthy(rows))
+
+    def state(
+        self,
+        sv: ArrayLike,
+        time: ArrayLike,
+        *,
+        max_age_s: float = MAX_AGE_S,
+        healthy_only: bool = True,
+        selection: _Selection = "nearest",
+    ) -> dict[str, np.ndarray]:
+        """Integrate FDMA ephemerides at one or more UTC transmission epochs.
+
+        Parameters
+        ----------
+        sv:
+            Physical PRNs, e.g. ``"R22"``. Broadcasts with ``time``. Duplicate
+            suffixes in the source NAV grid refer to the same physical PRN.
+        time:
+            Naive UTC datetimes, datetime64 values or ISO strings matching
+            the RINEX GLONASS clock axis. Convert GPST epochs to UTC first.
+            Leap seconds cannot be represented by NumPy datetime64.
+        max_age_s:
+            Maximum absolute time from the broadcast epoch, inclusive.
+            The ICD model supports 0 through 900 seconds.
+        healthy_only:
+            Require the primary health bit clear. Also check almanac
+            health when reported and the string 3 health bit on known
+            GLONASS-M/K satellites, when extended flags are supplied.
+        selection:
+            ``"nearest"`` selects the closest broadcast epoch, preferring
+            the earlier one on a tie. ``"available"`` selects the latest
+            reported frame time at or before the query. Unknown frame
+            times are excluded in this mode. Both policies keep the
+            first eligible record on identical keys, then check its age.
+
+        Returns
+        -------
+        dict
+            ``position_m`` and ``velocity_m_per_s`` are PZ-90 ECEF vectors
+            with a final XYZ axis. ``clock_bias_s`` and ``clock_drift_s_per_s``
+            use the FDMA model -TauN + GammaN * (t - tb), relative to
+            GLONASS system time. No TauC, inter-frequency delay, frame
+            transformation or signal light-time correction is applied.
+            ``frequency_channel`` is the reported integer (-7 to +13 for
+            historical data), NaN if unknown. ``age_s`` is absolute time
+            since the selected epoch. Invalid positions and clocks have
+            ``valid=False`` and all numeric outputs set to NaN.
+
+        Notes
+        -----
+        Uses fourth-order Runge-Kutta with signed steps of up to 60 s.
+        The lunar and solar acceleration terms remain constant within
+        the ±15 minute interval of GLONASS L1/L2 ICD 5.1 Appendix A.3.1.2.
+        """
+        if max_age_s > MAX_AGE_S:
+            raise ValueError("GLONASS max_age_s must be at most 900 seconds")
+        query = self._select(sv, time, max_age_s, healthy_only, selection)
+        result = query.outputs("frequency_channel", velocity=True)
+        if not query.rows.size:
+            return result
+
+        chosen = query.rows
+        valid = query.valid.ravel()
+        state = self._state.take(chosen, axis=1)
+        external = self._acc.take(chosen, axis=1)
+        propagate(state, external, query.offset_s)
+        drift = self._drift[chosen]
+        result["position_m"].reshape(-1, 3)[valid] = state[:3].T
+        result["velocity_m_per_s"].reshape(-1, 3)[valid] = state[3:].T
+        result["clock_bias_s"].ravel()[valid] = self._bias[chosen] + query.offset_s * drift
+        result["clock_drift_s_per_s"].ravel()[valid] = drift
+        result["frequency_channel"].ravel()[valid] = self._channel[chosen]
+        return result
+
+
+def glonass_state(
+    nav: xr.Dataset,
+    sv: ArrayLike,
+    time: ArrayLike,
+    *,
+    max_age_s: float = MAX_AGE_S,
+    healthy_only: bool = True,
+    selection: _Selection = "nearest",
+) -> dict[str, np.ndarray]:
+    """Return FDMA positions, velocities, clocks and channels at UTC epochs.
+
+    See :meth:`GlonassEphemeris.state` for time scale, units and selection
+    rules. Reuse :class:`GlonassEphemeris` when evaluating multiple epochs.
+    """
+    return GlonassEphemeris(nav).state(
+        sv, time, max_age_s=max_age_s, healthy_only=healthy_only, selection=selection
+    )
+
+
+__all__ = ["BroadcastEphemeris", "GlonassEphemeris", "broadcast_state", "glonass_state"]

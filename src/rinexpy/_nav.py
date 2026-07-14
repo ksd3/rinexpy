@@ -34,6 +34,10 @@ def glonass_frame_offset(tow: np.ndarray, frames: np.ndarray, *, version: float)
     """
     period = 86400 if version < 3 else 604800
     valid = (frames >= 0) & (frames < period)
+    if version >= 3:
+        # RINEX 4.02 §6.11 also permits signed adjustments by ±604800
+        # to express a transmission relative to the clock epoch's week.
+        valid |= np.abs(frames - tow) <= period / 2
     elapsed = np.where(valid, frames, np.nan) - tow
     return (elapsed + period / 2) % period - period / 2
 
