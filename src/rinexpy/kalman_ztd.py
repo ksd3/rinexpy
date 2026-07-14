@@ -22,6 +22,8 @@ State vector
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 import numpy as np
 
 from . import _native
@@ -72,6 +74,8 @@ class StaticPPPFilterZTD:
             raise ValueError(
                 f"sigma_position_rate_m must be >= 0, got {sigma_position_rate_m}"
             )
+        if sigma_zwd_rate_m_per_sqrt_hr < 0 or not np.isfinite(sigma_zwd_rate_m_per_sqrt_hr):
+            raise ValueError("sigma_zwd_rate_m_per_sqrt_hr must be nonnegative and finite")
         self.n_sv = n_sv
         self._n_state = 5 + n_sv   # +1 for ZWD
         self.x = np.zeros(self._n_state)
@@ -139,6 +143,11 @@ class StaticPPPFilterZTD:
         self.P[:, i] = 0.0
         self.P[i, i] = self.sigma_ambig_init_m ** 2
         self._ambig_initialised[sv_index] = False
+
+    def reset_ambiguities(self, sv_indices: Iterable[int]) -> None:
+        """Clear ambiguities on lost tracks while preserving atmospheric state."""
+        for index in sv_indices:
+            self.reset_ambiguity(int(index))
 
     def update(
         self,

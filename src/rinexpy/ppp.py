@@ -43,10 +43,19 @@ from ._signals import SignalPair, phase_arcs, select_signals, signal_values
 from .antex import _pcv_array, receiver_offset_enu
 from .clk import interpolate_clocks
 from .dcb import get_bias
-from .geodesy import azimuth_elevation, ecef_to_lla, phase_wind_up_correction, saastamoinen, vmf1
+from .geodesy import (
+    azimuth_elevation,
+    ecef_to_lla,
+    niell_mapping,
+    phase_wind_up_correction,
+    saastamoinen,
+    standard_atmosphere,
+    vmf1,
+)
 from .gpt2w import gpt2w
 from .interp import interpolate_sp3
 from .kalman import StaticPPPFilter
+from .kalman_ztd import StaticPPPFilterZTD
 from .multifreq import F1, F2, LAMBDA_L1, LAMBDA_L2
 from .positioning import _OMEGA_EARTH, spp_solve
 
@@ -149,7 +158,7 @@ def _aligned_products(
     max_clock_gap: float | None,
     max_orbit_gap: float | None,
     *,
-    receiver: StaticPPPFilter,
+    receiver: StaticPPPFilter | StaticPPPFilterZTD,
     light_time: bool,
     relativity: bool,
 ) -> Iterator[tuple[int, datetime, np.ndarray, np.ndarray]]:
@@ -268,6 +277,8 @@ def ppp_solve(
     apply_light_time: bool | None = None,
     apply_relativity: bool | None = None,
     apply_tropo: bool = True,
+    estimate_zwd: bool = False,
+    sigma_zwd_rate_m_per_sqrt_hr: float = 0.01,
     antenna: dict[str, Any] | None = None,
     apply_marker_offset: bool = False,
     gpt2w_grid: dict[str, Any] | None = None,
@@ -335,8 +346,19 @@ def ppp_solve(
         need an orbit spanning at least one second. Clock biases are
         interpolated at reception time.
     apply_tropo:
-        Whether to apply the Saastamoinen tropospheric slant correction.
-        Default True.
+        Apply troposphere corrections. The default uses the
+        Saastamoinen slant model.
+    estimate_zwd:
+        Estimate a time-varying zenith wet delay jointly with the
+        station coordinates. Requires ``apply_tropo=True`` and uses
+        the Niell dry and wet mapping functions, or VMF1 with a supplied
+        GPT2w grid. The hydrostatic delay uses surface pressure from
+        GPT2w or a standard atmosphere. Height is approximated by the
+        ellipsoidal height. Pressure errors can bias the estimated
+        wet component.
+    sigma_zwd_rate_m_per_sqrt_hr:
+        Random walk of the estimated wet delay in metres per square
+        root hour. Zero holds a single delay over the session.
     antenna:
         Optional ANTEX antenna entry (e.g. from
         :func:`rinexpy.antex.find_antenna`). When supplied, per-SV PCV
@@ -378,14 +400,19 @@ def ppp_solve(
     dict
         ``{"position": (x, y, z) ECEF in m, "lla": (lat, lon, alt),
         "clock_bias_s": float, "position_sigma_m": (sx, sy, sz),
-        "n_epochs": int, "trace": list[dict] | None,
-        "obs_codes": tuple, "obs_codes_by_sv": dict, "filter": StaticPPPFilter}``.
+        "n_epochs": int, "trace": list[dict], "obs_codes": tuple,
+        "obs_codes_by_sv": dict, "filter": StaticPPPFilter | StaticPPPFilterZTD}``.
         ``obs_codes`` reports the first selected tuple for compatibility.
         Consult ``obs_codes_by_sv`` for the exact per-satellite choices. Each entry
         of ``trace`` contains ``epoch``, ``position``, ``clock_bias_s`` and
         ``n_used`` (satellites contributing measurements), plus
         ``ambiguity_resets`` listing interrupted tracks. Epochs without
         any usable measurements are omitted.
+
+        With ``estimate_zwd=True``, the final result and each trace
+        entry include ``zhd_m``, ``zwd_m``, ``ztd_m`` (hydrostatic, wet
+        and total zenith delay) and ``zwd_sigma_m`` (formal wet delay
+        standard deviation), all in metres.
 
     Raises
     ------
@@ -435,12 +462,24 @@ def ppp_solve(
     prior = np.asarray(initial_position_ecef, dtype=float)
     if prior.shape != (3,) or not np.isfinite(prior).all():
         raise ValueError("initial position must contain three finite ECEF coordinates")
-    flt = StaticPPPFilter(
-        n_sv=n_sv,
-        initial_position=initial_position_ecef,
-        sigma_code=sigma_code,
-        sigma_phase=sigma_phase,
-    )
+    flt: StaticPPPFilter | StaticPPPFilterZTD
+    if estimate_zwd:
+        if not apply_tropo:
+            raise ValueError("estimate_zwd requires apply_tropo=True")
+        flt = StaticPPPFilterZTD(
+            n_sv,
+            initial_position_ecef,
+            sigma_code=sigma_code,
+            sigma_phase=sigma_phase,
+            sigma_zwd_rate_m_per_sqrt_hr=sigma_zwd_rate_m_per_sqrt_hr,
+        )
+    else:
+        flt = StaticPPPFilter(
+            n_sv,
+            initial_position_ecef,
+            sigma_code=sigma_code,
+            sigma_phase=sigma_phase,
+        )
 
     if max_epochs is not None and max_epochs <= 0:
         raise ValueError("max_epochs must be positive")
@@ -595,29 +634,39 @@ def ppp_solve(
             pr_if -= pcv
             ph_if -= pcv
 
-        # Tropospheric slant delay.
-        tropo_m = np.zeros(n_sv)
-        if apply_tropo:
+        # Estimate the full wet delay, never a duplicate of the wet
+        # component already included in an a priori slant correction.
+        wet_mapping = None
+        zhd = 0.0
+        if apply_tropo and (estimate_zwd or gpt2w_grid is not None):
+            doy = epoch.timetuple().tm_yday
+            model_zwd = 0.0
             if gpt2w_grid is not None:
                 w = gpt2w(gpt2w_grid, lat, lon, epoch, altitude_m=alt)
-                # ZHD: Saastamoinen-Davis hydrostatic delay at zenith.
-                cos_2lat = np.cos(2 * np.deg2rad(lat))
-                zhd = 0.0022768 * w["pressure_hpa"] / (1.0 - 0.00266 * cos_2lat - 0.00028e-3 * alt)
-                # ZWD: Saastamoinen wet at zenith, using GPT2w's e_hpa.
-                zwd = 0.002277 * (1255.0 / w["temperature_k"] + 0.05) * w["e_hpa"]
-                doy = epoch.timetuple().tm_yday
-                m_h, m_w = vmf1(w["a_h"], w["a_w"], elev_deg, lat, alt, doy)
-                tropo_m = m_h * zhd + m_w * zwd
+                pressure = w["pressure_hpa"]
+                model_zwd = 0.002277 * (1255.0 / w["temperature_k"] + 0.05) * w["e_hpa"]
+                m_h, wet_mapping = vmf1(w["a_h"], w["a_w"], elev_deg, lat, alt, doy)
             else:
-                tropo_m = saastamoinen(elev_deg, alt)
-            # Preserve uncorrected synthetic observations when a caller
-            # explicitly allows below-horizon data for testing.
+                pressure = standard_atmosphere(alt)[1]
+                m_h, wet_mapping = niell_mapping(elev_deg, lat, alt, doy)
+            cos_2lat = np.cos(2 * np.deg2rad(lat))
+            zhd = float(0.0022768 * pressure / (1.0 - 0.00266 * cos_2lat - 0.00028e-3 * alt))
+            tropo_m = m_h * zhd
+            if not estimate_zwd:
+                tropo_m += wet_mapping * model_zwd
+        elif apply_tropo:
+            tropo_m = saastamoinen(elev_deg, alt)
+        else:
+            tropo_m = np.zeros(n_sv)
+        if not estimate_zwd:
+            # Negative elevation masks are useful for synthetic geometry.
             tropo_m[elev_deg <= 0] = 0.0
 
         masked = (
             ~np.isfinite(elev_deg)
             | (elev_deg < elevation_mask_deg)
             | ~np.isfinite(sat_clock_s)
+            | ~np.isfinite(tropo_m)
             | ~np.isfinite(sv_ecef).all(axis=1)
             | (sv_ecef == 0).all(axis=1)
         )
@@ -641,12 +690,24 @@ def ppp_solve(
         tracking = active_phase
         last_index = k
         flt.predict(dt=dt)
-        flt.update(sv_ecef, sat_clock_s, pr_if, ph_if, tropo_m=tropo_m)
+        delays: dict[str, float] = {}
+        if isinstance(flt, StaticPPPFilterZTD):
+            assert wet_mapping is not None
+            flt.update(sv_ecef, sat_clock_s, pr_if, ph_if, wet_mapping, tropo_apriori_m=tropo_m)
+            delays = {
+                "zhd_m": zhd,
+                "zwd_m": flt.zwd_m,
+                "ztd_m": zhd + flt.zwd_m,
+                "zwd_sigma_m": flt.zwd_sigma_m,
+            }
+        else:
+            flt.update(sv_ecef, sat_clock_s, pr_if, ph_if, tropo_m=tropo_m)
 
         last_time = times[k]
         trace.append(
             {
                 "epoch": epoch,
+                **delays,
                 "n_used": int(usable.sum()),
                 "ambiguity_resets": [gps_svs[j] for j in reset],
                 "position": flt.position,
@@ -668,6 +729,7 @@ def ppp_solve(
         "clock_bias_s": float(flt.clock_bias_s),
         "position_sigma_m": tuple(float(x) for x in sigma),
         "n_epochs": len(trace),
+        **delays,
         "trace": trace,
         "obs_codes": next(iter(choices.values())),
         "obs_codes_by_sv": choices,
