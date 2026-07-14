@@ -30,7 +30,7 @@ import numpy as np
 import xarray as xr
 
 from . import _native
-from ._adaptive import SlipDiagnostics, gf_predictor, mw_running, sample_steps
+from ._adaptive import SlipDiagnostics, code_phase_window, gf_predictor, mw_running, sample_steps
 from ._signals import epoch_steps, phase_arcs, select_signals, signal_values
 
 _C = 299_792_458.0
@@ -132,6 +132,81 @@ def detect_slips_phase_only(
     d2 = phi[2:] - 2.0 * phi[1:-1] + phi[:-2]
     out[2:] = np.isfinite(d2) & (np.abs(d2) > threshold_cycles)
     return out
+
+
+def detect_slips_code_phase(
+    phi_cycles: np.ndarray,
+    p_m: np.ndarray,
+    *,
+    time: float | np.ndarray | xr.DataArray = 1.0,
+    wavelength_m: float = _LAMBDA_L1,
+    window: int = 100,
+    sigma_multiplier: float = 6.0,
+    minimum_threshold_cycles: float = 1.0,
+    max_gap_s: float | None = 60,
+    resets: np.ndarray | None = None,
+    return_diagnostics: bool = False,
+) -> np.ndarray | SlipDiagnostics:
+    """Test single-frequency phase against the code on the same carrier.
+
+    Subtract the pseudorange from the carrier range to cancel geometry
+    and clock changes. Compare this difference in cycles to the mean
+    and population standard deviation over the preceding full window.
+    This implements Example 2 of Sanz Subirana, Juan Zornoza and
+    Hernández-Pajares (2011), *Examples of single frequency Cycle-Slip
+    Detectors*, ESA Navipedia. Data gaps restart the estimate without
+    declaring a slip.
+
+    Parameters
+    ----------
+    phi_cycles, p_m:
+        Aligned phase in cycles and code pseudorange in meters. Use NaN
+        for missing measurements.
+    time:
+        Positive sample interval in seconds or the actual observation
+        times in numeric seconds, datetime64 values or ``obs.time``.
+    wavelength_m:
+        Wavelength of this carrier in meters, default GPS L1.
+    window:
+        Previous samples required in the same arc, at least two.
+        No tests occur while warming up or refilling after a slip.
+    sigma_multiplier, minimum_threshold_cycles:
+        Flag an absolute residual above the larger of the scaled scatter
+        and the minimum threshold. Set the latter to zero for no floor.
+    max_gap_s, resets:
+        Restart after time gaps longer than this (None disables the limit)
+        and at True entries of this optional mask. Missing observations
+        always restart the estimate.
+    return_diagnostics:
+        Return a :class:`SlipDiagnostics` with residuals, thresholds and
+        scatter in cycles. By default return a boolean slip mask.
+
+    Notes
+    -----
+    Code noise and multipath can mask small slips. The ionospheric terms
+    in code and phase have opposite signs, so rapid changes can resemble
+    jumps. Shorter windows adapt faster but give noisier thresholds.
+    """
+    phase, code = _series(phi_cycles, p_m)
+    _positive(wavelength_m, "wavelength_m")
+    _positive(sigma_multiplier, "sigma_multiplier")
+    _threshold(minimum_threshold_cycles)
+    window = _window(window, minimum=2)
+    steps = sample_steps(time, len(phase), max_gap_s)
+    if resets is not None:
+        resets = _mask(resets, len(phase))
+    with np.errstate(invalid="ignore"):
+        cycles = phase - code / wavelength_m
+    result = code_phase_window(
+        cycles,
+        steps=steps,
+        window=window,
+        resets=resets,
+        max_gap_s=max_gap_s,
+        sigma_multiplier=sigma_multiplier,
+        minimum_threshold_cycles=minimum_threshold_cycles,
+    )
+    return result if return_diagnostics else result.slips
 
 
 def detect_slips_geometry_free(
@@ -989,6 +1064,7 @@ def repair_slips_dual(
 __all__ = [
     "SlipDiagnostics",
     "detect_slips",
+    "detect_slips_code_phase",
     "detect_slips_geometry_free",
     "detect_slips_gf_polynomial",
     "detect_slips_mw",

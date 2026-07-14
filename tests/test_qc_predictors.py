@@ -8,6 +8,7 @@ import xarray as xr
 
 from rinexpy.qc import (
     SlipDiagnostics,
+    detect_slips_code_phase,
     detect_slips_geometry_free,
     detect_slips_gf_polynomial,
     detect_slips_mw,
@@ -16,6 +17,103 @@ from rinexpy.qc import (
 
 L1 = 299_792_458 / 1575.42e6
 L2 = 299_792_458 / 1227.60e6
+
+
+def _code_phase_reference(values, t, resets, window):
+    """Literal rolling history, centering each window before taking statistics."""
+    flags = np.zeros(len(values), dtype=bool)
+    sigma = np.full(len(values), np.nan)
+    residual = np.full(len(values), np.nan)
+    history = []
+    for k, value in enumerate(values):
+        if not np.isfinite(value):
+            history.clear()
+            continue
+        if resets[k] or (k and t[k] - t[k - 1] > 60):
+            history.clear()
+        if len(history) >= window:
+            previous = np.array(history[-window:]) - value
+            residual[k] = -np.mean(previous)
+            sigma[k] = np.std(previous)
+            if abs(residual[k]) > max(6 * sigma[k], 1):
+                flags[k] = True
+                history.clear()
+        history.append(value)
+    return flags, residual, sigma
+
+
+@pytest.mark.parametrize("window", [2, 3, 20, 37, 100, 301])
+def test_code_phase_agrees_with_rolling_mean_including_resets_and_gaps(window):
+    rng = np.random.default_rng(748)
+    t = np.arange(1800)
+    seconds = 2 * t + 120 * (t >= 640)
+    resets = t == 1010
+    code = 24e6 + 500 * t + 0.08 * t**2 + rng.normal(0, 0.05, len(t))
+    phase = (24e6 + 500 * t + 0.08 * t**2) / L2 - 1e8
+    phase[312:] += 8
+    phase[640:] += 1e9
+    phase[1010:] -= 30
+    phase[1103] = np.nan
+    code[1437] = np.inf
+    phase[1798:] -= 8
+    result = detect_slips_code_phase(
+        phase,
+        code,
+        time=seconds,
+        resets=resets,
+        wavelength_m=L2,
+        window=window,
+        return_diagnostics=True,
+    )
+    expected, residual, sigma = _code_phase_reference(phase - code / L2, seconds, resets, window)
+    assert result.units == "cycles"
+    np.testing.assert_equal(result.slips, expected)
+    np.testing.assert_allclose(result.residual, residual, rtol=1e-12, atol=1e-13)
+    np.testing.assert_allclose(result.sigma, sigma, rtol=1e-12, atol=1e-13)
+    np.testing.assert_allclose(result.threshold, np.maximum(1, 6 * sigma))
+
+
+def test_single_frequency_geometry_and_clock_changes_cancel():
+    t = np.arange(2500)
+    distance = 22e6 + 1500 * t - 0.03 * t**2 + 300 * (t >= 1500)
+    code = distance + np.random.default_rng(3).normal(0, 0.15, len(t))
+    phase = distance / L1 + 722 + 9 * (t >= 723) - 11 * (t >= 1780)
+    np.testing.assert_equal(np.flatnonzero(detect_slips_code_phase(phase, code)), [723, 1780])
+
+
+def test_code_phase_exact_floor_and_start_new_history_at_slip():
+    phase = np.array([0, 0, 0, 1, 1, 5, 5, 5, 3], dtype=float)
+    result = detect_slips_code_phase(
+        phase, np.zeros_like(phase), window=3, sigma_multiplier=1, return_diagnostics=True
+    )
+    np.testing.assert_equal(np.flatnonzero(result.slips), [5, 8])
+    np.testing.assert_equal(np.flatnonzero(result.tested), [3, 4, 5, 8])
+    np.testing.assert_equal(result.threshold[result.tested], 1)
+    assert np.isnan(result.sigma[~result.tested]).all()
+
+
+@pytest.mark.parametrize("n", [0, 1, 100])
+def test_short_code_phase_series_have_no_window(n):
+    result = detect_slips_code_phase(np.ones(n), np.ones(n), return_diagnostics=True)
+    assert not result.tested.any()
+    assert not result.slips.any()
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"window": 1},
+        {"window": 3.1},
+        {"sigma_multiplier": 0},
+        {"wavelength_m": np.inf},
+        {"minimum_threshold_cycles": -1},
+        {"max_gap_s": 0},
+        {"resets": [0, 1]},
+    ],
+)
+def test_invalid_code_phase_parameters(kwargs):
+    with pytest.raises(ValueError):
+        detect_slips_code_phase(np.ones(10), np.ones(10), **kwargs)
 
 
 def _quadratic_reference(series, t, resets, window, limit):

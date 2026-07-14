@@ -75,6 +75,84 @@ def _starts(
     return starts
 
 
+def _full_history(
+    valid: np.ndarray,
+    steps: np.ndarray,
+    resets: np.ndarray | None,
+    max_gap_s: float | None,
+    window: int,
+) -> np.ndarray:
+    """Current sample and the previous window belong to the same tracking arc."""
+    starts = _starts(valid, steps, resets, max_gap_s)
+    i = np.arange(len(valid))
+    last_start = np.maximum.accumulate(np.where(starts, i, 0))
+    return valid & (i - last_start >= window)
+
+
+def _flag_windows(result: SlipDiagnostics, window: int) -> None:
+    """The flagged sample starts a new history. Drop windows crossing the jump."""
+    next_test = 0
+    for k in np.flatnonzero(np.abs(result.residual) > result.threshold).tolist():
+        if k >= next_test:
+            result.slips[k] = True
+            next_test = k + window
+            result.residual[k + 1 : next_test] = np.nan
+            result.threshold[k + 1 : next_test] = np.nan
+            if result.sigma is not None:
+                result.sigma[k + 1 : next_test] = np.nan
+
+
+def _window_sums(left: np.ndarray, right: np.ndarray) -> np.ndarray:
+    """Sums over left[j:] and right[:j] at every possible window offset j."""
+    sums = np.cumsum(left[:, ::-1], axis=1)[:, ::-1]
+    sums[:, 1:] += np.cumsum(right[:, :-1], axis=1)
+    return sums
+
+
+def code_phase_window(
+    cycles: np.ndarray,
+    *,
+    steps: np.ndarray,
+    window: int,
+    resets: np.ndarray | None,
+    max_gap_s: float | None,
+    sigma_multiplier: float,
+    minimum_threshold_cycles: float,
+) -> SlipDiagnostics:
+    """Compare each phase minus code sample to the previous window in linear time."""
+    n = len(cycles)
+    residual = np.full(n, np.nan)
+    threshold = np.full(n, np.nan)
+    sigma = np.full(n, np.nan)
+    result = SlipDiagnostics(np.zeros(n, dtype=bool), residual, threshold, "cycles", sigma)
+    if n <= window:
+        return result
+
+    finite = np.isfinite(cycles)
+    tested = _full_history(finite, steps, resets, max_gap_s, window)
+    if not tested.any():
+        return result
+
+    # Each window consists of a suffix of one block and a prefix of the
+    # next. Every such window includes the last sample of the left block.
+    # Subtract that common sample before taking moments to remove large
+    # constant ambiguities. Independent suffix/prefix sums avoid subtracting
+    # cumulative totals spanning a reset, a different arc or a data hole.
+    values = np.pad(np.where(finite, cycles, 0.0), (0, -n % window)).reshape(-1, window)
+    anchor = values[:-1, -1:]
+    left = values[:-1] - anchor
+    right = values[1:] - anchor
+    mean = _window_sums(left, right) / window
+    variance = _window_sums(left * left, right * right) / window - mean * mean
+    residual[window:] = (right - mean).ravel()[: n - window]
+    sigma[window:] = np.sqrt(np.maximum(variance, 0)).ravel()[: n - window]
+    residual[~tested] = np.nan
+    sigma[~tested] = np.nan
+    threshold[:] = np.maximum(minimum_threshold_cycles, sigma_multiplier * sigma)
+    _flag_windows(result, window)
+    return result
+
+
 @lru_cache(maxsize=16)
 def _regular_weights(window: int) -> np.ndarray:
     """Quadratic least-squares prediction at zero for uniformly spaced samples."""
@@ -130,10 +208,7 @@ def gf_predictor(
         return result
 
     finite = np.isfinite(gf)
-    starts = _starts(finite, steps, resets, max_gap_s)
-    i = np.arange(n)
-    last_start = np.maximum.accumulate(np.where(starts, i, 0))
-    tested = finite & (i - last_start >= window)
+    tested = _full_history(finite, steps, resets, max_gap_s, window)
     if not tested.any():
         return result
 
@@ -154,15 +229,7 @@ def gf_predictor(
         threshold.fill(threshold_m)
     threshold[~np.isfinite(residual)] = np.nan
 
-    # The flagged sample starts the next history. Suppress only the
-    # following windows that still reach across this discontinuity.
-    next_test = 0
-    for k in np.flatnonzero(np.abs(residual) > threshold).tolist():
-        if k >= next_test:
-            slips[k] = True
-            next_test = k + window
-            residual[k + 1 : next_test] = np.nan
-            threshold[k + 1 : next_test] = np.nan
+    _flag_windows(result, window)
     return result
 
 
