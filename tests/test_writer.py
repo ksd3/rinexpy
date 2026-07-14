@@ -292,3 +292,17 @@ def test_compact_export_guard_for_extended_time(tmp_path):
     assert not out.exists()
     path = rp.to_rinex_obs(obs, tmp_path / "test.rnx.gz", version=4)
     xr.testing.assert_equal(rp.load(path), obs)
+
+
+@pytest.mark.parametrize("extension", ["15o", "15d.gz"])
+def test_obs2_export_preserves_non_phase_antispoofing_flags(tmp_path, extension):
+    if extension == "15d.gz":
+        pytest.importorskip("hatanaka")
+    obs = rp.load(
+        fixture("york0440.15d"),
+        tlim=("2015-02-13T00:00:00", "2015-02-13T00:05:00"),
+        useindicators=True,
+    )
+    assert {"P2lli", "C1lli", "S1lli", "S2lli"}.issubset(obs.data_vars)
+    out = rp.to_rinex_obs(obs, tmp_path / f"test0440.{extension}")
+    xr.testing.assert_equal(rp.load(out, useindicators=True), obs)

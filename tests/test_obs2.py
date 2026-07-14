@@ -316,6 +316,60 @@ def test_obs2_loss_of_lock_on_additional_phase_bands():
     assert ds.L8ssi.item() == 7
 
 
+def test_obs2_real_antispoofing_flags_on_code_and_signal_strength():
+    import numpy as np
+
+    data = rp.load(fixture("york0440.15d"), useindicators=True)
+    for field, count in (("C1", 27_251), ("P2", 26_868), ("S1", 27_251), ("S2", 26_868)):
+        flags = data[field + "lli"].values
+        assert np.count_nonzero(flags == 4) == count
+        np.testing.assert_equal(np.isnan(flags), np.isnan(data[field].values))
+    assert "C5lli" not in data and "S1ssi" not in data
+
+
+@pytest.mark.parametrize("backend", ["numpy", "native", "jit"])
+def test_obs2_late_non_phase_flags_join_across_batches_and_chunks(monkeypatch, backend):
+    import numpy as np
+
+    from rinexpy import _obs
+
+    if backend == "native":
+        pytest.importorskip("rinexpy_native")
+    if backend == "jit":
+        pytest.importorskip("numba")
+    monkeypatch.setenv("RINEXPY_USE_NATIVE", str(int(backend == "native")))
+    monkeypatch.setenv("RINEXPY_USE_JIT", str(int(backend == "jit")))
+    monkeypatch.setattr(_obs, "_BATCH_BYTES", 16)
+    stream = _obs2_stream(
+        "".join(
+            f" 19  7 19  0  0 {i:2d}.0000000  0  1G01\n{123.0:14.3f} 7\n"
+            f"{44.0:14.3f}  {456.0:14.3f}{flag}9\n"
+            for i, flag in enumerate(" 40 ")
+        ),
+        codes="C1 L1 S1 C2 L2 S2 P2",
+    )
+    options = {"meas": "P2", "useindicators": True}
+    full = rp.load(stream, **options)
+    np.testing.assert_equal(full.P2lli.values[:, 0], [np.nan, 4, 0, np.nan])
+    parts = list(rp.iter_obs_chunks(stream, chunk_size=1, **options))
+    assert "P2lli" not in parts[0] and "P2lli" not in parts[-1]
+    assert parts[1].P2lli.item() == 4
+    assert parts[2].P2lli.item() == 0
+    joined = xr.concat(parts, dim="time", join="outer")
+    xr.testing.assert_equal(joined.P2lli.reset_coords(drop=True), full.P2lli)
+    assert set(rp.load(stream, meas="P2").data_vars) == {"P2"}
+
+
+def test_obs2_keep_explicit_strength_flags_when_present():
+    stream = _obs2_stream(
+        f" 19  7 19  0  0  0.0000000  0  1G01\n{39.0:14.3f}47\n",
+        codes="S1",
+    )
+    ds = rp.load(stream, useindicators=True)
+    assert ds.S1lli.item() == 4
+    assert ds.S1ssi.item() == 7
+
+
 @pytest.mark.parametrize(
     ("filename", "kwargs"),
     [

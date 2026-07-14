@@ -206,6 +206,16 @@ class ObservationRows:
             self._svs.clear()
             self._lines.clear()
 
+    def empty_indicators(self, optional: set[str]) -> set[str]:
+        """Find entirely absent flags before allocating time-by-SV outputs."""
+        self._flush()
+        return {
+            name
+            for j, name in enumerate(self.names)
+            if name in optional
+            and not any(np.isfinite(values[:, j]).any() for _, _, values in self._batches)
+        }
+
     def write(self, indices: dict[str, int], variables: dict[str, np.ndarray]) -> None:
         """Project batches directly into the final time-by-SV arrays."""
         self._flush()
@@ -213,7 +223,8 @@ class ObservationRows:
         for times, svs, values in self._batches:
             positions = times * len(indices) + to_global[svs]
             for name, column in zip(self.names, values.T):
-                variables[name].ravel()[positions] = column
+                if name in variables:
+                    variables[name].ravel()[positions] = column
         self._batches.clear()
 
 

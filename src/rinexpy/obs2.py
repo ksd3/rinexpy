@@ -74,7 +74,9 @@ def rinexobs2(
     xarray.Dataset
         Combined dataset with ``time`` and ``sv`` coords, one data variable
         per observation type (plus optional ``L1lli`` / ``C1ssi`` columns
-        when ``useindicators`` is set). The optional ``receiver_clock_offset``
+        when ``useindicators`` is set). Populated code indicators such as
+        ``P2lli`` preserve the RINEX 2 anti-spoofing flag (bit 2).
+        The optional ``receiver_clock_offset``
         coordinate gives seconds per epoch, with NaN for missing entries.
         The legacy ``attrs["time_offset"]`` list describes the original load.
         The optional ``epoch_flag`` coordinate marks power failures with 1.
@@ -133,13 +135,8 @@ def _iter_obs2_chunks(
             return
 
         fields = hdr["fields"]
-        columns = _build_field_list(fields, useindicators)
-        names = [name for name in columns if name is not None]
-        indicators = (
-            {name: i for i, name in enumerate(columns) if name is not None and i % 3}
-            if useindicators
-            else {}
-        )
+        names, optional = _build_field_list(fields, useindicators)
+        indicators = {name: i for i, name in enumerate(names) if i % 3} if useindicators else {}
         # A filtered signal can occur entirely on a continuation line.
         # Avoid padding and joining records outside the requested span.
         nl_sv = hdr["Nl_sv"]
@@ -208,7 +205,11 @@ def _iter_obs2_chunks(
 
             if not times and chunk_size is not None:
                 return
-            obs = _assemble_obs2(group, times, names, offsets, flags, fn)
+            selected = names
+            if optional:
+                empty = group.empty_indicators(optional)
+                selected = [name for name in names if name not in empty]
+            obs = _assemble_obs2(group, times, selected, offsets, flags, fn)
             if chunk_size is None or obs.sizes["time"]:
                 _attach_obs_attrs(obs, hdr, fast=fast, fn=fn)
                 yield obs
@@ -318,22 +319,19 @@ def rinexsystem2(
     )
 
 
-def _build_field_list(fields: list[str], useindicators: bool) -> list[str | None]:
-    """Expand the header field list to include LLI/SSI sub-columns where applicable."""
-    out: list[str | None] = []
-    for field in fields:
-        out.append(field)
-        if not useindicators:
-            continue
-        if field in {"S1", "S2", "S5"}:
-            out.extend([None, None])
-            continue
-        if field.startswith("L"):
-            out.append(f"{field}lli")
-        else:
-            out.append(None)
-        out.append(f"{field}ssi")
-    return out
+def _build_field_list(fields: list[str], useindicators: bool) -> tuple[list[str], set[str]]:
+    """Retain uncommon indicators only where the receiver supplies them.
+
+    RINEX 2.11 Table A2 restricts bits 0 and 1 of LLI to phase. Bit 2
+    can mark a code observation taken under anti-spoofing (e.g. P2).
+    Keep the historical variable list when those columns are all blank.
+    """
+    if not useindicators:
+        return fields, set()
+    names = [field + suffix for field in fields for suffix in ("", "lli", "ssi")]
+    optional = {field + "lli" for field in fields if not field.startswith("L")}
+    optional.update(field + "ssi" for field in fields if field in {"S1", "S2", "S5"})
+    return names, optional
 
 
 def _attach_obs_attrs(
