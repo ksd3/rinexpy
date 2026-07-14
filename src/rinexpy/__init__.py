@@ -82,6 +82,7 @@ from .ppp import ppp_solve
 from .sinex import load_sinex, sinex_position
 from .sp3 import load_sp3, stitch_sp3, write_sp3
 from .streaming import iter_obs3_epochs, iter_obs_chunks
+from .tro import load_tro
 from .writer import to_rinex_obs
 
 __all__ = [
@@ -117,6 +118,7 @@ __all__ = [
     "load_nav4",
     "load_sinex",
     "load_sp3",
+    "load_tro",
     "navheader2",
     "navheader3",
     "navtime2",

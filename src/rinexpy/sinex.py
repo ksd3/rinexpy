@@ -30,11 +30,15 @@ _NAT = np.datetime64("NaT", "ns")
 
 
 def _epoch(value: str) -> np.datetime64:
-    """Parse YY:DDD:SSSSS using the SINEX century convention."""
-    if value == "00:000:00000":
+    """Parse SINEX years with either two or four digits."""
+    if value in ("00:000:00000", "0000:000:00000"):
         return _NAT
-    year, day, seconds = map(int, value.split(":"))
-    year += 2000 if year <= 50 else 1900
+    fields = value.split(":")
+    year, day, seconds = map(int, fields)
+    if len(fields[0]) == 2:
+        year += 2000 if year <= 50 else 1900
+    elif len(fields[0]) != 4 or not 1678 <= year <= 2261:
+        raise ValueError(f"invalid SINEX year {value!r}")
     if not 1 <= day <= 365 + calendar.isleap(year) or not 0 <= seconds <= 86400:
         raise ValueError(f"invalid SINEX time {value!r}")
     return np.datetime64(datetime(year, 1, 1) + timedelta(days=day - 1, seconds=seconds), "ns")

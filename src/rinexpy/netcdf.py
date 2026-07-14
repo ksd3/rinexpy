@@ -25,7 +25,7 @@ log = logging.getLogger(__name__)
 ENC = {"zlib": True, "complevel": 1, "fletcher32": True}
 
 
-_GROUPS = ("OBS", "NAV", "SP3", "CLK", "SINEX")
+_GROUPS = ("OBS", "NAV", "SP3", "CLK", "SINEX", "TRO")
 
 
 def _restore_clock_header(attrs: dict) -> None:
