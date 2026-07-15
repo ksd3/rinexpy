@@ -52,23 +52,23 @@ from .geodesy import (
     standard_atmosphere,
     vmf1,
 )
+from .gpstime import GPS_EPOCH, gps_seconds_to_datetime
 from .gpt2w import gpt2w
 from .interp import interpolate_sp3
 from .kalman import StaticPPPFilter
 from .kalman_ztd import StaticPPPFilterZTD
 from .multifreq import F1, F2, LAMBDA_L1, LAMBDA_L2
 from .positioning import _OMEGA_EARTH, spp_solve
+from .tides import sun_position_ecef
 
 log = logging.getLogger(__name__)
 
 _C = 299_792_458.0
 _ALPHA_IF = F1**2 / (F1**2 - F2**2)
 _BETA_IF = F2**2 / (F1**2 - F2**2)
-#: Iono-free L1/L2 carrier wavelength in meters. The IF combination
-#: ``alpha * L1 - beta * L2`` carries an effective wavelength of
-#: ``c / (alpha * f1 - beta * f2)``, used to convert cycles of wind-up
-#: into a phase-observable correction in meters.
-_LAMBDA_IF_M = _C / (_ALPHA_IF * F1 - _BETA_IF * F2)
+# Both phases accrue the same wind-up in cycles. Applying each wavelength
+# before the ionosphere-free combination gives c / (f1 + f2).
+_WIND_UP_M_PER_CYCLE = _ALPHA_IF * LAMBDA_L1 - _BETA_IF * LAMBDA_L2
 
 _Codes = tuple[str, str, str, str]
 
@@ -392,10 +392,11 @@ def ppp_solve(
         4-character station code used for receiver-DCB lookup. Empty
         means satellite-only DCB.
     apply_wind_up:
-        Track per-SV carrier-phase wind-up across epochs (Wu et al.
-        1993) and subtract from the iono-free phase. Default False
-        because synthetic data typically lacks wind-up; turn on for
-        real data.
+        Correct carrier rotation across each tracking arc using the
+        Wu et al. (1993) dipoles. Assumes GPS observation times, a
+        level north-aligned receiver and nominal satellite yaw.
+        Defaults to False. Eclipse and turn manoeuvres require a more
+        detailed attitude model.
     ssr:
         Optional :class:`rinexpy.ssr.SSRCorrections` (or any object with
         the same ``orbit_correction_ecef``, ``clock_correction_s``,
@@ -552,7 +553,7 @@ def ppp_solve(
     last_index = -1
     trace: list[dict[str, Any]] = []
     last_time: np.datetime64 | None = None
-    wind_up_cycles: dict[int, float] = {}
+    wind_up_cycles = np.zeros(n_sv)
     for k, epoch, sv_ecef, sat_clock_s in _aligned_products(
         sp3,
         clk,
@@ -613,34 +614,28 @@ def ppp_solve(
                     pr1[j] += b_rx1
                     pr2[j] += b_rx2
 
-        # Phase wind-up: rotates only the phase observable.
+        # Iono-free code (m) and phase (m).
+        pr_if = _iono_free_code(pr1, pr2)
+        ph_if = _iono_free_phase(ph1_m, ph2_m)
+
         if apply_wind_up:
-            sun_unit = _sun_ecef_unit(epoch)
-            rx_x, rx_y = _rx_antenna_axes(rx_guess)
-            for j in range(n_sv):
-                if not np.isfinite(elev_deg[j]) or elev_deg[j] <= 0:
-                    continue
-                sat_x, sat_y = _nominal_sat_body_axes(sv_ecef[j], sun_unit)
-                los = sv_ecef[j] - rx_guess
-                wind_up_cycles[j] = phase_wind_up_correction(
+            # Compute all nominal yaw axes at once. The antenna helper
+            # returns cycles to add to the observed phase, not a range.
+            active = arcs.valid[k] & (elev_deg > 0)
+            wind_up_cycles[~active | arcs.start[k]] = 0.0
+            if active.any():
+                sun = _sun_ecef_unit(epoch)
+                sat_x, sat_y = _nominal_sat_body_axes(sv_ecef[active], sun)
+                rx_x, rx_y = _rx_antenna_axes(rx_guess)
+                wind_up_cycles[active] = phase_wind_up_correction(
                     sat_x,
                     sat_y,
                     rx_x,
                     rx_y,
-                    los,
-                    previous_cycles=wind_up_cycles.get(j, 0.0),
+                    sv_ecef[active] - rx_guess,
+                    previous_cycles=wind_up_cycles[active],
                 )
-            # Wind-up affects only the phase observation; apply to each
-            # band, then the iono-free combination carries the correction.
-            for j in range(n_sv):
-                wu_m_l1 = wind_up_cycles.get(j, 0.0) * LAMBDA_L1
-                wu_m_l2 = wind_up_cycles.get(j, 0.0) * LAMBDA_L2
-                ph1_m[j] -= wu_m_l1
-                ph2_m[j] -= wu_m_l2
-
-        # Iono-free code (m) and phase (m).
-        pr_if = _iono_free_code(pr1, pr2)
-        ph_if = _iono_free_phase(ph1_m, ph2_m)
+                ph_if += _WIND_UP_M_PER_CYCLE * wind_up_cycles
 
         # The antenna is closer to the satellite by the projection
         # of its ENU displacement. Undo that shortening and subtract the
@@ -786,71 +781,35 @@ def _epoch_seconds_of_week(epoch: datetime) -> float:
 
 
 def _sun_ecef_unit(epoch: datetime) -> np.ndarray:
-    """Approximate ECEF unit vector pointing at the sun. Degree-level
-    accuracy is sufficient for wind-up (the underlying signal varies
-    slowly with sun geometry).
-
-    Uses the standard low-precision solar coordinates from the
-    Astronomical Almanac (Meeus 1998), then rotates ECI->ECEF by GMST.
-    """
-    j2000 = datetime(2000, 1, 1, 12, 0, 0)
-    d = (epoch - j2000).total_seconds() / 86400.0
-    L = (280.46 + 0.9856474 * d) % 360.0
-    g = (357.528 + 0.9856003 * d) % 360.0
-    lam = L + 1.915 * np.sin(np.deg2rad(g)) + 0.020 * np.sin(np.deg2rad(2 * g))
-    eps = 23.439 - 0.0000004 * d
-    sin_lam = np.sin(np.deg2rad(lam))
-    cos_lam = np.cos(np.deg2rad(lam))
-    sin_eps = np.sin(np.deg2rad(eps))
-    cos_eps = np.cos(np.deg2rad(eps))
-    eci = np.array([cos_lam, cos_eps * sin_lam, sin_eps * sin_lam])
-    gmst_h = (18.697374558 + 24.06570982441908 * d) % 24.0
-    gmst = gmst_h * np.pi / 12.0
-    cg, sg = np.cos(gmst), np.sin(gmst)
-    return np.array(
-        [
-            cg * eci[0] + sg * eci[1],
-            -sg * eci[0] + cg * eci[1],
-            eci[2],
-        ]
-    )
+    """Approximate Sun direction at an epoch labelled in GPS time."""
+    utc = gps_seconds_to_datetime((epoch - GPS_EPOCH).total_seconds())
+    sun = sun_position_ecef(utc)
+    return sun / np.linalg.norm(sun)
 
 
 def _nominal_sat_body_axes(
     sat_pos: np.ndarray, sun_unit: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Return (e_x, e_y) of the nominal-yaw satellite body frame in ECEF.
+    """Nominal Earth-pointing, Sun-aligned satellite x and y axes.
 
-    Body z points to Earth, y is along the solar-panel axis (perpendicular
-    to both Earth-direction and sun-direction), x completes the
-    right-handed frame.
+    At a collinear Sun and Earth direction, yaw is undefined. Report
+    unavailable axes rather than assuming an arbitrary turn.
     """
-    e_z = -sat_pos / np.linalg.norm(sat_pos)
-    cross = np.cross(e_z, sun_unit)
-    norm = np.linalg.norm(cross)
-    if norm == 0.0:
-        # Sun is exactly along body z; fall back to an arbitrary tangent.
-        ref = np.array([0.0, 0.0, 1.0])
-        cross = np.cross(e_z, ref)
-        norm = np.linalg.norm(cross)
-    e_y = cross / norm
-    e_x = np.cross(e_y, e_z)
-    return e_x, e_y
+    norm = np.linalg.norm(sat_pos, axis=-1, keepdims=True)
+    z = -sat_pos / np.where(norm > 0, norm, np.nan)
+    y = np.cross(z, sun_unit)
+    mag = np.linalg.norm(y, axis=-1, keepdims=True)
+    y /= np.where(mag > 1e-14, mag, np.nan)
+    return np.cross(y, z), y
 
 
 def _rx_antenna_axes(rx_ecef: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Receiver antenna axes (east, north) in ECEF for a level-mounted
-    geodetic antenna. East = x_hat, North = y_hat per Wu et al."""
-    try:
-        lat, lon, _ = ecef_to_lla(*rx_ecef)
-    except (ValueError, ZeroDivisionError):
-        return np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0])
+    """Receiver reference axes in ECEF, x north and y west."""
+    lat, lon, _ = ecef_to_lla(*rx_ecef)
     lr, gr = np.deg2rad(lat), np.deg2rad(lon)
     sl, cl = np.sin(lr), np.cos(lr)
     sg, cg = np.sin(gr), np.cos(gr)
-    east = np.array([-sg, cg, 0.0])
-    north = np.array([-sl * cg, -sl * sg, cl])
-    return east, north
+    return np.array([-sl * cg, -sl * sg, cl]), np.array([sg, -cg, 0.0])
 
 
 __all__ = ["ppp_solve"]

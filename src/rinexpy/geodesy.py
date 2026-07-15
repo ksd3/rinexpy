@@ -757,70 +757,66 @@ def phase_wind_up_correction(
     rx_yhat,
     los_rx_to_sat,
     *,
-    previous_cycles: float = 0.0,
-) -> float:
-    """Carrier-phase wind-up correction (Wu et al. 1993), in cycles.
+    previous_cycles: float | np.ndarray = 0.0,
+) -> float | np.ndarray:
+    """Additive carrier phase wind-up correction in cycles (Wu et al. 1993).
 
-    Apply as ``phi_corrected_cycles = phi_observed_cycles + correction``.
-    The correction tracks the rotation of the receiver antenna's
-    effective dipole relative to the satellite's, projected onto the
-    plane perpendicular to the line of sight. Required for cm-level
-    carrier-phase PPP.
+    Add the returned value to the observed phase in cycles. Maintain one
+    previous value per satellite and restart continuity after loss of
+    lock. The equivalent range effect on a single frequency is this
+    correction times the wavelength in metres.
 
     Parameters
     ----------
     sat_xhat, sat_yhat:
-        ``(3,)`` satellite body x and y axes in ECEF. Conventionally
-        computed from the sun position and the satellite position; the
-        body z-axis points toward Earth.
+        Satellite body x and y axes in ECEF, shape ``(..., 3)``. The
+        satellite z axis points toward Earth.
     rx_xhat, rx_yhat:
-        ``(3,)`` receiver antenna x and y axes in ECEF. For a north-east-
-        up mount, ``x_hat`` is east in ECEF and ``y_hat`` is north.
+        Receiver antenna x and y axes in ECEF, shape ``(..., 3)``. Use
+        north and west for the RTKLIB reference orientation. Rotating
+        both receiver axes together changes the phase reference.
     los_rx_to_sat:
-        ``(3,)`` line of sight from the receiver to the satellite. Need
-        not be a unit vector; we normalise it internally.
+        Receiver-to-satellite vector in ECEF, shape ``(..., 3)``.
     previous_cycles:
-        Last correction value for this satellite, used to resolve the
-        2*pi ambiguity of ``arccos`` (continuity across epochs).
-        Default 0.
+        Last additive correction on each track. For a new arc use zero.
+        A scalar broadcasts to all satellites.
 
     Returns
     -------
-    float
-        Wind-up correction in cycles, tracked from ``previous_cycles``.
+    float or ndarray
+        Phase correction to add, with whole cycles chosen for continuity.
+        Returns the previous value for undefined geometry. Batch axes are
+        independent, so feed successive epochs in chronological order.
+
+    Notes
+    -----
+    Wu's propagation direction points from transmitter to receiver.
+    Here the input line of sight points the other way. This reverses
+    both cross products and turns the modeled error into an additive
+    correction. At a polarization null a co-oriented test antenna uses
+    its projected x axis as the reference.
     """
-    k = np.asarray(los_rx_to_sat, dtype=float)
-    norm_k = np.linalg.norm(k)
-    if norm_k == 0.0:
-        return previous_cycles
-    k = k / norm_k
-    xs = np.asarray(sat_xhat, dtype=float)
-    ys = np.asarray(sat_yhat, dtype=float)
-    xr = np.asarray(rx_xhat, dtype=float)
-    yr = np.asarray(rx_yhat, dtype=float)
-
-    # Satellite effective dipole projected onto the plane perpendicular to k.
-    dprime = xs - k * np.dot(k, xs) - np.cross(k, ys)
-    # Receiver effective dipole projected onto the same plane.
-    # Same sign as the satellite so aligned antennas (xr=xs, yr=ys) give
-    # zero wind-up, which is the correct physical answer for RHCP on both ends.
-    d = xr - k * np.dot(k, xr) - np.cross(k, yr)
-
-    norm_dp = np.linalg.norm(dprime)
-    norm_d = np.linalg.norm(d)
-    if norm_dp == 0.0 or norm_d == 0.0:
-        return previous_cycles
-
-    cos_theta = float(np.dot(d, dprime) / (norm_d * norm_dp))
-    cos_theta = max(-1.0, min(1.0, cos_theta))
-    sign_val = float(np.sign(np.dot(k, np.cross(dprime, d))))
-    if sign_val == 0.0:
-        sign_val = 1.0
-    phi = sign_val * float(np.arccos(cos_theta)) / (2.0 * np.pi)
-
-    # Unwrap by picking the integer offset that minimises the jump.
-    n = round(previous_cycles - phi)
-    return float(phi + n)
+    vectors = [np.asarray(v, dtype=float) for v in
+               (sat_xhat, sat_yhat, rx_xhat, rx_yhat, los_rx_to_sat)]
+    if any(v.shape[-1:] != (3,) for v in vectors):
+        raise ValueError("antenna axes and line of sight need three ECEF components")
+    xs, ys, xr, yr, los = vectors
+    norm = np.linalg.norm(los, axis=-1, keepdims=True)
+    k = los / np.where(norm > 0, norm, 1.0)
+    sat_projection = xs - k * np.sum(k * xs, axis=-1, keepdims=True)
+    satellite = sat_projection + np.cross(k, ys)
+    receiver = xr - k * np.sum(k * xr, axis=-1, keepdims=True) - np.cross(k, yr)
+    satellite = np.where(
+        np.sum(satellite**2, axis=-1, keepdims=True) < 1e-28, sat_projection, satellite
+    )
+    x = np.sum(satellite * receiver, axis=-1)
+    y = np.sum(k * np.cross(satellite, receiver), axis=-1)
+    fractional = np.arctan2(y, x) / math.tau
+    previous = np.asarray(previous_cycles, dtype=float)
+    continuous = fractional + np.rint(previous - fractional)
+    valid = (norm[..., 0] > 0) & ((x != 0) | (y != 0)) & np.isfinite(fractional)
+    result = np.where(valid, continuous, previous)
+    return float(result) if result.ndim == 0 else result
 
 
 __all__ = [
