@@ -283,15 +283,15 @@ def test_compact_export(source, outname, tmp_path):
     xr.testing.assert_equal(rp.load(path, useindicators=True), obs)
 
 
-def test_compact_export_guard_for_extended_time(tmp_path):
+def test_compact_export_preserves_extended_time(tmp_path):
     obs = rp.load(fixture("obs3.01gage.10o"))
     obs = obs.assign_coords(time_residual_ps=("time", [1, 12]))
-    out = tmp_path / "test.crx.gz"
-    with pytest.raises(ValueError, match="extended epoch digits"):
-        rp.to_rinex_obs(obs, out, version=4)
-    assert not out.exists()
     path = rp.to_rinex_obs(obs, tmp_path / "test.rnx.gz", version=4)
     xr.testing.assert_equal(rp.load(path), obs)
+    pytest.importorskip("hatanaka")
+    out = rp.to_rinex_obs(obs, tmp_path / "test.crx.gz", version=4)
+    assert rp.rinexinfo(out)["version"] == 3.1
+    xr.testing.assert_equal(rp.load(out), obs)
 
 
 @pytest.mark.parametrize("extension", ["15o", "15d.gz"])

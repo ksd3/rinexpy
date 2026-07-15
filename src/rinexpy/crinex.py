@@ -13,8 +13,8 @@ https://terras.gsi.go.jp/ja/crx2rnx/CHANGES.txt
 
 from __future__ import annotations
 
-from collections.abc import Callable, Container, Iterator
-from io import StringIO
+from collections.abc import Callable, Container, Iterator, Sequence
+from io import BytesIO, StringIO
 from math import nan
 from struct import Struct
 from typing import IO, Any
@@ -112,6 +112,18 @@ class _EpochText:
         head = "".join(base[i] if c == " " else c for i, c in enumerate(delta))
         self.text = head.replace("&", " ") + base[len(delta) :]
         return self.text
+
+
+def _epoch_counts(epoch: str, flag_start: int) -> tuple[int, int]:
+    """Read an observation count or the number of special event records."""
+    try:
+        flag = int(epoch[flag_start])
+        count = int(epoch[flag_start + 1 : flag_start + 4])
+    except (ValueError, IndexError) as exc:
+        raise ValueError(f"invalid CRINEX epoch {epoch[:35]!r}") from exc
+    if count < 0 or flag > 6:
+        raise ValueError(f"invalid CRINEX epoch {epoch[:35]!r}")
+    return flag, count
 
 
 class _Satellite:
@@ -340,13 +352,7 @@ def _iter_crinex(stream: IO[str], *, compact: _CompactRows | None = None) -> Ite
             raise ValueError("uninitialized CRINEX epoch")
         # An empty difference repeats the previous epoch exactly.
         epoch = text.step(line.rstrip("\r\n"))
-        try:
-            flag = int(epoch[flag_start])
-            count = int(epoch[flag_start + 1 : flag_start + 4])
-        except (ValueError, IndexError) as exc:
-            raise ValueError(f"invalid CRINEX epoch {epoch[:35]!r}") from exc
-        if count < 0 or flag > 6:
-            raise ValueError(f"invalid CRINEX epoch {epoch[:35]!r}")
+        flag, count = _epoch_counts(epoch, flag_start)
         if flag > 1:
             # Event text is stored verbatim. There is no clock line.
             yield epoch.rstrip() + "\n"
@@ -417,6 +423,73 @@ def _iter_crinex(stream: IO[str], *, compact: _CompactRows | None = None) -> Ite
             else:
                 for i in range(0, len(values), 80):
                     yield values[i : i + 80].rstrip() + "\n"
+
+
+def _encode_crinex31(data: bytes, stamps: Sequence[str]) -> Iterator[bytes]:
+    """Insert the RINEX 4.02 extension into RNXCMP's compact clock lines.
+
+    RNXCMP 4.1 can encode the signal, satellite and clock differences when
+    supplied with just the seven main fractional digits. Add the five low
+    digits as independent character differences, as in RNXCMP 4.2. Stream
+    the result in blocks to avoid a second file-sized buffer.
+    """
+    source = BytesIO(data)
+    first = source.readline()
+    if first[:20].strip() not in (b"3.0", b"3.1") or b"CRINEX VERS" not in first[60:]:
+        raise ValueError("unexpected RNXCMP output for RINEX 4.02")
+    program = source.readline()
+    if b"CRINEX PROG" not in program[60:]:
+        raise ValueError("invalid RNXCMP program header")
+    yield b"3.1".ljust(20) + first[20:]
+    yield (program[:30].rstrip() + b" / rinexpy").ljust(40) + program[40:]
+
+    block = bytearray()
+    for line in source:
+        block.extend(line)
+        if line[60:80].rstrip() == b"END OF HEADER":
+            break
+    else:
+        raise ValueError("missing END OF HEADER in RNXCMP output")
+
+    previous = ""
+    index = 0
+    epoch = _EpochText()
+    for line in source:
+        block.extend(line)
+        if line.startswith(b"&"):
+            continue
+        if line.startswith(b">"):
+            epoch.reset()
+        head = epoch.step(line.rstrip(b"\r\n").decode("ascii"))
+        flag, count = _epoch_counts(head, 31)
+        # Special events have no clock record and do not alter the low digits.
+        if flag <= 1:
+            clock = source.readline()
+            if not clock or index >= len(stamps):
+                raise ValueError("unexpected RNXCMP epoch or missing receiver clock")
+            # After a nonzero stamp a missing extension must explicitly
+            # return to zero. A blank difference repeats the previous value.
+            stamp = stamps[index] or ("00000" if previous else "")
+            index += 1
+            if stamp != previous:
+                base = previous.ljust(5)
+                delta = "".join(" " if c == base[j] else c for j, c in enumerate(stamp)).rstrip()
+                block.extend(clock.rstrip(b"\r\n") + b" " + delta.encode("ascii") + b"\n")
+                previous = stamp
+            else:
+                block.extend(clock)
+        for _ in range(count):
+            record = source.readline()
+            if not record:
+                raise ValueError("truncated RNXCMP output")
+            block.extend(record)
+            if len(block) >= 65536:
+                yield bytes(block)
+                block.clear()
+    if index != len(stamps):
+        raise ValueError("RNXCMP returned fewer epochs than requested")
+    if block:
+        yield bytes(block)
 
 
 def crx2rnx(crx_text: str) -> str:

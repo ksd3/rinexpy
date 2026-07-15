@@ -276,7 +276,9 @@ def _encoded_observations(
         yield from output
 
 
-def _write_obs(obs: xr.Dataset, stream: TextIO, version: int) -> None:
+def _write_obs(
+    obs: xr.Dataset, stream: TextIO, version: int, *, compact_stamps: list[str] | None = None
+) -> None:
     if any(key not in obs.coords or obs[key].dims != (key,) for key in ("time", "sv")):
         raise ValueError("OBS dataset must have time and sv coords")
     if obs.time.dtype.kind != "M":
@@ -309,7 +311,13 @@ def _write_obs(obs: xr.Dataset, stream: TextIO, version: int) -> None:
         indices = np.flatnonzero(present[t]).tolist()
         satellites = [svs[j] for j in indices]
         residual = None if residuals is None else int(residuals[t])
-        stream.write(_epoch(times[t], version, satellites, int(flags[t]), offsets[t], residual))
+        epoch = _epoch(times[t], version, satellites, int(flags[t]), offsets[t], residual)
+        if compact_stamps is not None:
+            # Capture only emitted epochs. Older RNXCMP tools treat the
+            # five extra RINEX 4.02 digits as part of the receiver clock.
+            compact_stamps.append(epoch[57:62])
+            epoch = epoch[:56].rstrip() + "\n"
+        stream.write(epoch)
         if version == 2:
             for _ in satellites:
                 row = next(rows)
@@ -339,29 +347,25 @@ def _output_stream(path: Path) -> Iterator[IO[bytes] | gzip.GzipFile]:
             yield raw
 
 
-def _compact(obs: xr.Dataset, version: int) -> bytes:
-    # RNXCMP 4.1.0 accepts a 4.02 header but omits the optional five
-    # digits on decompression. Plain RINEX in a gzip container is lossless.
-    if (
-        version == 4
-        and "time" in obs.coords
-        and (
-            "time_residual_ps" in obs.coords
-            or (obs.time.values.astype("datetime64[ns]").view("i8") % 100).any()
-        )
-    ):
-        raise ValueError("compact RINEX cannot retain extended epoch digits, use .rnx.gz")
+def _compact(obs: xr.Dataset, version: int) -> Iterator[bytes]:
     try:
         from hatanaka import rnx2crx
     except ImportError as exc:
         raise ImportError("writing compact RINEX requires the rinexpy[hatanaka] extra") from exc
     # Pass a file descriptor to RNXCMP so it need only materialise the
     # smaller compressed result, even on a 1 Hz day.
+    stamps: list[str] | None = [] if version == 4 else None
     with TemporaryFile("w+b") as raw, TextIOWrapper(raw, encoding="ascii", newline="\n") as text:
-        _write_obs(obs, text, version)
+        _write_obs(obs, text, version, compact_stamps=stamps)
         text.flush()
         raw.seek(0)
-        return rnx2crx(raw)
+        data = rnx2crx(raw)
+    if stamps is None:
+        yield data
+    else:
+        from .crinex import _encode_crinex31
+
+        yield from _encode_crinex31(data, stamps)
 
 
 def to_rinex_obs(
@@ -385,7 +389,9 @@ def to_rinex_obs(
         A ``.crx`` or legacy ``.YYd`` suffix (before optional compression)
         requests Hatanaka encoding via the ``hatanaka`` extra. This uses
         a temporary text file and holds the compact result in memory.
-        Use ``.rnx.gz`` for RINEX 4.02 with extended timestamp digits.
+        Version 4 exports use Compact RINEX 3.1, preserving all timestamp
+        digits. With the GSI reference tools, use RNXCMP 4.2.0 or later
+        to decode these files.
         The destination is replaced only when the whole export succeeds.
     version:
         Major version 2 (2.11), 3 (3.05) or 4 (4.02). Version 4 preserves
@@ -416,7 +422,8 @@ def to_rinex_obs(
         compact = re.fullmatch(r"\.(crx|[0-9]{2}d)", name.suffix.lower())
         with _output_stream(path) as binary:
             if compact:
-                binary.write(_compact(obs, version))
+                for block in _compact(obs, version):
+                    binary.write(block)
             else:
                 with TextIOWrapper(binary, encoding="ascii", newline="\n") as stream:
                     _write_obs(obs, stream, version)
