@@ -108,6 +108,7 @@ class ObservationRows:
         use_native: bool,
         use_jit: bool,
         numeric: bool = False,
+        optional: set[str] | None = None,
     ) -> None:
         self.names = [*names, *indicators]
         self.satellites: dict[str, int] = {}
@@ -116,6 +117,17 @@ class ObservationRows:
         self._use_native = use_native
         self._use_jit = use_jit
         self._numeric = numeric
+        # OBS2 and phase-only selections can request both indicator digits
+        # for every signal. Keep complete (value, LLI, SSI) triples so
+        # dropping empty flags needs only one copy.
+        self._triples = bool(names) and len(indicators) == 2 * len(names)
+        if self._triples:
+            self.names[::3] = names
+            for label, column in indicators.items():
+                self.names[column] = label
+        self._required = (
+            np.array([name not in optional for name in self.names]) if optional else None
+        )
 
         # Decode a contiguous prefix/suffix selection without ever packing
         # the rest of the line. For a sparse mask gather only chosen cells.
@@ -133,7 +145,7 @@ class ObservationRows:
         self._times: list[int] = []
         self._svs: list[int] = []
         self._lines: list[str | bytes] = []
-        self._batches: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+        self._batches: list[tuple[np.ndarray, np.ndarray, np.ndarray, list[str]]] = []
 
     def append(self, epoch: int, sv: str, raw: str | bytes) -> None:
         """Record a row, retaining its SV even if no signal matched."""
@@ -156,6 +168,10 @@ class ObservationRows:
             missing = np.float64(np.nan).tobytes()
             packed = b"".join(row + missing * ((width - len(row)) // 8) for row in rows)
         values = np.frombuffer(packed, dtype=np.float64).reshape(n, -1)
+        if self._triples:
+            if self._select is None:
+                return values
+            return values.reshape(n, -1, 3).take(self._select, axis=1).reshape(n, -1)
         if not self._indicators:
             return values if self._select is None else values.take(self._select, axis=1)
         selected = np.array([*range(0, self._fields * 3, 3), *self._indicators])
@@ -183,6 +199,8 @@ class ObservationRows:
             if not self._indicators:
                 return backend.decode_obs_values(packed, n, self._fields)
             decoded = backend.decode_obs_batch(packed, n, self._fields)
+            if self._triples:
+                return decoded
             # The optional kernels produce triples. Keep only the requested
             # outputs so missing indicators don't triple the working set.
             selected = [*range(0, self._fields * 3, 3), *self._indicators]
@@ -192,6 +210,11 @@ class ObservationRows:
         if not self._indicators:
             return values
         out = np.empty((n, len(self.names)))
+        if self._triples:
+            out[:, ::3] = values
+            out[:, 1::3] = _INDICATOR[cells["lli"]]
+            out[:, 2::3] = _INDICATOR[cells["ssi"]]
+            return out
         out[:, : self._fields] = values
         for j, col in enumerate(self._indicators, start=self._fields):
             field, indicator = divmod(col, 3)
@@ -201,7 +224,16 @@ class ObservationRows:
 
     def _flush(self) -> None:
         if self._lines:
-            self._batches.append((np.asarray(self._times), np.asarray(self._svs), self._decode()))
+            values = self._decode()
+            names = self.names
+            if self._required is not None:
+                # An optional indicator can first appear hours into a
+                # station-day. Retain it only in batches where it occurs.
+                keep = self._required | np.isfinite(values).any(axis=0)
+                if not keep.all():
+                    names = [name for name, seen in zip(names, keep) if seen]
+                    values = values[:, keep]
+            self._batches.append((np.asarray(self._times), np.asarray(self._svs), values, names))
             self._times.clear()
             self._svs.clear()
             self._lines.clear()
@@ -209,22 +241,16 @@ class ObservationRows:
     def empty_indicators(self, optional: set[str]) -> set[str]:
         """Find entirely absent flags before allocating time-by-SV outputs."""
         self._flush()
-        return {
-            name
-            for j, name in enumerate(self.names)
-            if name in optional
-            and not any(np.isfinite(values[:, j]).any() for _, _, values in self._batches)
-        }
+        return optional.difference(name for _, _, _, names in self._batches for name in names)
 
     def write(self, indices: dict[str, int], variables: dict[str, np.ndarray]) -> None:
         """Project batches directly into the final time-by-SV arrays."""
         self._flush()
         to_global = np.asarray([indices[sv] for sv in self.satellites])
-        for times, svs, values in self._batches:
+        for times, svs, values, names in self._batches:
             positions = times * len(indices) + to_global[svs]
-            for name, column in zip(self.names, values.T):
-                if name in variables:
-                    variables[name].ravel()[positions] = column
+            for name, column in zip(names, values.T):
+                variables[name].ravel()[positions] = column
         self._batches.clear()
 
 

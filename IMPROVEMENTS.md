@@ -111,6 +111,7 @@
 40. **Restore compact numbers from scaled integers.** Placing the decimal point in an integer string avoids rounding and repeated floating-point formatting when a user needs plain text. Restoring the P433 sample without add-ons fell from 18.2 to 15.1 ms.
 41. **Specialize Python decoding for common third differences.** Computing the three sums directly avoids a loop for every observation. This reduced P433 text reconstruction further to 13.6 ms and a CEBR numeric read from 601 to 540 ms in the portable configuration.
 42. **Map atmospheric delay for an array of elevations.** Niell, VMF1 and Saastamoinen now reuse station parameters across all visible satellites. For 34,560 elevations at one station and day, a single NumPy call took 0.47, 0.47 and 0.50 ms respectively. Repeating the previous scalar calls took 289, 76 and 24 ms. These measure the atmospheric formulas only. Scalar results and masking at the horizon are checked separately.
+43. **Drop empty RINEX 2 indicator buffers after each batch.** The ABMF daily file used 108.1 MiB of traced peak memory with indicators, down from 120.5 MiB. Across the external network, the public reader retained all 22,279,900 finite observations and flags after the change.
 
 ## Correctness and interoperability
 

@@ -163,6 +163,7 @@ def _iter_obs2_chunks(
                 use_native=native,
                 use_jit=jit,
                 numeric=compact is not None,
+                optional=optional,
             )
             times: list[int] = []
             offsets: list[float | None] = []

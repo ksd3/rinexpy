@@ -128,6 +128,28 @@ def test_numeric_selection_handles_absent_and_short_headers():
     assert np.isnan(padded.L1C.item()) and np.isnan(padded.L1Cssi.item())
 
 
+def test_sparse_compact_signals_keep_independent_flags_across_batches(monkeypatch):
+    monkeypatch.setattr(_obs, "_BATCH_BYTES", 16)
+    text = (
+        "1.0                 COMPACT RINEX FORMAT                    CRINEX VERS   / TYPE\n"
+        f"{'test':60s}CRINEX PROG / DATE\n"
+        "     2.11           OBSERVATION DATA    G                   RINEX VERSION / TYPE\n"
+        f"{'     3    C1    L1    P2':60s}# / TYPES OF OBSERV\n"
+        f"{'':60s}END OF HEADER\n"
+        "&19  7 19  0  0  0.0000000  0  1G01\n\n3&1000 3&2000 3&3000  7 6 5\n"
+        "                 1\n\n0 0 1000     4\n"
+        "                 2\n\n0 0 0 4   &\n"
+    )
+    options = {"meas": ["C1", "P2"], "useindicators": True}
+    data = rp.load(StringIO(text), **options)
+    xr.testing.assert_identical(data, rp.load(StringIO(crx2rnx(text)), **options))
+    np.testing.assert_equal(data.C1lli.values[:, 0], [np.nan, np.nan, 4])
+    np.testing.assert_equal(data.P2lli.values[:, 0], [np.nan, 4, np.nan])
+    np.testing.assert_equal(data.C1ssi.values[:, 0], [7, 7, 7])
+    np.testing.assert_equal(data.P2ssi.values[:, 0], [5, 5, 5])
+    np.testing.assert_equal(data.P2.values[:, 0], [3, 4, 5])
+
+
 @pytest.mark.parametrize(
     ("delta", "message"),
     [("not-a-delta", "integer"), ("3&10000000000000", "F14.3"), ("3&-1000000000000", "F14.3")],
