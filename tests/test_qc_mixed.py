@@ -62,6 +62,21 @@ def test_per_satellite_methods_use_actual_frequencies_and_available_code_samples
     assert report["signals_by_sv"]["C24"]["l2"] == "L7I"
 
 
+def test_adaptive_predictors_share_arc_masks_and_use_gf_during_code_dropouts():
+    obs = _mixed()
+    obs.L1C.values[7:13, 1] -= 4  # Move the Galileo jump beyond GF warm-up.
+    report = detect_slips(obs.transpose("sv", "time"), adaptive=True)
+    assert report["checks_by_sv"]["G05"] == {"mw": 13, "gf": 1, "phase": 0, "code_phase": 0}
+    # GPS loses C2 just at the step. Galileo has no code at all.
+    assert report["slips_by_sv"]["G05"] == [12]
+    assert report["slips_by_sv"]["E13"] == [13]
+    assert report["slips_by_sv"]["R08"] == [5]
+    assert report["slips_by_sv"]["C24"] == [14]
+    assert report["methods_by_sv"]["S20"] == "phase"
+    assert report["slips_by_sv"]["S20"] == [10]
+    assert report["methods_by_sv"]["E13"] == "gf"
+
+
 def test_no_numeric_comparison_across_power_events_missing_phases_or_time_gaps():
     obs = _mixed().sel(sv=["G05"]).copy(deep=True)
     obs["L1C"].values[12:] -= 4

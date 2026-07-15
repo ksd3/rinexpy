@@ -8,6 +8,7 @@ import xarray as xr
 
 from rinexpy.qc import (
     SlipDiagnostics,
+    detect_slips,
     detect_slips_code_phase,
     detect_slips_geometry_free,
     detect_slips_gf_polynomial,
@@ -306,6 +307,86 @@ def test_adaptive_mw_suppresses_noise_candidates_but_finds_known_wide_lane_jumps
     assert raw.sum() > 500
     assert adaptive[1500] and adaptive[4500]
     assert adaptive.sum() <= 5
+
+    obs = xr.Dataset(
+        {
+            "L1": ("time", phase1),
+            "L2": ("time", phase2),
+            "P1": ("time", p1),
+            "P2": ("time", p2),
+        },
+        coords={"sv": "G08", "time": t},
+        attrs={"version": 2.11},
+    )
+    report = detect_slips(obs, adaptive=True, as_mask=True)
+    np.testing.assert_equal(report["slips_by_sv"]["<single>"], adaptive)
+    assert report["methods_by_sv"]["<single>"] == "mw"
+    assert report["checks_by_sv"]["<single>"]["gf"] == 0
+
+
+def test_adaptive_mw_respects_power_half_cycles_lock_loss_and_time_gaps():
+    t = np.arange(70)
+    distance = 24e6 + 300 * t
+    phase = distance / L1 + 20 * (t >= 14) - 15 * (t >= 32) + 8 * (t >= 48) + 4 * (t >= 58)
+    code2 = distance.copy()
+    code2[60] = np.nan
+    obs = xr.Dataset(
+        {
+            "L1C": ("time", phase),
+            "L2W": ("time", distance / L2),
+            "C1C": ("time", distance),
+            "C2W": ("time", code2),
+            "L1Clli": ("time", 2 * ((t >= 14) & (t < 16)) + (t == 40)),
+        },
+        coords={
+            "time": t + 60 * (t >= 48),
+            "epoch_flag": ("time", t == 32),
+            "sv": "G20",
+        },
+    )
+    report = detect_slips(obs, adaptive=True)
+    assert report["loss_of_lock_by_sv"]["<single>"] == [40]
+    assert report["arc_starts_by_sv"]["<single>"] == [0, 16, 32, 40, 48, 58]
+    assert report["slips_by_sv"]["<single>"] == [40, 58]
+    # No GF tests at the code dropout during recovery from the MW jump.
+    assert report["checks_by_sv"]["<single>"]["gf"] == 0
+
+
+def test_adaptive_code_phase_covers_sparse_single_frequency_observations():
+    t = np.arange(420)
+    distance = 24e6 + 200 * t + 0.05 * t**2 + 100 * (t >= 105)
+    phase = distance / L1 + 10 * (t >= 115) + 30 * (t >= 200) - 7 * (t >= 348)
+    obs = xr.Dataset(
+        {
+            "L1C": ("time", phase),
+            "C1C": ("time", distance),
+            "L1Clli": ("time", 2 * (t == 160) + (t == 161)),
+        },
+        coords={"time": 30 * t, "epoch_flag": ("time", t == 200), "sv": "S20"},
+    )
+    assert detect_slips(obs)["methods_by_sv"]["<single>"] == "none"
+    report = detect_slips(obs, adaptive=True)
+    assert report["methods_by_sv"]["<single>"] == "code_phase"
+    assert report["checks_by_sv"]["<single>"]["code_phase"] == 65
+    assert report["slips_by_sv"]["<single>"] == [115, 161, 348]
+    assert report["arc_starts_by_sv"]["<single>"] == [0, 115, 161, 200, 348]
+
+
+def test_adaptive_gf_uses_cadence_threshold_unless_overridden():
+    t = np.arange(30)
+    obs = xr.Dataset(
+        {
+            "L1": ("time", 200000 + 0.052 * (t >= 15) / L1),
+            "L2": ("time", np.full(len(t), 150000)),
+        },
+        coords={"time": 30 * t, "sv": "G21"},
+    )
+    assert detect_slips(obs)["slips_by_sv"]["<single>"] == [15]
+    assert detect_slips(obs, adaptive=True)["slips_by_sv"]["<single>"] == []
+    fixed = detect_slips(obs, adaptive=True, threshold_m_gf=0.05)
+    assert fixed["slips_by_sv"]["<single>"] == [15]
+    with pytest.raises(ValueError, match="adaptive"):
+        detect_slips(obs, adaptive="false")
 
 
 @pytest.mark.parametrize("n", [0, 1])

@@ -1,24 +1,13 @@
-"""Quality control: cycle slip detection on RINEX OBS observations.
-
-Three detection methods, roughly in increasing data requirement:
-
-1. ``detect_slips_phase_only(phi)``. Second time difference of a
-   single phase signal. Cheap, but conflates slips with rapid
-   ionospheric variation; best for short receivers and dense data.
-
-2. ``detect_slips_geometry_free(phi1, phi2, ...)``. The GF
-   combination ``lambda1 * phi1 - lambda2 * phi2`` removes geometry
-   and the receiver/SV clocks. Slips show up as step discontinuities
-   in the first time difference.
-
-3. ``detect_slips_mw(phi1, phi2, p1, p2, ...)``. The Melbourne-
-   Wuebbena combination is roughly constant between slips (about
-   0.5-cycle RMS noise from the code term). A jump larger than the
-   threshold flags a slip. Needs dual-frequency code AND carrier,
-   and is the most reliable when available.
+"""Quality control for RINEX observations.
 
 ``detect_slips(obs)`` selects signals separately for each satellite
-and compares samples only within continuous phase-tracking arcs.
+and tests for discontinuities within continuous phase-tracking arcs.
+Use ``adaptive=True`` for history-based tests with noise or cadence
+dependent thresholds. Individual detectors also accept plain arrays.
+
+Single-frequency checks use a phase rate or a comparison against code
+on the same carrier. Two carriers enable geometry-free phase checks
+and, with both codes present, Melbourne-Wuebbena wide-lane tests.
 """
 
 from __future__ import annotations
@@ -499,17 +488,92 @@ def _phase_candidates(
     return out, count
 
 
+def _dual_candidates(
+    first: np.ndarray,
+    second: np.ndarray,
+    code1: np.ndarray,
+    code2: np.ndarray,
+    *,
+    f1: float,
+    f2: float,
+    valid: np.ndarray,
+    starts: np.ndarray,
+    steps: np.ndarray,
+    adaptive: bool,
+    mw_limit: float,
+    gf_limit: float | None,
+) -> tuple[np.ndarray, int, int]:
+    """Prefer MW at transitions with complete code. Check GF at code dropouts."""
+    continuous = valid & ~starts
+    dual_code = np.isfinite(code1) & np.isfinite(code2)
+    mw = continuous.copy()
+    mw[1:] &= dual_code[1:] & dual_code[:-1]
+    gf = continuous & ~mw
+    lam1, lam2 = _C / f1, _C / f2
+    flags = np.zeros(len(first), dtype=bool)
+    if not adaptive:
+        n_mw, n_gf = int(mw.sum()), int(gf.sum())
+        if n_mw:
+            flags |= mw & detect_slips_mw(
+                first, second, code1, code2, f1=f1, f2=f2, threshold_cycles=mw_limit
+            )
+        if n_gf:
+            flags |= gf & detect_slips_geometry_free(
+                first,
+                second,
+                lambda1=lam1,
+                lambda2=lam2,
+                threshold_m=0.05 if gf_limit is None else gf_limit,
+            )
+        return flags, n_mw, n_gf
+
+    # Neither method may use a rejected half-cycle phase in its history.
+    first = np.where(valid, first, np.nan)
+    n_mw = n_gf = 0
+    if mw.any():
+        wide_lane = mw_running(
+            _mw_cycles(first, second, code1, code2, f1, f2),
+            steps=steps,
+            resets=starts,
+            max_gap_s=None,
+            sigma_multiplier=4,
+            initial_sigma_cycles=0.5,
+            minimum_threshold_cycles=mw_limit,
+            min_history=5,
+        )
+        n_mw = int(wide_lane.tested.sum())
+        flags |= wide_lane.slips
+    if gf.any():
+        # A GF check only occurs next to a missing code. This already
+        # restarts MW. Carry MW detections into the phase history too.
+        predictor = gf_predictor(
+            lam1 * first - lam2 * second,
+            steps=steps,
+            window=10,
+            resets=starts | flags,
+            max_gap_s=None,
+            threshold_m=gf_limit,
+            maximum_m=1.5 * abs(lam2 - lam1),
+            time_constant_s=60,
+            evaluate=gf,
+        )
+        n_gf = int(predictor.tested.sum())
+        flags |= predictor.slips
+    return flags, n_mw, n_gf
+
+
 def detect_slips(
     obs: xr.Dataset,
     *,
     threshold_cycles_mw: float = 0.5,
-    threshold_m_gf: float = 0.05,
+    threshold_m_gf: float | None = None,
     threshold_cycles_phase: float = 1.0,
     nav: xr.Dataset | None = None,
     bands: tuple[int, int] | None = None,
     max_gap_s: float | None = None,
     max_phase_step_s: float | None = 1.0,
     reject_half_cycle: bool = True,
+    adaptive: bool = False,
     as_mask: bool = False,
 ) -> dict:
     """Report cycle-slip candidates and actual coverage by satellite.
@@ -518,8 +582,10 @@ def detect_slips(
     span. At adjacent, valid epochs use Melbourne-Wuebbena (MW) when both
     codes and phases are present. Use geometry-free (GF) phase changes
     where a code drops out. For a single carrier, extrapolate the previous
-    phase rate using the actual time steps. No numerical test crosses a
-    tracking interruption, receiver power event or large data gap.
+    phase rate using the actual time steps. The adaptive option replaces
+    these checks with predictions from recent observations. No numerical
+    test crosses a tracking interruption, receiver power event or large
+    data gap.
 
     Parameters
     ----------
@@ -527,9 +593,12 @@ def detect_slips(
         RINEX observations. Load with ``useindicators=True`` to include
         reported loss of lock and half-cycle status in the checks.
     threshold_cycles_mw, threshold_m_gf, threshold_cycles_phase:
-        Absolute thresholds for the three methods. Tune these to code
-        noise, dynamics and sampling interval. An MW-only check cannot
-        detect equal integer jumps on both carriers.
+        Absolute thresholds for the three methods. GF defaults to 0.05 m
+        in fixed mode. Adaptive MW and code-phase checks use the cycle
+        thresholds as lower bounds. Adaptive GF uses a cadence-dependent
+        threshold unless a value is given. Tune thresholds to code noise,
+        dynamics and sampling interval. An MW-only check cannot detect
+        equal integer jumps on both carriers.
     nav:
         Optional navigation data to supply missing GLONASS channel
         assignments. Unknown FDMA frequencies allow only a single-phase
@@ -545,6 +614,14 @@ def detect_slips(
         as slips. Use None to disable this limit.
     reject_half_cycle:
         Exclude RINEX 3/4 phases with LLI bit 1 set, default True.
+    adaptive:
+        Use :func:`detect_slips_mw_adaptive` after five samples on two
+        frequencies with complete code. Use :func:`detect_slips_gf_polynomial`
+        at code dropouts after ten continuous dual-phase samples.
+        On a single frequency use :func:`detect_slips_code_phase` with
+        100 samples of history, falling back to the phase rate if there
+        is no complete window or the wavelength is unknown. Warm-up and
+        missing measurements reduce the number of comparisons.
     as_mask:
         Return epoch flags as boolean arrays aligned with ``obs.time``
         instead of lists of epoch indices. Pass these directly to
@@ -555,7 +632,7 @@ def detect_slips(
     dict
         ``slips_by_sv`` maps each SV to a list of candidate epoch indices,
         including loss-of-lock reports. ``methods_by_sv`` lists the primary
-        numerical check (``mw``, ``gf``, ``phase``, or ``none``). For each SV,
+        numerical check (``mw``, ``gf``, ``code_phase``, ``phase``, or ``none``). For each SV,
         ``checks_by_sv`` counts comparisons by method, ``signals_by_sv``
         records the selected variables and frequencies in Hz, and
         ``loss_of_lock_by_sv`` lists receiver-reported events separately.
@@ -569,8 +646,12 @@ def detect_slips(
         If there is no carrier phase, times are out of order or detection
         parameters are invalid.
     """
-    for threshold in (threshold_cycles_mw, threshold_m_gf, threshold_cycles_phase):
+    if not isinstance(adaptive, (bool, np.bool_)):
+        raise ValueError("adaptive must be a boolean")
+    for threshold in (threshold_cycles_mw, threshold_cycles_phase):
         _threshold(threshold)
+    if threshold_m_gf is not None:
+        _threshold(threshold_m_gf)
     if max_phase_step_s is not None:
         _positive(max_phase_step_s, "max_phase_step_s")
     if not any(
@@ -607,39 +688,45 @@ def detect_slips(
         flags = arcs.loss_of_lock[:, j].copy()
         loss_of_lock[label] = events(flags)
         checks = {"mw": 0, "gf": 0, "phase": 0}
-        continuous = arcs.valid[:, j] & ~arcs.start[:, j]
+        if adaptive:
+            checks["code_phase"] = 0
         f1, f2 = pair.f1_hz, pair.f2_hz
         if f1 is not None and f2 is not None:
-            p1, p2 = code1[:, j], code2[:, j]
-            dual_code = np.isfinite(p1) & np.isfinite(p2)
-            mw = continuous.copy()
-            mw[1:] &= dual_code[1:] & dual_code[:-1]
-            gf = continuous & ~mw
-            checks["mw"] = int(mw.sum())
-            checks["gf"] = int(gf.sum())
-            if checks["mw"]:
-                flags |= mw & detect_slips_mw(
-                    first[:, j],
-                    second[:, j],
-                    p1,
-                    p2,
-                    f1=f1,
-                    f2=f2,
-                    threshold_cycles=threshold_cycles_mw,
-                )
-            if checks["gf"]:
-                flags |= gf & detect_slips_geometry_free(
-                    first[:, j],
-                    second[:, j],
-                    lambda1=_C / f1,
-                    lambda2=_C / f2,
-                    threshold_m=threshold_m_gf,
-                )
-        elif pair.l1 is not None:
-            candidates, checks["phase"] = _phase_candidates(
-                first[:, j], continuous, steps, threshold_cycles_phase, max_phase_step_s
+            candidates, checks["mw"], checks["gf"] = _dual_candidates(
+                first[:, j],
+                second[:, j],
+                code1[:, j],
+                code2[:, j],
+                f1=f1,
+                f2=f2,
+                valid=arcs.valid[:, j],
+                starts=arcs.start[:, j],
+                steps=steps,
+                adaptive=adaptive,
+                mw_limit=threshold_cycles_mw,
+                gf_limit=threshold_m_gf,
             )
             flags |= candidates
+        elif pair.l1 is not None:
+            if adaptive and f1 is not None and pair.p1:
+                phase = np.where(arcs.valid[:, j], first[:, j], np.nan)
+                single = code_phase_window(
+                    phase - code1[:, j] / (_C / f1),
+                    steps=steps,
+                    window=100,
+                    resets=arcs.start[:, j],
+                    max_gap_s=None,
+                    sigma_multiplier=6,
+                    minimum_threshold_cycles=threshold_cycles_phase,
+                )
+                checks["code_phase"] = int(single.tested.sum())
+                flags |= single.slips
+            if not checks.get("code_phase"):
+                continuous = arcs.valid[:, j] & ~arcs.start[:, j]
+                candidates, checks["phase"] = _phase_candidates(
+                    first[:, j], continuous, steps, threshold_cycles_phase, max_phase_step_s
+                )
+                flags |= candidates
 
         slips_by_sv[label] = events(flags)
         arc_starts[label] = events(arcs.start[:, j] | (flags & arcs.valid[:, j]))

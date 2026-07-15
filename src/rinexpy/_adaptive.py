@@ -197,6 +197,7 @@ def gf_predictor(
     threshold_m: float | None,
     maximum_m: float,
     time_constant_s: float,
+    evaluate: np.ndarray | None = None,
 ) -> SlipDiagnostics:
     """Test against the previous full quadratic window of each continuous arc."""
     n = len(gf)
@@ -209,6 +210,10 @@ def gf_predictor(
 
     finite = np.isfinite(gf)
     tested = _full_history(finite, steps, resets, max_gap_s, window)
+    if evaluate is not None:
+        # The phase history may include samples tested by a code-based
+        # detector. Excluded comparisons must never trigger a restart.
+        tested &= evaluate
     if not tested.any():
         return result
 
