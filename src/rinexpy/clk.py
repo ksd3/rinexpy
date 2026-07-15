@@ -151,6 +151,65 @@ def load_clk(
     return ds
 
 
+def stitch_clk(*paths: FileLike, use: SystemSelection = None, tlim: TimeLimit = None) -> xr.Dataset:
+    """Join RINEX satellite clocks from consecutive or overlapping files.
+
+    Parameters
+    ----------
+    *paths:
+        One or more products in descending order of precedence. Use
+        products from a consistent reference and analysis series.
+    use, tlim:
+        Filter constellations and inclusive clock times in each input,
+        as in :func:`load_clk`.
+
+    Returns
+    -------
+    xarray.Dataset
+        Clock bias in seconds on sorted unique time and satellite axes.
+        At each cell the first finite bias wins, even if a later file
+        adds a different satellite at the same time. Gaps remain NaN.
+        No interpolation or alignment of clock datums is performed.
+
+    Raises
+    ------
+    ValueError
+        For no inputs or conflicting declared time systems or analysis
+        centres.
+    """
+    if not paths:
+        raise ValueError("stitch_clk needs at least one path")
+    parts = [load_clk(p, use=use, tlim=tlim) for p in paths]
+    if len(parts) == 1:
+        return parts[0]
+    attrs: dict[str, Any] = {"rinextype": "clk"}
+    for name in ("time_system", "ANALYSIS CENTER"):
+        known = [part.attrs[name].strip() for part in parts if part.attrs.get(name, "").strip()]
+        labels = {value.split()[0].upper() for value in known}
+        if len(labels) > 1:
+            raise ValueError(f"incompatible CLK {name}: {sorted(labels)}")
+        if known:
+            attrs[name] = known[0]
+    attrs["stations"] = sorted({site for d in parts for site in d.attrs["stations"]})
+    times = np.unique(np.concatenate([d.time.values for d in parts]))
+    labels_sv = np.unique(np.concatenate([d.sv.values for d in parts]))
+    bias = np.full((len(times), len(labels_sv)), np.nan)
+    for part in reversed(parts):
+        # Overlay higher-priority records last, without clearing cells
+        # present only in another file at a shared epoch.
+        index = np.ix_(
+            np.searchsorted(times, part.time.values),
+            np.searchsorted(labels_sv, part.sv.values),
+        )
+        values = part.bias.values
+        bias[index] = np.where(np.isfinite(values), values, bias[index])
+    return xr.Dataset(
+        {"bias": (("time", "sv"), bias, {"units": "s"})},
+        coords={"time": times, "sv": labels_sv},
+        attrs=attrs,
+    )
+
+
 def interpolate_clk(
     ds: xr.Dataset,
     sv: str,
@@ -286,4 +345,4 @@ def interpolate_clocks(
     )
 
 
-__all__ = ["interpolate_clk", "interpolate_clocks", "load_clk"]
+__all__ = ["interpolate_clk", "interpolate_clocks", "load_clk", "stitch_clk"]

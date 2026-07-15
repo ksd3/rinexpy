@@ -53,7 +53,7 @@ from .antex import (
 )
 from .api import batch_convert, gettime, load, rinexnav, rinexobs
 from .broadcast import BroadcastEphemeris, GlonassEphemeris, broadcast_state, glonass_state
-from .clk import interpolate_clk, interpolate_clocks, load_clk
+from .clk import interpolate_clk, interpolate_clocks, load_clk, stitch_clk
 from .eop import interp_eop, load_eop
 from .glonass import glonass_channels, glonass_dual_phase
 from .gpt2w import gpt2w, load_gpt2w_grid
@@ -147,6 +147,7 @@ __all__ = [
     "sinex_position",
     "slant_tec",
     "spp_solve",
+    "stitch_clk",
     "stitch_sp3",
     "to_datetime",
     "to_rinex_obs",
