@@ -10,6 +10,9 @@ The first input is a RINEX 4 NAV file. The second is a GPS-time SP3 orbit.
 The script does no downloads. It retains every clock-epoch broadcast for
 shared satellites, including repeated messages and unhealthy rows. At
 arbitrary epochs it uses the state selector's default health policy.
+GLONASS queries convert the precise product's GPST grid to UTC using the
+NAV leap-second count (or --gps-utc). Use products from a single UTC
+offset interval.
 
 The rates use centered differences of nine precise orbit positions. Range
 rate is geometric at a fixed ECEF site, before satellite clock and signal
@@ -23,11 +26,13 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 import xarray as xr
 
 from rinexpy import BroadcastEphemeris, interpolate_sp3, keplerian2ecef, load_sp3, rinexheader
+from rinexpy.broadcast import GlonassEphemeris
 from rinexpy.nav4 import rinexnav4
 
 _SITE_M = np.array([-1268265.0, -4725384.0, 4075610.0])
@@ -68,55 +73,67 @@ def _clock_epochs(nav: xr.Dataset, sp3: xr.Dataset, step_s: float, gps_utc: int)
         _summary(f"{system} at broadcast clock epoch [m]", errors)
 
 
-def _compare_rates(
+def _compare_states(
     label: str,
     state: dict[str, np.ndarray],
     positions_m: np.ndarray,
     step_s: float,
+    labels: np.ndarray,
+    times: np.ndarray,
 ) -> None:
-    velocity = state["velocity_m_per_s"]
-    los = state["position_m"] - _SITE_M
+    errors = np.linalg.norm(state["position_m"] - positions_m, axis=-1)
+    if not np.isfinite(errors).any():
+        return
+    velocity = state["velocity_m_per_s"][4:-4]
+    los = state["position_m"][4:-4] - _SITE_M
     los /= np.linalg.norm(los, axis=-1, keepdims=True)
     radial = np.sum(los * velocity, axis=-1)
     ranges = np.linalg.norm(positions_m - _SITE_M, axis=-1)
-    _summary(label + " XYZ [m]", np.linalg.norm(state["position_m"] - positions_m[4:-4], axis=-1))
+    _summary(label + " XYZ [m]", errors[4:-4])
     _summary(
         label + " velocity [mm/s]",
         np.linalg.norm(velocity - _rate(positions_m, step_s), axis=-1) * 1000,
     )
     _summary(label + " range rate [mm/s]", np.abs(radial - _rate(ranges, step_s)) * 1000)
+    i, j = np.unravel_index(np.nanargmax(errors), errors.shape)
+    print(f"  Full-span maximum {errors[i, j]:.3f} m at {labels[j]} {times[i]} GPST")
 
 
-def _gps_states(nav: xr.Dataset, sp3: xr.Dataset, step_s: float) -> None:
-    gps = sp3.isel(sv=sp3.sv.values.astype("U1") == "G")
-    if not gps.sizes["sv"]:
-        return
-    labels, times = gps.sv.values, gps.time.values
-    positions = gps.position.values * 1000
-    for message in ("LNAV", "CNAV", "CNV2"):
-        model = BroadcastEphemeris(nav, message_type=message)
-        for selection in ("nearest", "available"):
-            state = model.state(labels, times[:, None], selection=selection, velocity=True)
-            errors = np.linalg.norm(state["position_m"] - positions, axis=-1)
-            if not np.isfinite(errors).any():
-                continue
-            prefix = f"{message} {selection}"
-            interior = {key: value[4:-4] for key, value in state.items()}
-            _compare_rates(prefix, interior, positions, step_s)
-            i, j = np.unravel_index(np.nanargmax(errors), errors.shape)
-            print(f"  Full-span maximum {errors[i, j]:.3f} m at {labels[j]} {times[i]} GPST")
+def _states(nav: xr.Dataset, sp3: xr.Dataset, step_s: float, gps_utc: int) -> None:
+    """Check GPS and GLONASS at the SP3 product's regularly sampled epochs."""
+    policies: tuple[Literal["nearest", "available"], ...] = ("nearest", "available")
+    for system in ("G", "R"):
+        subset = sp3.isel(sv=sp3.sv.values.astype("U1") == system)
+        if not subset.sizes["sv"]:
+            continue
+        labels, times = subset.sv.values, subset.time.values
+        positions = subset.position.values * 1000
+
+        if system == "R":
+            fdma = GlonassEphemeris(nav)
+            utc = times[:, None] - np.timedelta64(gps_utc, "s")
+            for policy in policies:
+                state = fdma.state(labels, utc, selection=policy)
+                _compare_states(f"FDMA {policy}", state, positions, step_s, labels, times)
+        else:
+            messages: tuple[Literal["LNAV", "CNAV", "CNV2"], ...] = ("LNAV", "CNAV", "CNV2")
+            for message in messages:
+                gps = BroadcastEphemeris(nav, message_type=message)
+                for policy in policies:
+                    state = gps.state(labels, times[:, None], selection=policy, velocity=True)
+                    _compare_states(f"{message} {policy}", state, positions, step_s, labels, times)
 
 
 def _conflicting_uploads(nav: xr.Dataset) -> None:
     """Identify repeated GPS issues with different numerical parameters."""
     if "IODE" not in nav:
         return
-    seen = {}
+    seen: dict[tuple[str, np.datetime64, float], int] = {}
     gps = (nav.sv.values.astype("U1") == "G") & (nav.message_type.values == "LNAV")
     fields = {key: nav[key].values for key in nav.data_vars if key != "TransTime"}
     for row in np.flatnonzero(gps):
         key = nav.sv.values[row], nav.time.values[row], fields["IODE"][row]
-        first = seen.setdefault(key, row)
+        first = seen.setdefault(key, int(row))
         if first == row:
             continue
         changed = [
@@ -158,7 +175,7 @@ def main() -> None:
         parser.error("input products do not overlap in time")
     print(f"{'Comparison':36} {'Rows':>7} {'Median':>10} {'p95':>10} {'Max':>11}")
     _clock_epochs(nav, sp3, steps[0], offset)
-    _gps_states(nav, sp3, steps[0])
+    _states(nav, sp3, steps[0], offset)
     _conflicting_uploads(nav)
 
 
