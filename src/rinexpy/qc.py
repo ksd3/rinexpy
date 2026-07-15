@@ -572,6 +572,7 @@ def detect_slips(
     bands: tuple[int, int] | None = None,
     max_gap_s: float | None = None,
     max_phase_step_s: float | None = 1.0,
+    max_gf_step_m: float | None = None,
     reject_half_cycle: bool = True,
     adaptive: bool = False,
     as_mask: bool = False,
@@ -612,6 +613,14 @@ def detect_slips(
         Upper limit in seconds for single-phase checks. The conservative
         1 s default avoids interpreting orbital curvature in sparse data
         as slips. Use None to disable this limit.
+    max_gf_step_m:
+        Optional upper limit on the absolute change in the geometry-free
+        phase combination between adjacent samples of every dual-carrier
+        arc. Flag larger steps and restart the numerical estimators there.
+        This runs even with complete code and during predictor warm-up.
+        Choose a limit appropriate for the receiver, sampling rate and
+        ionospheric activity. A low limit can reject genuine ionospheric
+        changes or noisy carrier observations. Disabled by default.
     reject_half_cycle:
         Exclude RINEX 3/4 phases with LLI bit 1 set, default True.
     adaptive:
@@ -632,13 +641,16 @@ def detect_slips(
     dict
         ``slips_by_sv`` maps each SV to a list of candidate epoch indices,
         including loss-of-lock reports. ``methods_by_sv`` lists the primary
-        numerical check (``mw``, ``gf``, ``code_phase``, ``phase``, or ``none``). For each SV,
+        numerical check (``mw``, ``gf``, ``code_phase``, ``phase``, ``gf_step``, or ``none``).
+        For each SV,
         ``checks_by_sv`` counts comparisons by method, ``signals_by_sv``
         records the selected variables and frequencies in Hz, and
         ``loss_of_lock_by_sv`` lists receiver-reported events separately.
         ``arc_starts_by_sv`` marks the first valid sample after a gap or
         receiver event, as well as valid slip candidates. Use these
-        boundaries to restart a Hatch filter.
+        boundaries to restart a Hatch filter. If ``max_gf_step_m`` is set,
+        ``gf_jumps_by_sv`` lists the events marked by that check. Its
+        ``gf_step`` comparison count overlaps the other dual-carrier tests.
 
     Raises
     ------
@@ -654,6 +666,8 @@ def detect_slips(
         _threshold(threshold_m_gf)
     if max_phase_step_s is not None:
         _positive(max_phase_step_s, "max_phase_step_s")
+    if max_gf_step_m is not None:
+        _positive(max_gf_step_m, "max_gf_step_m")
     if not any(
         isinstance(name, str) and name.startswith("L") and 2 <= len(name) <= 3 and name[1].isdigit()
         for name in obs.data_vars
@@ -682,6 +696,7 @@ def detect_slips(
     signals_by_sv: dict[str, dict] = {}
     loss_of_lock: dict[str, np.ndarray | list[int]] = {}
     arc_starts: dict[str, np.ndarray | list[int]] = {}
+    gf_jumps: dict[str, np.ndarray | list[int]] = {}
 
     for j, pair in enumerate(pairs):
         label = pair.sv if "sv" in obs.dims else "<single>"
@@ -691,6 +706,23 @@ def detect_slips(
         if adaptive:
             checks["code_phase"] = 0
         f1, f2 = pair.f1_hz, pair.f2_hz
+        starts = arcs.start[:, j]
+        if max_gf_step_m is not None:
+            checks["gf_step"] = 0
+            jumps = np.zeros_like(flags)
+            if f1 is not None and f2 is not None:
+                continuous = arcs.valid[:, j] & ~starts
+                checks["gf_step"] = int(continuous.sum())
+                jumps = continuous & detect_slips_geometry_free(
+                    first[:, j],
+                    second[:, j],
+                    lambda1=_C / f1,
+                    lambda2=_C / f2,
+                    threshold_m=max_gf_step_m,
+                )
+                flags |= jumps
+                starts = starts | jumps
+            gf_jumps[label] = events(jumps)
         if f1 is not None and f2 is not None:
             candidates, checks["mw"], checks["gf"] = _dual_candidates(
                 first[:, j],
@@ -700,7 +732,7 @@ def detect_slips(
                 f1=f1,
                 f2=f2,
                 valid=arcs.valid[:, j],
-                starts=arcs.start[:, j],
+                starts=starts,
                 steps=steps,
                 adaptive=adaptive,
                 mw_limit=threshold_cycles_mw,
@@ -741,7 +773,7 @@ def detect_slips(
             "f2_hz": f2,
         }
 
-    return {
+    report: dict = {
         "slips_by_sv": slips_by_sv,
         "methods_by_sv": methods_by_sv,
         "checks_by_sv": checks_by_sv,
@@ -749,6 +781,9 @@ def detect_slips(
         "loss_of_lock_by_sv": loss_of_lock,
         "arc_starts_by_sv": arc_starts,
     }
+    if max_gf_step_m is not None:
+        report["gf_jumps_by_sv"] = gf_jumps
+    return report
 
 
 def mp1(

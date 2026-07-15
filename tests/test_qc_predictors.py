@@ -389,6 +389,63 @@ def test_adaptive_gf_uses_cadence_threshold_unless_overridden():
         detect_slips(obs, adaptive="false")
 
 
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_optional_gf_step_check_works_during_warmup_and_at_equal_wide_lane_steps(adaptive):
+    t = np.arange(45)
+    distance = 21e6 + 70 * t
+    # The first step occurs during adaptive MW warm-up. The second jump
+    # produces no MW change, since both carriers slip by the same cycles.
+    first = distance / L1 + 9 * (t >= 3) + 12 * (t >= 17)
+    second = distance / L2 + 12 * (t >= 17)
+    obs = xr.Dataset(
+        {
+            "L1C": ("time", first),
+            "L2W": ("time", second),
+            "C1C": ("time", distance),
+            "C2W": ("time", distance),
+        },
+        coords={"time": 30 * t, "sv": "G03"},
+    )
+    baseline = detect_slips(obs, adaptive=adaptive)
+    assert "gf_jumps_by_sv" not in baseline
+    assert 17 not in baseline["slips_by_sv"]["<single>"]
+    if adaptive:
+        assert 3 not in baseline["slips_by_sv"]["<single>"]
+
+    result = detect_slips(obs, adaptive=adaptive, max_gf_step_m=0.5, as_mask=True)
+    np.testing.assert_equal(result["slips_by_sv"]["<single>"], (t == 3) | (t == 17))
+    np.testing.assert_equal(result["gf_jumps_by_sv"]["<single>"], (t == 3) | (t == 17))
+    np.testing.assert_equal(result["arc_starts_by_sv"]["<single>"], np.isin(t, [0, 3, 17]))
+    checks = result["checks_by_sv"]["<single>"]
+    assert checks["gf_step"] == len(t) - 1
+    assert checks["mw"] == (32 if adaptive else 42)
+
+
+def test_gf_step_check_never_spans_power_half_cycle_or_loss_of_lock():
+    t = np.arange(15)
+    first = 150000 + 10 * t
+    obs = xr.Dataset(
+        {
+            "L1C": ("time", first),
+            "L2W": ("time", np.full(len(t), 300000)),
+            "L2Wlli": ("time", 2 * (t == 5) + (t == 9)),
+        },
+        coords={
+            "time": t + 90 * (t >= 11),
+            "sv": "G20",
+            "epoch_flag": ("time", t == 2),
+        },
+    )
+    result = detect_slips(obs, adaptive=True, max_gf_step_m=1)
+    assert result["gf_jumps_by_sv"]["<single>"] == [1, 3, 4, 7, 8, 10, 12, 13, 14]
+    assert result["checks_by_sv"]["<single>"]["gf_step"] == 9
+    assert result["methods_by_sv"]["<single>"] == "gf_step"
+    assert 9 in result["slips_by_sv"]["<single>"]
+    for invalid in [True, -2, 0, np.nan, np.inf]:
+        with pytest.raises(ValueError, match="max_gf_step_m"):
+            detect_slips(obs, max_gf_step_m=invalid)
+
+
 @pytest.mark.parametrize("n", [0, 1])
 def test_short_mw_series_stay_untested(n):
     result = _mw_test_series(np.ones(n))
