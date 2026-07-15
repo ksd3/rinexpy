@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from datetime import datetime
 from typing import Any
 
@@ -274,6 +274,7 @@ def ppp_solve(
     max_clock_gap: float | None = None,
     max_orbit_gap: float | None = None,
     max_phase_gap: float | None = None,
+    slip_masks: Mapping[str, np.ndarray | xr.DataArray] | None = None,
     apply_light_time: bool | None = None,
     apply_relativity: bool | None = None,
     apply_tropo: bool = True,
@@ -337,6 +338,14 @@ def ppp_solve(
         to include the lock indicators. Observations flagged with
         unresolved half cycles are omitted. Zero code and phase values
         are treated as missing, as permitted by RINEX.
+    slip_masks:
+        Optional additional cycle-slip flags keyed by satellite, with
+        one Boolean per input epoch, before any ``max_epochs`` limit.
+        A true flag starts a new ambiguity for this satellite while
+        retaining usable code. Receiver flags and gap checks still apply.
+        For example, use ``qc.detect_slips(obs, bands=(1, 2), adaptive=True,
+        as_mask=True)["slips_by_sv"]`` after checking the chosen signals
+        and detector thresholds. Non-GPS entries are ignored.
     apply_light_time, apply_relativity:
         Correct satellite motion and Earth rotation during signal flight,
         and add the GPS orbit eccentricity term to satellite clock biases.
@@ -492,6 +501,22 @@ def ppp_solve(
     if max_phase_gap is not None and (max_phase_gap <= 0 or not np.isfinite(max_phase_gap)):
         raise ValueError("max_phase_gap must be positive and finite")
     arcs = phase_arcs(subset, pairs, max_gap_s=max_phase_gap, phases=(l1, l2))
+    if slip_masks is not None:
+        unknown = set(slip_masks).difference(sv_labels)
+        if unknown:
+            raise ValueError(f"slip_masks for unknown satellites: {sorted(unknown)}")
+        for j, label in enumerate(gps_svs):
+            if label not in slip_masks:
+                continue
+            mask = slip_masks[label]
+            if isinstance(mask, xr.DataArray) and (
+                mask.dims != ("time",) or not np.array_equal(mask.time.values, obs.time.values)
+            ):
+                raise ValueError(f"slip_masks for {label} must be aligned with observation times")
+            flags = np.asarray(mask)
+            if flags.dtype.kind != "b" or flags.shape != (obs.sizes["time"],):
+                raise ValueError(f"slip_masks for {label} must provide one Boolean per input epoch")
+            arcs.start[:, j] |= flags[: len(times)]
     bias_keys = [
         (j, sv, choices[sv][0], choices[sv][1]) for j, sv in enumerate(gps_svs) if sv in choices
     ]

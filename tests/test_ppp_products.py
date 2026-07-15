@@ -311,3 +311,40 @@ def test_partial_coverage_still_uses_the_right_satellite_channel(keep):
     absent = ppp_solve(obs, sp3, clk, elevation_mask_deg=-90)
     assert "G02" not in absent["obs_codes_by_sv"]
     assert absent["trace"][0]["n_used"] == obs.sizes["sv"] - 1
+
+
+def test_externally_detected_slips_only_restart_the_affected_carrier():
+    from rinexpy.qc import detect_slips
+
+    obs, sp3, clk, _ = _synth_session(n_epochs=50, sigma_phase_m=0, sigma_code_m=0)
+    original = ppp_solve(obs, sp3, clk, elevation_mask_deg=-90)
+    obs["L1C"].values[14:, 2] += 45
+    flags = detect_slips(obs, bands=(1, 2), adaptive=True, as_mask=True)["slips_by_sv"]
+    assert flags["G03"][14]
+    saved = flags["G03"].copy()
+    result = ppp_solve(obs, sp3, clk, elevation_mask_deg=-90, slip_masks=flags)
+    assert result["trace"][14]["ambiguity_resets"] == ["G03"]
+    assert result["trace"][14]["n_used"] == obs.sizes["sv"]
+    np.testing.assert_array_equal(saved, flags["G03"])
+    np.testing.assert_allclose(result["position"], original["position"], rtol=0, atol=0.001)
+    # The mask still describes the full input if only the first 20 epochs are processed.
+    truncated = ppp_solve(obs, sp3, clk, max_epochs=20, elevation_mask_deg=-90, slip_masks=flags)
+    assert truncated["trace"] == result["trace"][:20]
+
+
+def test_validate_satellites_shape_type_and_labels_of_slip_masks():
+    import xarray as xr
+
+    obs, sp3, clk, _ = _synth_session(n_epochs=16)
+    flags = np.zeros(16, dtype=bool)
+    labeled = xr.DataArray(flags, dims="time", coords={"time": obs.time})
+    expected = ppp_solve(obs, sp3, clk)
+    assert ppp_solve(obs, sp3, clk, slip_masks={"G01": labeled})["trace"] == expected["trace"]
+    for invalid in (
+        {"G99": flags},
+        {"G01": flags[:-1]},
+        {"G01": flags.astype(float)},
+        {"G01": labeled[::-1]},
+    ):
+        with pytest.raises(ValueError, match="slip_masks"):
+            ppp_solve(obs, sp3, clk, slip_masks=invalid)
