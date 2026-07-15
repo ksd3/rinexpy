@@ -47,10 +47,109 @@ def _step(state: np.ndarray, external: np.ndarray, dt: np.ndarray) -> None:
     state += (dt / 6.0) * (k1 + k4 + 2.0 * (k2 + k3))
 
 
-def propagate(state: np.ndarray, external: np.ndarray, dt: np.ndarray) -> None:
-    """Integrate in place, holding the broadcast lunar/solar acceleration constant."""
-    remaining = dt
-    while np.any(remaining):
-        step = np.clip(remaining, -_STEP_S, _STEP_S)
-        _step(state, external, step)
-        remaining = remaining - step
+_MINUTES = int(MAX_AGE_S // _STEP_S)
+# A 6 x 31 x 4096 table of float64 checkpoints occupies just under 6 MiB.
+_TABLE_ROWS = 4096
+# Keep RK4 derivative temporaries bounded even at 1 Hz across a whole day.
+_QUERY_ROWS = 8192
+
+
+def _checkpoints(initial: np.ndarray, external: np.ndarray) -> np.ndarray:
+    """Integrate each broadcast in both directions once at whole minutes."""
+    n = initial.shape[1]
+    table = np.empty((6, 2 * _MINUTES + 1, n))
+    table[:, _MINUTES] = initial
+    # Advancing both directions together halves the number of RK4 calls.
+    state = np.tile(initial, (1, 2))
+    acceleration = np.tile(external, (1, 2))
+    steps = np.repeat([-_STEP_S, _STEP_S], n)
+    for minute in range(1, _MINUTES + 1):
+        _step(state, acceleration, steps)
+        table[:, _MINUTES - minute] = state[:, :n]
+        table[:, _MINUTES + minute] = state[:, n:]
+    return table.reshape(6, -1)
+
+
+def _advance(state: np.ndarray, external: np.ndarray, rows: np.ndarray, dt: np.ndarray) -> None:
+    """Advance in place using at most 60 s per step, in cache-sized blocks."""
+    for start in range(0, dt.size, _QUERY_ROWS):
+        block = slice(start, start + _QUERY_ROWS)
+        remaining = dt[block]
+        longest = np.abs(remaining).max()
+        if not longest:
+            continue
+        current = state[:, block]
+        acc = external.take(rows[block], axis=1)
+        if longest <= _STEP_S:
+            _step(current, acc, remaining)
+            continue
+        for _ in range(int(np.ceil(longest / _STEP_S))):
+            step = np.clip(remaining, -_STEP_S, _STEP_S)
+            _step(current, acc, step)
+            remaining = remaining - step
+
+
+def _from_checkpoints(
+    table: np.ndarray, external: np.ndarray, local: np.ndarray, dt: np.ndarray
+) -> np.ndarray:
+    """Take the last full step toward each query, then one fractional step."""
+    minutes = (dt / _STEP_S).astype(np.intp)  # truncate toward zero, including negative dt
+    keys = (minutes + _MINUTES) * external.shape[1] + local
+    state = table.take(keys, axis=1)
+    _advance(state, external, local, dt - minutes * _STEP_S)
+    return state
+
+
+class FdmaOrbit:
+    """Reuse whole-minute states on dense grids and repeated solver calls."""
+
+    def __init__(self, initial: np.ndarray, external: np.ndarray) -> None:
+        self._initial = initial
+        self._external = external
+        self._previous = np.empty(0, dtype=np.intp)
+        self._cache: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+
+    def evaluate(self, rows: np.ndarray, dt: np.ndarray) -> np.ndarray:
+        """Return six ECEF components, each row referring to one source broadcast."""
+        longest = np.abs(dt).max()
+        if longest == 0:
+            return self._initial.take(rows, axis=1)
+        if longest >= _STEP_S:
+            unique, local = np.unique(rows, return_inverse=True)
+            cache = self._cache
+            if cache is not None and np.array_equal(unique, cache[0]):
+                return _from_checkpoints(cache[1], cache[2], local, dt)
+
+            # Both signed paths need 30 steps per source row. For short
+            # requests integrate directly until the same records are reused.
+            dense = rows.size >= 3 * unique.size
+            if unique.size <= _TABLE_ROWS:
+                repeated = np.array_equal(unique, self._previous)
+                self._previous = unique
+                if dense or repeated:
+                    acc = self._external.take(unique, axis=1)
+                    table = _checkpoints(self._initial.take(unique, axis=1), acc)
+                    self._cache = unique, table, acc
+                    return _from_checkpoints(table, acc, local, dt)
+            elif dense:
+                return self._blocked(unique, local, dt)
+
+        state = self._initial.take(rows, axis=1)
+        _advance(state, self._external, rows, dt)
+        return state
+
+    def _blocked(self, unique: np.ndarray, local: np.ndarray, dt: np.ndarray) -> np.ndarray:
+        """Bound checkpoint storage on multi-day archives, preserving query order."""
+        state = np.empty((6, dt.size))
+        order = np.argsort(local, kind="stable")
+        starts = np.arange(0, unique.size, _TABLE_ROWS)
+        stops = np.searchsorted(local[order], starts + _TABLE_ROWS)
+        left = 0
+        for start, right in zip(starts, stops, strict=True):
+            rows = unique[start : start + _TABLE_ROWS]
+            indices = order[left:right]
+            acc = self._external.take(rows, axis=1)
+            table = _checkpoints(self._initial.take(rows, axis=1), acc)
+            state[:, indices] = _from_checkpoints(table, acc, local[indices] - start, dt[indices])
+            left = right
+        return state

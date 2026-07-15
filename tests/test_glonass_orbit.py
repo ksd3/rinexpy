@@ -204,3 +204,35 @@ def test_age_cutoff_empty_inputs_and_scalar_shape():
             eph.state("R22", _EPOCH, max_age_s=value)
     with pytest.raises(ValueError, match="selection"):
         eph.state("R22", _EPOCH, selection="future")
+
+
+@pytest.mark.parametrize("small_blocks", [False, True])
+def test_signed_minute_checkpoints_match_direct_steps_in_any_order(monkeypatch, small_blocks):
+    from rinexpy import _glonass_orbit
+
+    nav = _nav().isel(record=slice(0, 3))
+    labels = nav.sv.values
+    offsets = np.array(
+        [-900000, -899999, -60000, -59999, -1, 0, 1000, 60001, 687375, 900000],
+        dtype="timedelta64[ms]",
+    )
+    epochs = _EPOCH + offsets
+    # Each fresh, one-epoch selection integrates its three broadcasts directly.
+    direct = [glonass_state(nav, labels, epoch) for epoch in epochs]
+    if small_blocks:
+        # Exercise both the multi-day checkpoint path and partial RK4 blocks.
+        monkeypatch.setattr(_glonass_orbit, "_TABLE_ROWS", 2)
+        monkeypatch.setattr(_glonass_orbit, "_QUERY_ROWS", 7)
+
+    model = GlonassEphemeris(nav)
+    for order in (np.arange(epochs.size), np.random.default_rng(4).permutation(epochs.size)):
+        actual = model.state(labels, epochs[order, None])
+        for name in actual:
+            expected = np.stack([direct[i][name] for i in order])
+            np.testing.assert_array_equal(actual[name], expected)
+
+    # Repeated solver updates may change the satellite subset or the times.
+    for i in (9, 8, 0, 2, 7):
+        actual = model.state(labels[:2], epochs[i])
+        for name in actual:
+            np.testing.assert_array_equal(actual[name], direct[i][name][:2])

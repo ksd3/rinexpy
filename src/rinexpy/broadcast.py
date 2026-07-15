@@ -15,7 +15,7 @@ import numpy as np
 import xarray as xr
 from numpy.typing import ArrayLike
 
-from ._glonass_orbit import EARTH_RADIUS_M, MAX_AGE_S, propagate
+from ._glonass_orbit import EARTH_RADIUS_M, MAX_AGE_S, FdmaOrbit
 from ._nav import glonass_frame_offset, utc_week_seconds
 from .keplerian import _GPS_GM, _WEEK_S, _NavRows, _OrbitRows, _position
 
@@ -425,12 +425,10 @@ class GlonassEphemeris(_Ephemeris):
         rows = _NavRows(nav, template, np.isfinite(template.values), "R")
         if not rows.size:
             return
-        self._state = np.array(
+        initial = np.array(
             [rows.get(name, np.nan) for name in ("X", "Y", "Z", "dX", "dY", "dZ")], dtype=float
         )
-        self._acc = np.array(
-            [rows.get(name, np.nan) for name in ("dX2", "dY2", "dZ2")], dtype=float
-        )
+        external = np.array([rows.get(name, np.nan) for name in ("dX2", "dY2", "dZ2")], dtype=float)
         self._bias = rows.get("SVclockBias", np.nan)
         self._drift = rows.get("SVrelFreqBias", np.nan)
         channel = rows.get("FreqNum", np.nan)
@@ -439,12 +437,12 @@ class GlonassEphemeris(_Ephemeris):
         # Reject nonfinite, missing, or unencodable values before integration.
         # ICD 5.1 Table 4.5 specifies sign-magnitude widths and scale factors.
         allowed = (
-            np.all(np.abs(self._state[:3]) < 1000 * 2 ** (26 - 11), axis=0)
-            & np.all(np.abs(self._state[3:]) < 1000 * 2 ** (23 - 20), axis=0)
-            & np.all(np.abs(self._acc) < 1000 * 2 ** (4 - 30), axis=0)
+            np.all(np.abs(initial[:3]) < 1000 * 2 ** (26 - 11), axis=0)
+            & np.all(np.abs(initial[3:]) < 1000 * 2 ** (23 - 20), axis=0)
+            & np.all(np.abs(external) < 1000 * 2 ** (4 - 30), axis=0)
             & (np.abs(self._bias) < 2**-9)
             & (np.abs(self._drift) < 2**-30)
-            & (np.hypot.reduce(self._state[:3], axis=0) > EARTH_RADIUS_M)
+            & (np.hypot.reduce(initial[:3], axis=0) > EARTH_RADIUS_M)
         )
         if rows.message is not None:
             allowed &= rows.message == "FDMA"
@@ -454,6 +452,7 @@ class GlonassEphemeris(_Ephemeris):
             utc_week_seconds(rows.toc), rows.get("MessageFrameTime", np.nan), version=version
         )
         self._prepare(rows.sv, rows.toc, offset, allowed, _glonass_healthy(rows))
+        self._orbit = FdmaOrbit(initial, external)
 
     def state(
         self,
@@ -507,6 +506,8 @@ class GlonassEphemeris(_Ephemeris):
         Uses fourth-order Runge-Kutta with signed steps of up to 60 s.
         The lunar and solar acceleration terms remain constant within
         the ±15 minute interval of GLONASS L1/L2 ICD 5.1 Appendix A.3.1.2.
+        Dense grids and repeated calls reuse whole-minute states. The
+        index retains at most one 6 MiB table of orbit checkpoints.
         """
         if max_age_s > MAX_AGE_S:
             raise ValueError("GLONASS max_age_s must be at most 900 seconds")
@@ -517,9 +518,7 @@ class GlonassEphemeris(_Ephemeris):
 
         chosen = query.rows
         valid = query.valid.ravel()
-        state = self._state.take(chosen, axis=1)
-        external = self._acc.take(chosen, axis=1)
-        propagate(state, external, query.offset_s)
+        state = self._orbit.evaluate(chosen, query.offset_s)
         drift = self._drift[chosen]
         result["position_m"].reshape(-1, 3)[valid] = state[:3].T
         result["velocity_m_per_s"].reshape(-1, 3)[valid] = state[3:].T
