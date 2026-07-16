@@ -1,99 +1,152 @@
-"""Differential code bias (DCB) reader and application.
+"""Read signed code and phase biases from Bias-SINEX and legacy CODE files.
 
-Code observations from different signals see slightly different hardware
-delays inside the satellite and the receiver. The ionosphere-free
-combination cancels first-order ionospheric delay only if the two
-input pseudoranges are bias-corrected; absolute TEC mapping likewise
-requires both satellite and receiver biases removed.
-
-Operational products are published as SINEX-BIAS (``.BSX``) files by
-CODE, CAS, DLR and IGS. Each ``BIAS_SOLUTION`` line carries one bias
-value (in nanoseconds) for a (satellite or receiver) site, a pair of
-observable codes, an estimation epoch range, and an uncertainty.
-
-This module ships a tolerant SINEX-BIAS reader and a small helper to
-look up biases by (PRN, obs_code, obs_code) at an epoch, plus a
-``correct_pseudorange`` convenience that applies the bias as a range
-correction (bias_ns * c / 1e9 meters).
-
-The reader doesn't validate the SINEX-BIAS header end-of-block markers
-strictly -- it just iterates ``BIAS_SOLUTION`` blocks and parses whatever
-lines start with a ``+`` / ``OSB`` / ``DSB`` keyword. That matches the
-real-world product variability across agencies.
+Bias-SINEX 1.00 sections 4.8, 5.1 and 5.2 describe the solution columns,
+time dependence and satellite/receiver scopes.
+https://files.igs.org/pub/data/format/sinex_bias_100.pdf
 """
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+import logging
+import math
+import re
+from calendar import isleap
+from datetime import UTC, datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-import numpy as np
+from ._io import opener
+from ._types import FileLike
 
+log = logging.getLogger(__name__)
 C_M_PER_S = 299_792_458.0
+_TYPES = frozenset({"OSB", "DSB", "ISB"})
+_PRN = re.compile("[A-Z](?:[0-9]{2})?|-+")
+_OBS = re.compile("[CLP][0-9][A-Z0-9]{0,2}")
 
 
-def _parse_sinex_date(token: str) -> datetime:
-    """Parse a SINEX YY:DOY:SOD timestamp into a UTC datetime.
+def _parse_sinex_date(token: str) -> datetime | None:
+    """Preserve the product's clock reading, including an open validity limit."""
+    year, day, second = token.split(":")
+    yr, doy, sod = int(year), int(day), int(second)
+    if yr == doy == sod == 0:
+        return None
+    if len(year) == 2:
+        yr += 2000 if yr < 50 else 1900
+    if not (1 <= doy <= 365 + isleap(yr) and 0 <= sod <= 86400):
+        raise ValueError("invalid SINEX day or second")
+    return datetime(yr, 1, 1, tzinfo=UTC) + timedelta(days=doy - 1, seconds=sod)
 
-    SINEX-BIAS dates look like ``2024:047:00000`` (year, day-of-year,
-    seconds-of-day). The year is 4-digit in modern files; older ones use
-    2-digit (a leading 0 is added; 0-49 -> 2000+, 50-99 -> 1900+).
-    """
-    parts = token.split(":")
-    if len(parts) != 3:
-        raise ValueError(f"bad SINEX date token: {token!r}")
-    yr = int(parts[0])
-    doy = int(parts[1])
-    sod = int(parts[2])
-    if yr < 100:
-        yr = 2000 + yr if yr < 50 else 1900 + yr
-    return datetime(yr, 1, 1, tzinfo=timezone.utc) + timedelta(
-        days=doy - 1, seconds=sod
+
+def _legacy_fields(line: str) -> tuple[str, ...]:
+    """Recover records from older, token-separated and shifted layouts."""
+    tokens = line.split()
+    # Parse outward from the first date. The station and OSB's second
+    # observable may be blank or replaced by a run of dashes.
+    pos = next((i for i, token in enumerate(tokens[:7]) if ":" in token), -1)
+    if pos < 3 or len(tokens) < pos + 4:
+        raise ValueError("incomplete bias record")
+    kind = tokens[0]
+    names = tokens[1:pos]
+    if kind == "OSB":
+        if not names[-1].strip("-"):
+            names.pop()
+        obs2 = ""
+    else:
+        obs2 = names.pop()
+    obs1 = names.pop()
+    svn = prn = station = ""
+    if len(names) == 3:
+        svn, prn, station = names
+    elif len(names) == 2:
+        if _PRN.fullmatch(names[1]) and (names[1].strip("-") or len(names[0]) == 4):
+            svn, prn = names
+        else:
+            prn, station = names
+    elif len(names) == 1:
+        if _PRN.fullmatch(names[0]):
+            prn = names[0]
+        else:
+            station = names[0]
+    else:
+        raise ValueError("missing or ambiguous bias scope")
+    tail = tokens[pos : pos + 7]
+    return kind, svn, prn, station, obs1, obs2, *tail, *([""] * (7 - len(tail)))
+
+
+def _bias_fields(line: str) -> tuple[str, ...]:
+    """Bias-SINEX 1.00 §4.8, retaining the positions of blank fields."""
+    if (
+        len(line) < 70
+        or line[39] != ":"
+        or line[54] != ":"
+        or line[69] != " "
+        or line[91:92].strip()
+        or line[103:104].strip()
+        or line[125:126].strip()
+    ):
+        return _legacy_fields(line)
+    value = line[70:91].strip()
+    if " " in value or " " in line[65:69].strip():
+        return _legacy_fields(line)
+    return (
+        line[1:5].strip(),
+        line[6:10].strip(),
+        line[11:14].strip(),
+        line[15:24].strip(),
+        line[25:29].strip(),
+        line[30:34].strip(),
+        line[35:49],
+        line[50:64],
+        line[65:69].strip(),
+        value,
+        line[92:103].strip(),
+        line[104:125].strip(),
+        line[126:137].strip(),
     )
 
 
-def read_bsx(path) -> list[dict[str, Any]]:
-    """Parse a SINEX-BIAS (.BSX) file into a flat list of bias records.
+def _number(field: str) -> float:
+    value = float(field.replace("d", "e").replace("D", "E"))
+    if not math.isfinite(value):
+        raise ValueError("nonfinite bias")
+    return value
 
-    Each returned record has:
 
-    - ``bias_type``  -- ``"OSB"`` (observable-specific bias) or
-      ``"DSB"`` (differential signal bias).
-    - ``svn``  / ``prn`` -- satellite vehicle number / PRN (one or both
-      may be empty depending on whether this is a satellite or receiver
-      bias).
-    - ``station`` -- 4-character station code, or empty for satellite
-      biases.
-    - ``obs1``, ``obs2`` -- RINEX-3 observation codes (``obs2`` empty for
-      OSB, populated for DSB).
-    - ``start``, ``end`` -- estimation interval as UTC datetimes.
-    - ``unit`` -- usually ``"ns"``; we don't convert.
-    - ``value`` -- bias value in the given unit.
-    - ``stddev`` -- formal uncertainty in the given unit (NaN if absent).
+def read_bsx(path: FileLike) -> list[dict[str, Any]]:
+    """Read all Bias-SINEX solution blocks from a path or open text stream.
 
-    Parameters
-    ----------
-    path:
-        Path to a SINEX-BIAS file.
+    Supports compressed products via :func:`rinexpy.opener`. Reads the
+    fixed columns of Bias-SINEX 1.00, including blank STATION and OBS2
+    fields, and also accepts token-separated files with dash placeholders.
 
     Returns
     -------
     list of dict
-        Bias records, in file order. Empty list if the file has no
-        ``BIAS_SOLUTION`` block.
+        One entry per valid OSB, DSB or ISB, in file order. The identifiers
+        are ``bias_type``, ``svn``, ``prn``, ``station``, ``obs1`` and ``obs2``.
+        An empty station identifies a satellite or constellation bias.
+        Stations can have four or nine characters. Blank OBS2 denotes OSB.
+        The signed ``value``, its ``unit`` and ``stddev`` (NaN if missing) are
+        as published. Optional ``slope`` and ``slope_stddev`` use that unit
+        per second.
 
-    Raises
-    ------
-    ValueError
-        If the file cannot be opened or a header line is malformed in a
-        way that prevents parsing the block boundaries.
+        ``start`` and ``end`` retain the product's civil time labels, using
+        UTC-tagged datetimes for compatibility. All-zero open bounds are
+        None. The optional ``time_system`` field records TIME_SYSTEM from
+        the description. No GPS/UTC leap-second conversion is applied.
+        Malformed solution rows are skipped with a warning.
     """
-    path = Path(path)
     records: list[dict[str, Any]] = []
+    strings: dict[str, str] = {}
+    parse_date = lru_cache(maxsize=2048)(_parse_sinex_date)
+    time_system = ""
     in_solution = False
-    with path.open("r", encoding="utf-8", errors="replace") as f:
-        for line in f:
+    in_description = False
+    skipped = 0
+    with opener(path) as stream:
+        for line in stream:
             if line.startswith("+BIAS/SOLUTION"):
                 in_solution = True
                 continue
@@ -101,59 +154,72 @@ def read_bsx(path) -> list[dict[str, Any]]:
                 in_solution = False
                 continue
             if not in_solution:
+                if line.startswith("+BIAS/DESCRIPTION"):
+                    in_description = True
+                elif line.startswith("-BIAS/DESCRIPTION"):
+                    in_description = False
+                elif in_description and line.lstrip().startswith("TIME_SYSTEM "):
+                    tokens = line.split()
+                    time_system = tokens[1] if len(tokens) > 1 else ""
                 continue
-            # Skip column-header / comment lines starting with ``*``.
             if line.startswith("*") or not line.strip():
                 continue
-            tok = line.split()
-            if len(tok) < 9:
-                continue
-            bias_type = tok[0]
-            if bias_type not in ("OSB", "DSB", "ISB"):
-                continue
-            # Column layout per the IGS SINEX-BIAS 1.00 spec:
-            #   BIAS_TYPE SVN PRN STATION OBS1 OBS2 START END UNIT VALUE
-            #   STDDEV [SLOPE SLOPE_STDDEV]
-            svn = tok[1]
-            prn = tok[2]
-            station = tok[3] if tok[3] != "----" else ""
-            obs1 = tok[4]
-            # Some records (typically OSB) omit obs2; tok[5] is then the
-            # start-date token. Dates contain ":" so they distinguish
-            # cleanly from observation codes like "C2W".
-            if ":" in tok[5]:
-                obs2 = ""
-                idx = 5
-            else:
-                obs2 = tok[5] if tok[5] != "----" else ""
-                idx = 6
-            try:
-                start = _parse_sinex_date(tok[idx])
-                end = _parse_sinex_date(tok[idx + 1])
-            except ValueError:
-                continue
-            unit = tok[idx + 2]
-            try:
-                value = float(tok[idx + 3])
-            except (IndexError, ValueError):
+            if line[1:4] not in _TYPES and line.lstrip()[:3] not in _TYPES:
                 continue
             try:
-                stddev = float(tok[idx + 4])
-            except (IndexError, ValueError):
-                stddev = float("nan")
-            records.append({
-                "bias_type": bias_type,
-                "svn": svn,
-                "prn": prn,
-                "station": station,
-                "obs1": obs1,
-                "obs2": obs2,
-                "start": start,
-                "end": end,
-                "unit": unit,
-                "value": value,
-                "stddev": stddev,
-            })
+                (
+                    kind,
+                    svn,
+                    prn,
+                    station,
+                    obs1,
+                    obs2,
+                    begin,
+                    finish,
+                    unit,
+                    estimate,
+                    sigma,
+                    slope,
+                    slope_sigma,
+                ) = _bias_fields(line)
+                start = parse_date(begin)
+                end = parse_date(finish)
+                if (
+                    kind not in _TYPES
+                    or not unit
+                    or (prn and not _PRN.fullmatch(prn))
+                    or not _OBS.fullmatch(obs1)
+                    or (kind == "OSB" and obs2)
+                    or (kind != "OSB" and not _OBS.fullmatch(obs2))
+                    or (start is not None and end is not None and end < start)
+                ):
+                    raise ValueError("invalid bias fields")
+                if not station.strip("-"):
+                    station = ""
+                record: dict[str, Any] = {
+                    "bias_type": strings.setdefault(kind, kind),
+                    "svn": strings.setdefault(svn, svn),
+                    "prn": strings.setdefault(prn, prn),
+                    "station": strings.setdefault(station, station),
+                    "obs1": strings.setdefault(obs1, obs1),
+                    "obs2": strings.setdefault(obs2, obs2),
+                    "start": start,
+                    "end": end,
+                    "unit": strings.setdefault(unit, unit),
+                    "value": _number(estimate),
+                    "stddev": _number(sigma) if sigma else math.nan,
+                }
+                if time_system:
+                    record["time_system"] = time_system
+                if slope:
+                    record["slope"] = _number(slope)
+                    record["slope_stddev"] = _number(slope_sigma) if slope_sigma else math.nan
+            except (ValueError, OverflowError):
+                skipped += 1
+                continue
+            records.append(record)
+    if skipped:
+        log.warning("Skipped %d malformed Bias-SINEX solution records", skipped)
     return records
 
 
@@ -196,7 +262,7 @@ def get_bias(
         matches.
     """
     if epoch is not None and epoch.tzinfo is None:
-        epoch = epoch.replace(tzinfo=timezone.utc)
+        epoch = epoch.replace(tzinfo=UTC)
     for r in records:
         if prn and r["prn"] != prn:
             continue
@@ -204,7 +270,10 @@ def get_bias(
             continue
         if r["obs1"] != obs1 or r["obs2"] != obs2:
             continue
-        if epoch is not None and not (r["start"] <= epoch <= r["end"]):
+        if epoch is not None and (
+            (r["start"] is not None and epoch < r["start"])
+            or (r["end"] is not None and epoch > r["end"])
+        ):
             continue
         val_ns = r["value"]
         if r["unit"] == "ns":
@@ -288,11 +357,11 @@ def _detect_dcb_pair(line: str) -> tuple[str, str] | None:
 def _month_window(year: int, month: int) -> tuple[datetime, datetime]:
     """Return the (start, end) validity window for a monthly DCB file
     as UTC datetimes covering the whole calendar month."""
-    start = datetime(year, month, 1, tzinfo=timezone.utc)
+    start = datetime(year, month, 1, tzinfo=UTC)
     if month == 12:
-        end = datetime(year + 1, 1, 1, tzinfo=timezone.utc) - timedelta(seconds=1)
+        end = datetime(year + 1, 1, 1, tzinfo=UTC) - timedelta(seconds=1)
     else:
-        end = datetime(year, month + 1, 1, tzinfo=timezone.utc) - timedelta(seconds=1)
+        end = datetime(year, month + 1, 1, tzinfo=UTC) - timedelta(seconds=1)
     return start, end
 
 
@@ -343,8 +412,8 @@ def read_code_dcb(
     if year is not None and month is not None:
         start, end = _month_window(int(year), int(month))
     else:
-        start = datetime(1900, 1, 1, tzinfo=timezone.utc)
-        end = datetime(2099, 12, 31, 23, 59, 59, tzinfo=timezone.utc)
+        start = datetime(1900, 1, 1, tzinfo=UTC)
+        end = datetime(2099, 12, 31, 23, 59, 59, tzinfo=UTC)
 
     out: list[dict[str, Any]] = []
     current_pair: tuple[str, str] | None = None
