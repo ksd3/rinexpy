@@ -24,6 +24,7 @@ import xarray as xr
 from ._io import opener
 from ._types import FileLike
 from ._version import first_nonblank_line
+from .netcdf import write_dataset
 
 log = logging.getLogger(__name__)
 
@@ -261,8 +262,7 @@ def load_sp3(
             ds[name] = (("time", "sv"), flags[:, :, offset] == marker)
 
     if outfn is not None:
-        enc = {k: {"zlib": True, "complevel": 1, "fletcher32": True} for k in ds.data_vars}
-        ds.to_netcdf(outfn, mode="w", encoding=enc, format="NETCDF4")
+        write_dataset(ds, outfn, group=None, overwrite=overwrite)
     return ds
 
 

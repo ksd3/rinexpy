@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import json
 import logging
+import shutil
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Literal
+from tempfile import TemporaryDirectory
 
 import xarray as xr
 
@@ -106,7 +108,9 @@ def open_product(path: Path, group: str) -> xr.Dataset:
         raise LookupError(f"group {group} not found in {path}: {exc}") from exc
 
 
-def write_dataset(ds: xr.Dataset, path: Path, *, group: str, overwrite: bool = False) -> Path:
+def write_dataset(
+    ds: xr.Dataset, path: Path, *, group: str | None, overwrite: bool = False
+) -> Path:
     """Write a parsed RINEX dataset to a NetCDF4 file.
 
     Parameters
@@ -116,7 +120,7 @@ def write_dataset(ds: xr.Dataset, path: Path, *, group: str, overwrite: bool = F
     path:
         Output ``.nc`` path. Parent directories are not created.
     group:
-        The HDF5 group name, e.g. ``"OBS"``, ``"SP3"`` or ``"SINEX"``.
+        The HDF5 group name, e.g. ``"OBS"``, or None for a new root dataset.
     overwrite:
         If True, replace any existing file. If False and the file already
         contains a dataset under ``group``, a ``ValueError`` is raised.
@@ -132,7 +136,60 @@ def write_dataset(ds: xr.Dataset, path: Path, *, group: str, overwrite: bool = F
         If ``overwrite=False`` and ``group`` already exists in the file.
     """
     path = Path(path).expanduser()
-    mode = _resolve_mode(path, group, overwrite)
+    _write_products({group: ds}, path, overwrite=overwrite)
+    return path
+
+
+def _write_products(
+    products: Mapping[str | None, xr.Dataset], path: Path, *, overwrite: bool
+) -> None:
+    """Stage a complete replacement, preserving unrelated groups on append.
+
+    Updates require enough space for a copy of the existing archive. Each
+    archive should have just one writer. Readers see the old file until
+    every new group has been encoded and closed successfully.
+    """
+    if not products:
+        raise ValueError("no NetCDF products to write")
+    if path.is_symlink():
+        path = path.resolve(strict=True)
+    existing = path.exists()
+    append = existing and not overwrite
+    if append:
+        if None in products:
+            raise ValueError(f"{path} already exists. Pass overwrite=True to replace")
+        catalog = _catalog(path)
+        for group in products:
+            assert group is not None
+            if group in _GROUPS:
+                present = group.lower() in catalog
+            else:
+                try:
+                    with xr.open_dataset(path, group=group):
+                        present = True
+                except OSError:
+                    present = False
+            if present:
+                raise ValueError(
+                    f"{group!r} already present in {path}. Pass overwrite=True to replace"
+                )
+    with TemporaryDirectory(dir=path.parent, prefix=".rinexpy-") as scratch:
+        staged = Path(scratch) / "archive.nc"
+        if append:
+            shutil.copyfile(path, staged)
+        for group, ds in products.items():
+            _encode_product(ds, staged, group=group, append=append)
+            append = True
+        if existing:
+            shutil.copymode(path, staged)
+            staged.replace(path)
+        else:
+            # An exclusive publish also protects a file created during encoding.
+            path.hardlink_to(staged)
+
+
+def _encode_product(ds: xr.Dataset, path: Path, *, group: str | None, append: bool) -> None:
+    """Encode one product in a private staging file."""
 
     # Pandas >= 0.25 forces datetime64[ns]; xarray respects that when writing.
     if "time" in ds.coords and ds.time.dtype != "datetime64[ns]":
@@ -149,26 +206,7 @@ def write_dataset(ds: xr.Dataset, path: Path, *, group: str, overwrite: bool = F
         }
         ds.attrs["rinexpy_clock_metadata"] = json.dumps(special)
     enc = dict.fromkeys(ds.data_vars, ENC)
-    ds.to_netcdf(path, group=group, mode=mode, encoding=enc, format="NETCDF4")
-    return path
-
-
-def _resolve_mode(path: Path, group: str, overwrite: bool) -> Literal["w", "a"]:
-    """Return the right ``mode`` argument for ``Dataset.to_netcdf``.
-
-    - ``"w"`` if the file does not exist or ``overwrite=True``.
-    - ``"a"`` if the file exists and the requested ``group`` is *not* there.
-    - Raises ``ValueError`` if the group is already present and we shouldn't
-      clobber it.
-    """
-    if overwrite or not path.is_file():
-        return "w"
-    try:
-        with xr.open_dataset(path, group=group):
-            pass
-    except OSError:
-        return "a"
-    raise ValueError(f"{group!r} already present in {path}; pass overwrite=True to replace")
+    ds.to_netcdf(path, group=group, mode="a" if append else "w", encoding=enc, format="NETCDF4")
 
 
 __all__ = ["ENC", "write_dataset"]

@@ -75,3 +75,48 @@ def test_unrelated_netcdf_does_not_masquerade_as_rinex(tmp_path):
     assert rp.rinexinfo(file)["rinextype"] == []
     with pytest.raises(ValueError, match="no recognised"):
         rp.load(file)
+
+
+def test_cannot_hide_an_existing_labelled_root(tmp_path):
+    path = tmp_path / "observations.nc"
+    rp.load(fixture("demo.10o")).to_netcdf(path)
+    original = path.read_bytes()
+    with pytest.raises(ValueError, match="already present"):
+        rp.load(fixture("minimal2.10o"), out=path)
+    assert original == path.read_bytes()
+
+
+@pytest.mark.parametrize("mode", ["new", "append", "overwrite", "orbit"])
+def test_failed_write_leaves_previous_archive_intact(tmp_path, mode, monkeypatch):
+    path = tmp_path / "archive.nc"
+    if mode != "new":
+        rp.load(fixture("demo.10n"), out=path)
+    original = path.read_bytes() if path.exists() else None
+    source = fixture("example1.sp3a" if mode == "orbit" else "demo.10o")
+
+    def fail(self, target, **kwargs):
+        target.write_bytes(b"partial write")
+        raise OSError("simulated full disk")
+
+    monkeypatch.setattr(xr.Dataset, "to_netcdf", fail)
+    with pytest.raises(OSError, match="full disk"):
+        rp.load(source, out=path, overwrite=mode in {"overwrite", "orbit"})
+    if original is None:
+        assert not list(tmp_path.iterdir())
+    else:
+        assert list(tmp_path.iterdir()) == [path]
+        assert path.read_bytes() == original
+
+
+def test_publishing_new_file_cannot_replace_another_writer(tmp_path, monkeypatch):
+    path = tmp_path / "archive.nc"
+    original = xr.Dataset.to_netcdf
+
+    def competing_write(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        path.write_bytes(b"other results")
+
+    monkeypatch.setattr(xr.Dataset, "to_netcdf", competing_write)
+    with pytest.raises(FileExistsError):
+        rp.load(fixture("demo.10n"), out=path)
+    assert path.read_bytes() == b"other results"
