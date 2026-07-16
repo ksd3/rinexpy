@@ -7,7 +7,14 @@ import pytest
 import xarray as xr
 
 import rinexpy as rp
-from rinexpy._signals import SignalPair, epoch_steps, phase_arcs, select_signals, signal_values
+from rinexpy._signals import (
+    SignalPair,
+    epoch_steps,
+    phase_arcs,
+    select_signals,
+    signal_values,
+    validated_slip_masks,
+)
 
 from .conftest import fixture
 
@@ -18,6 +25,44 @@ def _single(sv="G01", *, version=3.05, **variables):
         coords={"sv": [sv]},
         attrs={"version": version},
     )
+
+
+def test_slip_mask_selection_and_squeezed_satellite_labels():
+    obs = xr.Dataset(coords={"sv": ["G01", "R08"], "time": np.arange(3)})
+    mask = np.array([True, False, True])
+    assert validated_slip_masks(obs, None) == {}
+    selected = validated_slip_masks(obs, {"G01": mask, "R08": np.ones(2)}, satellites=["G01"])
+    assert list(selected) == ["G01"]
+    np.testing.assert_equal(selected["G01"], mask)
+    single = obs.sel(sv="G01")
+    checked = validated_slip_masks(single, {"<single>": mask})
+    np.testing.assert_equal(checked["G01"], mask)
+    with pytest.raises(ValueError, match="twice"):
+        validated_slip_masks(single, {"<single>": mask, "G01": mask})
+    with pytest.raises(ValueError, match="unknown"):
+        validated_slip_masks(obs, {"E02": mask}, satellites=["G01"])
+    with pytest.raises(ValueError, match="unique"):
+        validated_slip_masks(obs.sel(sv=["G01", "G01"]), {"G01": mask})
+
+
+def test_labelled_slip_masks_check_satellite_and_precise_epoch_identity():
+    t = np.array(["2024-01-01"] * 3, dtype="datetime64[ns]")
+    obs = _single(L1=[20, 21, 22]).assign_coords(time=t, time_residual_ps=("time", [51, 52, 53]))
+    flagged = obs.sel(sv="G01").L1 == 22
+    result = validated_slip_masks(obs, {"G01": flagged})
+    np.testing.assert_equal(result["G01"], [False, False, True])
+    for mask in (
+        flagged[::-1],
+        flagged.drop_vars("time_residual_ps"),
+        flagged.assign_coords(time=t + np.timedelta64(1, "ns")),
+        flagged.assign_coords(sv="G02"),
+        flagged.rename(time="epoch"),
+        flagged.astype(float),
+        np.ones((3, 1), dtype=bool),
+        np.array([0, 1]),
+    ):
+        with pytest.raises(ValueError, match="slip_masks"):
+            validated_slip_masks(obs, {"G01": mask})
 
 
 def test_each_satellite_uses_its_own_nonempty_signals():

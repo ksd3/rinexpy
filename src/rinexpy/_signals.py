@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from itertools import combinations
 
@@ -52,6 +52,60 @@ def _labels(obs: xr.Dataset) -> list[str]:
     if "sv" not in obs.coords or obs.sv.dims != ("sv",):
         raise ValueError("observations need satellite labels along the sv dimension")
     return obs.sv.values.astype(str, copy=False).tolist()
+
+
+def validated_slip_masks(
+    obs: xr.Dataset,
+    slip_masks: Mapping[str, np.ndarray | xr.DataArray] | None,
+    *,
+    satellites: Sequence[str] | None = None,
+) -> dict[str, np.ndarray]:
+    """Check per-SV flags against the full input before subsetting epochs.
+
+    Plain Boolean arrays follow input order. Labelled arrays must agree
+    with the time coordinates, including any sub-nanosecond residuals.
+    Reject unknown satellite names, but ignore masks for known satellites
+    outside an optional selection. Arrays may share storage with callers.
+    """
+    if slip_masks is None:
+        return {}
+    if not isinstance(slip_masks, Mapping):
+        raise ValueError("slip_masks must map satellite labels to Boolean arrays")
+    labels = _labels(obs)
+    known = set(labels)
+    if len(known) != len(labels):
+        raise ValueError("slip_masks require unique satellite labels")
+    selected = known if satellites is None else set(satellites)
+    result = {}
+    for key, mask in slip_masks.items():
+        # detect_slips keeps the historical <single> key for squeezed data.
+        sv = labels[0] if key == "<single>" and "sv" not in obs.dims else key
+        if sv not in known:
+            raise ValueError(f"slip_masks for unknown satellite {key!r}")
+        if sv not in selected:
+            continue
+        if sv in result:
+            raise ValueError(f"slip_masks provided twice for {sv}")
+        flags = np.asarray(mask)
+        if flags.dtype.kind != "b" or flags.shape != (obs.sizes["time"],):
+            raise ValueError(f"slip_masks for {sv} must provide one Boolean per input epoch")
+        if isinstance(mask, xr.DataArray):
+            if mask.dims != ("time",) or not np.array_equal(mask.time.values, obs.time.values):
+                raise ValueError(f"slip_masks for {sv} must be aligned with observation times")
+            if (
+                "sv" in mask.coords
+                and sv != "<single>"
+                and (mask.sv.ndim != 0 or str(mask.sv.item()) != sv)
+            ):
+                raise ValueError(f"slip_masks for {sv} must match the satellite coordinate")
+            if "time_residual_ps" in obs or "time_residual_ps" in mask.coords:
+                zeros = np.zeros(len(flags), dtype=np.int16)
+                original = np.asarray(obs.get("time_residual_ps", zeros))
+                supplied = np.asarray(mask.coords.get("time_residual_ps", zeros))
+                if not np.array_equal(original, supplied):
+                    raise ValueError(f"slip_masks for {sv} must match time_residual_ps")
+        result[sv] = flags
+    return result
 
 
 def _values(obs: xr.Dataset, name: str) -> np.ndarray:
