@@ -24,7 +24,7 @@ import xarray as xr
 from ._io import opener
 from ._types import FileLike
 from ._version import first_nonblank_line
-from .netcdf import write_dataset
+from .netcdf import check_destination, write_dataset
 
 log = logging.getLogger(__name__)
 
@@ -176,6 +176,7 @@ def load_sp3(
 
     if outfn is not None:
         outfn = Path(outfn).expanduser()
+        check_destination(fn, outfn)
         if not overwrite and outfn.exists():
             raise ValueError(f"{outfn} already exists; pass overwrite=True to replace")
 

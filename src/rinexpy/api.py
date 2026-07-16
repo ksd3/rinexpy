@@ -22,7 +22,7 @@ from .headers import rinexinfo
 from .nav2 import rinexnav2
 from .nav3 import rinexnav3
 from .nav4 import rinexnav4
-from .netcdf import open_product, open_products, write_dataset
+from .netcdf import check_destination, read_selected, select_product, write_dataset
 from .obs2 import rinexobs2
 from .obs3 import rinexobs3
 from .sp3 import load_sp3
@@ -52,6 +52,9 @@ def load(
     named OBS, NAV, SP3 and CLK groups. Multiple products are returned
     as a dict keyed by lower-case product name. Close each NetCDF
     dataset when finished, or use a context manager for a single product.
+    NetCDF subsets preserve stored indicators, apply observation prefixes
+    and decimation to OBS, and select time and satellites where available.
+    A NetCDF output contains the resulting named product groups.
 
     Parameters
     ----------
@@ -88,12 +91,21 @@ def load(
         rinexfn = Path(rinexfn).expanduser()
 
     outfn = _resolve_outfn(rinexfn, out)
+    check_destination(rinexfn, outfn)
     tlim = normalize_tlim(tlim)
 
     if isinstance(rinexfn, Path) and rinexfn.suffix.lower() == ".nc":
         if records or message_types is not None:
             raise ValueError("records and message_types require a text navigation file")
-        return open_products(rinexfn)
+        return read_selected(
+            rinexfn,
+            outfn,
+            use=_normalize_use(use),
+            tlim=tlim,
+            overwrite=overwrite,
+            meas=meas,
+            interval=interval,
+        )
 
     with probe_source(rinexfn) as rinexfn:
         info = rinexinfo(rinexfn)
@@ -128,7 +140,10 @@ def load(
         elif rinex_type == "clk":
             data = load_clk(rinexfn, use=use, tlim=tlim)
         elif rinex_type == "sp3":
-            return load_sp3(rinexfn, outfn, overwrite=overwrite)
+            data = select_product(load_sp3(rinexfn), "sp3", use=_normalize_use(use), tlim=tlim)
+            if outfn is not None:
+                write_dataset(data, outfn, group=None, overwrite=overwrite)
+            return data
         else:
             raise ValueError(f"unknown RINEX/SP3 file: {rinexfn}")
 
@@ -198,6 +213,8 @@ def rinexnav(
     xarray.Dataset
     """
     tlim = normalize_tlim(tlim)
+    outfn = Path(outfn).expanduser() if outfn is not None else None
+    check_destination(fn, outfn)
     if isinstance(fn, (str, Path)):
         fn = Path(fn).expanduser()
         if fn.suffix.lower() == ".nc":
@@ -205,7 +222,16 @@ def rinexnav(
                 raise ValueError("message_types requires a RINEX 4 navigation file")
             if records:
                 raise ValueError("records=True requires a RINEX navigation file")
-            return open_product(fn, group)
+            product = read_selected(
+                fn,
+                outfn,
+                group=group,
+                use=_normalize_use(use),
+                tlim=tlim,
+                overwrite=overwrite,
+            )
+            assert isinstance(product, xr.Dataset)
+            return product
 
     with probe_source(fn) as fn:
         info = rinexinfo(fn)
@@ -271,10 +297,23 @@ def rinexobs(
     :func:`rinexpy.obs3.rinexobs3`.
     """
     tlim = normalize_tlim(tlim)
+    outfn = Path(outfn).expanduser() if outfn is not None else None
+    check_destination(fn, outfn)
     if isinstance(fn, (str, Path)):
         fn = Path(fn).expanduser()
         if fn.suffix.lower() == ".nc":
-            return open_product(fn, group)
+            product = read_selected(
+                fn,
+                outfn,
+                group=group,
+                use=_normalize_use(use),
+                tlim=tlim,
+                overwrite=overwrite,
+                meas=meas,
+                interval=interval,
+            )
+            assert isinstance(product, xr.Dataset)
+            return product
 
     with probe_source(fn) as fn:
         info = rinexinfo(fn)
@@ -553,8 +592,8 @@ def _resolve_outfn(rinexfn: FileLike, out: Path | str | None) -> Path | None:
     if out_p.is_dir():
         if not isinstance(rinexfn, Path):
             raise ValueError("cannot infer output filename for in-memory input")
-        return out_p / (rinexfn.name + ".nc")
-    if out_p.suffix == ".nc":
+        return out_p / (rinexfn.name if rinexfn.suffix.lower() == ".nc" else rinexfn.name + ".nc")
+    if out_p.suffix.lower() == ".nc":
         return out_p
     raise ValueError(f"don't know how to handle out={out!r}")
 

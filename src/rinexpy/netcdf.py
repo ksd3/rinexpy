@@ -14,10 +14,15 @@ import json
 import logging
 import shutil
 from collections.abc import Mapping
+from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import numpy as np
 import xarray as xr
+
+from ._time import normalize_interval, observation_bounds
+from ._types import FileLike, MeasSelection
 
 log = logging.getLogger(__name__)
 
@@ -81,6 +86,11 @@ def netcdf_info(path: Path) -> dict:
 
 def open_products(path: Path) -> xr.Dataset | dict[str, xr.Dataset]:
     """Open all recognised products lazily, closing partial results on error."""
+    opened = _open_by_kind(path)
+    return next(iter(opened.values())) if len(opened) == 1 else opened
+
+
+def _open_by_kind(path: Path) -> dict[str, xr.Dataset]:
     entries = _catalog(path)
     if not entries:
         raise ValueError(f"no recognised rinexpy products in {path}")
@@ -93,8 +103,6 @@ def open_products(path: Path) -> xr.Dataset | dict[str, xr.Dataset]:
         for dataset in opened.values():
             dataset.close()
         raise
-    if len(opened) == 1:
-        return next(iter(opened.values()))
     return opened
 
 
@@ -106,6 +114,116 @@ def open_product(path: Path, group: str) -> xr.Dataset:
         if group in _GROUPS and _catalog(path).get(group.lower(), ("",))[0] is None:
             return xr.open_dataset(path)
         raise LookupError(f"group {group} not found in {path}: {exc}") from exc
+
+
+def check_destination(source: FileLike, path: Path | None) -> None:
+    """Protect a file used as both input and output, including aliases."""
+    if path is None:
+        return
+    name = source if isinstance(source, (str, Path)) else getattr(source, "name", None)
+    if isinstance(name, (str, Path)):
+        original = Path(name).expanduser()
+        if path.exists() and original.exists() and path.samefile(original):
+            raise ValueError(f"output would replace the input file {original}")
+
+
+def _time_indices(
+    ds: xr.Dataset, tlim: tuple[datetime, datetime] | None, spacing: timedelta | None
+) -> np.ndarray:
+    """Keep actual epochs, including any fractional nanoseconds from RINEX 4."""
+    ns = ds.time.values.astype("datetime64[ns]").view("i8")
+    extra = ds.coords.get("time_residual_ps")
+    ps = extra.values if extra is not None else np.zeros(ns.size, dtype=np.int16)
+    bounds = observation_bounds(tlim, resolution_ps=1)
+    indices = np.arange(ns.size)
+    if bounds:
+        (begin, first), (end, last) = (divmod(bound, 1000) for bound in bounds)
+        inside = ((ns > begin) | ((ns == begin) & (ps >= first))) & (
+            (ns < end) | ((ns == end) & (ps <= last))
+        )
+        indices = indices[inside]
+    if not spacing:
+        return indices
+    step = (spacing // timedelta(microseconds=1)) * 1_000_000
+    kept = []
+    next_ps = None
+    for i in indices:
+        stamp = int(ns[i]) * 1000 + int(ps[i])
+        if next_ps is None or stamp >= next_ps:
+            kept.append(i)
+            next_ps = stamp + step
+    return np.asarray(kept, dtype=np.intp)
+
+
+def select_product(
+    ds: xr.Dataset,
+    kind: str,
+    *,
+    use: set[str] | None,
+    tlim: tuple[datetime, datetime] | None,
+    meas: MeasSelection = None,
+    interval: float | int | timedelta | None = None,
+) -> xr.Dataset:
+    """Subset a product without reading unrelated measurement arrays."""
+    if use and "sv" in ds.coords and ds.sv.ndim == 1:
+        # SP3-a uses bare GPS satellite numbers.
+        labels = ds.sv.values.astype(str)
+        mask = [(s.isdigit() and "G" in use) or s[:1] in use for s in labels]
+        ds = ds.isel({ds.sv.dims[0]: np.flatnonzero(mask)})
+    spacing = normalize_interval(interval) if kind == "obs" else None
+    if (tlim or spacing) and "time" in ds.coords and ds.time.ndim == 1:
+        indices = _time_indices(ds, tlim, spacing)
+        ds = ds.isel({ds.time.dims[0]: indices})
+        if "time_offset" in ds.attrs and "receiver_clock_offset" in ds.coords:
+            ds = ds.assign_attrs(time_offset=ds.receiver_clock_offset.values.tolist())
+    if kind == "obs":
+        prefixes = (meas,) if isinstance(meas, str) else tuple(meas or ())
+        if prefixes and not prefixes[0].strip():
+            prefixes = ()
+        drop = []
+        for name, var in ds.data_vars.items():
+            systems = var.attrs.get("systems", "")
+            if (prefixes and not str(name).startswith(prefixes)) or (
+                use and systems and use.isdisjoint(systems)
+            ):
+                drop.append(name)
+        if drop:
+            ds = ds.drop_vars(drop)
+    return ds
+
+
+def read_selected(
+    source: Path,
+    out: Path | None,
+    *,
+    group: str | None = None,
+    use: set[str] | None,
+    tlim: tuple[datetime, datetime] | None,
+    overwrite: bool,
+    meas: MeasSelection = None,
+    interval: float | int | timedelta | None = None,
+) -> xr.Dataset | dict[str, xr.Dataset]:
+    """Filter a single group or an archive, retaining lazy file ownership."""
+    products = {group.lower(): open_product(source, group)} if group else _open_by_kind(source)
+    selected = {}
+    try:
+        for name, original in products.items():
+            kind = str(original.attrs.get("rinextype", name)).lower()
+            part = select_product(original, kind, use=use, tlim=tlim, meas=meas, interval=interval)
+            if part is not original:
+                part.set_close(original.close)
+            selected[name] = part
+        if out is not None:
+            _write_products(
+                {group or name.upper(): ds for name, ds in selected.items()},
+                out,
+                overwrite=overwrite,
+            )
+    except BaseException:
+        for dataset in products.values():
+            dataset.close()
+        raise
+    return next(iter(selected.values())) if len(selected) == 1 else selected
 
 
 def write_dataset(
