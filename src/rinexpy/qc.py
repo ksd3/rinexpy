@@ -786,6 +786,13 @@ def detect_slips(
     return report
 
 
+def _divergence_weight(f1: float, f2: float) -> float:
+    """Twice f2² / (f1² - f2²), keeping the small frequency difference explicit."""
+    _check_pair(f1, f2)
+    first, second = float(f1), float(f2)
+    return 2 * (second / (first - second)) / (1 + first / second)
+
+
 def mp1(
     p1_m: np.ndarray,
     l1_m: np.ndarray,
@@ -798,31 +805,38 @@ def mp1(
 
     ``MP1 = P1 - (1 + 2/(alpha - 1)) * L1 + (2/(alpha - 1)) * L2``
 
-    with ``alpha = (f1/f2)^2``. Cancels the geometric range, the
-    troposphere, and the satellite and receiver clocks. What's left is
-    the carrier-phase ambiguity (a constant between slips), a slow
-    ionospheric drift, and the code multipath + code noise.
+    with ``alpha = (f1/f2)^2``. Cancels the geometric range, clocks,
+    troposphere and first-order ionospheric terms. The result includes
+    carrier ambiguity, hardware biases, multipath and measurement noise.
+    The two phase terms can amplify noise on closely spaced carriers.
 
     Parameters
     ----------
     p1_m:
-        ``(n_epoch,)`` primary-frequency pseudorange in meters.
+        Primary-frequency pseudorange in meters.
     l1_m, l2_m:
-        ``(n_epoch,)`` carrier phase on the two frequencies, in meters
-        (cycles times the wavelength).
+        Carrier phase on the two frequencies, in meters (cycles times
+        the wavelength). All inputs must have the same shape.
     f1, f2:
         Frequencies in Hz. Defaults are GPS L1, L2.
 
     Returns
     -------
     ndarray
-        ``(n_epoch,)`` MP1 series, in meters.
+        MP1 in meters at each input sample.
     """
-    alpha = (f1 / f2) ** 2
-    k = 2.0 / (alpha - 1.0)
-    return (
-        np.asarray(p1_m, float) - (1.0 + k) * np.asarray(l1_m, float) + k * np.asarray(l2_m, float)
-    )
+    weight = _divergence_weight(f1, f2)
+    code, first, second = (np.asarray(x, dtype=float) for x in (p1_m, l1_m, l2_m))
+    if not code.shape == first.shape == second.shape:
+        raise ValueError("code and both phase arrays must match shape")
+    # Cancel the shared satellite distance before multiplying the phase
+    # difference. This also avoids allocating two weighted phase arrays.
+    with np.errstate(invalid="ignore"):
+        difference = first - second
+        difference *= weight
+        result = code - first
+        result -= difference
+    return result
 
 
 def mp2(
@@ -840,11 +854,7 @@ def mp2(
     with ``alpha = (f1/f2)^2``. Same cancellation properties as
     :func:`mp1` but on the second-frequency code.
     """
-    alpha = (f1 / f2) ** 2
-    k = 2.0 * alpha / (alpha - 1.0)
-    return (
-        np.asarray(p2_m, float) - k * np.asarray(l1_m, float) + (k - 1.0) * np.asarray(l2_m, float)
-    )
+    return mp1(p2_m, l2_m, l1_m, f1=f2, f2=f1)
 
 
 def multipath_rms(mp_m: np.ndarray, slips: np.ndarray | None = None) -> float:

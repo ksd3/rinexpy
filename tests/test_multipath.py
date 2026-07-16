@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
+
 import numpy as np
+import pytest
 from pytest import approx
 
 from rinexpy.qc import mp1, mp2, multipath_rms
@@ -123,3 +126,43 @@ def test_mp_formulae_match_expected_constants():
     k2 = 2.0 * alpha / (alpha - 1.0)
     expected_mp2 = p2[0] - k2 * l1[0] + (k2 - 1) * l2[0]
     assert mp2(p2, l1, l2)[0] == approx(expected_mp2, abs=1e-9)
+
+
+@pytest.mark.parametrize("f1,f2", [(_F_L1, _F_L2), (1176.45e6, 1191.795e6)])
+@pytest.mark.parametrize("method", [mp1, mp2])
+def test_multipath_precision_with_shared_range_and_close_carriers(method, f1, f2):
+    """Use decimal arithmetic to evaluate the original weighted range formula."""
+    code, first, second = 24000001.123, 24000062.952, 24000198.355
+    p, l1, l2, a, b = map(Decimal.from_float, (code, first, second, f1, f2))
+    alpha = (a / b) ** 2
+    if method is mp1:
+        k = 2 / (alpha - 1)
+        expected = p - (1 + k) * l1 + k * l2
+    else:
+        k = 2 * alpha / (alpha - 1)
+        expected = p - k * l1 + (k - 1) * l2
+    actual = method([code], [first], [second], f1=f1, f2=f2)
+    assert actual[0] == approx(float(expected), rel=0, abs=5e-12)
+
+
+def test_multipath_cancels_first_order_ionosphere_in_aligned_multisatellite_arrays():
+    distance = (2.2e7 + 100 * np.arange(30)).reshape(10, 3)
+    delay1 = np.linspace(1, 10, 30).reshape(distance.shape)
+    delay2 = delay1 * (_F_L1 / _F_L2) ** 2
+    phase1, phase2 = distance - delay1, distance - delay2
+    noise = np.sin(delay1)
+    arrays = [distance + delay1 + noise, distance + delay2 - noise, phase1, phase2]
+    snapshots = [values.copy() for values in arrays]
+    np.testing.assert_allclose(mp1(arrays[0], phase1, phase2), noise, rtol=0, atol=3e-8)
+    np.testing.assert_allclose(mp2(arrays[1], phase1, phase2), -noise, rtol=0, atol=3e-8)
+    np.testing.assert_equal(arrays, snapshots)
+
+
+@pytest.mark.parametrize("method", [mp1, mp2])
+def test_multipath_rejects_unintended_broadcasting_and_invalid_carriers(method):
+    values = np.arange(20)
+    with pytest.raises(ValueError, match="shape"):
+        method(values[:, None], values, values)
+    for f in [np.inf, np.nan, -500, 0, _F_L2, True]:
+        with pytest.raises(ValueError, match="frequencies"):
+            method(values, values, values, f1=f)
