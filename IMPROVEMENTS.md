@@ -168,6 +168,7 @@
 43. **Reduce cancellation in MP1 and MP2.** Form the common-range differences before weighting carrier phases. Against decimal arithmetic on simulated orbital ranges this reduced maximum GPS rounding error from 29 nanometres to below a picometre. This concerns numerical precision. Receiver and propagation errors remain. Mismatched shapes and invalid frequencies now fail before accidental array expansion.
 44. **Read satellite and receiver biases in Bias-SINEX.** Fixed-width decoding retains blank station fields, multiple blocks, units, slopes, time systems and open validity bounds. On the CODE MGEX product for 2024 day 100 it recovered all 7,479 entries including 705 satellite biases the old parser omitted. Gzip, bzip2, ZIP and Unix compress inputs also work.
 45. **Check cycle-slip flags against the input epochs.** The shared validator rejects transposed, truncated or shifted masks, including picosecond mismatches. This prevents resetting a different satellite or sample when observations have been sliced.
+46. **Protect observations when decimating from the command line.** `decimate` now requires a fresh NetCDF path, checks symbolic and hard links, preserves tracking indicators and reads just OBS from a mixed archive. Tests prove an existing archive and the RINEX input survive accidental reuse. `read` closes each product after printing it.
 
 ## Measurements and verification
 

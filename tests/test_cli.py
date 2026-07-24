@@ -65,3 +65,52 @@ def test_cli_convert(tmp_path):
 def test_cli_unknown_file_returns_error():
     rc = main(["read", "/no/such/file.10o"])
     assert rc == 1
+
+
+@pytest.mark.parametrize("kind", ["source", "symlink", "hardlink", "archive"])
+def test_decimate_protects_input_and_existing_products(tmp_path, kind):
+    import rinexpy as rp
+
+    pytest.importorskip("netCDF4")
+    source = tmp_path / "original.10o"
+    source.write_bytes(fixture("demo.10o").read_bytes())
+    out = tmp_path / "out.nc"
+    if kind == "source":
+        out = source
+    elif kind == "hardlink":
+        out.hardlink_to(source)
+    elif kind == "symlink":
+        out.symlink_to(source)
+    else:
+        rp.load(fixture("demo.10n"), out=out)
+        rp.load(fixture("demo.10o"), out=out)
+    old = out.read_bytes()
+    assert main(["decimate", str(source), "--interval", "60", "-o", str(out)]) == 1
+    assert out.read_bytes() == old
+    assert source.read_bytes() == fixture("demo.10o").read_bytes()
+
+
+@pytest.mark.parametrize("archive", [False, True])
+def test_decimate_writes_subset_from_rinex_or_mixed_archive(tmp_path, archive):
+    import rinexpy as rp
+
+    pytest.importorskip("netCDF4")
+    source = fixture("demo.10o")
+    if archive:
+        rp.load(source, out=tmp_path / "original.nc", useindicators=True)
+        source = tmp_path / "original.nc"
+        rp.load(fixture("demo.10n"), out=source)
+    out = tmp_path / "out.nc"
+    assert main(["decimate", str(source), "--interval", "60", "-o", str(out)]) == 0
+    with rp.load(out) as obs:
+        assert obs.sizes["time"] == 1 and "L1lli" in obs
+    if archive:
+        assert set(rp.rinexinfo(source)["rinextype"]) == {"nav", "obs"}
+
+
+@pytest.mark.parametrize("interval", ["-1", "0", "nan", "inf", "30"])
+def test_decimate_invalid_source_or_interval(tmp_path, interval):
+    out = tmp_path / "result.nc"
+    name = "demo.10n" if interval == "30" else "demo.10o"
+    assert main(["decimate", str(fixture(name)), "--interval", interval, "-o", str(out)]) == 1
+    assert not out.exists()

@@ -16,10 +16,13 @@ from __future__ import annotations
 
 import argparse
 import logging
+import math
 import sys
+from pathlib import Path
 
-from .api import batch_convert, gettime, load
+from .api import batch_convert, gettime, load, rinexobs
 from .headers import rinexheader
+from .netcdf import check_destination, write_dataset
 
 log = logging.getLogger(__name__)
 
@@ -187,7 +190,11 @@ def _cmd_read(ns: argparse.Namespace) -> int:
         interval=ns.interval,
         verbose=ns.verbose,
     )
-    print(data)
+    try:
+        print(data)
+    finally:
+        for ds in data.values() if isinstance(data, dict) else [data]:
+            ds.close()
     return 0
 
 
@@ -228,10 +235,11 @@ def _cmd_convert(ns: argparse.Namespace) -> int:
 
 def _cmd_spp(ns: argparse.Namespace) -> int:
     """Implement ``rinexpy spp`` — one-epoch single-point positioning."""
+    import numpy as np
+
     from .api import load
     from .keplerian import keplerian2ecef
     from .positioning import spp_solve
-    import numpy as np
     obs = load(ns.obs, use=ns.use)
     nav = load(ns.nav)
     pseudoranges_codes = [c for c in obs.data_vars if c.startswith("C1")]
@@ -282,14 +290,30 @@ def _cmd_splice(ns: argparse.Namespace) -> int:
     return 0
 
 
+def _new_observation_output(inputs: list[str], output: str) -> Path:
+    """Require a new destination, protecting all sources and prior results."""
+    path = Path(output).expanduser()
+    for source in inputs:
+        check_destination(source, path)
+    if path.exists() or path.is_symlink():
+        raise ValueError(f"{path} already exists. Choose a new output file")
+    if path.suffix.lower() != ".nc":
+        raise ValueError("choose a NetCDF output ending in .nc")
+    return path
+
+
 def _cmd_decimate(ns: argparse.Namespace) -> int:
-    """Implement ``rinexpy decimate`` — coarser cadence rewrite."""
-    from .api import load
-    ds = load(ns.file, interval=ns.interval)
-    from pathlib import Path
-    out = Path(ns.out).expanduser()
-    ds.to_netcdf(out)
-    print(f"wrote {out} ({ds.sizes.get('time', 0)} epochs)")
+    """Downsample OBS without replacing an input, archive, or unrelated output."""
+    if not math.isfinite(ns.interval) or ns.interval <= 0:
+        raise ValueError("decimation interval must be finite and positive")
+    out = _new_observation_output([ns.file], ns.out)
+    archive = Path(ns.file).suffix.lower() == ".nc"
+    reader = rinexobs if archive else load
+    with reader(ns.file, interval=ns.interval, useindicators=True) as ds:
+        if not archive and ds.attrs.get("rinextype") != "obs":
+            raise ValueError("decimate requires observation data")
+        write_dataset(ds, out, group="OBS")
+        print(f"wrote {out} ({ds.sizes.get('time', 0)} epochs)")
     return 0
 
 
