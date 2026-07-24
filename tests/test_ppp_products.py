@@ -345,6 +345,8 @@ def test_validate_satellites_shape_type_and_labels_of_slip_masks():
         {"G01": flags[:-1]},
         {"G01": flags.astype(float)},
         {"G01": labeled[::-1]},
+        {"G01": labeled.assign_coords(sv="G02")},
+        {"G01": labeled.assign_coords(time_residual_ps=("time", np.arange(16)))},
     ):
         with pytest.raises(ValueError, match="slip_masks"):
             ppp_solve(obs, sp3, clk, slip_masks=invalid)

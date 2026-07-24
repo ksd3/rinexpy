@@ -39,7 +39,7 @@ from typing import Any
 import numpy as np
 import xarray as xr
 
-from ._signals import SignalPair, phase_arcs, select_signals, signal_values
+from ._signals import SignalPair, phase_arcs, select_signals, signal_values, validated_slip_masks
 from .antex import _pcv_array, receiver_offset_enu
 from .clk import interpolate_clocks
 from .dcb import get_bias
@@ -502,22 +502,10 @@ def ppp_solve(
     if max_phase_gap is not None and (max_phase_gap <= 0 or not np.isfinite(max_phase_gap)):
         raise ValueError("max_phase_gap must be positive and finite")
     arcs = phase_arcs(subset, pairs, max_gap_s=max_phase_gap, phases=(l1, l2))
-    if slip_masks is not None:
-        unknown = set(slip_masks).difference(sv_labels)
-        if unknown:
-            raise ValueError(f"slip_masks for unknown satellites: {sorted(unknown)}")
-        for j, label in enumerate(gps_svs):
-            if label not in slip_masks:
-                continue
-            mask = slip_masks[label]
-            if isinstance(mask, xr.DataArray) and (
-                mask.dims != ("time",) or not np.array_equal(mask.time.values, obs.time.values)
-            ):
-                raise ValueError(f"slip_masks for {label} must be aligned with observation times")
-            flags = np.asarray(mask)
-            if flags.dtype.kind != "b" or flags.shape != (obs.sizes["time"],):
-                raise ValueError(f"slip_masks for {label} must provide one Boolean per input epoch")
-            arcs.start[:, j] |= flags[: len(times)]
+    masks = validated_slip_masks(obs, slip_masks, satellites=gps_svs)
+    for j, label in enumerate(gps_svs):
+        if label in masks:
+            arcs.start[:, j] |= masks[label][: len(times)]
     bias_keys = [
         (j, sv, choices[sv][0], choices[sv][1]) for j, sv in enumerate(gps_svs) if sv in choices
     ]
