@@ -144,3 +144,44 @@ def test_diff_scalars_nat_and_complex_values():
     assert delta[0]["a_value"] == 4 + 2j
     with pytest.raises(ValueError, match="tolerance"):
         diff_datasets(ds, ds, atol=np.inf)
+
+
+def test_validate_uses_file_cadence_and_detects_nonadjacent_duplicate_epochs(tmp_path):
+    import numpy as np
+    import xarray as xr
+
+    pytest.importorskip("netCDF4")
+    path = tmp_path / "obs.nc"
+    times = np.datetime64("2025-01-01") + np.array([0, 0, 120, 0], dtype="timedelta64[s]")
+    xr.Dataset(
+        {"C1C": ("time", [0.0, 1.0, 2.0, 3.0])},
+        coords={"time": times, "time_residual_ps": ("time", [1, 2, 1, 2])},
+        attrs={"rinextype": "obs", "interval": 30.0},
+    ).to_netcdf(path)
+    report = validate_file(path)
+    assert report["ok"]
+    assert report["gap_threshold_seconds"] == 45
+    assert report["gap_count"] == 1
+    assert report["out_of_order_count"] == 1
+    assert report["duplicate_count"] == 1
+
+
+def test_validate_multi_product_prefers_obs(tmp_path):
+    pytest.importorskip("netCDF4")
+    path = tmp_path / "archive.nc"
+    rp.load(fixture("demo.10n"), path)
+    rp.load(fixture("demo.10o"), path)
+    report = validate_file(path)
+    assert report["product"] == "obs" and report["n_epochs"] == 2
+
+
+def test_validate_nav_groups_satellites_and_epochs_separately():
+    report = validate_file(fixture("demo.10n"))
+    assert report["ok"]
+    assert report["n_epochs"] == 1 and report["n_sv"] == 2
+    assert report["duplicate_count"] == 0
+
+
+def test_validate_sp3_accepts_letter_version():
+    report = validate_file(fixture("example1.sp3a"))
+    assert report["ok"] and report["n_epochs"] == 3

@@ -174,6 +174,7 @@
 48. **Apply aligned slip masks during PPP.** The static solver shares the QC validator. A mask from another satellite or another fractional epoch can no longer silently reset a valid tracking arc.
 49. **Join files without scrambling time.** `concat_files` sorts by epoch and any extra picoseconds, keeps the first exact duplicate, aligns clock and power metadata and closes source archives. The previously broken `splice` command preserves tracking indicators and rejects unreadable inputs, mixed products, incompatible station markers and occupied outputs. It can select OBS from a mixed archive.
 50. **Detect differences that matter at GNSS ranges.** `diff_datasets` now compares dimensions, coordinates and values exactly by default. The previous relative tolerance could hide 25 m on a 25,000 km range. Users can opt into numerical tolerances for measurements. Finding the first mismatch no longer builds an index for every mismatch.
+51. **Find receiver gaps and repeated timestamps.** `validate_file` compares sample gaps with the declared cadence where available, counts backward steps and distinguishes additional picoseconds. Navigation reports group by satellite and epoch to avoid treating simultaneous broadcasts from different satellites as duplicates. SP3 version letters and multi-product NetCDF archives also work.
 
 ## Measurements and verification
 

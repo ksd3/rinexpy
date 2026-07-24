@@ -38,12 +38,16 @@ def validate_file(fn: Path | str) -> dict[str, Any]:
         Additional keys for the file kind: ``n_epochs``, ``n_sv``,
         ``time_first``, ``time_last``, ``interval_seconds``,
         ``gap_count`` (epochs farther apart than 1.5x interval),
-        ``duplicate_count`` (per-SV duplicate-time records).
+        ``duplicate_count`` (repeated epochs, or repeated satellite and
+        timestamp pairs for record-oriented NAV), ``out_of_order_count``.
+        For a multi-product archive the report covers the first available
+        time series, preferring OBS and then NAV. Multiple navigation
+        messages can legitimately have the same satellite and epoch.
     """
     out: dict[str, Any] = {"ok": True, "warnings": []}
     try:
         info = rinexinfo(fn)
-        hdr = rinexheader(fn)
+        hdr = info if info["rinextype"] == "sp3" else rinexheader(fn)
     except (ValueError, OSError, LookupError) as e:
         out["ok"] = False
         out["warnings"].append(f"header parse failed: {e}")
@@ -57,35 +61,86 @@ def validate_file(fn: Path | str) -> dict[str, Any]:
             out["warnings"].append(f"declared Nobs ({declared_n_obs}) != #fields ({actual})")
 
     try:
-        ds = load(fn)
-    except (ValueError, OSError) as e:
+        products = load(fn, records=info["rinextype"] == "nav")
+        try:
+            if isinstance(products, dict):
+                selected = next(
+                    (
+                        key
+                        for key in ("obs", "nav", *products)
+                        if key in products and "time" in products[key].coords
+                    ),
+                    None,
+                )
+                if selected is None:
+                    out["warnings"].append("no time axis in parsed data")
+                    return out
+                out["product"] = selected
+                ds = products[selected]
+            else:
+                ds = products
+            _validate_time_axis(ds, out)
+        finally:
+            for ds in products.values() if isinstance(products, dict) else [products]:
+                ds.close()
+    except (ValueError, LookupError, OSError) as e:
         out["ok"] = False
         out["warnings"].append(f"data parse failed: {e}")
-        return out
+    return out
 
-    if isinstance(ds, dict):
-        ds = ds.get("obs") or ds.get("nav")
-    if not isinstance(ds, xr.Dataset) or "time" not in ds.coords:
+
+def _validate_time_axis(ds: xr.Dataset, out: dict[str, Any]) -> None:
+    """Separate repeated broadcasts from missing or unordered observations."""
+    if "time" not in ds.coords:
         out["warnings"].append("no time axis in parsed data")
-        return out
-
+        return
     times = ds.time.values
-    out["n_epochs"] = int(times.size)
+    if times.ndim != 1 or times.dtype.kind != "M" or np.isnat(times).any():
+        raise ValueError("expected valid timestamps on a one-dimensional axis")
     if "sv" in ds.coords:
-        out["n_sv"] = int(ds.sv.size)
+        out["n_sv"] = int(np.unique(ds.sv.values).size)
+    ps = np.zeros(times.size, dtype=np.int64)
+    if "time_residual_ps" in ds.coords:
+        ps = ds.time_residual_ps.values.astype(np.int64)
+        if ps.shape != times.shape or np.any((ps < 0) | (ps > 999)):
+            raise ValueError("invalid time_residual_ps coordinate")
+
+    if ds.time.dims == ("record",) and "sv" in ds.coords:
+        svs = ds.sv.values
+        order = np.lexsort((svs, times))
+        duplicate = (times[order[1:]] == times[order[:-1]]) & (svs[order[1:]] == svs[order[:-1]])
+        times = np.unique(times)
+        ps = np.zeros(times.size, dtype=np.int64)
+    else:
+        order = np.lexsort((ps, times))
+        duplicate = (times[order[1:]] == times[order[:-1]]) & (ps[order[1:]] == ps[order[:-1]])
+    diffs = np.diff(times) / np.timedelta64(1, "s") + np.diff(ps) * 1e-12
+    out["n_epochs"] = int(times.size)
+    out["duplicate_count"] = int(np.count_nonzero(duplicate))
+    out["out_of_order_count"] = int(np.count_nonzero(diffs < 0))
     if times.size:
         out["time_first"] = str(times[0])
         out["time_last"] = str(times[-1])
-    if times.size > 1:
-        diffs = np.diff(times) / np.timedelta64(1, "s")
-        median = float(np.median(diffs))
-        out["interval_seconds"] = median
-        if median > 0:
-            gaps = int(np.sum(diffs > 1.5 * median))
-            out["gap_count"] = gaps
-            if gaps:
-                out["warnings"].append(f"{gaps} time gap(s) larger than 1.5x interval")
-    return out
+    else:
+        out["warnings"].append("no epochs in parsed data")
+    if out["duplicate_count"]:
+        out["warnings"].append(f"{out['duplicate_count']} repeated epoch or broadcast pair(s)")
+    if out["out_of_order_count"]:
+        out["warnings"].append(f"{out['out_of_order_count']} backward time step(s)")
+
+    positive = diffs[diffs > 0]
+    cadence = float(ds.attrs.get("interval", np.nan))
+    if positive.size:
+        out["interval_seconds"] = float(np.median(positive))
+        if not np.isfinite(cadence) or cadence <= 0:
+            cadence = out["interval_seconds"]
+    out["gap_count"] = 0
+    if np.isfinite(cadence) and cadence > 0:
+        out["gap_threshold_seconds"] = 1.5 * cadence
+        gaps = int(np.count_nonzero(diffs > 1.5 * cadence))
+        out["gap_count"] = gaps
+        if gaps:
+            out["warnings"].append(f"{gaps} time gap(s) larger than 1.5x interval")
 
 
 def concat_files(
