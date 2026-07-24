@@ -130,3 +130,20 @@ def test_convert_reports_partial_success_and_keeps_valid_results(tmp_path):
     assert main(["convert", str(tmp_path), "*.10o", "-o", str(target), "-j", "2"]) == 1
     assert (target / "ok.10o.nc").is_file()
     assert not (target / "bad.10o.nc").exists()
+
+
+def test_splice_preserves_observations_and_never_writes_partial_results(tmp_path):
+    import rinexpy as rp
+
+    pytest.importorskip("netCDF4")
+    source = str(fixture("demo.10o"))
+    out = tmp_path / "merged.nc"
+    assert main(["splice", source, str(tmp_path / "missing"), "-o", str(out)]) == 1
+    assert main(["splice", source, str(fixture("demo.10n")), "-o", str(out)]) == 1
+    assert not out.exists()
+    assert main(["splice", source, source, "-o", str(out)]) == 0
+    with rp.load(out) as merged:
+        assert merged.equals(rp.load(source, useindicators=True))
+    original = out.read_bytes()
+    assert main(["splice", source, "-o", str(out)]) == 1
+    assert original == out.read_bytes()

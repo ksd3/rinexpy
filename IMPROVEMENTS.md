@@ -172,6 +172,7 @@
 46. **Protect observations when decimating from the command line.** `decimate` now requires a fresh NetCDF path, checks symbolic and hard links, preserves tracking indicators and reads just OBS from a mixed archive. Tests prove an existing archive and the RINEX input survive accidental reuse. `read` closes each product after printing it.
 47. **Handle real station directory trees in batch conversion.** Output folders are created on demand and keep relative station paths. Workers cannot race over duplicate destinations. Writes to one archive are serialized, and NetCDF inputs close in their worker. The CLI returns failure on empty matches or partial conversions. Python callers can opt into the same check with `raise_on_error=True`.
 48. **Apply aligned slip masks during PPP.** The static solver shares the QC validator. A mask from another satellite or another fractional epoch can no longer silently reset a valid tracking arc.
+49. **Join files without scrambling time.** `concat_files` sorts by epoch and any extra picoseconds, keeps the first exact duplicate, aligns clock and power metadata and closes source archives. The previously broken `splice` command preserves tracking indicators and rejects unreadable inputs, mixed products, incompatible station markers and occupied outputs. It can select OBS from a mixed archive.
 
 ## Measurements and verification
 

@@ -64,3 +64,50 @@ def test_concat_two_copies(tmp_path):
 def test_concat_no_files_raises():
     with pytest.raises(ValueError):
         concat_files([])
+
+
+def test_concat_orders_epochs_across_reversed_files_and_keeps_first_duplicate(tmp_path):
+    import numpy as np
+
+    pytest.importorskip("netCDF4")
+    ds = rp.load(fixture("demo.10o"))
+    late = ds.isel(time=[1]).copy(deep=True)
+    late["L1"][:] = 1.5
+    late.coords["epoch_flag"] = ("time", [1])
+    late.coords["receiver_clock_offset"] = ("time", [0.25])
+    path = tmp_path / "late.nc"
+    late.to_netcdf(path)
+    joined = concat_files([path, fixture("demo.10o")])
+    np.testing.assert_array_equal(joined.time, ds.time)
+    np.testing.assert_array_equal(joined.epoch_flag, [0, 1])
+    np.testing.assert_array_equal(joined.receiver_clock_offset, [-0.12345, 0.25])
+    np.testing.assert_array_equal(joined.L1.isel(time=1), 1.5)
+    assert joined.attrs["time_offset"] == [-0.12345, 0.25]
+
+
+def test_concat_retains_distinct_picoseconds(tmp_path):
+    import numpy as np
+
+    pytest.importorskip("netCDF4")
+    ds = rp.load(fixture("demo.10o")).isel(time=[0])
+    paths = []
+    for i, ps in enumerate([500, None, 7, 500]):
+        paths.append(tmp_path / f"{i}.nc")
+        part = ds.copy(deep=True)
+        if ps is not None:
+            part.coords["time_residual_ps"] = ("time", [ps])
+        part["C1"][:] = i
+        part.to_netcdf(paths[-1])
+    joined = concat_files(paths)
+    np.testing.assert_array_equal(joined.time_residual_ps, [0, 7, 500])
+    np.testing.assert_array_equal(joined.C1.isel(sv=0), [1, 2, 0])
+
+
+def test_concat_rejects_mixed_file_types_and_conflicting_station(tmp_path):
+    with pytest.raises(ValueError, match="rinextype"):
+        concat_files([fixture("demo.10o"), fixture("demo.10n")])
+    pytest.importorskip("netCDF4")
+    path = tmp_path / "unrelated.nc"
+    rp.load(fixture("demo.10o")).assign_attrs(marker_name="ELSE").to_netcdf(path)
+    with pytest.raises(ValueError, match="marker_name"):
+        concat_files([path, fixture("demo.10o")], strict=True)

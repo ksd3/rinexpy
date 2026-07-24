@@ -93,6 +93,9 @@ def concat_files(
     files: Iterable[Path | str],
     *,
     dim: str = "time",
+    strict: bool = False,
+    useindicators: bool = False,
+    product: str | None = None,
 ) -> xr.Dataset:
     """Concatenate multiple parsed RINEX files along ``dim``.
 
@@ -104,6 +107,12 @@ def concat_files(
         parse are logged and skipped.
     dim:
         Dimension to concatenate along. Default ``"time"``.
+    strict:
+        Fail on any unreadable input or mismatched observation station.
+    useindicators:
+        Keep tracking indicators when reading RINEX observations.
+    product:
+        Select a product such as ``"obs"`` from multi-product archives.
 
     Returns
     -------
@@ -117,22 +126,79 @@ def concat_files(
         If no file was successfully parsed.
     """
     parts: list[xr.Dataset] = []
+    if product is not None:
+        product = product.lower()
     for f in files:
         try:
-            ds = load(f)
-        except (ValueError, OSError) as e:
+            loaded = load(f, useindicators=useindicators)
+            try:
+                if isinstance(loaded, dict):
+                    if product is None or product not in loaded:
+                        raise ValueError(f"{f}: select one of {sorted(loaded)} using product=")
+                    ds = loaded[product]
+                else:
+                    ds = loaded
+                if product is not None and ds.attrs.get("rinextype", product) != product:
+                    raise ValueError(f"{f}: expected a {product} file")
+                if dim not in ds.dims:
+                    raise ValueError(f"{f}: missing dimension {dim}")
+                parts.append(ds.load())
+            finally:
+                for source in loaded.values() if isinstance(loaded, dict) else [loaded]:
+                    source.close()
+        except (ValueError, LookupError, OSError) as e:
+            if strict:
+                raise
             log.warning("%s: %s", f, e)
-            continue
-        if isinstance(ds, xr.Dataset):
-            parts.append(ds)
     if not parts:
         raise ValueError("no parseable files to concatenate")
 
-    combined = xr.concat(parts, dim=dim, join="outer", combine_attrs="drop_conflicts")
+    metadata = ["rinextype", "time_system"]
+    if strict and dim == "time":
+        metadata.extend(("marker_name", "marker_number"))
+    for attr in metadata:
+        labels = {str(p.attrs[attr]).strip() for p in parts if p.attrs.get(attr)}
+        if len(labels) > 1:
+            raise ValueError(f"conflicting {attr} values: {sorted(labels)}")
+
+    # Optional coordinates must exist on each segment before xarray can join
+    # them. Absent clock offsets are unknown. An omitted flag means normal.
+    if dim == "time":
+        for name, fill in (
+            ("time_residual_ps", 0),
+            ("epoch_flag", 0),
+            ("receiver_clock_offset", np.nan),
+        ):
+            template = next((p[name] for p in parts if name in p.coords), None)
+            if template is not None:
+                for part in parts:
+                    if name not in part.coords:
+                        values = np.full(part.sizes["time"], fill, dtype=template.dtype)
+                        part.coords[name] = ("time", values, template.attrs)
+
+    combined = xr.concat(
+        parts,
+        dim=dim,
+        join="outer",
+        combine_attrs="drop_conflicts",
+        coords="minimal",
+        data_vars="all",
+        compat="equals",
+    )
     if dim in combined.coords:
-        # Dedup along the join axis, keeping the first occurrence.
-        _, idx = np.unique(combined[dim].values, return_index=True)
-        combined = combined.isel({dim: np.sort(idx)})
+        values = combined[dim].values
+        if not np.all(values[1:] > values[:-1]):
+            if dim == "time" and "time_residual_ps" in combined.coords:
+                # lexsort is stable, preserving the first input at exact ties.
+                ps = combined.time_residual_ps.values
+                idx = np.lexsort((ps, values))
+                distinct = (values[idx[1:]] != values[idx[:-1]]) | (ps[idx[1:]] != ps[idx[:-1]])
+                idx = idx[np.r_[True, distinct]]
+            else:
+                _, idx = np.unique(values, return_index=True)
+            combined = combined.isel({dim: idx})
+    if dim == "time" and "receiver_clock_offset" in combined.coords:
+        combined.attrs["time_offset"] = combined.receiver_clock_offset.values.tolist()
     return combined
 
 

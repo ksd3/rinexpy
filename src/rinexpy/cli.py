@@ -122,7 +122,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_splice.add_argument("files", nargs="+",
                           help="input files (sorted by epoch)")
     p_splice.add_argument("-o", "--out", required=True,
-                          help="output path (.nc or NetCDF)")
+                          help="new NetCDF path (.nc)")
 
     # Decimate: down-sample to a coarser cadence.
     p_dec = sub.add_parser("decimate",
@@ -286,8 +286,10 @@ def _cmd_ppp(ns: argparse.Namespace) -> int:
 def _cmd_splice(ns: argparse.Namespace) -> int:
     """Implement ``rinexpy splice`` — concatenate OBS files along time."""
     from .tools import concat_files
-    out = concat_files(*ns.files, outpath=ns.out)
-    print(f"wrote {out}")
+    out = _new_observation_output(ns.files, ns.out)
+    ds = concat_files(ns.files, strict=True, useindicators=True, product="obs")
+    write_dataset(ds, out, group="OBS")
+    print(f"wrote {out} ({ds.sizes['time']} epochs)")
     return 0
 
 
