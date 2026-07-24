@@ -111,3 +111,36 @@ def test_concat_rejects_mixed_file_types_and_conflicting_station(tmp_path):
     rp.load(fixture("demo.10o")).assign_attrs(marker_name="ELSE").to_netcdf(path)
     with pytest.raises(ValueError, match="marker_name"):
         concat_files([path, fixture("demo.10o")], strict=True)
+
+
+def test_diff_coordinates_dimensions_and_absolute_tolerance():
+    import numpy as np
+    import xarray as xr
+
+    ds = xr.Dataset(
+        {"C1C": (("time", "sv"), [[25e6, np.nan], [25e6, 25e6]])},
+        coords={"time": [1, 2], "sv": ["G01", "G02"], "offset": ("time", [1.0, np.nan])},
+    )
+    perturbed = ds.assign(C1C=ds.C1C + 0.001)
+    delta = diff_datasets(ds, perturbed)["differences"]
+    assert delta[0]["var"] == "C1C"
+    assert delta[0]["first_at"] == (0, 0) and delta[0]["n_mismatch"] == 3
+    assert diff_datasets(ds, perturbed, atol=0.002)["equal"]
+    shifted = ds.assign_coords(sv=["G02", "G01"], offset=ds.offset + 0.001)
+    delta = diff_datasets(ds, shifted, atol=1)["differences"]
+    assert {entry["var"] for entry in delta} == {"sv", "offset"}
+    assert diff_datasets(ds, ds.transpose())["differences"][0]["reason"] == "dims"
+    assert not diff_datasets(ds, ds.drop_vars("offset"))["equal"]
+
+
+def test_diff_scalars_nat_and_complex_values():
+    import numpy as np
+    import xarray as xr
+
+    ds = xr.Dataset({"frequency": 4 + 2j, "stamp": np.datetime64("NaT", "ns")})
+    assert diff_datasets(ds, ds)["equal"]
+    delta = diff_datasets(ds, ds.assign(frequency=4 + 1j))["differences"]
+    assert delta[0]["first_at"] == ()
+    assert delta[0]["a_value"] == 4 + 2j
+    with pytest.raises(ValueError, match="tolerance"):
+        diff_datasets(ds, ds, atol=np.inf)

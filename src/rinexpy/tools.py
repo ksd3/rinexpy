@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterable
-from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -206,68 +205,79 @@ def diff_datasets(
     a: xr.Dataset,
     b: xr.Dataset,
     *,
-    rtol: float = 1e-6,
-    atol: float = 1e-9,
+    rtol: float = 0.0,
+    atol: float = 0.0,
 ) -> dict[str, Any]:
-    """Find the first per-variable difference between two parsed datasets.
+    """Compare xarray coordinates, dimensions and measurements in storage order.
 
     Parameters
     ----------
     a, b:
-        Datasets to compare.
+        Datasets to compare. Attributes and encodings are ignored.
     rtol, atol:
-        ``numpy.allclose`` tolerances for float comparisons.
+        Non-negative relative and absolute tolerances for floating-point
+        data. Both default to zero because a relative tolerance of 1e-6
+        permits a 20 m error on a typical GPS pseudorange. Coordinates
+        are always compared exactly. Corresponding NaN and NaT values
+        match.
 
     Returns
     -------
     dict
-        ``{"equal": bool, "differences": list[dict]}`` where each
-        difference dict has ``var``, ``reason``, optional ``where``.
+        ``equal`` and a list of ``differences`` with variable name, reason
+        and, when shapes agree, mismatch count and first divergent cell.
     """
-    out: dict[str, Any] = {"equal": True, "differences": []}
-    a_vars = set(a.data_vars)
-    b_vars = set(b.data_vars)
-    if a_vars != b_vars:
-        out["equal"] = False
-        out["differences"].append(
-            {
-                "var": None,
-                "reason": "different data_vars",
-                "only_in_a": sorted(a_vars - b_vars),
-                "only_in_b": sorted(b_vars - a_vars),
-            }
-        )
-    for v in sorted(a_vars & b_vars):
-        if a[v].shape != b[v].shape:
-            out["equal"] = False
-            out["differences"].append(
-                {"var": v, "reason": "shape", "a": a[v].shape, "b": b[v].shape}
+    if not np.isfinite([rtol, atol]).all() or min(rtol, atol) < 0:
+        raise ValueError("comparison tolerances must be finite and non-negative")
+    differences: list[dict[str, Any]] = []
+    for group, left, right in (
+        ("coords", set(a.coords), set(b.coords)),
+        ("data_vars", set(a.data_vars), set(b.data_vars)),
+    ):
+        if left != right:
+            differences.append(
+                {
+                    "var": None,
+                    "reason": f"different {group}",
+                    "only_in_a": sorted(left - right, key=str),
+                    "only_in_b": sorted(right - left, key=str),
+                }
             )
-            continue
-        av = a[v].values
-        bv = b[v].values
-        if av.dtype.kind in "fc" and bv.dtype.kind in "fc":
-            close = np.isclose(av, bv, rtol=rtol, atol=atol, equal_nan=True)
-        else:
-            close = av == bv
-        if not close.all():
-            out["equal"] = False
-            mismatches = np.argwhere(~close)
-            first = tuple(int(x) for x in mismatches[0])
-            out["differences"].append(
+        for v in sorted(left & right, key=str):
+            avar, bvar = a[v], b[v]
+            if avar.dims != bvar.dims:
+                differences.append({"var": v, "reason": "dims", "a": avar.dims, "b": bvar.dims})
+                continue
+            if avar.shape != bvar.shape:
+                differences.append({"var": v, "reason": "shape", "a": avar.shape, "b": bvar.shape})
+                continue
+            av, bv = avar.values, bvar.values
+            if av.dtype.kind in "fc" and bv.dtype.kind in "fc":
+                if group == "data_vars" and (rtol or atol):
+                    close = np.isclose(av, bv, rtol=rtol, atol=atol, equal_nan=True)
+                else:
+                    close = (av == bv) | (np.isnan(av) & np.isnan(bv))
+            elif av.dtype.kind in "mM" and av.dtype.kind == bv.dtype.kind:
+                close = (av == bv) | (np.isnat(av) & np.isnat(bv))
+            else:
+                close = av == bv
+            if np.all(close):
+                continue
+            # Avoid materializing one multi-dimensional index per bad
+            # sample, particularly when an entire daily array differs.
+            different = np.logical_not(close)
+            first = tuple(int(i) for i in np.unravel_index(np.argmax(different), av.shape))
+            differences.append(
                 {
                     "var": v,
                     "reason": "value",
-                    "n_mismatch": int((~close).sum()),
+                    "n_mismatch": int(np.count_nonzero(different)),
                     "first_at": first,
-                    "a_value": float(av[first]) if av.dtype.kind in "fc" else av[first],
-                    "b_value": float(bv[first]) if bv.dtype.kind in "fc" else bv[first],
+                    "a_value": av[first],
+                    "b_value": bv[first],
                 }
             )
-    return out
+    return {"equal": not differences, "differences": differences}
 
 
 __all__ = ["concat_files", "diff_datasets", "validate_file"]
-
-
-_ = timedelta  # kept for symmetry with other modules

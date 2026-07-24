@@ -54,17 +54,11 @@ def test_diff_datasets_matches_self():
 
 
 def test_diff_datasets_flags_perturbation():
-    """A 1 cm perturbation to one variable is detected when rtol is tight.
-
-    The default ``rtol=1e-6`` is misleading for GNSS code observables: with
-    pseudoranges around 2.5e7 m it allows ~25 m of relative tolerance and
-    a 1 cm perturbation slips through. Tightening with ``rtol=0`` and an
-    absolute tolerance well below the perturbation catches it.
-    """
+    """A 1 cm perturbation on a roughly 25,000 km pseudorange must be visible."""
     src = rp.load(_RINEX3_OBS)
     other = src.copy(deep=True)
     other["C1C"] = other["C1C"] + 0.01
-    result = diff_datasets(src, other, rtol=0.0, atol=1e-6)
+    result = diff_datasets(src, other)
     assert result.get("equal") is False
     diffs = result.get("differences", [])
     assert any("C1C" in str(d) for d in diffs), (
