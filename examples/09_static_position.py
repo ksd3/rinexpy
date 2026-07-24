@@ -8,7 +8,12 @@ Example using 19 July 2018 and overlapping IGS products for GPS week 2010
         --antex igs14.atx --sinex igs18p20104.ssc.Z --compare
 
 Use several station files from the same day and add --tro cod20104.tro.Z
-for the zenith comparison. The CODE legacy product lacks a time-system
+for the zenith comparison. Try --adaptive-slips --max-gf-step-m 0.5
+--wind-up to compare with guarded cycle slip detection and carrier
+phase wind-up. The step threshold depends on cadence and ionospheric
+conditions. It is a sensitivity test, not a universal cutoff.
+
+The CODE legacy product lacks a time-system
 declaration. This example compares identical epoch labels assuming GPS
 time throughout. Verify time systems, frame, monument and antenna setup.
 The daily station positions and orbits are related products. Differences
@@ -26,6 +31,7 @@ import numpy as np
 
 import rinexpy as rp
 from rinexpy.geodesy import ecef_to_enu
+from rinexpy.qc import detect_slips
 
 
 def main() -> None:
@@ -41,7 +47,12 @@ def main() -> None:
         "--compare", action="store_true", help="Also run without wet estimation and offsets"
     )
     parser.add_argument("--no-prior", action="store_true", help="Initialize with code measurements")
+    parser.add_argument("--wind-up", action="store_true", help="Correct carrier phase wind-up")
+    parser.add_argument("--adaptive-slips", action="store_true", help="Check for unreported slips")
+    parser.add_argument("--max-gf-step-m", type=float, help="Optional geometry-free step limit")
     args = parser.parse_args()
+    if args.max_gf_step_m is not None and not args.adaptive_slips:
+        parser.error("--max-gf-step-m requires --adaptive-slips")
 
     # Reuse orbits, clocks and calibrations for all stations.
     orbit = rp.stitch_sp3(*args.orbits, mask_missing=True)
@@ -92,6 +103,15 @@ def main() -> None:
                     zip(trop.time.values, trop.ztd.sel(station=site).values, strict=True)
                 )
 
+            masks = None
+            if args.adaptive_slips:
+                masks = detect_slips(
+                    obs,
+                    bands=(1, 2),
+                    adaptive=True,
+                    as_mask=True,
+                    max_gf_step_m=args.max_gf_step_m,
+                )["slips_by_sv"]
             for mode in modes:
                 fix = rp.ppp_solve(
                     obs,
@@ -101,6 +121,8 @@ def main() -> None:
                     antenna=None if mode == "basic" else antenna,
                     apply_marker_offset=mode != "basic",
                     estimate_zwd=mode == "wet",
+                    apply_wind_up=args.wind_up,
+                    slip_masks=masks,
                 )
                 enu = ecef_to_enu(fix["position"], reference)
                 distance = float(np.linalg.norm(enu))
