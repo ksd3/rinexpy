@@ -228,8 +228,9 @@ def _cmd_convert(ns: argparse.Namespace) -> int:
         fast=ns.fast,
         verbose=ns.verbose,
         workers=ns.workers,
+        raise_on_error=True,
     )
-    print(f"wrote {len(written)} file(s)")
+    print(f"wrote {len(set(written))} file(s)")
     return 0
 
 

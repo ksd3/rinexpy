@@ -389,6 +389,7 @@ def batch_convert(
     verbose: bool = False,
     fast: bool = True,
     workers: int | None = None,
+    raise_on_error: bool = False,
 ) -> list[Path]:
     """Convert every file in ``path`` matching ``glob`` to NetCDF in ``out``.
 
@@ -403,14 +404,18 @@ def batch_convert(
     glob:
         Filename glob pattern (e.g. ``"*o"`` or ``"*.rnx.gz"``).
     out:
-        Output directory or single output file. If a directory, each input's
-        basename + ``.nc`` is used.
+        Directory to create as needed, or a single ``.nc`` archive.
+        Relative subdirectories are kept and ``.nc`` is added once.
+        A shared archive is written serially, one distinct product per group.
     use, tlim, useindicators, meas, verbose, fast:
         Forwarded to :func:`load`.
     workers:
         Number of worker processes. ``None`` (default) or ``1`` runs serially
         in this process. ``> 1`` spawns a ``multiprocessing.Pool`` and
         converts files concurrently. ``0`` or negative means "use all CPUs".
+    raise_on_error:
+        Raise ValueError after processing if any files failed or none matched.
+        The default logs individual failures and returns successful paths.
 
     Returns
     -------
@@ -418,25 +423,40 @@ def batch_convert(
         Paths that were written, in input order. Files that errored are
         omitted (and the error is logged).
     """
-    path = Path(path).expanduser()
-    out_p = Path(out).expanduser()
-    files = sorted(f for f in path.glob(glob) if f.is_file())
+    import multiprocessing as mp
+    import os
+    from functools import partial
 
-    if workers is None or workers == 1:
-        return _batch_serial(
-            files,
-            out_p,
-            use=use,
-            tlim=tlim,
-            useindicators=useindicators,
-            meas=meas,
-            verbose=verbose,
-            fast=fast,
-        )
-    return _batch_parallel(
-        files,
-        out_p,
-        workers=workers,
+    path = Path(path).expanduser()
+    if not path.is_dir():
+        raise NotADirectoryError(f"input directory does not exist or is not a directory: {path}")
+    if ".." in Path(glob).parts:
+        raise ValueError("input glob must stay inside the source directory")
+    files = sorted(f for f in path.glob(glob) if f.is_file())
+    if not files:
+        if raise_on_error:
+            raise ValueError(f"no files matching {glob!r} in {path}")
+        return []
+
+    out_p = Path(out).expanduser()
+    archive = not out_p.is_dir() and out_p.suffix.lower() == ".nc"
+    jobs = []
+    sources = {p.resolve() for p in files}
+    destinations: set[Path] = set()
+    for fn in files:
+        target = out_p if archive else out_p / fn.relative_to(path).parent / _netcdf_name(fn)
+        resolved = target.resolve()
+        if resolved in sources:
+            raise ValueError(f"output would replace an input file: {target}")
+        if not archive and resolved in destinations:
+            raise ValueError(f"multiple inputs would write to {target}")
+        destinations.add(resolved)
+        jobs.append((fn, target))
+
+    for parent in {target.parent for _, target in jobs}:
+        parent.mkdir(parents=True, exist_ok=True)
+    convert = partial(
+        _convert_one,
         use=use,
         tlim=tlim,
         useindicators=useindicators,
@@ -444,109 +464,37 @@ def batch_convert(
         verbose=verbose,
         fast=fast,
     )
-
-
-def _batch_serial(
-    files: list[Path],
-    out_p: Path,
-    *,
-    use,
-    tlim,
-    useindicators,
-    meas,
-    verbose,
-    fast,
-) -> list[Path]:
-    """Convert ``files`` to NetCDF one after another in this process.
-
-    Used by :func:`batch_convert` when ``workers in {None, 1}``.
-    """
-    written: list[Path] = []
-    for fn in files:
-        result = _convert_one(
-            fn,
-            out_p,
-            use=use,
-            tlim=tlim,
-            useindicators=useindicators,
-            meas=meas,
-            verbose=verbose,
-            fast=fast,
-        )
-        if result is not None:
-            written.append(result)
-    return written
-
-
-def _batch_parallel(
-    files: list[Path],
-    out_p: Path,
-    *,
-    workers: int,
-    use,
-    tlim,
-    useindicators,
-    meas,
-    verbose,
-    fast,
-) -> list[Path]:
-    """Convert ``files`` in a ``multiprocessing.Pool`` of ``workers`` procs.
-
-    A ``workers`` value <= 0 maps to ``os.cpu_count()``. The worker
-    function is :func:`_convert_one`, which is module-level so it can be
-    pickled by ``multiprocessing.Pool.imap``.
-    """
-    import multiprocessing as mp
-    import os
-
+    if workers is None or archive:
+        workers = 1
     if workers <= 0:
         workers = os.cpu_count() or 1
-    if not files:
-        return []
-
-    # Build the per-file argument tuple once; the kwargs are shared.
-    job_args = [
-        (
-            fn,
-            out_p,
-            use,
-            tlim,
-            useindicators,
-            meas,
-            verbose,
-            fast,
-        )
-        for fn in files
-    ]
-
-    written: list[Path] = []
-    with mp.Pool(processes=min(workers, len(files))) as pool:
-        for result in pool.imap(_convert_one_unpacked, job_args):
-            if result is not None:
-                written.append(result)
+    if workers == 1 or len(jobs) == 1:
+        results = list(map(convert, jobs))
+    else:
+        with mp.Pool(processes=min(workers, len(jobs))) as pool:
+            results = list(pool.imap(convert, jobs))
+    written = [f for f in results if f is not None]
+    if raise_on_error and len(written) != len(files):
+        raise ValueError(f"converted {len(written)} of {len(files)} inputs successfully")
     return written
 
 
 def _convert_one(
-    fn: Path,
-    out_p: Path,
+    job: tuple[Path, Path],
     *,
-    use,
-    tlim,
-    useindicators,
-    meas,
-    verbose,
-    fast,
+    use: SystemSelection,
+    tlim: TimeLimit,
+    useindicators: bool,
+    meas: MeasSelection,
+    verbose: bool,
+    fast: bool,
 ) -> Path | None:
-    """Convert a single ``fn`` to NetCDF in ``out_p``; log + swallow errors.
-
-    Returns the path of the written NetCDF, or ``None`` on error. Used as
-    the unit of work for both the serial and parallel batch paths.
-    """
+    """Write one product, closing any lazy inputs inside the owning process."""
+    fn, target = job
     try:
-        load(
+        data = load(
             fn,
-            out_p,
+            target,
             use=use,
             tlim=tlim,
             useindicators=useindicators,
@@ -554,29 +502,16 @@ def _convert_one(
             verbose=verbose,
             fast=fast,
         )
-    except (ValueError, OSError) as e:
-        log.error("%s: %s", fn.name, e)
+        for ds in data.values() if isinstance(data, dict) else [data]:
+            ds.close()
+    except (ValueError, OSError, LookupError) as e:
+        log.error("%s: %s", fn, e)
         return None
-    return out_p / (fn.name + ".nc") if out_p.is_dir() else out_p
+    return target
 
 
-def _convert_one_unpacked(args: tuple) -> Path | None:
-    """Adapter that unpacks a positional tuple into ``_convert_one`` kwargs.
-
-    ``multiprocessing.Pool.imap`` only takes a single argument, so we
-    bundle the per-job tuple in :func:`_batch_parallel` and unpack here.
-    """
-    fn, out_p, use, tlim, useindicators, meas, verbose, fast = args
-    return _convert_one(
-        fn,
-        out_p,
-        use=use,
-        tlim=tlim,
-        useindicators=useindicators,
-        meas=meas,
-        verbose=verbose,
-        fast=fast,
-    )
+def _netcdf_name(source: Path) -> str:
+    return source.name if source.suffix.lower() == ".nc" else source.name + ".nc"
 
 
 def _resolve_outfn(rinexfn: FileLike, out: Path | str | None) -> Path | None:
@@ -592,7 +527,7 @@ def _resolve_outfn(rinexfn: FileLike, out: Path | str | None) -> Path | None:
     if out_p.is_dir():
         if not isinstance(rinexfn, Path):
             raise ValueError("cannot infer output filename for in-memory input")
-        return out_p / (rinexfn.name if rinexfn.suffix.lower() == ".nc" else rinexfn.name + ".nc")
+        return out_p / _netcdf_name(rinexfn)
     if out_p.suffix.lower() == ".nc":
         return out_p
     raise ValueError(f"don't know how to handle out={out!r}")

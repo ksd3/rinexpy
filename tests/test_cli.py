@@ -114,3 +114,19 @@ def test_decimate_invalid_source_or_interval(tmp_path, interval):
     name = "demo.10n" if interval == "30" else "demo.10o"
     assert main(["decimate", str(fixture(name)), "--interval", interval, "-o", str(out)]) == 1
     assert not out.exists()
+
+
+def test_convert_reports_missing_or_empty_directory(tmp_path):
+    target = tmp_path / "out"
+    assert main(["convert", str(tmp_path / "missing"), "-o", str(target)]) == 1
+    assert main(["convert", str(tmp_path), "*.rnx", "-o", str(target)]) == 1
+
+
+def test_convert_reports_partial_success_and_keeps_valid_results(tmp_path):
+    pytest.importorskip("netCDF4")
+    (tmp_path / "ok.10o").write_bytes(fixture("demo.10o").read_bytes())
+    (tmp_path / "bad.10o").write_text("not valid rinex")
+    target = tmp_path / "out"
+    assert main(["convert", str(tmp_path), "*.10o", "-o", str(target), "-j", "2"]) == 1
+    assert (target / "ok.10o.nc").is_file()
+    assert not (target / "bad.10o.nc").exists()

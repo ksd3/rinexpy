@@ -197,3 +197,44 @@ def test_dispatch_probes_file_kind_once(name, monkeypatch):
     path = fixture(name)
     rp.load(path)
     assert calls == [path]
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_recursive_batch_preserves_station_directories(tmp_path, workers):
+    pytest.importorskip("netCDF4")
+    root = tmp_path / "inputs"
+    output = tmp_path / "output" / "stations"
+    for folder in ("A", "B"):
+        folder_path = root / folder
+        folder_path.mkdir(parents=True)
+        (folder_path / "day.10o").write_bytes(fixture("demo.10o").read_bytes())
+    results = rp.batch_convert(root, "**/*.10o", output, workers=workers)
+    assert results == [output / f / "day.10o.nc" for f in ("A", "B")]
+    assert all(path.is_file() for path in results)
+
+
+def test_batch_netcdf_preserves_extension_and_protects_collisions(tmp_path):
+    pytest.importorskip("netCDF4")
+    root = tmp_path / "inputs"
+    root.mkdir()
+    source = root / "day.10o.nc"
+    target = tmp_path / "output"
+    rp.load(fixture("demo.10o"), out=source)
+    assert rp.batch_convert(root, "*.nc", target) == [target / source.name]
+    assert (target / source.name).is_file()
+    (root / "day.10o").write_bytes(fixture("demo.10o").read_bytes())
+    with pytest.raises(ValueError, match="multiple inputs"):
+        rp.batch_convert(root, "*", tmp_path / "new", workers=2)
+    with pytest.raises(ValueError, match="replace an input"):
+        rp.batch_convert(root, "*", root, workers=2)
+
+
+def test_batch_single_archive_serializes_workers(tmp_path):
+    pytest.importorskip("netCDF4")
+    root = tmp_path / "inputs"
+    root.mkdir()
+    for name in ("demo.10o", "demo.10n"):
+        (root / name).write_bytes(fixture(name).read_bytes())
+    path = tmp_path / "out" / "day.nc"
+    assert rp.batch_convert(root, "*", path, workers=2) == [path, path]
+    assert set(rp.rinexinfo(path)["rinextype"]) == {"nav", "obs"}
