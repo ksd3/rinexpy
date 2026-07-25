@@ -350,3 +350,53 @@ def test_validate_satellites_shape_type_and_labels_of_slip_masks():
     ):
         with pytest.raises(ValueError, match="slip_masks"):
             ppp_solve(obs, sp3, clk, slip_masks=invalid)
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_subtract_osb_before_coarse_fix_and_observe_validity_windows(indexed):
+    from datetime import datetime
+
+    import rinexpy as rp
+
+    obs, sp3, clk, _ = _synth_session(n_epochs=32)
+    obs["C1C"].values[2, 0] = -1
+    expected = ppp_solve(obs, sp3, clk, initial_position_ecef=(0, 0, 0))
+    records = [
+        {
+            "prn": "G01",
+            "station": "",
+            "obs1": "C1C",
+            "obs2": "",
+            "value": -23.0,
+            "unit": "m",
+            "start": datetime(2024, 1, 1),
+            "end": datetime(2024, 1, 1, 0, 5),
+            "time_system": "G",
+        },
+        {
+            "prn": "G",
+            "station": "ABCD",
+            "obs1": "C2W",
+            "obs2": "",
+            "value": 7.0,
+            "unit": "m",
+            "start": None,
+            "end": None,
+            "time_system": "G",
+        },
+    ]
+    obs["C1C"].values[:10, 0] -= 23
+    obs["C2W"].values[:] += 7
+    saved = obs.copy(deep=True)
+    actual = ppp_solve(
+        obs,
+        sp3,
+        clk,
+        initial_position_ecef=(0, 0, 0),
+        station_id="ABCD",
+        dcb_records=rp.BiasIndex(records) if indexed else records,
+    )
+    assert actual["trace"] == expected["trace"]
+    assert saved.identical(obs)
+    with pytest.raises(ValueError, match="GPS time"):
+        ppp_solve(obs, sp3, clk, dcb_records=[dict(records[0], time_system="UTC")])

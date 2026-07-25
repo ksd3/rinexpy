@@ -42,7 +42,7 @@ import xarray as xr
 from ._signals import SignalPair, phase_arcs, select_signals, signal_values, validated_slip_masks
 from .antex import _pcv_array, receiver_offset_enu
 from .clk import interpolate_clocks
-from .dcb import get_bias
+from .dcb import BiasIndex
 from .geodesy import (
     azimuth_elevation,
     ecef_to_lla,
@@ -283,7 +283,7 @@ def ppp_solve(
     antenna: dict[str, Any] | None = None,
     apply_marker_offset: bool = False,
     gpt2w_grid: dict[str, Any] | None = None,
-    dcb_records: list[dict[str, Any]] | None = None,
+    dcb_records: list[dict[str, Any]] | BiasIndex | None = None,
     station_id: str = "",
     apply_wind_up: bool = False,
     ssr: Any | None = None,
@@ -384,10 +384,11 @@ def ppp_solve(
         supplied, the tropospheric slant delay uses VMF1 mapping over a
         GPT2w-derived (ZHD, ZWD) split instead of plain Saastamoinen.
     dcb_records:
-        Optional list of SINEX bias records (from
-        :func:`rinexpy.dcb.read_bsx`). When supplied, per-SV satellite
-        OSB and (if ``station_id`` is non-empty) receiver OSB are added
-        to L1 / L2 pseudoranges before the iono-free combination.
+        Optional list of Bias-SINEX records or a reusable
+        :class:`rinexpy.BiasIndex` in GPS time. Satellite OSB and optional
+        station OSB are subtracted from L1 and L2 pseudoranges before the
+        ionosphere-free combination. Missing biases contribute zero.
+        Check that the bias and clock products have compatible datums.
     station_id:
         4-character station code used for receiver-DCB lookup. Empty
         means satellite-only DCB.
@@ -509,6 +510,18 @@ def ppp_solve(
     bias_keys = [
         (j, sv, choices[sv][0], choices[sv][1]) for j, sv in enumerate(gps_svs) if sv in choices
     ]
+    # The signal matrices are private copies. Mask missing codes before any
+    # bias can turn a placeholder into a plausible positive measurement.
+    c1[c1 <= 0] = np.nan
+    c2[c2 <= 0] = np.nan
+    if dcb_records is not None:
+        index = dcb_records if isinstance(dcb_records, BiasIndex) else BiasIndex(dcb_records)
+        if index.time_system not in ("", "G", "GPS", "GPST"):
+            raise ValueError("PPP requires bias records in GPS time")
+        # Bias-SINEX 1.00 §6.1, eq. 3c: subtract the OSB from the observable.
+        for j, sv, code1_name, code2_name in bias_keys:
+            c1[:, j] -= index.osb_m(times, prn=sv, obs_code=code1_name, station=station_id)
+            c2[:, j] -= index.osb_m(times, prn=sv, obs_code=code2_name, station=station_id)
     if not prior.any():
         # The coarse pass runs without elevation masking. Once initialized,
         # the real pass starts over, now using the correct receiver frame
@@ -556,15 +569,11 @@ def ppp_solve(
         relativity=apply_relativity,
     ):
         # Per-band raw observations (m).
-        pr1 = c1[k].astype(float)
-        pr2 = c2[k].astype(float)
+        pr1 = c1[k]
+        pr2 = c2[k]
         ph1_m = np.multiply(l1[k], LAMBDA_L1, dtype=float)
         ph2_m = np.multiply(l2[k], LAMBDA_L2, dtype=float)
 
-        # RINEX 3.05/4.02 section 6.7 permits zeros for missing
-        # observations. Exclude them before biases turn them nonzero.
-        pr1[pr1 <= 0] = np.nan
-        pr2[pr2 <= 0] = np.nan
         ph1_m[~arcs.valid[k]] = np.nan
 
         # Geometry at the current iterate.
@@ -582,25 +591,6 @@ def ppp_solve(
             for j, sv, code1_name, code2_name in bias_keys:
                 pr1[j] -= ssr.code_bias_m(sv, code1_name)
                 pr2[j] -= ssr.code_bias_m(sv, code2_name)
-
-        # DCB: add satellite (and optional receiver) OSB to each band.
-        if dcb_records is not None:
-            for j, sv, code1_name, code2_name in bias_keys:
-                b_sv1 = get_bias(dcb_records, prn=sv, obs1=code1_name, epoch=epoch) or 0.0
-                b_sv2 = get_bias(dcb_records, prn=sv, obs1=code2_name, epoch=epoch) or 0.0
-                pr1[j] += b_sv1
-                pr2[j] += b_sv2
-                if station_id:
-                    b_rx1 = (
-                        get_bias(dcb_records, station=station_id, obs1=code1_name, epoch=epoch)
-                        or 0.0
-                    )
-                    b_rx2 = (
-                        get_bias(dcb_records, station=station_id, obs1=code2_name, epoch=epoch)
-                        or 0.0
-                    )
-                    pr1[j] += b_rx1
-                    pr2[j] += b_rx2
 
         # Iono-free code (m) and phase (m).
         pr_if = _iono_free_code(pr1, pr2)
