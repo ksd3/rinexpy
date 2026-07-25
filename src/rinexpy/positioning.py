@@ -17,6 +17,7 @@ from __future__ import annotations
 import logging
 import math
 from datetime import datetime
+from functools import lru_cache
 
 import numpy as np
 
@@ -30,58 +31,57 @@ log = logging.getLogger(__name__)
 _C = 299_792_458.0  # speed of light, m/s
 
 
-# Acklam's coefficients for the inverse standard-normal CDF.
-_ACKLAM_A = (
-    -3.969683028665376e1, 2.209460984245205e2, -2.759285104469687e2,
-    1.383577518672690e2, -3.066479806614716e1, 2.506628277459239e0,
-)
-_ACKLAM_B = (
-    -5.447609879822406e1, 1.615858368580409e2, -1.556989798598866e2,
-    6.680131188771972e1, -1.328068155288572e1,
-)
-_ACKLAM_C = (
-    -7.784894002430293e-3, -3.223964580411365e-1, -2.400758277161838e0,
-    -2.549732539343734e0, 4.374664141464968e0, 2.938163982698783e0,
-)
-_ACKLAM_D = (
-    7.784695709041462e-3, 3.224671290700398e-1, 2.445134137142996e0,
-    3.754408661907416e0,
-)
-
-
 def _norm_quantile(p: float) -> float:
-    """Inverse standard-normal CDF (Acklam). Accurate to ~1e-9 over (0, 1)."""
-    if not 0.0 < p < 1.0:
-        raise ValueError(f"_norm_quantile: p must be in (0, 1), got {p}")
-    p_low = 0.02425
-    a, b, c, d = _ACKLAM_A, _ACKLAM_B, _ACKLAM_C, _ACKLAM_D
-    if p < p_low:
-        q = math.sqrt(-2.0 * math.log(p))
-        return (((((c[0]*q + c[1])*q + c[2])*q + c[3])*q + c[4])*q + c[5]) / (
-            (((d[0]*q + d[1])*q + d[2])*q + d[3])*q + 1.0
-        )
-    if p <= 1.0 - p_low:
-        q = p - 0.5
-        r = q * q
-        return (((((a[0]*r + a[1])*r + a[2])*r + a[3])*r + a[4])*r + a[5]) * q / (
-            (((((b[0]*r + b[1])*r + b[2])*r + b[3])*r + b[4])*r + 1.0)
-        )
-    q = math.sqrt(-2.0 * math.log(1.0 - p))
-    return -(((((c[0]*q + c[1])*q + c[2])*q + c[3])*q + c[4])*q + c[5]) / (
-        (((d[0]*q + d[1])*q + d[2])*q + d[3])*q + 1.0
-    )
+    """Inverse standard-normal cumulative probability."""
+    from statistics import NormalDist
+
+    return NormalDist().inv_cdf(p)
 
 
 def _chi2_quantile(p: float, df: int) -> float:
-    """Wilson-Hilferty chi-squared inverse CDF.
+    """Quantile of a chi-squared distribution with integer degrees of freedom."""
+    return _chi2_threshold(1.0 - p, df)
 
-    Accuracy is ~3% at df=5 and tightens to ~1% by df=10. Good enough
-    for an integrity threshold; not a scipy.stats.chi2.ppf replacement.
+
+@lru_cache(maxsize=256)
+def _chi2_threshold(p_fa: float, df: int) -> float:
+    """Upper-tail threshold for a given false-alarm probability.
+
+    The one- and two-degree cases are squares of a standard normal and
+    twice an exponential. For more satellites, invert the exact finite
+    sum for Q(df/2, x/2) by bisection. See NIST DLMF 8.8.6 and 8.8.12
+    (https://dlmf.nist.gov/8.8). Typically a whole log uses just a
+    handful of (probability, satellite count) pairs.
     """
-    if df < 1:
-        raise ValueError(f"_chi2_quantile: df must be >= 1, got {df}")
-    z = _norm_quantile(p)
-    return df * (1.0 - 2.0 / (9.0 * df) + z * math.sqrt(2.0 / (9.0 * df))) ** 3
+    if not 0 < p_fa < 1 or df < 1:
+        raise ValueError("chi-squared threshold requires 0 < p_fa < 1 and df >= 1")
+    if df == 1 and p_fa * 0.5 > 0:
+        return _norm_quantile(p_fa * 0.5) ** 2
+    if df == 2:
+        return -2.0 * math.log(p_fa)
+
+    # Start the recurrence at shape 1/2 or 1. Evaluate each subsequent
+    # term in log space to avoid underflow for many degrees of freedom.
+    terms = [
+        (k * 0.5, math.lgamma(k * 0.5 + 1.0)) for k in range(1 if df % 2 else 2, df, 2)
+    ]
+
+    def upper_tail(x: float) -> float:
+        z = x * 0.5
+        q = math.erfc(math.sqrt(z)) if df % 2 else math.exp(-z)
+        log_z = math.log(z)
+        return q + math.fsum(math.exp(a * log_z - z - lgamma) for a, lgamma in terms)
+
+    lo, hi = 0.0, float(df)
+    while upper_tail(hi) > p_fa:
+        hi *= 2.0
+    for _ in range(56):
+        mid = (lo + hi) * 0.5
+        if upper_tail(mid) > p_fa:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) * 0.5
 
 
 def spp_solve(
@@ -359,8 +359,8 @@ def spp_solve_raim(
         Assumed 1-sigma pseudorange noise in meters. Default 5.0.
     p_fa:
         Per-epoch false-alarm probability. Default 1e-4 (about one false
-        alarm per 10,000 epochs). The chi-squared threshold is
-        ``_chi2_quantile(1 - p_fa, df)`` with ``df = n_sv - 4``.
+        alarm per 10,000 epochs). The chi-squared test uses
+        ``df = n_sv - 4`` and an upper-tail probability of ``p_fa``.
     max_exclusions:
         Cap on how many SVs to drop before giving up.
 
@@ -419,7 +419,7 @@ def spp_solve_raim(
             residuals = sol["residuals"] = residuals[kept]
             sse = float(residuals @ residuals)
         test = sse / sigma_pr / sigma_pr
-        threshold = _chi2_quantile(1.0 - p_fa, len(kept) - 4)
+        threshold = _chi2_threshold(p_fa, len(kept) - 4)
         failed = test > threshold
         if not failed or len(excluded) >= max_exclusions or len(kept) == 5:
             break

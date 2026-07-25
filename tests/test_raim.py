@@ -7,7 +7,7 @@ import pytest
 from pytest import approx
 
 from rinexpy.geodesy import lla_to_ecef
-from rinexpy.positioning import _chi2_quantile, _norm_quantile, spp_solve_raim
+from rinexpy.positioning import _chi2_quantile, _chi2_threshold, _norm_quantile, spp_solve_raim
 
 _C = 299_792_458.0
 
@@ -171,7 +171,7 @@ def test_spp_solve_default_raim_false_unchanged():
 
 
 def test_norm_quantile_endpoints():
-    """Acklam's approximation matches the standard normal table at canonical points."""
+    """Standard normal quantiles at canonical points."""
     assert _norm_quantile(0.5) == approx(0.0, abs=1e-9)
     assert _norm_quantile(0.975) == approx(1.959964, abs=1e-4)
     assert _norm_quantile(0.99) == approx(2.326348, abs=1e-4)
@@ -180,17 +180,29 @@ def test_norm_quantile_endpoints():
 
 
 def test_chi2_quantile_matches_table():
-    """Wilson-Hilferty within ~1% of scipy.stats.chi2.ppf at typical RAIM operating points."""
-    # Reference values from scipy.stats.chi2.ppf(1 - 1e-4, df).
+    """Compare small and large satellite sets to scipy.stats.chi2.isf(1e-4, df)."""
     cases = {
-        5: 25.745,
-        7: 29.878,
-        10: 35.564,
+        1: 15.136705226623397,
+        2: 18.420680743952364,
+        3: 21.10751346616021,
+        5: 25.744831959055876,
+        10: 35.56401394195211,
+        30: 67.63263025741402,
     }
     for df, expected in cases.items():
-        got = _chi2_quantile(1 - 1e-4, df)
-        # Wilson-Hilferty is ~3% off at df=5, tightens to ~1% by df=10.
-        assert got == approx(expected, rel=0.03), f"df={df}: got {got}, expected {expected}"
+        assert _chi2_quantile(1 - 1e-4, df) == approx(expected, rel=1e-12)
+        assert _chi2_threshold(1e-4, df) == approx(expected, rel=1e-12)
+
+
+def test_five_satellite_fault_exceeds_exact_threshold():
+    truth = np.array([4_846_664.918, -370_195.2, 4_116_929.526])
+    sv = SV_GEOMETRY[:5]
+    pr = _synthetic_pseudoranges(truth, sv)
+    pr[1] += 7.0
+    sol = spp_solve_raim(sv, pr, sigma_pr=1.0)
+    # A cube-root approximation gave 16.21 here and accepted this fit.
+    assert 15.14 < sol["raim_test"] < 16.2
+    assert sol["raim_failed"]
 
 
 def test_norm_quantile_rejects_out_of_range():
