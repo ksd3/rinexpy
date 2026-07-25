@@ -621,149 +621,124 @@ def correct_pseudorange(
     return pseudorange_m - _osb_scalar(records, epoch, prn, obs_code, station, None)
 
 
-# ---------------------------------------------------------------------------
-# Legacy CODE DCB (AIUB) reader
-# ---------------------------------------------------------------------------
-#
-# Before the SINEX-BIAS format (~2017), AIUB / CODE published *monthly*
-# DCB files in a fixed-column ASCII format:
-#
-#     P1P2YYMM.DCB  -- P1 - P2 differential code biases (the main one)
-#     P1C1YYMM.DCB  -- P1 - C1
-#     P2C2YYMM.DCB  -- P2 - C2
-#
-# A single file usually carries multiple sections (satellite + station
-# blocks per bias type). Each data line is:
-#
-#     PRN_or_STATION(cols 1-20)  VALUE_NS(cols 21-35)  RMS_NS(cols 36-50)
-#
-# The header above the data identifies which bias-pair the section is
-# (e.g. ``P1-P2 DIFFERENTIAL CODE BIASES``). This reader returns records
-# in the same shape as :func:`read_bsx`. Query both DSB observables
-# explicitly. A difference between two delays does not determine either
-# absolute delay needed for an OSB range correction.
-
-#: Translation table: CODE's "P1/P2/C1/C2" -> RINEX-3 observation codes.
-_CODE_OBS_TO_RNX3: dict[str, str] = {
-    "P1": "C1W",
-    "P2": "C2W",
-    "C1": "C1C",
-    "C2": "C2C",
-}
+# Bernese monthly CODE DCB products give one differential observable
+# pair per section. The same two-letter code depends on the GNSS.
+_CODE_OBS_TO_RNX3 = {"P1": "C1W", "P2": "C2W", "C1": "C1C", "C2": "C2C"}
+_GLONASS_OBS_TO_RNX3 = {**_CODE_OBS_TO_RNX3, "P1": "C1P", "P2": "C2P"}
+_PAIR = re.compile(r"P1-?(?:P2|C1)|P2-?C2")
+_MONTH_HEADER = re.compile(r"YEAR(?:-MONTH)?\s+(\d{2,4})(?:-|,\s*MONTH\s+)(\d{2})")
+_MONTH_FILENAME = re.compile(r"(?:P1P2|P1C1|P2C2)(\d{2})(\d{2})")
+_DOMES = re.compile(r"[0-9]{5}[A-Z][0-9]{3}")
 
 
-def _detect_dcb_pair(line: str) -> tuple[str, str] | None:
-    """Return the (obs1, obs2) RINEX-3 codes implied by a section header,
-    or None if the line is not a recognised header."""
-    upper = line.upper()
-    for tag in ("P1-P2", "P1-C1", "P2-C2", "P1P2", "P1C1", "P2C2"):
-        if tag in upper:
-            tag = tag.replace("-", "")
-            a, b = tag[:2], tag[2:]
-            return _CODE_OBS_TO_RNX3.get(a, ""), _CODE_OBS_TO_RNX3.get(b, "")
-    return None
-
-
-def _month_window(year: int, month: int) -> tuple[datetime, datetime]:
-    """Return the (start, end) validity window for a monthly DCB file
-    as UTC datetimes covering the whole calendar month."""
+def _month_window(
+    year: int | None, month: int | None, inferred: re.Match[str] | None
+) -> tuple[datetime, datetime]:
+    if inferred:
+        yy, mm = map(int, inferred.groups())
+        if yy < 100:
+            yy += 2000 if yy < 90 else 1900
+        if year is None:
+            year = yy
+        if month is None and 1 <= mm <= 12:
+            month = mm
+    if year is None or month is None:
+        return datetime(1900, 1, 1, tzinfo=UTC), datetime(2099, 12, 31, 23, 59, 59, tzinfo=UTC)
     start = datetime(year, month, 1, tzinfo=UTC)
-    if month == 12:
-        end = datetime(year + 1, 1, 1, tzinfo=UTC) - timedelta(seconds=1)
-    else:
-        end = datetime(year, month + 1, 1, tzinfo=UTC) - timedelta(seconds=1)
-    return start, end
+    following = datetime(year + month // 12, month % 12 + 1, 1, tzinfo=UTC)
+    return start, following - timedelta(microseconds=1)
 
 
 def read_code_dcb(
-    path,
+    path: FileLike,
     *,
     year: int | None = None,
     month: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Parse an AIUB CODE monthly DCB file into bias records.
-
-    Each record matches the shape returned by :func:`read_bsx`, with
-    ``bias_type="DSB"`` (every CODE DCB is differential), and the
-    ``obs1`` / ``obs2`` translated to RINEX-3 codes via
-    :data:`_CODE_OBS_TO_RNX3`.
+    """Read a monthly CODE differential code bias product in Bernese format.
 
     Parameters
     ----------
     path:
-        Path to the (already-decompressed) ``.DCB`` text file.
+        Text stream or path, including ``.DCB.Z`` and ``_RINEX.DCB.Z`` products.
+        LZW decompression requires the optional ncompress package.
     year, month:
-        Optional year + month for the record's validity window. If
-        omitted, an attempt is made to infer them from the filename
-        suffix (``P1P2YYMM.DCB``); failing that the window is left at
-        an open ``(1900, 2099)`` range.
+        Calendar month of validity. Omitted fields are inferred from the
+        filename and then from a dated CODE header. If the month cannot
+        be determined, the historical 1900 through 2099 range is retained.
 
     Returns
     -------
     list[dict]
-        Differential records for :func:`get_bias` with two observables.
+        DSB records with signed ``value`` and ``stddev`` in ns. A qualified
+        receiver has its constellation in ``prn``, the station identifier
+        in ``station`` and an optional ``domes`` monument identifier.
+
+    Notes
+    -----
+    The P1 and P2 aliases correspond to GPS C1W and C2W or GLONASS C1P
+    and C2P. The legacy C1C and C2C aliases are retained for C1 and C2.
+    The file does not specify an individual GPS L2C tracking mode. Use
+    :func:`get_bias` with both observables. A difference between two
+    biases cannot supply an absolute OSB correction.
     """
-    path = Path(path)
-    text = path.read_text(errors="ignore")
-
-    # Validity window: explicit args > filename suffix > open range.
-    if year is None or month is None:
-        stem = path.stem.upper()
-        if len(stem) >= 8 and stem[:4] in ("P1P2", "P1C1", "P2C2"):
+    name = Path(path).name if isinstance(path, str | Path) else ""
+    inferred = _MONTH_FILENAME.match(name.upper())
+    window = None
+    pair = ""
+    records: list[dict[str, Any]] = []
+    with opener(path) as stream:
+        for raw in stream:
+            if not raw.strip() or raw.startswith("*"):
+                continue
+            if inferred is None and window is None:
+                inferred = _MONTH_HEADER.search(raw.upper())
+            header = _PAIR.search(raw.upper())
+            if header:
+                pair = header[0].replace("-", "")
+                continue
+            if not pair:
+                continue
+            tokens = raw.split()
+            name = tokens[0]
+            if len(name) == 3 and _PRN.fullmatch(name):
+                prn, station, offset = name, "", 1
+            elif name in ("G", "R") and len(tokens) >= 3:
+                prn, station, offset = name, tokens[1], 2
+            elif len(name) in (4, 9) and name.isalnum():
+                prn, station, offset = "", name, 1
+            else:
+                continue
+            if offset >= len(tokens):
+                continue
+            domes = tokens[offset] if _DOMES.fullmatch(tokens[offset]) else ""
+            fields = tokens[offset + int(bool(domes)) :]
+            if not fields:
+                continue
             try:
-                yy = int(stem[4:6])
-                mm = int(stem[6:8])
-                yr = 2000 + yy if yy < 90 else 1900 + yy
-                if 1 <= mm <= 12:
-                    year, month = yr, mm
-            except ValueError:
-                pass
-    if year is not None and month is not None:
-        start, end = _month_window(int(year), int(month))
-    else:
-        start = datetime(1900, 1, 1, tzinfo=UTC)
-        end = datetime(2099, 12, 31, 23, 59, 59, tzinfo=UTC)
-
-    out: list[dict[str, Any]] = []
-    current_pair: tuple[str, str] | None = None
-    for raw in text.splitlines():
-        if not raw.strip() or raw.startswith("*"):
-            continue
-        pair = _detect_dcb_pair(raw)
-        if pair is not None:
-            current_pair = pair
-            continue
-        if current_pair is None:
-            continue
-        # Data line: first 4 chars hold a satellite PRN like "G01"
-        # (possibly followed by 16 chars of station/site description),
-        # or a 4-char station code followed by a longer name. The
-        # value (ns) and RMS (ns) follow after a wide space block.
-        tokens = raw.split()
-        if len(tokens) < 2:
-            continue
-        ident = tokens[0]
-        try:
-            value_ns = float(tokens[-2])
-        except (ValueError, IndexError):
-            try:
-                value_ns = float(tokens[-1])
+                value = _number(fields[-2] if len(fields) > 1 else fields[0])
+                rms = _number(fields[-1]) if len(fields) > 1 else math.nan
             except ValueError:
                 continue
-        is_prn = len(ident) == 3 and ident[0] in "GREJCIS" and ident[1:].isdigit()
-        record = {
-            "bias_type": "DSB",
-            "prn": ident if is_prn else "",
-            "station": "" if is_prn else ident,
-            "obs1": current_pair[0],
-            "obs2": current_pair[1],
-            "start": start,
-            "end": end,
-            "unit": "ns",
-            "value": value_ns,
-        }
-        out.append(record)
-    return out
+            if window is None:
+                window = _month_window(year, month, inferred)
+            codes = _GLONASS_OBS_TO_RNX3 if prn.startswith("R") else _CODE_OBS_TO_RNX3
+            record: dict[str, Any] = {
+                "bias_type": "DSB",
+                "prn": prn,
+                "station": station,
+                "obs1": codes[pair[:2]],
+                "obs2": codes[pair[2:]],
+                "start": window[0],
+                "end": window[1],
+                "unit": "ns",
+                "value": value,
+                "stddev": rms,
+            }
+            if domes:
+                record["domes"] = domes
+            records.append(record)
+    return records
 
 
 __all__ = ["BiasIndex", "correct_pseudorange", "get_bias", "read_bsx", "read_code_dcb"]
