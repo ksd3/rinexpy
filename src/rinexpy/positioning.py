@@ -342,11 +342,14 @@ def spp_solve_raim(
 ) -> dict:
     """SPP with chi-squared RAIM fault detection and exclusion.
 
-    Wraps :func:`spp_solve`. After each solve, computes the residual
-    chi-squared test statistic and compares it against the threshold for
-    the given false-alarm probability. If the test fails, drops the SV
-    with the largest residual and re-solves, up to ``max_exclusions``
-    times.
+    After each fit compare the squared residuals to the chi-squared
+    threshold for the given false-alarm probability. On failure, drop
+    the SV with the largest standardized residual and re-fit. Keep at
+    least five observed satellites so the new solution can be tested.
+    Missing ranges and coordinates do not consume the exclusion budget.
+
+    This is a sequential test. Multiple simultaneous faults can mask
+    one another. Check ``raim_failed`` before using the returned position.
 
     Parameters
     ----------
@@ -370,61 +373,83 @@ def spp_solve_raim(
           statistic).
         - ``raim_threshold``: chi-squared threshold for the kept SV set.
         - ``fault_detected``: True if any solve failed the test.
-        - ``excluded_svs``: indices (into the input arrays) that were
-          dropped.
-        - ``raim_failed``: True if RAIM ran out of exclusions without a
-          clean solve.
+        - ``excluded_svs``: original indices removed by the fault test.
+        - ``used_svs``: original indices in the final fit, in the same
+          order as ``residuals``.
+        - ``raim_failed``: True if the returned fit still fails the test.
 
     Raises
     ------
     ValueError
-        If fewer than 5 SVs are supplied (RAIM needs at least one degree
-        of freedom).
+        If fewer than 5 usable SVs remain or the test settings are invalid.
+    RuntimeError
+        If the geometry is singular or the least-squares fit fails to converge.
     """
     sv = np.asarray(sv_ecef, dtype=float)
     pr = np.asarray(pseudoranges, dtype=float)
-    n = sv.shape[0]
-    if n < 5:
-        raise ValueError("RAIM needs >= 5 pseudoranges to have any DoF")
+    if sv.ndim != 2 or sv.shape[1] != 3 or pr.shape != (sv.shape[0],):
+        raise ValueError("expected sv_ecef shape (n_sv, 3) and pseudoranges shape (n_sv,)")
+    if not math.isfinite(sigma_pr) or sigma_pr <= 0:
+        raise ValueError("sigma_pr must be positive and finite")
+    if not 0 < p_fa < 1:
+        raise ValueError("p_fa must be between zero and one")
+    if (
+        isinstance(max_exclusions, bool)
+        or not isinstance(max_exclusions, (int, np.integer))
+        or max_exclusions < 0
+    ):
+        raise ValueError("max_exclusions must be a nonnegative integer")
 
-    kept = list(range(n))
+    if pr.size < 5:
+        raise ValueError("RAIM needs >= 5 usable pseudoranges")
+    # The range solver already skips unavailable observations and leaves
+    # NaN residuals. Avoid a second validity scan on complete epochs.
+    kept = list(range(pr.size))
     excluded: list[int] = []
-    fault_detected = False
-    sol: dict = {}
-    test = float("nan")
-    threshold = float("nan")
-
-    for _ in range(max_exclusions + 1):
-        sub_sv = sv[kept]
-        sub_pr = pr[kept]
-        sol = spp_solve(sub_sv, sub_pr, initial_guess=initial_guess,
-                        max_iter=max_iter, tol=tol)
+    while True:
+        sub_sv, sub_pr = (sv, pr) if not excluded else (sv[kept], pr[kept])
+        sol = _solve_ranges(sub_sv, sub_pr, initial_guess, max_iter, tol)
         residuals = sol["residuals"]
-        sse = float(np.sum(residuals * residuals))
-        test = sse / (sigma_pr * sigma_pr)
-        df = len(kept) - 4
-        if df < 1:
-            break
-        threshold = _chi2_quantile(1.0 - p_fa, df)
-        if test <= threshold:
-            sol["raim_test"] = test
-            sol["raim_threshold"] = threshold
-            sol["fault_detected"] = fault_detected
-            sol["excluded_svs"] = list(excluded)
-            sol["raim_failed"] = False
-            return sol
-        fault_detected = True
-        worst_in_sub = int(np.argmax(np.abs(residuals)))
-        excluded.append(kept[worst_in_sub])
-        kept.pop(worst_in_sub)
-        if len(kept) < 5:
+        sse = float(residuals @ residuals)
+        if math.isnan(sse):
+            kept = np.flatnonzero(np.isfinite(residuals)).tolist()
+            if len(kept) < 5:
+                raise ValueError("RAIM needs >= 5 usable pseudoranges")
+            sub_sv = sub_sv[kept]
+            residuals = sol["residuals"] = residuals[kept]
+            sse = float(residuals @ residuals)
+        test = sse / sigma_pr / sigma_pr
+        threshold = _chi2_quantile(1.0 - p_fa, len(kept) - 4)
+        failed = test > threshold
+        if not failed or len(excluded) >= max_exclusions or len(kept) == 5:
             break
 
-    sol["raim_test"] = test
-    sol["raim_threshold"] = threshold
-    sol["fault_detected"] = True
-    sol["excluded_svs"] = list(excluded)
-    sol["raim_failed"] = True
+        # For equal range noise, residual variance is sigma² * (1 - h_ii),
+        # where h_ii is leverage in the linearized fit. A high-leverage
+        # faulty SV can have a smaller raw residual than a healthy one.
+        diff = sub_sv - sol["position"]
+        design = np.ones((len(kept), 4))
+        design[:, :3] = diff / np.linalg.norm(diff, axis=1)[:, None]
+        q, _ = np.linalg.qr(design)
+        variance = 1.0 - np.einsum("ij,ij->i", q, q)
+        # Removing an observation with unit leverage destroys observability.
+        scores = np.full(len(kept), -np.inf)
+        np.divide(
+            residuals * residuals, variance, out=scores,
+            where=variance > 64 * np.finfo(float).eps,
+        )
+        worst = int(np.argmax(scores))
+        excluded.append(kept.pop(worst))
+        initial_guess = sol["position"]
+
+    sol.update(
+        raim_test=test,
+        raim_threshold=threshold,
+        fault_detected=bool(excluded) or failed,
+        excluded_svs=excluded,
+        used_svs=kept,
+        raim_failed=failed,
+    )
     return sol
 
 

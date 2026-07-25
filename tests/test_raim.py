@@ -70,6 +70,69 @@ def test_raim_gives_up_after_too_many_exclusions():
     )
     assert sol["fault_detected"]
     assert sol["raim_failed"]
+    assert len(sol["excluded_svs"]) == 1
+    kept = sol["used_svs"]
+    assert len(kept) == len(SV_GEOMETRY) - 1
+    expected = pr[kept] - _synthetic_pseudoranges(
+        sol["position"], SV_GEOMETRY[kept], sol["clock_bias"]
+    )
+    np.testing.assert_allclose(sol["residuals"], expected, atol=1e-7)
+
+
+def test_raim_clock_update_alone_does_not_trigger_faults():
+    truth = np.array(lla_to_ecef(40, -3, 100))
+    pr = _synthetic_pseudoranges(truth, SV_GEOMETRY, clock_bias_s=3e-6)
+    sol = spp_solve_raim(SV_GEOMETRY, pr, initial_guess=truth)
+    assert sol["raim_test"] < 1e-12
+    assert not sol["fault_detected"]
+    assert not sol["raim_failed"]
+
+
+@pytest.mark.parametrize("bad", range(6))
+def test_raim_standardizes_high_leverage_residuals_and_maps_missing_svs(bad):
+    truth = np.array([4_846_664.918, -370_195.2, 4_116_929.526])
+    sv = np.insert(SV_GEOMETRY[:6], 1, np.nan, axis=0)
+    pr = _synthetic_pseudoranges(truth, sv)
+    pr[1] = 2e7  # Valid signal without a satellite position.
+    index = bad if bad == 0 else bad + 1
+    pr[index] += 250.0
+    sol = spp_solve_raim(sv, pr, sigma_pr=1.0, max_exclusions=1)
+    assert sol["fault_detected"]
+    assert not sol["raim_failed"]
+    assert sol["excluded_svs"] == [index]
+    assert sol["used_svs"] == [i for i in range(len(sv)) if i not in (1, index)]
+    np.testing.assert_allclose(sol["position"], truth, rtol=0, atol=1e-4)
+
+
+@pytest.mark.parametrize(("n", "budget"), [(5, 2), (7, 0)])
+def test_raim_keeps_failed_fit_when_no_retest_is_possible(n, budget):
+    truth = np.array(lla_to_ecef(40, -3, 100))
+    sv = SV_GEOMETRY[:n]
+    pr = _synthetic_pseudoranges(truth, sv)
+    pr[2] += 1_000.0
+    sol = spp_solve_raim(sv, pr, max_exclusions=budget)
+    assert sol["fault_detected"]
+    assert sol["raim_failed"]
+    assert sol["raim_test"] > sol["raim_threshold"]
+    assert sol["excluded_svs"] == []
+    assert sol["used_svs"] == list(range(n))
+
+
+def test_raim_needs_five_usable_and_independent_geometry():
+    pr = np.full(len(SV_GEOMETRY), 2.5e7)
+    with pytest.raises(RuntimeError, match="singular"):
+        spp_solve_raim(np.repeat(SV_GEOMETRY[:1], len(pr), axis=0), pr)
+    pr[4:] = np.nan
+    with pytest.raises(ValueError, match="5 usable"):
+        spp_solve_raim(SV_GEOMETRY, pr)
+
+
+@pytest.mark.parametrize(
+    "options", [{"max_exclusions": -1}, {"sigma_pr": 0}, {"sigma_pr": np.nan}, {"p_fa": 1}]
+)
+def test_raim_rejects_invalid_settings(options):
+    with pytest.raises(ValueError):
+        spp_solve_raim(SV_GEOMETRY, np.full(len(SV_GEOMETRY), 2.5e7), **options)
 
 
 def test_raim_rejects_too_few_sats():
