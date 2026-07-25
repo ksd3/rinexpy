@@ -34,6 +34,7 @@ from __future__ import annotations
 import numpy as np
 
 from . import _native
+from ._kalman import check_index, check_initial_state, check_step
 
 _C = 299_792_458.0
 
@@ -90,11 +91,17 @@ class StaticPPPFilter:
         sigma_position_rate_m: float = 0.0,
         sigma_ambig_init_m: float = 1000.0,
     ) -> None:
-        if sigma_position_rate_m < 0:
-            raise ValueError(
-                f"sigma_position_rate_m must be >= 0, got "
-                f"{sigma_position_rate_m}"
-            )
+        check_initial_state(
+            n_sv,
+            initial_position,
+            sigma_code=sigma_code,
+            sigma_phase=sigma_phase,
+            sigma_position_init=sigma_position_init,
+            sigma_clock_init=sigma_clock_init,
+            sigma_clock_rate_m=sigma_clock_rate_m,
+            sigma_position_rate_m=sigma_position_rate_m,
+            sigma_ambig_init_m=sigma_ambig_init_m,
+        )
         self.n_sv = n_sv
         self._n_state = 4 + n_sv
         self.x = np.zeros(self._n_state)
@@ -154,8 +161,7 @@ class StaticPPPFilter:
         is set (the default 0 keeps the filter strictly static).
         Ambiguities are constant.
         """
-        if dt < 0:
-            raise ValueError(f"dt must be >= 0, got {dt}")
+        check_step(dt)
         self.P[3, 3] += self.sigma_clock_rate_m ** 2 * dt
         if self.sigma_position_rate_m > 0.0:
             growth = self.sigma_position_rate_m ** 2 * dt
@@ -169,6 +175,7 @@ class StaticPPPFilter:
         zeroed, and the diagonal restored to ``sigma_ambig_init_m^2``,
         so the next phase observation re-initialises it.
         """
+        sv_index = check_index(sv_index, self.n_sv)
         i = 4 + sv_index
         self.x[i] = 0.0
         self.P[i, :] = 0.0
@@ -180,8 +187,9 @@ class StaticPPPFilter:
 
     def reset_ambiguities(self, sv_indices) -> None:
         """Batch wipe ambiguity slots; see :meth:`reset_ambiguity`."""
-        for i in sv_indices:
-            self.reset_ambiguity(int(i))
+        indices = [check_index(value, self.n_sv) for value in sv_indices]
+        for i in indices:
+            self.reset_ambiguity(i)
 
     def update(
         self,

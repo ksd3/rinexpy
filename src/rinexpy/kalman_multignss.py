@@ -30,6 +30,7 @@ from __future__ import annotations
 import numpy as np
 
 from . import _native
+from ._kalman import check_index, check_initial_state, check_step
 
 _C = 299_792_458.0
 
@@ -72,10 +73,22 @@ class StaticPPPFilterMultiGNSS:
         sigma_position_rate_m: float = 0.0,
         sigma_ambig_init_m: float = 1000.0,
     ) -> None:
-        if sigma_position_rate_m < 0:
-            raise ValueError(
-                f"sigma_position_rate_m must be >= 0, got {sigma_position_rate_m}"
-            )
+        check_initial_state(
+            n_sv,
+            initial_position,
+            initial_zwd_m=initial_zwd_m,
+            sigma_code=sigma_code,
+            sigma_phase=sigma_phase,
+            sigma_position_init=sigma_position_init,
+            sigma_clock_init=sigma_clock_init,
+            sigma_zwd_init=sigma_zwd_init,
+            sigma_isb_init=sigma_isb_init,
+            sigma_clock_rate_m=sigma_clock_rate_m,
+            sigma_zwd_rate_m_per_sqrt_hr=sigma_zwd_rate_m_per_sqrt_hr,
+            sigma_isb_rate_m_per_sqrt_hr=sigma_isb_rate_m_per_sqrt_hr,
+            sigma_position_rate_m=sigma_position_rate_m,
+            sigma_ambig_init_m=sigma_ambig_init_m,
+        )
         consts = list(constellations)
         if len(consts) != n_sv:
             raise ValueError(
@@ -159,8 +172,7 @@ class StaticPPPFilterMultiGNSS:
     # ---- dynamics ----
 
     def predict(self, dt: float) -> None:
-        if dt < 0:
-            raise ValueError(f"dt must be >= 0, got {dt}")
+        check_step(dt)
         self.P[self._idx_clock, self._idx_clock] += (
             self.sigma_clock_rate_m ** 2 * dt
         )
@@ -176,6 +188,7 @@ class StaticPPPFilterMultiGNSS:
                 self.P[i, i] += growth
 
     def reset_ambiguity(self, sv_index: int) -> None:
+        sv_index = check_index(sv_index, self.n_sv)
         i = self._idx_amb_start + sv_index
         self.x[i] = 0.0
         self.P[i, :] = 0.0

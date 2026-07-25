@@ -27,6 +27,7 @@ from collections.abc import Iterable
 import numpy as np
 
 from . import _native
+from ._kalman import check_index, check_initial_state, check_step
 
 _C = 299_792_458.0
 
@@ -70,12 +71,20 @@ class StaticPPPFilterZTD:
         sigma_position_rate_m: float = 0.0,
         sigma_ambig_init_m: float = 1000.0,
     ) -> None:
-        if sigma_position_rate_m < 0:
-            raise ValueError(
-                f"sigma_position_rate_m must be >= 0, got {sigma_position_rate_m}"
-            )
-        if sigma_zwd_rate_m_per_sqrt_hr < 0 or not np.isfinite(sigma_zwd_rate_m_per_sqrt_hr):
-            raise ValueError("sigma_zwd_rate_m_per_sqrt_hr must be nonnegative and finite")
+        check_initial_state(
+            n_sv,
+            initial_position,
+            initial_zwd_m=initial_zwd_m,
+            sigma_code=sigma_code,
+            sigma_phase=sigma_phase,
+            sigma_position_init=sigma_position_init,
+            sigma_clock_init=sigma_clock_init,
+            sigma_zwd_init=sigma_zwd_init,
+            sigma_clock_rate_m=sigma_clock_rate_m,
+            sigma_zwd_rate_m_per_sqrt_hr=sigma_zwd_rate_m_per_sqrt_hr,
+            sigma_position_rate_m=sigma_position_rate_m,
+            sigma_ambig_init_m=sigma_ambig_init_m,
+        )
         self.n_sv = n_sv
         self._n_state = 5 + n_sv   # +1 for ZWD
         self.x = np.zeros(self._n_state)
@@ -127,8 +136,7 @@ class StaticPPPFilterZTD:
         (rate ``sigma_zwd_rate_m_per_sqrt_hr``), and position
         (rate ``sigma_position_rate_m``).
         """
-        if dt < 0:
-            raise ValueError(f"dt must be >= 0, got {dt}")
+        check_step(dt)
         self.P[3, 3] += self.sigma_clock_rate_m ** 2 * dt
         self.P[4, 4] += self.sigma_zwd_rate_m_per_sqrt_s ** 2 * dt
         if self.sigma_position_rate_m > 0.0:
@@ -137,6 +145,7 @@ class StaticPPPFilterZTD:
                 self.P[i, i] += growth
 
     def reset_ambiguity(self, sv_index: int) -> None:
+        sv_index = check_index(sv_index, self.n_sv)
         i = 5 + sv_index
         self.x[i] = 0.0
         self.P[i, :] = 0.0
@@ -146,8 +155,9 @@ class StaticPPPFilterZTD:
 
     def reset_ambiguities(self, sv_indices: Iterable[int]) -> None:
         """Clear ambiguities on lost tracks while preserving atmospheric state."""
-        for index in sv_indices:
-            self.reset_ambiguity(int(index))
+        indices = [check_index(value, self.n_sv) for value in sv_indices]
+        for i in indices:
+            self.reset_ambiguity(i)
 
     def update(
         self,
