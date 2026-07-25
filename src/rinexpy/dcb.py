@@ -11,13 +11,18 @@ import logging
 import math
 import re
 from calendar import isleap
+from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
+
+import numpy as np
+from numpy.typing import ArrayLike
 
 from ._io import opener
-from ._types import FileLike
+from ._time import _bound_datetime, datetime_to_ns
+from ._types import FileLike, TimeBound
 
 log = logging.getLogger(__name__)
 C_M_PER_S = 299_792_458.0
@@ -187,6 +192,7 @@ def read_bsx(path: FileLike) -> list[dict[str, Any]]:
                 if (
                     kind not in _TYPES
                     or not unit
+                    or (not station.strip("-") and not prn.strip("-"))
                     or (prn and not _PRN.fullmatch(prn))
                     or not _OBS.fullmatch(obs1)
                     or (kind == "OSB" and obs2)
@@ -223,67 +229,348 @@ def read_bsx(path: FileLike) -> list[dict[str, Any]]:
     return records
 
 
+class _Key(NamedTuple):
+    owner: str  # Satellite, constellation or empty for an unqualified station.
+    station: str
+    kind: str
+    obs1: str
+    obs2: str
+
+
+_NAT = int(np.iinfo(np.int64).min)
+_OPEN_START = _NAT + 1
+_OPEN_END = int(np.iinfo(np.int64).max)
+
+
+def _stamp(value: TimeBound) -> int:
+    """Convert a product clock reading to integer nanoseconds without rounding."""
+    if isinstance(value, np.datetime64):
+        if np.isnat(value):
+            return _NAT
+        ns = value.astype("datetime64[ns]")
+        if ns.astype(value.dtype) != value:
+            raise ValueError("bias epoch cannot be represented in datetime64[ns]")
+        return int(ns.view(np.int64))
+    if isinstance(value, datetime) and (value.tzinfo is None or value.tzinfo is UTC):
+        stamp = datetime_to_ns(value) + getattr(value, "nanosecond", 0)
+    else:
+        dt, remainder = _bound_datetime(value)
+        if remainder % 1000:
+            raise ValueError("bias epochs support at most nanosecond precision")
+        stamp = datetime_to_ns(dt) + remainder // 1000
+    if not _OPEN_START <= stamp <= _OPEN_END:
+        raise ValueError("bias epoch outside datetime64[ns] range")
+    return stamp
+
+
+def _ticks(times: ArrayLike | datetime) -> np.ndarray:
+    values = np.asarray(times)
+    if values.dtype.kind == "M":
+        ns = values.astype("datetime64[ns]", copy=False)
+        if ns is not values and not np.all((ns.astype(values.dtype) == values) | np.isnat(values)):
+            raise ValueError("bias epochs cannot be represented in datetime64[ns]")
+        return ns.view(np.int64)
+    return np.fromiter(map(_stamp, values.flat), np.int64, count=values.size).reshape(values.shape)
+
+
+def _key(prn: str, station: str, system: str, obs1: str, obs2: str, bias_type: str | None) -> _Key:
+    owner = (prn or system).upper()
+    if not owner and not station:
+        raise ValueError("specify a PRN, constellation or station for the bias")
+    if system and (len(system) != 1 or not owner.startswith(system.upper())):
+        raise ValueError("system must be a single constellation letter consistent with the PRN")
+    kind = bias_type.upper() if bias_type else ("DSB" if obs2 else "OSB")
+    if kind not in _TYPES or (kind == "OSB") == bool(obs2):
+        raise ValueError("OSB needs one observable, DSB and ISB need two")
+    return _Key(owner, station.upper(), kind, obs1.upper(), obs2.upper())
+
+
+def _record_key(record: dict[str, Any]) -> _Key:
+    # Legacy files and externally constructed dictionaries may lack
+    # bias_type, SVN, OBS2 or a constellation on the receiver record.
+    prn = (record.get("prn") or "").strip(" -")
+    station = (record.get("station") or "").strip(" -")
+    system = record.get("system") or ""
+    if not prn and not system:
+        svn = record.get("svn") or ""
+        if len(svn) == 1 and svn.isalpha():
+            system = svn
+    return _key(
+        prn, station, system, record["obs1"], record.get("obs2") or "", record.get("bias_type")
+    )
+
+
+def _factor(unit: str, key: _Key, wavelength_m: float | None) -> float:
+    """Scale a published bias or rate to metres or metres per second."""
+    if unit == "ns":
+        return C_M_PER_S * 1e-9
+    if unit in ("m", "metres", "meters", "metre", "meter"):
+        return 1.0
+    if unit not in ("cyc", "cycle", "cycles") or not key.obs1.startswith("L"):
+        raise ValueError(f"unsupported bias unit {unit!r} for {key.obs1}")
+    if wavelength_m is None and key.kind == "OSB":
+        from ._signals import _FREQUENCIES
+
+        frequency = _FREQUENCIES.get(key.owner[:1], {}).get(key.obs1[1:2])
+        if frequency:
+            return C_M_PER_S / frequency
+    if wavelength_m is None or not math.isfinite(wavelength_m) or wavelength_m <= 0:
+        raise ValueError("cycle bias requires a known carrier or a positive finite wavelength_m")
+    return wavelength_m
+
+
+class _Interval(NamedTuple):
+    start: int
+    end: int
+    reference: int
+    value: float
+    slope: float
+    unit: str
+
+
+def _interval(record: dict[str, Any]) -> _Interval:
+    begin = record.get("start")
+    finish = record.get("end")
+    start = _OPEN_START if begin is None else _stamp(begin)
+    end = _OPEN_END if finish is None else _stamp(finish)
+    if start == _NAT or end == _NAT or start > end:
+        raise ValueError("bias interval has invalid start or end")
+    value = float(record["value"])
+    slope = float(record.get("slope") or 0.0)
+    if not math.isfinite(value) or not math.isfinite(slope):
+        raise ValueError("bias value and slope must be finite")
+    if begin is None and finish is None and slope:
+        raise ValueError("a sloping bias requires at least one validity bound")
+    # Bias-SINEX 1.00 §5.1 defines the slope reference at the midpoint,
+    # or the one supplied boundary when an interval is open.
+    reference = end if begin is None else start if finish is None else (start + end) // 2
+    return _Interval(start, end, reference, value, slope, record["unit"].lower())
+
+
+def _scalar_bias(
+    entries: Sequence[_Interval],
+    key: _Key,
+    epoch: TimeBound | None,
+    wavelength_m: float | None,
+) -> float | None:
+    if not entries:
+        return None
+    if epoch is None:
+        row = entries[0]
+        return row.value * _factor(row.unit, key, wavelength_m)
+    stamp = _stamp(epoch)
+    best = None
+    for row in entries:
+        if row.start <= stamp <= row.end and (best is None or row.start > best.start):
+            best = row
+    if best is None:
+        return None
+    bias = best.value + best.slope * ((stamp - best.reference) * 1e-9)
+    return bias * _factor(best.unit, key, wavelength_m)
+
+
+def _sample(
+    row: _Interval, stamps: np.ndarray, key: _Key, wavelength_m: float | None
+) -> float | np.ndarray:
+    scale = _factor(row.unit, key, wavelength_m)
+    if not row.slope:
+        return row.value * scale
+    # Subtract whole seconds and fractions separately. Two legal dates
+    # can be farther apart than a signed nanosecond interval permits.
+    seconds, ns = np.divmod(stamps, 1_000_000_000)
+    ref_s, ref_ns = divmod(row.reference, 1_000_000_000)
+    elapsed = (seconds - ref_s) + (ns - ref_ns) * 1e-9
+    return (row.value + row.slope * elapsed) * scale
+
+
+class BiasIndex:
+    """Index Bias-SINEX values by satellite, receiver, observable and interval.
+
+    Pass records from :func:`read_bsx` or :func:`read_code_dcb`. External
+    dictionaries may omit ``bias_type`` (OSB for one observable, DSB for a
+    pair), ``station``, ``obs2`` and open validity bounds. Each value must
+    have a unit. The index is a snapshot of the supplied records.
+
+    Use epochs in the product's ``time_system`` (empty if unspecified).
+    Aware datetimes and ISO offsets normalize to UTC clock readings.
+    No leap-second conversion between UTC and GNSS time is applied.
+    Intervals include both endpoints. At a shared boundary or during
+    overlaps the latest start wins, then the first record in file order.
+    """
+
+    def __init__(self, records: Iterable[dict[str, Any]]) -> None:
+        self._groups: dict[_Key, list[_Interval]] = {}
+        self.time_system = ""
+        for record in records:
+            scale = (record.get("time_system") or "").upper()
+            if scale:
+                if self.time_system and self.time_system != scale:
+                    raise ValueError("cannot combine bias records with different time systems")
+                self.time_system = scale
+            key = _record_key(record)
+            self._groups.setdefault(key, []).append(_interval(record))
+
+    def get(
+        self,
+        *,
+        prn: str = "",
+        station: str = "",
+        system: str = "",
+        obs1: str,
+        obs2: str = "",
+        epoch: TimeBound | None = None,
+        bias_type: str | None = None,
+        wavelength_m: float | None = None,
+    ) -> float | None:
+        """Return a signed bias in metres, or None when unavailable.
+
+        See :func:`get_bias` for scope, unit and validity conventions.
+        """
+        key = _key(prn, station, system, obs1, obs2, bias_type)
+        return _scalar_bias(self._groups.get(key, ()), key, epoch, wavelength_m)
+
+    def _values(self, stamps: np.ndarray, key: _Key, wavelength_m: float | None) -> np.ndarray:
+        entries = self._groups.get(key)
+        out = np.full(stamps.shape, np.nan)
+        if not entries or not stamps.size:
+            return out
+        if len(entries) == 1:
+            # Most daily code products have a single value per key.
+            row = entries[0]
+            hit = (stamps >= row.start) & (stamps <= row.end)
+            if hit.any():
+                out[hit] = _sample(row, stamps[hit] if row.slope else stamps, key, wavelength_m)
+            return out
+
+        # Search each interval against the query grid. Assign the most
+        # specific interval last, without building an epochs x records mask.
+        flat = stamps.ravel()
+        order = None if np.all(flat[1:] >= flat[:-1]) else np.argsort(flat)
+        epochs = flat if order is None else flat[order]
+        # Sort by priority, then apply low priorities first. Equal starts
+        # retain input order, so the first record wins in both APIs.
+        ordered = sorted(entries, key=lambda r: r.start, reverse=True)
+        ordered.reverse()
+        left = epochs.searchsorted([r.start for r in ordered])
+        right = epochs.searchsorted([r.end for r in ordered], side="right")
+        target = out.ravel()
+        for row, a, b in zip(ordered, left, right, strict=True):
+            if a < b:
+                indices = slice(a, b) if order is None else order[a:b]
+                target[indices] = _sample(row, epochs[a:b], key, wavelength_m)
+        return out
+
+    def values(
+        self,
+        times: ArrayLike | datetime,
+        *,
+        prn: str = "",
+        station: str = "",
+        system: str = "",
+        obs1: str,
+        obs2: str = "",
+        bias_type: str | None = None,
+        wavelength_m: float | None = None,
+    ) -> np.ndarray:
+        """Evaluate :meth:`get` over any epoch shape, with NaN for missing biases.
+
+        Supports unsorted and repeated datetime64 values, datetimes and
+        ISO strings. NaT produces NaN. Slopes are evaluated relative to
+        the midpoint or the finite endpoint for an open interval.
+        """
+        key = _key(prn, station, system, obs1, obs2, bias_type)
+        return self._values(_ticks(times), key, wavelength_m)
+
+    def osb_m(
+        self,
+        times: ArrayLike | datetime | None,
+        *,
+        prn: str,
+        obs_code: str,
+        station: str = "",
+        wavelength_m: float | None = None,
+    ) -> np.ndarray:
+        """Combine signed satellite and optional receiver OSBs in metres.
+
+        Receiver lookup prefers a station and PRN pair, then a station and
+        constellation, then a legacy station without a system. Each missing
+        contribution is zero. Subtract the result from the observed range.
+        Use :meth:`values` to distinguish unavailable data from a measured
+        zero. A scalar epoch returns a zero-dimensional array. Passing
+        None takes the first published value per key, independent of time.
+        """
+        if len(prn) != 3 or not prn[0].isalpha() or not prn[1:].isdigit():
+            raise ValueError("OSB combination requires a satellite PRN")
+        satellite = _key(prn, "", "", obs_code, "", "OSB")
+        stamps = None if times is None else _ticks(times)
+
+        def component(key: _Key) -> np.ndarray:
+            if stamps is None:
+                value = _scalar_bias(self._groups.get(key, ()), key, None, wavelength_m)
+                return np.asarray(np.nan if value is None else value)
+            return self._values(stamps, key, wavelength_m)
+
+        result = component(satellite)
+        result[np.isnan(result)] = 0
+        if station:
+            missing = np.ones(result.shape, dtype=bool)
+            for owner in (satellite.owner, satellite.owner[0], ""):
+                key = _Key(owner, station.upper(), "OSB", satellite.obs1, "")
+                if key not in self._groups:
+                    continue
+                values = component(key)
+                use = missing & np.isfinite(values)
+                result[use] += values[use]
+                missing &= ~use
+                if not missing.any():
+                    break
+        return result
+
+
 def get_bias(
-    records: list[dict[str, Any]],
+    records: list[dict[str, Any]] | BiasIndex,
     *,
     prn: str = "",
     station: str = "",
+    system: str = "",
     obs1: str,
     obs2: str = "",
-    epoch: datetime | None = None,
+    epoch: TimeBound | None = None,
+    bias_type: str | None = None,
+    wavelength_m: float | None = None,
 ) -> float | None:
-    """Look up a bias value for one (PRN/station, obs1, obs2, epoch).
+    """Return a signed Bias-SINEX estimate in metres, or None if unavailable.
 
-    Returns the bias in **meters** (converted from nanoseconds via the
-    speed of light). For OSB records ``obs2`` is left empty; for DSB
-    records both are needed. If no matching record covers the epoch,
-    returns ``None``.
+    Select an exact scope using ``prn`` for a satellite, ``system`` for a
+    constellation, ``station`` and ``system`` for a receiver, or ``station``
+    and ``prn`` for a satellite-specific receiver bias. An unqualified
+    station matches only legacy records with no constellation. This
+    prevents a different constellation's receiver bias from being used.
 
-    Parameters
-    ----------
-    records:
-        Output of :func:`read_bsx`.
-    prn:
-        Satellite PRN, e.g. ``"G05"``. Leave empty to match receiver
-        records only.
-    station:
-        4-character station code. Leave empty to match satellite
-        records only.
-    obs1, obs2:
-        RINEX-3 observation codes (e.g. ``"C1W"``, ``"C2W"``).
-    epoch:
-        Observation epoch. If ``None``, the first record matching the
-        identifiers is returned regardless of time.
+    One observable selects OSB. Two select DSB in the published order,
+    unless ``bias_type="ISB"`` is specified. With no epoch, use the first
+    matching estimate as published. See :class:`BiasIndex` for overlap and
+    time-system handling. Units ns and m are converted to metres. A phase
+    OSB in cycles uses the constellation's carrier wavelength. Supply a
+    positive ``wavelength_m`` for channel-dependent GLONASS signals, custom
+    carriers or a phase combination. Unrecognized units raise ValueError.
 
-    Returns
-    -------
-    float or None
-        Bias as a range correction in meters, or ``None`` if no record
-        matches.
+    Construct a :class:`BiasIndex` once for repeated queries.
     """
-    if epoch is not None and epoch.tzinfo is None:
-        epoch = epoch.replace(tzinfo=UTC)
-    for r in records:
-        if prn and r["prn"] != prn:
-            continue
-        if station and r["station"] != station:
-            continue
-        if r["obs1"] != obs1 or r["obs2"] != obs2:
-            continue
-        if epoch is not None and (
-            (r["start"] is not None and epoch < r["start"])
-            or (r["end"] is not None and epoch > r["end"])
-        ):
-            continue
-        val_ns = r["value"]
-        if r["unit"] == "ns":
-            return val_ns * C_M_PER_S * 1e-9
-        elif r["unit"] in ("m", "metres", "meters"):
-            return val_ns
-        else:
-            # Unknown unit: best-effort treat as ns.
-            return val_ns * C_M_PER_S * 1e-9
-    return None
+    key = _key(prn, station, system, obs1, obs2, bias_type)
+    if isinstance(records, BiasIndex):
+        entries = records._groups.get(key, ())
+    else:
+        # A one-off query needs only its matching key, even on a day
+        # with thousands of unrelated station or phase records.
+        matches = []
+        for row in records:
+            if row["obs1"].upper() == key.obs1 and _record_key(row) == key:
+                matches.append(_interval(row))
+                if epoch is None:
+                    break
+        entries = matches
+    return _scalar_bias(entries, key, epoch, wavelength_m)
 
 
 def correct_pseudorange(
@@ -329,9 +616,9 @@ def correct_pseudorange(
 #
 # The header above the data identifies which bias-pair the section is
 # (e.g. ``P1-P2 DIFFERENTIAL CODE BIASES``). This reader returns records
-# in the same shape as :func:`read_bsx`, so callers can pass them
-# straight to :func:`get_bias` / :func:`correct_pseudorange` and to
-# ``ppp_solve(dcb_records=...)`` / ``spp_solve(dcb_records=...)``.
+# in the same shape as :func:`read_bsx`. Query both DSB observables
+# explicitly. A difference between two delays does not determine either
+# absolute delay needed for an OSB range correction.
 
 #: Translation table: CODE's "P1/P2/C1/C2" -> RINEX-3 observation codes.
 _CODE_OBS_TO_RNX3: dict[str, str] = {
@@ -391,8 +678,7 @@ def read_code_dcb(
     Returns
     -------
     list[dict]
-        Bias records compatible with :func:`get_bias` /
-        :func:`correct_pseudorange`.
+        Differential records for :func:`get_bias` with two observables.
     """
     path = Path(path)
     text = path.read_text(errors="ignore")
@@ -457,4 +743,4 @@ def read_code_dcb(
     return out
 
 
-__all__ = ["correct_pseudorange", "get_bias", "read_bsx", "read_code_dcb"]
+__all__ = ["BiasIndex", "correct_pseudorange", "get_bias", "read_bsx", "read_code_dcb"]

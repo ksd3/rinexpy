@@ -54,6 +54,7 @@ from .antex import (
 from .api import batch_convert, gettime, load, rinexnav, rinexobs
 from .broadcast import BroadcastEphemeris, GlonassEphemeris, broadcast_state, glonass_state
 from .clk import interpolate_clk, interpolate_clocks, load_clk, stitch_clk
+from .dcb import BiasIndex, get_bias, read_bsx
 from .eop import interp_eop, load_eop
 from .glonass import glonass_channels, glonass_dual_phase
 from .gpt2w import gpt2w, load_gpt2w_grid
@@ -86,6 +87,7 @@ from .tro import load_tro
 from .writer import to_rinex_obs
 
 __all__ = [
+    "BiasIndex",
     "BroadcastEphemeris",
     "GlonassEphemeris",
     "__version__",
@@ -93,6 +95,7 @@ __all__ = [
     "batch_convert",
     "broadcast_state",
     "find_antenna",
+    "get_bias",
     "gettime",
     "globber",
     "glonass_channels",
@@ -133,6 +136,7 @@ __all__ = [
     "opener",
     "pcv_corrections_for_observations",
     "ppp_solve",
+    "read_bsx",
     "receiver_antenna",
     "receiver_offset_enu",
     "rinexheader",
