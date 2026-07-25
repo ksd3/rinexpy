@@ -91,8 +91,8 @@ def test_correct_pseudorange_applies_satellite_bias_only(bsx_file: Path):
     records = read_bsx(bsx_file)
     raw = 23_456_789.0
     corrected = correct_pseudorange(raw, prn="G05", obs_code="C1W", records=records)
-    expected = raw + (-7.1234 * C_M_PER_S * 1e-9)
-    assert corrected == pytest.approx(expected)
+    expected = raw - (-7.1234 * C_M_PER_S * 1e-9)
+    assert corrected == pytest.approx(expected, rel=0, abs=1e-8)
 
 
 def test_correct_pseudorange_applies_satellite_and_receiver_bias(bsx_file: Path):
@@ -103,7 +103,7 @@ def test_correct_pseudorange_applies_satellite_and_receiver_bias(bsx_file: Path)
     )
     sat = -7.1234 * C_M_PER_S * 1e-9
     rx = 1.2345 * C_M_PER_S * 1e-9
-    assert corrected == pytest.approx(raw + sat + rx)
+    assert corrected == pytest.approx(raw - sat - rx, rel=0, abs=1e-8)
 
 
 def test_correct_pseudorange_no_match_returns_raw(bsx_file: Path):
@@ -122,7 +122,7 @@ def test_get_bias_dsb_lookup(bsx_file: Path):
 
 def test_spp_solve_applies_dcb_records(bsx_file: Path):
     """spp_solve(dcb_records=..., dcb_obs_code=..., sv_labels=...)
-    should produce a clock-bias offset equal to the common DCB bias
+    should produce a clock-bias offset opposite to the common bias
     when every SV has the same OSB."""
     import numpy as np
     from rinexpy.geodesy import lla_to_ecef
@@ -147,9 +147,9 @@ def test_spp_solve_applies_dcb_records(bsx_file: Path):
         dcb_records=records,
         dcb_obs_code="C1W",
     )
-    # Sat-side OSB for G05 / C1W is -7.1234 ns -> ~-2.14 m. Applied to
-    # every SV identically, so position stays put and only clock moves.
-    expected_m = -7.1234 * C_M_PER_S * 1e-9
+    # A signed OSB of -7.1234 ns increases the corrected range by ~2.14 m.
+    # Applied to every SV identically, only the clock moves.
+    expected_m = 7.1234 * C_M_PER_S * 1e-9
     diff_pos = np.linalg.norm(
         np.array(sol_on["position"]) - np.array(sol_off["position"])
     )

@@ -499,18 +499,11 @@ class BiasIndex:
         zero. A scalar epoch returns a zero-dimensional array. Passing
         None takes the first published value per key, independent of time.
         """
-        if len(prn) != 3 or not prn[0].isalpha() or not prn[1:].isdigit():
-            raise ValueError("OSB combination requires a satellite PRN")
-        satellite = _key(prn, "", "", obs_code, "", "OSB")
-        stamps = None if times is None else _ticks(times)
-
-        def component(key: _Key) -> np.ndarray:
-            if stamps is None:
-                value = _scalar_bias(self._groups.get(key, ()), key, None, wavelength_m)
-                return np.asarray(np.nan if value is None else value)
-            return self._values(stamps, key, wavelength_m)
-
-        result = component(satellite)
+        if times is None or isinstance(times, datetime | str | np.datetime64):
+            return np.asarray(_osb_scalar(self, times, prn, obs_code, station, wavelength_m))
+        satellite = _satellite_key(prn, obs_code)
+        stamps = _ticks(times)
+        result = self._values(stamps, satellite, wavelength_m)
         result[np.isnan(result)] = 0
         if station:
             missing = np.ones(result.shape, dtype=bool)
@@ -518,7 +511,7 @@ class BiasIndex:
                 key = _Key(owner, station.upper(), "OSB", satellite.obs1, "")
                 if key not in self._groups:
                     continue
-                values = component(key)
+                values = self._values(stamps, key, wavelength_m)
                 use = missing & np.isfinite(values)
                 result[use] += values[use]
                 missing &= ~use
@@ -573,29 +566,59 @@ def get_bias(
     return _scalar_bias(entries, key, epoch, wavelength_m)
 
 
+def _satellite_key(prn: str, obs_code: str) -> _Key:
+    if len(prn) != 3 or not prn[0].isalpha() or not prn[1:].isdigit():
+        raise ValueError("OSB combination requires a satellite PRN")
+    return _key(prn, "", "", obs_code, "", "OSB")
+
+
+def _osb_scalar(
+    records: list[dict[str, Any]] | BiasIndex,
+    epoch: TimeBound | None,
+    prn: str,
+    obs_code: str,
+    station: str,
+    wavelength_m: float | None,
+) -> float:
+    satellite = _satellite_key(prn, obs_code)
+    total = get_bias(records, prn=prn, obs1=obs_code, epoch=epoch, wavelength_m=wavelength_m) or 0.0
+    if station:
+        for owner in (satellite.owner, satellite.owner[0], ""):
+            rx = get_bias(
+                records,
+                prn=owner,
+                station=station,
+                obs1=obs_code,
+                epoch=epoch,
+                wavelength_m=wavelength_m,
+            )
+            if rx is not None:
+                total += rx
+                break
+    return total
+
+
 def correct_pseudorange(
     pseudorange_m: float,
     *,
     prn: str,
     obs_code: str,
-    records: list[dict[str, Any]],
-    epoch: datetime | None = None,
+    records: list[dict[str, Any]] | BiasIndex,
+    epoch: TimeBound | None = None,
     station: str = "",
 ) -> float:
-    """Subtract satellite (and optional receiver) OSB bias from a pseudorange.
+    """Subtract the satellite and optional receiver OSBs from a raw range.
 
-    OSB sign convention (IGS): the published bias value is **added** to
-    the raw observation to obtain the bias-corrected observation. This
-    function therefore returns ``pseudorange_m + b_sv + b_rx`` where
-    ``b_sv`` is the satellite OSB and ``b_rx`` is the receiver OSB
-    (the latter only included when ``station`` is given and a matching
-    record exists).
+    Bias-SINEX 1.00 equations 3c and 5 define an unbiased observation as
+    the measured value minus the sum of the two signed biases. Earlier
+    versions added these biases, so remove any manual sign reversal used
+    to compensate. Provide only biases consistent with the clock product.
+
+    Use :meth:`BiasIndex.osb_m` for a full arc. See that method for station
+    scope priority and handling of missing contributions. Differential
+    biases (DSB) never substitute for observable-specific ones (OSB).
     """
-    b_sv = get_bias(records, prn=prn, obs1=obs_code, epoch=epoch) or 0.0
-    b_rx = 0.0
-    if station:
-        b_rx = get_bias(records, station=station, obs1=obs_code, epoch=epoch) or 0.0
-    return pseudorange_m + b_sv + b_rx
+    return pseudorange_m - _osb_scalar(records, epoch, prn, obs_code, station, None)
 
 
 # ---------------------------------------------------------------------------

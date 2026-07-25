@@ -21,6 +21,7 @@ from datetime import datetime
 import numpy as np
 
 from . import _native
+from .dcb import BiasIndex, correct_pseudorange
 from .geodesy import ecef_to_lla, klobuchar
 from .gpstime import datetime_to_gps
 
@@ -95,7 +96,7 @@ def spp_solve(
     p_fa: float = 1e-4,
     max_exclusions: int = 2,
     sv_labels: list[str] | None = None,
-    dcb_records: list[dict] | None = None,
+    dcb_records: list[dict] | BiasIndex | None = None,
     dcb_obs_code: str = "",
     dcb_station: str = "",
     dcb_epoch: datetime | None = None,
@@ -131,17 +132,17 @@ def spp_solve(
         ``pseudoranges``. Required when applying SINEX DCB or
         broadcast TGD corrections.
     dcb_records:
-        Optional SINEX bias records (from :func:`rinexpy.dcb.read_bsx`)
-        to apply before solving. Adds the satellite OSB for each SV
-        (and the receiver OSB when ``dcb_station`` is supplied).
-        Requires ``sv_labels`` and ``dcb_obs_code``.
+        Optional Bias-SINEX records or a reusable :class:`rinexpy.dcb.BiasIndex`.
+        Subtracts the signed satellite and optional receiver OSBs before
+        solving, following Bias-SINEX 1.00 equations 3c and 5. Earlier versions
+        added the published biases. Use biases consistent with the clock
+        product. Requires ``sv_labels`` and ``dcb_obs_code``.
     dcb_obs_code:
         RINEX-3 observation code that ``pseudoranges`` were measured
         on (e.g. ``"C1C"``, ``"C1W"``). Required when ``dcb_records``
         is supplied.
     dcb_station:
-        Optional 4-character station code for receiver-side DCB
-        lookups.
+        Optional four- or nine-character station code for receiver biases.
     dcb_epoch:
         Optional epoch for the SINEX validity-window check. If
         omitted, the first record matching the SV / obs-code wins
@@ -177,22 +178,18 @@ def spp_solve(
     if dcb_records is not None or tgd_map is not None:
         pseudoranges = np.asarray(pseudoranges, dtype=float).copy()
         if dcb_records is not None:
-            if not sv_labels or not dcb_obs_code:
-                raise ValueError(
-                    "dcb_records requires sv_labels and dcb_obs_code"
-                )
-            from .dcb import get_bias
+            if sv_labels is None or pseudoranges.shape != (len(sv_labels),) or not dcb_obs_code:
+                raise ValueError("dcb_records requires matching sv_labels and dcb_obs_code")
+            biases = dcb_records if isinstance(dcb_records, BiasIndex) else BiasIndex(dcb_records)
             for i, sv_id in enumerate(sv_labels):
-                b_sv = get_bias(
-                    dcb_records, prn=sv_id, obs1=dcb_obs_code, epoch=dcb_epoch,
-                ) or 0.0
-                b_rx = 0.0
-                if dcb_station:
-                    b_rx = get_bias(
-                        dcb_records, station=dcb_station,
-                        obs1=dcb_obs_code, epoch=dcb_epoch,
-                    ) or 0.0
-                pseudoranges[i] += b_sv + b_rx
+                pseudoranges[i] = correct_pseudorange(
+                    pseudoranges[i],
+                    prn=sv_id,
+                    obs_code=dcb_obs_code,
+                    records=biases,
+                    epoch=dcb_epoch,
+                    station=dcb_station,
+                )
         if tgd_map is not None:
             if not sv_labels:
                 raise ValueError("tgd_map requires sv_labels")

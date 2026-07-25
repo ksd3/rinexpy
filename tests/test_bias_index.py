@@ -149,3 +149,47 @@ def test_channel_dependent_cycles_and_invalid_units():
             get_bias([_record(unit=unit)], prn="G02", obs1="C1C")
     with pytest.raises(ValueError, match="sloping"):
         BiasIndex([_record(slope=1)])
+
+
+@pytest.mark.parametrize("indexed", [True, False])
+def test_pseudorange_and_spp_remove_signed_satellite_and_station_errors(indexed):
+    from rinexpy.dcb import correct_pseudorange
+    from rinexpy.positioning import spp_solve
+
+    rng = np.random.default_rng(170)
+    truth = np.array([-1268265, -4725384, 4075610])
+    vectors = rng.normal(size=(10, 3))
+    xyz = vectors * (26_560_000 / np.linalg.norm(vectors, axis=1, keepdims=True))
+    labels = [f"G{i:02d}" for i in range(1, 11)]
+    ranges = np.linalg.norm(xyz - truth, axis=1)
+    satellite = np.linspace(-4, 5, len(labels))
+    rows = [
+        _record(1000, station="SITE", prn="E"),
+        _record(1, station="SITE", prn="G"),
+        _record(-2, station="SITE", prn=labels[0]),
+        *[_record(value, prn=sv) for sv, value in zip(labels, satellite, strict=True)],
+    ]
+    receiver = np.ones(len(labels))
+    receiver[0] = -2
+    raw = ranges + satellite + receiver
+    original = raw.copy()
+    records = BiasIndex(rows) if indexed else rows
+    corrected = [
+        correct_pseudorange(p, prn=sv, obs_code="C1C", records=records, station="SITE")
+        for p, sv in zip(raw, labels, strict=True)
+    ]
+    np.testing.assert_allclose(corrected, ranges, rtol=0, atol=1e-8)
+    fitted = spp_solve(
+        xyz,
+        raw,
+        sv_labels=labels,
+        dcb_records=records,
+        dcb_obs_code="C1C",
+        dcb_station="SITE",
+        dcb_epoch=datetime(2024, 4, 9),
+    )
+    np.testing.assert_allclose(fitted["position"], truth, rtol=0, atol=1e-6)
+    assert abs(fitted["clock_bias"]) < 1e-13
+    np.testing.assert_array_equal(raw, original)
+    with pytest.raises(ValueError, match="sv_labels"):
+        spp_solve(xyz, raw, sv_labels=labels[:-1], dcb_records=records, dcb_obs_code="C1C")
