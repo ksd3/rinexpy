@@ -733,7 +733,9 @@ NB_MODULE(_ext, m) {
         nb::arg("init_xyz"), nb::arg("tol"), nb::arg("max_iter"),
         "Iterative single-point-positioning least-squares solver.\n"
         "Returns (x, y, z, clock_bias_s, n_iter, converged_flag,\n"
-        "residuals_ndarray).");
+        "postfit_residuals_ndarray).");
+    // Older wheels returned residuals from before the final clock update.
+    m.attr("spp_solve_postfit") = m.attr("spp_solve");
 
     m.def(
         "apply_ssr_orbit_correction",

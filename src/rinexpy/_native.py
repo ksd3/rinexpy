@@ -108,10 +108,10 @@ except ImportError:  # pragma: no cover
     _hatch_filter_native = None  # type: ignore[assignment]
 
 
-# Iterative SPP LSQ solver. (The native package exposes the kernel as
-# `spp_solve_native` to avoid colliding with rinexpy.positioning.spp_solve.)
+# Use the NumPy solver with older wheels whose kernel reported pre-fit
+# residuals. Those residuals can trigger spurious RAIM exclusions.
 try:
-    from rinexpy_native import spp_solve_native as _spp_solve_native  # type: ignore[attr-defined]
+    from rinexpy_native import spp_solve_postfit as _spp_solve_native  # type: ignore[attr-defined]
 except ImportError:  # pragma: no cover
     _spp_solve_native = None  # type: ignore[assignment]
 

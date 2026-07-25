@@ -8,8 +8,8 @@ classical 4-unknown linearised LSQ:
 
 iterated until ``|delta| < tol`` (default 1e-3 m). Standard SPP error
 sources (ionosphere, troposphere, Earth rotation) are not corrected by
-default; pass ``apply_iono=True`` plus a NAV dataset with broadcast
-``ION ALPHA`` / ``ION BETA`` to apply Klobuchar.
+default. Use :func:`apply_klobuchar_correction` to remove the
+broadcast ionospheric delay before solving.
 """
 
 from __future__ import annotations
@@ -111,7 +111,8 @@ def spp_solve(
         time. The caller is expected to have applied the standard
         light-time correction (typically ~70 ms ahead of receive time).
     pseudoranges:
-        ``(n_sv,)`` measured pseudoranges in meters.
+        ``(n_sv,)`` measured pseudoranges in meters. Missing ranges or
+        satellite coordinates are omitted. Their residuals are NaN.
     initial_guess:
         ECEF receiver guess; default is Earth's center, which converges
         from anywhere on the planet within ~5 iterations.
@@ -158,7 +159,7 @@ def spp_solve(
     -------
     dict
         ``{"position": (x, y, z) ECEF in m, "clock_bias": dt in s,
-        "n_iter": int, "residuals": ndarray of size n_sv,
+        "n_iter": int, "residuals": post-fit errors in m,
         "lla": (lat, lon, alt)}``. When ``raim=True`` the dict gains
         ``raim_test``, ``raim_threshold``, ``fault_detected``,
         ``excluded_svs`` and ``raim_failed`` (see
@@ -207,62 +208,85 @@ def spp_solve(
             sigma_pr=sigma_pr, p_fa=p_fa,
             max_exclusions=max_exclusions,
         )
+    return _solve_ranges(sv_ecef, pseudoranges, initial_guess, max_iter, tol)
+
+
+def _solve_ranges(sv_ecef, pseudoranges, initial_guess, max_iter, tol) -> dict:
+    """Solve corrected ranges with position and receiver clock both in metres."""
     sv = np.ascontiguousarray(sv_ecef, dtype=float)
     pr = np.ascontiguousarray(pseudoranges, dtype=float)
+    init = np.ascontiguousarray(initial_guess, dtype=float)
+    if sv.ndim != 2 or sv.shape[1] != 3 or pr.shape != (sv.shape[0],):
+        raise ValueError("expected sv_ecef shape (n_sv, 3) and pseudoranges shape (n_sv,)")
     if sv.shape[0] < 4:
         raise ValueError("SPP needs >= 4 pseudoranges")
+    if init.shape != (3,) or not (
+        math.isfinite(init[0]) and math.isfinite(init[1]) and math.isfinite(init[2])
+    ):
+        raise ValueError("initial_guess must contain three finite coordinates")
+    if isinstance(max_iter, bool) or not isinstance(max_iter, (int, np.integer)) or max_iter < 1:
+        raise ValueError("max_iter must be a positive integer")
+    if not math.isfinite(tol) or tol <= 0:
+        raise ValueError("tol must be positive and finite")
 
     if _native.have_spp_solve():
-        init = np.ascontiguousarray(initial_guess, dtype=float)
         x, y, z, dt_s, n_iter, conv, residuals = _native.spp_solve(
-            sv, pr, init, tol, max_iter,
+            sv, pr, init, tol, int(max_iter),
         )
         if not conv:
+            if np.count_nonzero(np.isfinite(pr) & np.isfinite(sv).all(axis=1)) < 4:
+                raise ValueError("SPP needs >= 4 usable pseudoranges")
             raise RuntimeError(
-                f"SPP did not converge in {max_iter} iterations (native path)"
+                f"SPP geometry singular or solution did not converge in {max_iter} iterations"
             )
-        try:
-            lat, lon, alt = ecef_to_lla(x, y, z)
-        except (ValueError, ZeroDivisionError):
-            lat = lon = alt = float("nan")
-        return {
-            "position": (float(x), float(y), float(z)),
-            "clock_bias": float(dt_s),
-            "n_iter": int(n_iter),
-            "residuals": np.asarray(residuals),
-            "lla": (lat, lon, alt),
-        }
+    else:
+        state, n_iter, residuals = _solve_ranges_numpy(sv, pr, init, max_iter, tol)
+        x, y, z = state[:3]
+        dt_s = state[3] / _C
+    try:
+        lla = ecef_to_lla(x, y, z)
+    except (ValueError, ZeroDivisionError):
+        lla = (float("nan"),) * 3
+    return {
+        "position": (float(x), float(y), float(z)),
+        "clock_bias": float(dt_s),
+        "n_iter": int(n_iter),
+        "residuals": residuals,
+        "lla": lla,
+    }
 
-    state = np.array([initial_guess[0], initial_guess[1], initial_guess[2], 0.0])
-    for it in range(max_iter):
-        x, y, z, dt_s = state
-        diff = sv - np.array([x, y, z])
+
+def _solve_ranges_numpy(sv, pr, init, max_iter, tol):
+    valid = np.isfinite(pr) & np.isfinite(sv).all(axis=1)
+    n = np.count_nonzero(valid)
+    if n < 4:
+        raise ValueError("SPP needs >= 4 usable pseudoranges")
+    if n != pr.size:
+        sv = sv[valid]
+        pr = pr[valid]
+
+    state = np.zeros(4)
+    state[:3] = init
+    design = np.ones((n, 4))
+    for it in range(1, max_iter + 1):
+        diff = state[:3] - sv
         rho = np.linalg.norm(diff, axis=1)
-        # Predicted pseudorange = geometric range + c * dt
-        pred = rho + _C * dt_s
-        residuals = pr - pred
-        # Geometry matrix
-        unit = -diff / rho[:, None]  # rows are -line-of-sight
-        g = np.hstack([unit, np.ones((sv.shape[0], 1)) * _C])
-        # Normal equations
+        if rho.min() <= 0.0:
+            raise RuntimeError("SPP requires nonzero satellite ranges")
+        design[:, :3] = diff / rho[:, None]
         try:
-            update, *_ = np.linalg.lstsq(g, residuals, rcond=None)
+            update, _, rank, _ = np.linalg.lstsq(design, pr - (rho + state[3]), rcond=None)
         except np.linalg.LinAlgError as e:
-            raise RuntimeError(f"SPP normal equations singular: {e}") from e
+            raise RuntimeError(f"SPP geometry singular: {e}") from e
+        if rank < 4:
+            raise RuntimeError("SPP geometry singular")
         state += update
         if np.linalg.norm(update[:3]) < tol:
-            x, y, z, dt_s = state
-            try:
-                lat, lon, alt = ecef_to_lla(x, y, z)
-            except (ValueError, ZeroDivisionError):
-                lat = lon = alt = float("nan")
-            return {
-                "position": (float(x), float(y), float(z)),
-                "clock_bias": float(dt_s),
-                "n_iter": it + 1,
-                "residuals": residuals,
-                "lla": (lat, lon, alt),
-            }
+            # Clock updates can be large even with a perfect position guess.
+            rho = np.linalg.norm(state[:3] - sv, axis=1)
+            residuals = np.full(valid.shape, np.nan)
+            residuals[valid] = pr - (rho + state[3])
+            return state, it, residuals
     raise RuntimeError(f"SPP did not converge in {max_iter} iterations")
 
 
@@ -698,7 +722,9 @@ def ppp_solve_code_only(
     dict
         Same keys as :func:`spp_solve`: ``position`` (ECEF tuple),
         ``clock_bias`` (s), ``n_iter`` (int), ``residuals``
-        (``(n_sv,)``), ``lla`` (lat, lon, alt).
+        (``(n_sv,)``), ``lla`` (lat, lon, alt). Post-fit residuals are in
+        metres. Missing ranges or products leave NaNs in their original
+        slots and do not contribute to the solution.
 
     Raises
     ------
@@ -707,60 +733,24 @@ def ppp_solve_code_only(
     RuntimeError
         If the iteration does not converge within ``max_iter``.
     """
-    pr = np.asarray(pseudoranges_if, dtype=float).copy()
+    pr = np.asarray(pseudoranges_if, dtype=float)
     sv = np.asarray(sv_ecef, dtype=float)
     dt_sv = np.asarray(sat_clock_s, dtype=float)
-
     if sv.ndim != 2 or sv.shape[1] != 3:
         raise ValueError(f"sv_ecef must have shape (n_sv, 3), got {sv.shape}")
-    if pr.shape[0] != sv.shape[0] or dt_sv.shape[0] != sv.shape[0]:
+    if pr.shape != (sv.shape[0],) or dt_sv.shape != pr.shape:
         raise ValueError(
-            f"input lengths must match: PR={pr.shape}, SV={sv.shape}, "
-            f"dt_sat={dt_sv.shape}"
+            f"input shapes must match: PR={pr.shape}, SV={sv.shape}, dt_sat={dt_sv.shape}"
         )
-    if sv.shape[0] < 4:
-        raise ValueError("PPP needs >= 4 SVs")
 
-    # Apply the precise satellite clock correction. The sign convention is
-    # that pseudorange + c * dt_sat = geometric range + c * dt_rx_only.
-    pr_corrected = pr + _C * dt_sv
+    # Positive satellite clock offsets shorten the measured range.
+    corrected = pr + _C * dt_sv
     if tropospheric_delay_m is not None:
         tropo = np.asarray(tropospheric_delay_m, dtype=float)
-        if tropo.shape[0] != sv.shape[0]:
-            raise ValueError(
-                f"tropospheric_delay_m length {tropo.shape[0]} != n_sv "
-                f"{sv.shape[0]}"
-            )
-        pr_corrected = pr_corrected - tropo
-
-    state = np.array([initial_guess[0], initial_guess[1], initial_guess[2], 0.0])
-    for it in range(max_iter):
-        x, y, z, dt_rx = state
-        diff = sv - np.array([x, y, z])
-        rho = np.linalg.norm(diff, axis=1)
-        pred = rho + _C * dt_rx
-        residuals = pr_corrected - pred
-        unit = -diff / rho[:, None]
-        g = np.hstack([unit, np.ones((sv.shape[0], 1)) * _C])
-        try:
-            update, *_ = np.linalg.lstsq(g, residuals, rcond=None)
-        except np.linalg.LinAlgError as e:
-            raise RuntimeError(f"PPP normal equations singular: {e}") from e
-        state += update
-        if np.linalg.norm(update[:3]) < tol:
-            x, y, z, dt_rx = state
-            try:
-                lat, lon, alt = ecef_to_lla(x, y, z)
-            except (ValueError, ZeroDivisionError):
-                lat = lon = alt = float("nan")
-            return {
-                "position": (float(x), float(y), float(z)),
-                "clock_bias": float(dt_rx),
-                "n_iter": it + 1,
-                "residuals": residuals,
-                "lla": (lat, lon, alt),
-            }
-    raise RuntimeError(f"PPP did not converge in {max_iter} iterations")
+        if tropo.shape != pr.shape:
+            raise ValueError("tropospheric_delay_m shape must match pseudoranges_if")
+        corrected -= tropo
+    return _solve_ranges(sv, corrected, initial_guess, max_iter, tol)
 
 
 def ppp_solve_static_batch(

@@ -81,3 +81,10 @@ except ImportError:
     pass
 else:
     __all__.append("decode_obs_values")
+
+try:
+    from ._ext import spp_solve_postfit as spp_solve_postfit
+except ImportError:
+    pass
+else:
+    __all__.append("spp_solve_postfit")
