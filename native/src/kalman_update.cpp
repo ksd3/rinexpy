@@ -111,4 +111,61 @@ void kalman_scalar_update_sparse(
     }
 }
 
+void kalman_epoch_update(
+    double* x, double* P, std::size_t n, bool* initialized,
+    const double* sv, const double* code, const double* phase,
+    const double* wet, const int* isb, std::size_t n_sv,
+    double code_var, double phase_var) {
+    const int amb_start = static_cast<int>(n - n_sv);
+    int indices[7] = {0, 1, 2, 3, 4, 0, 0};
+    double values[7] = {0, 0, 0, 1, 0, 1, 1};
+
+    // Code updates improve the common station and clock estimates. All
+    // newly seen carriers must initialize against the same snapshot of
+    // those estimates before any of the phase updates can change them.
+    for (int pass = 0; pass < 3; ++pass) {
+        const double* obs = pass == 0 ? code : phase;
+        for (std::size_t j = 0; j < n_sv; ++j) {
+            if ((pass == 1 && initialized[j]) || !std::isfinite(obs[j])) continue;
+            const double dx = x[0] - sv[3 * j];
+            const double dy = x[1] - sv[3 * j + 1];
+            const double dz = x[2] - sv[3 * j + 2];
+            const double rho = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (!(rho > 0.0) || !std::isfinite(rho)) continue;
+            const int amb = amb_start + static_cast<int>(j);
+            const int bias = isb ? isb[j] : -1;
+            const double offset = bias >= 0 ? x[bias] : 0.0;
+            const double delay = wet ? wet[j] * x[4] : 0.0;
+            if (!std::isfinite(delay)) continue;
+            if (pass == 1) {
+                x[amb] = phase[j] - rho - x[3] - delay - offset;
+                initialized[j] = true;
+                continue;
+            }
+
+            values[0] = dx / rho;
+            values[1] = dy / rho;
+            values[2] = dz / rho;
+            int hn = 4;
+            double predicted = rho + x[3] + delay + offset;
+            if (wet) {
+                indices[hn] = 4;
+                values[hn++] = wet[j];
+            }
+            if (bias >= 0) {
+                indices[hn] = bias;
+                values[hn++] = 1.0;
+            }
+            if (pass == 2) {
+                indices[hn] = amb;
+                values[hn++] = 1.0;
+                predicted += x[amb];
+            }
+            kalman_scalar_update_sparse(x, P, n, indices, values, hn,
+                                        obs[j] - predicted,
+                                        pass == 0 ? code_var : phase_var);
+        }
+    }
+}
+
 }  // namespace rinexpy_native

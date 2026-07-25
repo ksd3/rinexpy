@@ -36,7 +36,13 @@ from math import isfinite
 import numpy as np
 
 from . import _native
-from ._kalman import check_index, check_initial_state, check_step, corrected_observations
+from ._kalman import (
+    check_index,
+    check_initial_state,
+    check_step,
+    corrected_observations,
+    try_epoch_update,
+)
 
 _C = 299_792_458.0
 
@@ -235,6 +241,11 @@ class StaticPPPFilter:
         self, sv: np.ndarray, pr_corr: np.ndarray, ph_corr: np.ndarray
     ) -> None:
         n_sv = self.n_sv
+        if try_epoch_update(
+            self.x, self.P, self._ambig_initialised, sv, pr_corr, ph_corr,
+            self.sigma_code, self.sigma_phase,
+        ):
+            return
 
 
         # Two passes per epoch: process all code observations first to

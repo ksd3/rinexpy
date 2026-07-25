@@ -124,6 +124,7 @@
 42. **Map atmospheric delay for an array of elevations.** Niell, VMF1 and Saastamoinen now reuse station parameters across all visible satellites. For 34,560 elevations at one station and day, a single NumPy call took 0.47, 0.47 and 0.50 ms respectively. Repeating the previous scalar calls took 289, 76 and 24 ms. These measure the atmospheric formulas only. Scalar results and masking at the horizon are checked separately.
 43. **Drop empty RINEX 2 indicator buffers after each batch.** The ABMF daily file used 108.1 MiB of traced peak memory with indicators, down from 120.5 MiB. Across the external network, the public reader retained all 22,279,900 finite observations and flags after the change.
 44. **Reuse GLONASS integration steps.** A bounded table of minute states and blocks of 8,192 queries avoid repeating full Runge–Kutta integrations. `benchmarks/bench_glonass.py` on the DLR day measured 11.6 ms versus 135.4 ms for 69,120 cached queries. A one-second day of 2,073,600 requests took about 378 ms. The optional cached table uses up to about 6 MiB.
+45. **Batch a full positioning epoch in the optional C++ extension.** The three PPP filters share a Joseph update with the same code, ambiguity and phase order. On 2,880 synthetic epochs, the scalar native loop took 118, 134 and 142 µs per epoch for GPS, wet delay and mixed systems. The new path took 29, 30 and 32 µs. The largest final state difference from NumPy was 0.11 micrometres. Older wheels retain the scalar path.
 
 ## Correctness and interoperability
 

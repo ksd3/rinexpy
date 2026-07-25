@@ -24,6 +24,7 @@
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/tuple.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -290,6 +291,48 @@ void kalman_scalar_update_py(
         x.data(), P.data(), n,
         h_indices.data(), h_values.data(), hn,
         innovation, r);
+}
+
+void kalman_epoch_update_py(
+        nb::ndarray<double, nb::ndim<1>, nb::c_contig, nb::device::cpu> x,
+        nb::ndarray<double, nb::ndim<2>, nb::c_contig, nb::device::cpu> P,
+        nb::ndarray<bool, nb::ndim<1>, nb::c_contig, nb::device::cpu> initialized,
+        nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu> sv,
+        nb::ndarray<const double, nb::ndim<1>, nb::c_contig, nb::device::cpu> code,
+        nb::ndarray<const double, nb::ndim<1>, nb::c_contig, nb::device::cpu> phase,
+        nb::ndarray<const double, nb::ndim<1>, nb::c_contig, nb::device::cpu> wet,
+        nb::ndarray<const std::int32_t, nb::ndim<1>, nb::c_contig, nb::device::cpu> isb,
+        double code_var, double phase_var) {
+    const std::size_t n = x.size();
+    const std::size_t count = sv.shape(0);
+    if (n > std::numeric_limits<int>::max() || P.shape(0) != n || P.shape(1) != n ||
+        n < count || n - count < 4) {
+        throw std::invalid_argument("incompatible state, covariance or satellite count");
+    }
+    if (sv.shape(1) != 3 || initialized.size() != count || code.size() != count ||
+        phase.size() != count) {
+        throw std::invalid_argument("expected one position, code, phase and flag per satellite");
+    }
+    const std::size_t base = n - count;
+    if ((base == 4 && wet.size() != 0) || (base > 4 && wet.size() != count) ||
+        (base <= 5 && isb.size() != 0) || (base > 5 && isb.size() != count)) {
+        throw std::invalid_argument("wet mapping and bias indices must match the state layout");
+    }
+    for (std::size_t j = 0; j < isb.size(); ++j) {
+        const int idx = isb.data()[j];
+        if (idx != -1 && (idx < 5 || static_cast<std::size_t>(idx) >= base)) {
+            throw std::invalid_argument("inter-system bias index out of range");
+        }
+    }
+    if (!std::isfinite(code_var) || !std::isfinite(phase_var) ||
+        code_var < 0.0 || phase_var < 0.0) {
+        throw std::invalid_argument("measurement variance must be finite and non-negative");
+    }
+    nb::gil_scoped_release release;
+    rinexpy_native::kalman_epoch_update(
+        x.data(), P.data(), n, initialized.data(), sv.data(), code.data(), phase.data(),
+        wet.size() ? wet.data() : nullptr, isb.size() ? isb.data() : nullptr,
+        count, code_var, phase_var);
 }
 
 // CRINEX channel state (k-th order integer-differencing
@@ -660,6 +703,15 @@ NB_MODULE(_ext, m) {
         &decode_beidou_d2_page1_py,
         nb::arg("words"),
         "Decode a BeiDou D2 page 1 (clock parameters, GEO 500 bps).");
+
+    m.def(
+        "kalman_epoch_update",
+        &kalman_epoch_update_py,
+        nb::arg("x").noconvert(), nb::arg("P").noconvert(),
+        nb::arg("initialized").noconvert(), nb::arg("sv"),
+        nb::arg("code"), nb::arg("phase"), nb::arg("wet"),
+        nb::arg("isb").noconvert(), nb::arg("code_var"), nb::arg("phase_var"),
+        "Update the PPP state, covariance and carrier initialization flags in place.");
 
     m.def(
         "kalman_scalar_update_sparse",

@@ -6,6 +6,11 @@ from math import isfinite
 
 import numpy as np
 
+from . import _native
+
+_NO_WET = np.empty(0, dtype=np.float64)
+_NO_ISB = np.empty(0, dtype=np.int32)
+
 
 def check_initial_state(
     n_sv: int,
@@ -83,3 +88,31 @@ def corrected_observations(
             code -= tropo
             phase -= tropo
     return sv, code, phase
+
+
+def try_epoch_update(
+    x: np.ndarray,
+    covariance: np.ndarray,
+    initialized: np.ndarray,
+    sv: np.ndarray,
+    code: np.ndarray,
+    phase: np.ndarray,
+    sigma_code: float,
+    sigma_phase: float,
+    wet: np.ndarray = _NO_WET,
+    isb: np.ndarray = _NO_ISB,
+) -> bool:
+    """Use one native call when the state can be updated without a copy."""
+    if not _native.have_kalman_epoch_update():
+        return False
+    if (
+        not x.flags.c_contiguous
+        or not covariance.flags.c_contiguous
+        or x.dtype != np.float64
+        or covariance.dtype != np.float64
+    ):
+        return False
+    _native.kalman_epoch_update(
+        x, covariance, initialized, sv, code, phase, wet, isb, sigma_code**2, sigma_phase**2
+    )
+    return True

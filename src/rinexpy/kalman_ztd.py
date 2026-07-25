@@ -28,7 +28,13 @@ from math import isfinite
 import numpy as np
 
 from . import _native
-from ._kalman import check_index, check_initial_state, check_step, corrected_observations
+from ._kalman import (
+    check_index,
+    check_initial_state,
+    check_step,
+    corrected_observations,
+    try_epoch_update,
+)
 
 _C = 299_792_458.0
 
@@ -195,6 +201,11 @@ class StaticPPPFilterZTD:
         sv, pr_corr, ph_corr = corrected_observations(
             n_sv, sv_ecef, sat_clock_s, pr_if, phase_if, tropo_apriori_m, mw
         )
+        if try_epoch_update(
+            self.x, self.P, self._ambig_initialised, sv, pr_corr, ph_corr,
+            self.sigma_code, self.sigma_phase, mw,
+        ):
+            return
 
 
         # Pass 1: code observations (no ambiguity dependence).

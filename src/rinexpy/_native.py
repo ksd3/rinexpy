@@ -101,6 +101,12 @@ try:
 except ImportError:  # pragma: no cover
     _kalman_scalar_update_sparse = None  # type: ignore[assignment]
 
+# Older wheels provide only the scalar Joseph update.
+try:
+    from rinexpy_native import kalman_epoch_update as _kalman_epoch_update
+except ImportError:  # pragma: no cover
+    _kalman_epoch_update = None
+
 # Hatch filter.
 try:
     from rinexpy_native import hatch_filter_native as _hatch_filter_native  # type: ignore[attr-defined]
@@ -280,6 +286,20 @@ def have_decode_beidou_d2_page1() -> bool:
 def have_kalman_scalar_update() -> bool:
     """Return ``True`` if the C++ scalar-update kernel is available."""
     return _kalman_scalar_update_sparse is not None
+
+
+def have_kalman_epoch_update() -> bool:
+    """Return whether the active filter backend can process an entire epoch."""
+    return _kalman_epoch_update is not None and have_kalman_scalar_update()
+
+
+def kalman_epoch_update(
+    x, P, initialized, sv, code, phase, wet, isb, code_var: float, phase_var: float
+) -> None:
+    """Update an entire epoch in place using the native Joseph kernel."""
+    if _kalman_epoch_update is None:
+        raise ImportError("this rinexpy-native wheel lacks the epoch filter")
+    _kalman_epoch_update(x, P, initialized, sv, code, phase, wet, isb, code_var, phase_var)
 
 
 def kalman_scalar_update_sparse(x, P, h_indices, h_values,
