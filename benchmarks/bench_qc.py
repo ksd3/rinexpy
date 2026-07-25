@@ -81,6 +81,15 @@ def _real(path: Path, runs: int) -> None:
     candidates = sum(len(indices) for indices in report["slips_by_sv"].values())
     print(f"{path.name}, numerical checks on {coverage}, {candidates:,} candidates")
     _measure("cycle slip detection", lambda: qc.detect_slips(obs), runs)
+    if hasattr(qc, "code_multipath"):
+        _measure("adaptive detection", lambda: qc.detect_slips(obs, adaptive=True), runs)
+        mp = qc.code_multipath(obs)
+        for name in ("mp1", "mp2"):
+            n_sv = np.isfinite(mp[name + "_rms"]).sum().item()
+            samples = mp[name + "_samples"].sum().item()
+            n_arcs = mp[name + "_arcs"].sum().item()
+            print(f"{name} on {n_sv} SVs, {samples:,} samples in {n_arcs:,} arcs")
+        _measure("station multipath", lambda: qc.code_multipath(obs), runs)
 
 
 def main() -> None:

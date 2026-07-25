@@ -185,6 +185,7 @@ def _choose(
     require_code: bool,
     prefer_tec: bool,
     allow_partial: bool,
+    prefer_multipath: bool,
 ) -> SignalPair:
     """Maximize simultaneous coverage, then prefer matching tracking codes."""
     order = bands or "".join(frequencies)
@@ -220,6 +221,11 @@ def _choose(
         if steps < min_steps:
             continue
         n = both.bit_count()
+        if prefer_multipath:
+            # A lone dual-phase sample cannot define a centered arc.
+            neighbors = both & ((both << 1) | (both >> 1))
+            if not neighbors:
+                continue
         # At equal noise in meters the geometry-free TEC variance is
         # proportional to 1 / (1/f1² - 1/f2²)². GHz scaling only changes
         # the common factor in the score.
@@ -238,7 +244,18 @@ def _choose(
                 consecutive = (complete & (complete >> 1)).bit_count()
                 matched = int(code1 == "C" + first[1:]) + int(code2 == "C" + second[1:])
                 score: tuple[float, ...]
-                if require_code:
+                if prefer_multipath:
+                    # A multipath combination requires only one code.
+                    # Favor the most usable samples over both bands even
+                    # if the two pseudoranges never overlap one another.
+                    one = (neighbors & mask[code1]).bit_count() if code1 else 0
+                    two = (neighbors & mask[code2]).bit_count() if code2 else 0
+                    if not (one or two):
+                        continue
+                    # One sample on each code cannot determine an RMS.
+                    available = (one if one >= 2 else 0) + (two if two >= 2 else 0)
+                    score = (available, one + two, joint, steps, matched, n)
+                elif require_code:
                     # Prioritize complete observations, then the epochs
                     # usable for at least one of the two filter updates.
                     coverage = (both | coded).bit_count() if allow_partial else 0
@@ -249,7 +266,7 @@ def _choose(
                     best = SignalPair(sv, first, second, code1, code2, f1, f2)
                     best_score = score
 
-    if best.l1 is not None or require_code or not phases:
+    if best.l1 is not None or require_code or prefer_multipath or not phases:
         return best
     # A single-frequency detector needs no wavelength. This also allows
     # GLONASS phase-only checks in the absence of an assigned channel.
@@ -267,6 +284,7 @@ def select_signals(
     prefer_tec: bool = False,
     reject_half_cycle: bool = True,
     allow_partial: bool = False,
+    prefer_multipath: bool = False,
 ) -> list[SignalPair]:
     """Choose one signal pair per satellite in OBS order.
 
@@ -289,12 +307,19 @@ def select_signals(
     phase-noise assumption in meters. The 80% minimum relative coverage
     is a heuristic to avoid selecting a sparse signal with high TEC
     sensitivity. This option is independent of the positioning workflow.
+
+    For code multipath, ``prefer_multipath=True`` maximizes the number of
+    code samples on either band with simultaneous carriers, excluding
+    isolated phase pairs. A single code is sufficient. Gaps and resets
+    may further reduce the number of usable observations.
     """
     if "time" not in obs.dims:
         raise ValueError("observations require a time dimension")
     require_code = require_code or allow_partial
     if prefer_tec and require_code:
         raise ValueError("prefer_tec and require_code are mutually exclusive")
+    if prefer_multipath and (require_code or prefer_tec):
+        raise ValueError("prefer_multipath cannot be combined with require_code or prefer_tec")
     order = None
     if bands is not None:
         if (
@@ -321,7 +346,16 @@ def select_signals(
         system = sv[:1] if sv != "<single>" else "G"
         frequencies = _frequencies(system, version, slots.get(sv))
         result.append(
-            _choose(sv, mask, frequencies, order, require_code, prefer_tec, allow_partial)
+            _choose(
+                sv,
+                mask,
+                frequencies,
+                order,
+                require_code,
+                prefer_tec,
+                allow_partial,
+                prefer_multipath,
+            )
         )
     return result
 

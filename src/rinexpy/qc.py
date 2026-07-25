@@ -13,6 +13,7 @@ and, with both codes present, Melbourne-Wuebbena wide-lane tests.
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from numbers import Real
 
 import numpy as np
@@ -20,7 +21,7 @@ import xarray as xr
 
 from . import _native
 from ._adaptive import SlipDiagnostics, code_phase_window, gf_predictor, mw_running, sample_steps
-from ._signals import epoch_steps, phase_arcs, select_signals, signal_values
+from ._signals import epoch_steps, phase_arcs, select_signals, signal_values, validated_slip_masks
 
 _C = 299_792_458.0
 _F_L1 = 1575.42e6
@@ -879,11 +880,22 @@ def multipath_rms(mp_m: np.ndarray, slips: np.ndarray | None = None) -> float:
         Arc-averaged RMS in meters. NaN if no arc has enough samples.
     """
     (mp,) = _series(mp_m)
+    flags = None if slips is None else _mask(slips, len(mp))
+    return _multipath_arcs(mp, flags, 2)[0]
+
+
+def _multipath_arcs(
+    mp: np.ndarray,
+    flags: np.ndarray | None,
+    minimum: int,
+    out: np.ndarray | None = None,
+) -> tuple[float, int, int]:
+    """Compute mean arc RMS, sample count and arc count, optionally writing residuals."""
     starts = np.array([0], dtype=np.intp)
-    if slips is not None:
-        flags = _mask(slips, len(mp))
+    if flags is not None:
         starts = np.r_[0, np.flatnonzero(flags[1:]) + 1]
     finite = np.isfinite(mp)
+    keep = None
     if not finite.all():
         # A slip on a missing epoch still separates the observations
         # before and after it. Drop empty arcs after remapping the starts.
@@ -891,23 +903,157 @@ def multipath_rms(mp_m: np.ndarray, slips: np.ndarray | None = None) -> float:
         mp = mp[keep]
         starts = np.unique(np.searchsorted(keep, starts))
         starts = starts[starts < len(mp)]
-    if len(mp) < 2:
-        return float("nan")
+    if len(mp) < minimum:
+        return float("nan"), 0, 0
     if starts.size == 1:
-        return float(np.std(mp - mp[0]))
+        residual = mp - mp[0]
+        if out is not None:
+            out[finite] = residual - residual.mean()
+        return float(np.std(residual)), len(mp), 1
 
     counts = np.diff(np.r_[starts, len(mp)])
-    usable = counts >= 2
+    usable = counts >= minimum
     if not usable.any():
-        return float("nan")
+        return float("nan"), 0, 0
     # Center first on a nearby observation. Directly subtracting squared
     # moments can lose sub-meter variations on a large ambiguity offset.
     residual = mp - np.repeat(mp[starts], counts)
     means = np.add.reduceat(residual, starts) / counts
     residual -= np.repeat(means, counts)
+    if out is not None:
+        if not usable.all():
+            residual[~np.repeat(usable, counts)] = np.nan
+        if keep is None:
+            out[:] = residual
+        else:
+            out[keep] = residual
     np.square(residual, out=residual)
     sums = np.add.reduceat(residual, starts)
-    return float(np.sqrt(sums[usable] / counts[usable]).mean())
+    sizes = counts[usable]
+    return float(np.sqrt(sums[usable] / sizes).mean()), int(sizes.sum()), len(sizes)
+
+
+def code_multipath(
+    obs: xr.Dataset,
+    *,
+    nav: xr.Dataset | None = None,
+    bands: tuple[int, int] | None = None,
+    slip_masks: Mapping[str, np.ndarray | xr.DataArray] | None = None,
+    max_gap_s: float | None = None,
+    reject_half_cycle: bool = True,
+    min_arc_samples: int = 2,
+) -> xr.Dataset:
+    """Estimate code multipath and noise on mixed-constellation observations.
+
+    Form :func:`mp1` and :func:`mp2` from two phase observations and each
+    available code. Remove the arithmetic mean within every continuous
+    phase-tracking arc to cancel the unknown ambiguity and constant
+    biases. A missing code excludes that sample without splitting the
+    phase arc. These residuals include measurement noise and any variable
+    biases. Constant multipath is removed along with the arc mean.
+
+    Parameters
+    ----------
+    obs:
+        RINEX observations. Load with ``useindicators=True`` to recognize
+        loss of lock and half-cycle ambiguity. Satellite order is preserved.
+    nav:
+        Optional navigation data for GLONASS frequency channels absent
+        from the observation header.
+    bands:
+        Two RINEX band numbers in primary and secondary order, such as
+        ``(1, 5)``. By default choose a fixed signal pair per satellite
+        favoring code samples on either band with both carriers available.
+    slip_masks:
+        Optional additional Boolean arc starts keyed by satellite, each
+        aligned with the full time axis. For example, pass the
+        ``slips_by_sv`` from ``detect_slips(..., as_mask=True)`` after
+        checking the selected phases. The two analyses may favor different
+        signals. Use ``bands`` to restrict the choice.
+    max_gap_s:
+        A longer gap between epochs restarts the arc. Default 1.5 times
+        the median observed step. Missing phases, receiver power events
+        and loss of lock also restart the arc.
+    reject_half_cycle:
+        Exclude RINEX 3/4 phases marked with possible half-cycle ambiguity.
+    min_arc_samples:
+        Minimum number of valid code samples on an arc for the band being
+        evaluated, at least two.
+
+    Returns
+    -------
+    xarray.Dataset
+        ``mp1`` and ``mp2`` are centered residuals in meters on ``(time, sv)``.
+        ``arc_start`` marks the dual-phase tracking boundaries before sample
+        count filtering. Each band has per-satellite ``_samples``, ``_arcs``
+        and ``_rms`` variables. RMS is the equal-weight mean of population
+        RMS values over the retained arcs, as in :func:`multipath_rms`.
+        Coordinates identify the selected observation names (``l1``, ``l2``,
+        ``p1``, ``p2``) and frequencies (``f1_hz``, ``f2_hz``). Unavailable
+        estimates are NaN with zero sample counts.
+    """
+    minimum = _window(min_arc_samples, name="min_arc_samples", minimum=2)
+    masks = validated_slip_masks(obs, slip_masks)
+    pairs = select_signals(
+        obs,
+        nav=nav,
+        bands=bands,
+        reject_half_cycle=reject_half_cycle,
+        prefer_multipath=True,
+    )
+    first, second = (signal_values(obs, pairs, name) for name in ("l1", "l2"))
+    arcs = phase_arcs(
+        obs,
+        pairs,
+        max_gap_s=max_gap_s,
+        reject_half_cycle=reject_half_cycle,
+        phases=(first, second),
+    )
+    for j, pair in enumerate(pairs):
+        if pair.sv in masks:
+            arcs.start[:, j] |= masks[pair.sv] & arcs.valid[:, j]
+        if pair.f1_hz is not None and pair.f2_hz is not None:
+            first[:, j] *= _C / pair.f1_hz
+            second[:, j] *= _C / pair.f2_hz
+    first[~arcs.valid] = np.nan
+    boundaries = arcs.start
+    del arcs  # Release full-size validity and receiver flag masks before allocating both bands.
+
+    labels = np.asarray([p.sv for p in pairs], dtype=str)
+    result = xr.Dataset(coords={"time": obs.time.variable, "sv": labels})
+    for coord in ("time_residual_ps", "epoch_flag", "receiver_clock_offset"):
+        if coord in obs and obs[coord].dims == ("time",):
+            result.coords[coord] = obs[coord].variable
+    for role in ("l1", "l2", "p1", "p2"):
+        names = np.asarray([getattr(p, role) or "" for p in pairs], dtype=str)
+        result.coords[role] = ("sv", names)
+    for role in ("f1_hz", "f2_hz"):
+        freq = np.asarray([getattr(p, role) for p in pairs], dtype=float)
+        result.coords[role] = ("sv", freq, {"units": "Hz"})
+    result["arc_start"] = (("time", "sv"), boundaries)
+    for role, name, method in (("p1", "mp1", mp1), ("p2", "mp2", mp2)):
+        codes = signal_values(obs, pairs, role)
+        centered = np.full_like(first, np.nan)
+        rms = np.full(len(pairs), np.nan)
+        samples = np.zeros(len(pairs), dtype=np.int64)
+        n_arcs = np.zeros(len(pairs), dtype=np.int64)
+        for j, pair in enumerate(pairs):
+            if pair.f1_hz is None or pair.f2_hz is None or getattr(pair, role) is None:
+                continue
+            raw = method(codes[:, j], first[:, j], second[:, j], f1=pair.f1_hz, f2=pair.f2_hz)
+            rms[j], samples[j], n_arcs[j] = _multipath_arcs(
+                raw, boundaries[:, j], minimum, centered[:, j]
+            )
+        del codes
+        result[name] = (("time", "sv"), centered, {"units": "m"})
+        result[name + "_rms"] = ("sv", rms, {"units": "m", "long_name": "Mean RMS over arcs"})
+        result[name + "_samples"] = ("sv", samples)
+        result[name + "_arcs"] = ("sv", n_arcs)
+    result.attrs["min_arc_samples"] = minimum
+    for key in ("marker_name", "time_system", "interval", "filename"):
+        if key in obs.attrs:
+            result.attrs[key] = obs.attrs[key]
+    return result
 
 
 def hatch_filter(
@@ -1195,6 +1341,7 @@ def repair_slips_dual(
 
 __all__ = [
     "SlipDiagnostics",
+    "code_multipath",
     "detect_slips",
     "detect_slips_code_phase",
     "detect_slips_geometry_free",
