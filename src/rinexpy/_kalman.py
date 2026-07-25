@@ -38,3 +38,48 @@ def check_step(dt: float) -> None:
     """Validate elapsed seconds before any random walk increments are added."""
     if dt < 0 or not isfinite(dt):
         raise ValueError(f"dt must be finite and >= 0, got {dt}")
+
+
+def corrected_observations(
+    n_sv: int,
+    sv_ecef: np.ndarray,
+    sat_clock_s: np.ndarray,
+    pr_if: np.ndarray,
+    phase_if: np.ndarray,
+    tropo: np.ndarray | None,
+    wet: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Validate one epoch and mask undetermined geometry in both observables.
+
+    Each satellite needs a full ECEF position, a clock and the applicable
+    atmospheric model. Code and carrier measurements may independently be
+    missing. Never edit the input arrays or change the satellite ordering.
+    """
+    sv = np.asarray(sv_ecef, dtype=float)
+    clock = np.asarray(sat_clock_s, dtype=float)
+    code = np.asarray(pr_if, dtype=float)
+    phase = np.asarray(phase_if, dtype=float)
+    shape = (n_sv,)
+    if sv.shape != (n_sv, 3):
+        raise ValueError(f"sv_ecef shape mismatch: expected ({n_sv}, 3), got {sv.shape}")
+    if clock.shape != shape or code.shape != shape or phase.shape != shape:
+        raise ValueError(f"shape mismatch: clock, code and phase must each have shape {shape}")
+    if wet is not None and wet.shape != shape:
+        raise ValueError(f"wet_mapping shape mismatch: expected {shape}")
+    if tropo is not None:
+        tropo = np.asarray(tropo, dtype=float)
+        if tropo.shape != shape:
+            raise ValueError(f"tropospheric delay shape mismatch: expected {shape}")
+
+    invalid = ~np.isfinite(sv).all(axis=1)
+    if wet is not None:
+        invalid |= ~np.isfinite(wet)
+    with np.errstate(invalid="ignore", over="ignore"):
+        correction = 299_792_458.0 * clock
+        correction[invalid] = np.nan
+        code = code + correction
+        phase = phase + correction
+        if tropo is not None:
+            code -= tropo
+            phase -= tropo
+    return sv, code, phase

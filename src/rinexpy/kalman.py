@@ -31,10 +31,12 @@ estimate and start the next observation as a fresh initialisation.
 
 from __future__ import annotations
 
+from math import isfinite
+
 import numpy as np
 
 from . import _native
-from ._kalman import check_index, check_initial_state, check_step
+from ._kalman import check_index, check_initial_state, check_step, corrected_observations
 
 _C = 299_792_458.0
 
@@ -225,33 +227,15 @@ class StaticPPPFilter:
         tropo_m:
             Optional ``(n_sv,)`` slant tropospheric delay in meters.
         """
-        sv = np.asarray(sv_ecef, dtype=float)
-        dt_sv = np.asarray(sat_clock_s, dtype=float)
-        pr = np.asarray(pr_if, dtype=float)
-        ph = np.asarray(phase_if, dtype=float)
-        n_sv = sv.shape[0]
-        if (
-            n_sv != self.n_sv
-            or dt_sv.shape != (n_sv,)
-            or pr.shape != (n_sv,)
-            or ph.shape != (n_sv,)
-        ):
-            raise ValueError(
-                "shape mismatch: expected n_sv = "
-                f"{self.n_sv}, got sv_ecef.shape={sv.shape}, "
-                f"sat_clock_s.shape={dt_sv.shape}, "
-                f"pr_if.shape={pr.shape}, phase_if.shape={ph.shape}"
-            )
-        if tropo_m is None:
-            tropo = np.zeros(n_sv)
-        else:
-            tropo = np.asarray(tropo_m, dtype=float)
-            if tropo.shape != (n_sv,):
-                raise ValueError("tropo_m shape mismatch")
+        self._update_corrected(
+            *corrected_observations(self.n_sv, sv_ecef, sat_clock_s, pr_if, phase_if, tropo_m)
+        )
 
-        # Apply precise sat clock and tropo corrections to the observations.
-        pr_corr = pr + _C * dt_sv - tropo
-        ph_corr = ph + _C * dt_sv - tropo
+    def _update_corrected(
+        self, sv: np.ndarray, pr_corr: np.ndarray, ph_corr: np.ndarray
+    ) -> None:
+        n_sv = self.n_sv
+
 
         # Two passes per epoch: process all code observations first to
         # nail down position and clock, then process all phase
@@ -266,7 +250,7 @@ class StaticPPPFilter:
                 continue
             diff = sv[j] - self.x[:3]
             rho = float(np.linalg.norm(diff))
-            if rho == 0.0:
+            if rho == 0.0 or not isfinite(rho):
                 continue
             u = -diff / rho
             self._scalar_update(u, code=True, sv_index=j,
@@ -281,7 +265,7 @@ class StaticPPPFilter:
                 continue
             diff = sv[j] - self.x[:3]
             rho = float(np.linalg.norm(diff))
-            if rho == 0.0:
+            if rho == 0.0 or not isfinite(rho):
                 continue
             self.x[4 + j] = ph_corr[j] - rho - self.x[3]
             self._ambig_initialised[j] = True
@@ -291,7 +275,7 @@ class StaticPPPFilter:
                 continue
             diff = sv[j] - self.x[:3]
             rho = float(np.linalg.norm(diff))
-            if rho == 0.0:
+            if rho == 0.0 or not isfinite(rho):
                 continue
             u = -diff / rho
             self._scalar_update(u, code=False, sv_index=j,
@@ -364,6 +348,11 @@ class StaticPPPFilter:
                 f"L1/L2 observation arrays must have shape ({self.n_sv},)"
             )
 
+        if not (isfinite(f1) and isfinite(f2) and f1 > 0 and f2 > 0 and f1 != f2):
+            raise ValueError("carrier frequencies must be distinct, finite and positive")
+        if not isfinite(slip_threshold_cycles) or slip_threshold_cycles < 0:
+            raise ValueError("slip_threshold_cycles must be finite and non-negative")
+
         # MW in wide-lane cycles per SV:
         #   MW_cycles = (phi1 - phi2) - (f1 - f2)/(f1 + f2) * (p1/lam1 + p2/lam2)
         lam1 = _C / f1
@@ -372,23 +361,19 @@ class StaticPPPFilter:
             (f1 - f2) / (f1 + f2) * (p1 / lam1 + p2 / lam2)
         )
 
-        slip_mask = np.zeros(self.n_sv, dtype=bool)
-        for j in range(self.n_sv):
-            if not np.isfinite(mw_cycles[j]):
-                continue
-            prev = self._prev_mw_wl_cycles[j]
-            if np.isfinite(prev):
-                if abs(mw_cycles[j] - prev) > slip_threshold_cycles:
-                    self.reset_ambiguity(j)
-                    slip_mask[j] = True
-            self._prev_mw_wl_cycles[j] = mw_cycles[j]
-
-        # Form iono-free observations and run the standard update.
-        l1_m = phi1 * lam1
-        l2_m = phi2 * lam2
+        # Validate the entire epoch before a slip can mutate the filter.
         pr_if = iono_free_pseudorange(p1, p2, f1=f1, f2=f2)
-        phase_if = iono_free_phase(l1_m, l2_m, f1=f1, f2=f2)
-        self.update(sv_ecef, sat_clock_s, pr_if, phase_if, tropo_m=tropo_m)
+        phase_if = iono_free_phase(phi1 * lam1, phi2 * lam2, f1=f1, f2=f2)
+        sv, code, phase = corrected_observations(
+            self.n_sv, sv_ecef, sat_clock_s, pr_if, phase_if, tropo_m
+        )
+        valid = np.isfinite(code) & np.isfinite(phase) & np.isfinite(mw_cycles)
+        history = self._prev_mw_wl_cycles
+        slip_mask = valid & (np.abs(mw_cycles - history) > slip_threshold_cycles)
+        for j in np.flatnonzero(slip_mask):
+            self.reset_ambiguity(int(j))
+        history[valid] = mw_cycles[valid]
+        self._update_corrected(sv, code, phase)
         return slip_mask
 
     def _scalar_update(

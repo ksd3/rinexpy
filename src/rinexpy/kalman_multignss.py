@@ -27,10 +27,12 @@ State vector (n_isb = number of non-GPS constellations actually present):
 
 from __future__ import annotations
 
+from math import isfinite
+
 import numpy as np
 
 from . import _native
-from ._kalman import check_index, check_initial_state, check_step
+from ._kalman import check_index, check_initial_state, check_step, corrected_observations
 
 _C = 299_792_458.0
 
@@ -208,34 +210,19 @@ class StaticPPPFilterMultiGNSS:
         *,
         tropo_apriori_m: np.ndarray | None = None,
     ) -> None:
-        sv = np.asarray(sv_ecef, dtype=float)
-        dt_sv = np.asarray(sat_clock_s, dtype=float)
-        pr = np.asarray(pr_if, dtype=float)
-        ph = np.asarray(phase_if, dtype=float)
+        n_sv = self.n_sv
         mw = np.asarray(wet_mapping, dtype=float)
-        n_sv = sv.shape[0]
-        if (
-            n_sv != self.n_sv
-            or dt_sv.shape != (n_sv,)
-            or pr.shape != (n_sv,)
-            or ph.shape != (n_sv,)
-            or mw.shape != (n_sv,)
-        ):
-            raise ValueError(f"shape mismatch (n_sv={self.n_sv} expected)")
-        if tropo_apriori_m is None:
-            tropo = np.zeros(n_sv)
-        else:
-            tropo = np.asarray(tropo_apriori_m, dtype=float)
+        sv, pr_corr, ph_corr = corrected_observations(
+            n_sv, sv_ecef, sat_clock_s, pr_if, phase_if, tropo_apriori_m, mw
+        )
 
-        pr_corr = pr + _C * dt_sv - tropo
-        ph_corr = ph + _C * dt_sv - tropo
 
         for j in range(n_sv):
             if not np.isfinite(pr_corr[j]):
                 continue
             diff = sv[j] - self.x[:3]
             rho = float(np.linalg.norm(diff))
-            if rho == 0.0:
+            if rho == 0.0 or not isfinite(rho):
                 continue
             u = -diff / rho
             self._scalar_update(u, code=True, sv_index=j,
@@ -248,7 +235,7 @@ class StaticPPPFilterMultiGNSS:
                 continue
             diff = sv[j] - self.x[:3]
             rho = float(np.linalg.norm(diff))
-            if rho == 0.0:
+            if rho == 0.0 or not isfinite(rho):
                 continue
             isb_val = self._isb_value_for_sv(j)
             self.x[self._idx_amb_start + j] = (
@@ -262,7 +249,7 @@ class StaticPPPFilterMultiGNSS:
                 continue
             diff = sv[j] - self.x[:3]
             rho = float(np.linalg.norm(diff))
-            if rho == 0.0:
+            if rho == 0.0 or not isfinite(rho):
                 continue
             u = -diff / rho
             self._scalar_update(u, code=False, sv_index=j,

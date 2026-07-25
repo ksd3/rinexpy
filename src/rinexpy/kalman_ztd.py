@@ -23,11 +23,12 @@ State vector
 from __future__ import annotations
 
 from collections.abc import Iterable
+from math import isfinite
 
 import numpy as np
 
 from . import _native
-from ._kalman import check_index, check_initial_state, check_step
+from ._kalman import check_index, check_initial_state, check_step, corrected_observations
 
 _C = 299_792_458.0
 
@@ -189,31 +190,12 @@ class StaticPPPFilterZTD:
             component. The filter then estimates the residual ZWD on
             top of zero a-priori.
         """
-        sv = np.asarray(sv_ecef, dtype=float)
-        dt_sv = np.asarray(sat_clock_s, dtype=float)
-        pr = np.asarray(pr_if, dtype=float)
-        ph = np.asarray(phase_if, dtype=float)
+        n_sv = self.n_sv
         mw = np.asarray(wet_mapping, dtype=float)
-        n_sv = sv.shape[0]
-        if (
-            n_sv != self.n_sv
-            or dt_sv.shape != (n_sv,)
-            or pr.shape != (n_sv,)
-            or ph.shape != (n_sv,)
-            or mw.shape != (n_sv,)
-        ):
-            raise ValueError(
-                f"shape mismatch (n_sv={self.n_sv} expected); "
-                f"got sv={sv.shape}, clock={dt_sv.shape}, "
-                f"pr={pr.shape}, ph={ph.shape}, mw={mw.shape}"
-            )
-        if tropo_apriori_m is None:
-            tropo = np.zeros(n_sv)
-        else:
-            tropo = np.asarray(tropo_apriori_m, dtype=float)
+        sv, pr_corr, ph_corr = corrected_observations(
+            n_sv, sv_ecef, sat_clock_s, pr_if, phase_if, tropo_apriori_m, mw
+        )
 
-        pr_corr = pr + _C * dt_sv - tropo
-        ph_corr = ph + _C * dt_sv - tropo
 
         # Pass 1: code observations (no ambiguity dependence).
         for j in range(n_sv):
@@ -221,7 +203,7 @@ class StaticPPPFilterZTD:
                 continue
             diff = sv[j] - self.x[:3]
             rho = float(np.linalg.norm(diff))
-            if rho == 0.0:
+            if rho == 0.0 or not isfinite(rho):
                 continue
             u = -diff / rho
             self._scalar_update(u, code=True, sv_index=j,
@@ -235,7 +217,7 @@ class StaticPPPFilterZTD:
                 continue
             diff = sv[j] - self.x[:3]
             rho = float(np.linalg.norm(diff))
-            if rho == 0.0:
+            if rho == 0.0 or not isfinite(rho):
                 continue
             # phi = rho + clock + m_wet * ZWD + amb
             self.x[5 + j] = (
@@ -249,7 +231,7 @@ class StaticPPPFilterZTD:
                 continue
             diff = sv[j] - self.x[:3]
             rho = float(np.linalg.norm(diff))
-            if rho == 0.0:
+            if rho == 0.0 or not isfinite(rho):
                 continue
             u = -diff / rho
             self._scalar_update(u, code=False, sv_index=j,
