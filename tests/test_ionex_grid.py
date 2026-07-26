@@ -112,3 +112,34 @@ def test_singleton_axes_zero_step_and_reject_inconsistent_rows():
         _read(start + _map(1, _row(5, [10], lon=lon)))
     with pytest.raises(ValueError, match="grid"):
         _read(_header(lat=(0, 10, 0)) + _map(1, row))
+
+
+def test_only_recorded_utc_epochs_with_gap_and_midnight_rollover_are_returned():
+    header = _header(extra=_record("INTERVAL", "  3600"))
+    records = _map(1, _row(0, [100]), hour=22) + _map(3, _row(0, [140]), hour=24)
+    result = _read(header + records)
+    assert result.attrs["time_system"] == "UTC"
+    assert result.attrs["interval"] == 3600
+    expected = np.array(["2018-05-13T22:00", "2018-05-14T00:00"], dtype="datetime64[ns]")
+    np.testing.assert_equal(result.time.values, expected)
+    np.testing.assert_allclose(result.tec.values[:, 1, 0], [10, 14])
+    empty = _read(header)
+    assert empty.tec.shape == (0, 3, 21)
+    assert empty.time.dtype == np.dtype("datetime64[ns]")
+
+
+@pytest.mark.parametrize(
+    "records",
+    [
+        _map(1, "").replace(_epoch(0), ""),
+        _map(1, _epoch(1)),
+        _map(1, "") + _map(2, "", hour=0),
+        _map(1, "", hour=1) + _map(2, "", hour=0),
+        _map(1, "").replace("  2018", "  2300"),
+        _map(1, "").replace("  2018     5    13", "  2018     2    30"),
+        _map(1, "").replace(_record("END OF TEC MAP", "     1"), ""),
+    ],
+)
+def test_reject_missing_duplicate_invalid_or_truncated_map_epochs(records):
+    with pytest.raises(ValueError):
+        _read(_header() + records)

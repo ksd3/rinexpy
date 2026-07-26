@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterator
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -33,23 +33,22 @@ def load_ionex(fn: FileLike) -> xr.Dataset:
     Returns
     -------
     xarray.Dataset
-        Coords: ``time`` (``datetime64[ns]``), ``lat`` (degrees),
-        ``lon`` (degrees). Data variable ``tec`` (units: TECU,
-        ``1 TECU = 1e16 electrons/m^2``).
+        ``time`` holds UTC map epochs as ``datetime64[ns]``. The latitude
+        and east longitude coordinates are in degrees. ``tec`` is in TECU
+        (``1 TECU = 1e16 electrons/m^2``). Missing epochs are never
+        synthesized. When present, ``attrs["interval"]`` is the file's
+        nominal interval in seconds, or zero for a variable cadence.
     """
     with opener(fn) as f:
         header = _parse_ionex_header(f)
         maps = list(_iter_tec_maps(f, header))
 
-    if not maps:
-        ds = xr.Dataset(coords={"time": [], "lat": [], "lon": []})
-        ds.attrs.update(header)
-        return ds
-
     times = np.array([m[0] for m in maps], dtype="datetime64[ns]")
-    grid = np.stack([m[1] for m in maps])
+    if np.any(times[1:] <= times[:-1]):
+        raise ValueError("IONEX TEC map epochs must be strictly increasing")
     lat = header["lat_axis"]
     lon = header["lon_axis"]
+    grid = np.stack([m[1] for m in maps]) if maps else np.empty((0, lat.size, lon.size))
 
     ds = xr.Dataset(
         {"tec": (("time", "lat", "lon"), grid, {"units": "TECU"})},
@@ -57,7 +56,8 @@ def load_ionex(fn: FileLike) -> xr.Dataset:
     )
     ds.lat.attrs["units"] = "degrees_north"
     ds.lon.attrs["units"] = "degrees_east"
-    for k in ("EXPONENT", "BASE RADIUS", "MAP DIMENSION"):
+    ds.attrs["time_system"] = "UTC"
+    for k in ("EXPONENT", "BASE RADIUS", "MAP DIMENSION", "interval"):
         if k in header:
             ds.attrs[k] = header[k]
     if isinstance(fn, Path):
@@ -78,6 +78,8 @@ def _parse_ionex_header(f) -> dict:
             hdr["epoch_last"] = _parse_epoch(line)
         elif label == "INTERVAL":
             hdr["interval"] = int(line[:6])
+            if hdr["interval"] < 0:
+                raise ValueError("IONEX interval must be nonnegative")
         elif label == "# OF MAPS IN FILE":
             hdr["n_maps"] = int(line[:6])
         elif label == "EXPONENT":
@@ -90,6 +92,8 @@ def _parse_ionex_header(f) -> dict:
             hdr["MAP DIMENSION"] = int(line[:6])
         elif label == "BASE RADIUS":
             hdr["BASE RADIUS"] = float(line[:8])
+    else:
+        raise ValueError("missing IONEX END OF HEADER")
 
     if "lat1" not in hdr or "lon1" not in hdr:
         raise ValueError("IONEX header missing lat/lon axis records")
@@ -135,14 +139,15 @@ def _scale(exponent: int) -> float:
 
 def _parse_epoch(line: str) -> datetime:
     """Parse an IONEX epoch line (``yyyy mm dd hh mm ss`` in the first 36 cols)."""
-    return datetime(
-        int(line[:6]),
-        int(line[6:12]),
-        int(line[12:18]),
-        int(line[18:24]),
-        int(line[24:30]),
-        int(line[30:36]),
-    )
+    year, month, day, hour, minute, second = (int(line[i : i + 6]) for i in range(0, 36, 6))
+    if (hour, minute, second) == (24, 0, 0):
+        epoch = datetime(year, month, day) + timedelta(days=1)
+    else:
+        epoch = datetime(year, month, day, hour, minute, second)
+    stamp = np.datetime64(epoch, "s")
+    if stamp.astype("datetime64[ns]").astype("datetime64[s]") != stamp:
+        raise ValueError(f"IONEX epoch {epoch} outside datetime64[ns] range")
+    return epoch
 
 
 def _iter_tec_maps(f, header: dict) -> Iterator[tuple[datetime, np.ndarray]]:
@@ -172,19 +177,24 @@ def _iter_tec_maps(f, header: dict) -> Iterator[tuple[datetime, np.ndarray]]:
             # Header values remain in force until the next change.
             scale = _scale(int(line[:6]))
         elif label == "START OF TEC MAP":
+            if cur_grid is not None:
+                raise ValueError("missing IONEX END OF TEC MAP before next map")
             cur_grid = np.full((n_lat, n_lon), np.nan)
             cur_time = None
             columns = ()
             rows.clear()
         elif label == "END OF TEC MAP":
-            if cur_grid is not None and cur_time is not None:
-                yield cur_time, cur_grid
+            if cur_grid is None or cur_time is None:
+                raise ValueError("IONEX TEC map missing start or EPOCH OF CURRENT MAP")
+            yield cur_time, cur_grid
             cur_grid = None
         elif label == "END OF FILE":
-            return
+            break
         elif cur_grid is None or label == "COMMENT":
             continue
         elif label == "EPOCH OF CURRENT MAP":
+            if cur_time is not None:
+                raise ValueError("repeated EPOCH OF CURRENT MAP within an IONEX TEC map")
             cur_time = _parse_epoch(line)
         elif label == "LAT/LON1/LON2/DLON/H":
             key = line[:32]
@@ -222,6 +232,8 @@ def _iter_tec_maps(f, header: dict) -> Iterator[tuple[datetime, np.ndarray]]:
                     continue
                 if v != 9999:
                     cur_grid[row, col] = v * scale
+    if cur_grid is not None:
+        raise ValueError("truncated IONEX file, missing END OF TEC MAP")
 
 
 def interp_tec(
