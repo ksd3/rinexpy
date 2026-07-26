@@ -277,14 +277,20 @@ void kalman_scalar_update_py(
     if (h_indices.size() != h_values.size()) {
         throw std::invalid_argument("h_indices and h_values must match length");
     }
-    const int hn = static_cast<int>(h_indices.size());
-    if (hn < 1 || hn > 32) {
+    if (h_indices.size() < 1 || h_indices.size() > 32) {
         throw std::invalid_argument("h sparsity hn must be in [1, 32]");
+    }
+    const int hn = static_cast<int>(h_indices.size());
+    if (!std::isfinite(innovation) || !std::isfinite(r) || r < 0.0) {
+        throw std::invalid_argument("need a finite innovation and non-negative finite variance");
     }
     for (int a = 0; a < hn; ++a) {
         const int idx = h_indices.data()[a];
         if (idx < 0 || static_cast<std::size_t>(idx) >= n) {
             throw std::invalid_argument("h_index out of range");
+        }
+        if (!std::isfinite(h_values.data()[a])) {
+            throw std::invalid_argument("observation coefficients must be finite");
         }
     }
     rinexpy_native::kalman_scalar_update_sparse(
@@ -716,8 +722,8 @@ NB_MODULE(_ext, m) {
     m.def(
         "kalman_scalar_update_sparse",
         &kalman_scalar_update_py,
-        nb::arg("x"), nb::arg("P"),
-        nb::arg("h_indices"), nb::arg("h_values"),
+        nb::arg("x").noconvert(), nb::arg("P").noconvert(),
+        nb::arg("h_indices").noconvert(), nb::arg("h_values"),
         nb::arg("innovation"), nb::arg("r"),
         "Joseph-form scalar EKF update with sparse H. Modifies x and P\n"
         "in place. h_indices/h_values describe the nonzero entries of\n"

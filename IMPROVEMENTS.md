@@ -190,6 +190,7 @@
 59. **Keep individual stations in monthly CODE DCB products.** The reader now retains station codes, RMS, DOMES identifiers and GLONASS signal labels and reads compressed products directly. On [April 2024 P1C1](https://www.aiub.unibe.ch/download/CODE/2024/P1C12404_RINEX.DCB.Z), all 458 records have distinct keys. The 399 station rows previously collapsed into constellation labels. The older generic GPS C2 label still cannot identify a tracking mode.
 60. **Keep missing ionosphere cells in their own longitude slots.** The [IONEX reader](https://files.igs.org/pub/data/format/ionex1.pdf) now honors row coordinates and changing scale factors. On a CODE map with a deliberately missing cell at longitude −105°, none of the 55 following cells shifted. Invalid cells remain unknown and overlapping rows are rejected.
 61. **Keep the actual times of ionosphere maps.** IONEX now respects the declared interval, handles irregular UTC maps and midnight rollover, and rejects missing or repeated epoch labels and truncated blocks. A header without maps retains the spatial grid and an empty time coordinate.
+62. **Refuse hidden copies at the scalar filter interface.** The native in-place API requires writable, contiguous float64 state and covariance buffers, int32 indices and finite measurement parameters. This prevents apparent success when only a temporary array changed or a wide index wrapped. The native suite passed 1,969 tests at this point.
 
 ## Measurements and verification
 

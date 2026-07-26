@@ -100,3 +100,23 @@ def test_never_accept_a_temporary_for_output_arrays(i):
     args[i] = args[i].astype(np.float32)
     with pytest.raises(TypeError):
         _native.kalman_epoch_update(*args)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "error"),
+    [
+        (0, np.zeros(8, dtype=np.float32), TypeError),
+        (1, np.eye(8).T, TypeError),
+        (2, np.array([1 << 32], dtype=np.int64), TypeError),
+        (3, np.array([np.nan]), ValueError),
+        (4, np.inf, ValueError),
+        (5, -1.0, ValueError),
+    ],
+)
+def test_scalar_update_never_silently_modifies_a_copy_or_invalid_state(field, value, error):
+    args = [np.zeros(8), np.eye(8), np.array([0], dtype=np.int32), np.ones(1), 5.0, 1.0]
+    args[field] = value
+    with pytest.raises(error):
+        _native.kalman_scalar_update_sparse(*args)
+    assert not np.any(args[0])
+    np.testing.assert_array_equal(args[1], np.eye(8))
