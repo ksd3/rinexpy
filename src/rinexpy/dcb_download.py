@@ -60,8 +60,8 @@ BKG_MGEX_BASE = "https://igs.bkg.bund.de/root_ftp/IGS/products/mgex"
 #: NASA CDDIS bias products (requires Earthdata Login + ~/.netrc).
 CDDIS_BIAS_BASE = "https://cddis.nasa.gov/archive/gnss/products/bias"
 
-#: AIUB public HTTP mirror of the legacy CODE monthly DCB products.
-AIUB_CODE_BASE = "http://ftp.aiub.unibe.ch/CODE"
+#: AIUB public HTTPS mirror of the legacy CODE monthly DCB products.
+AIUB_CODE_BASE = "https://www.aiub.unibe.ch/download/CODE"
 
 #: First year for which CAS / DLR MGEX daily DCB SINEX products exist.
 MGEX_FIRST_YEAR = 2017
@@ -73,13 +73,14 @@ _PRODUCT_PREFIXES: dict[str, str] = {
     "COD": "COD0OPSFIN",
 }
 
-#: Legacy AIUB monthly DCB product prefixes.
-_LEGACY_PREFIXES: tuple[str, ...] = ("P1P2", "P1C1", "P2C2")
+# CODE's P2-C2 product is extracted from RINEX and uses the _RINEX
+# filename suffix. The archive distributes *two* different P1-C1 products.
+_LEGACY_PRODUCTS = ("P1P2", "P1C1", "P1C1_RINEX", "P2C2")
 
 
 def _default_cache_dir() -> Path:
     """Per-user cache directory for downloaded DCB files."""
-    base = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    base = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
     return Path(base) / "rinexpy" / "dcb"
 
 
@@ -161,7 +162,7 @@ def download_dcb(
     log.info("downloading DCB product from %s", url)
     req = Request(url, headers={"User-Agent": user_agent})
     try:
-        with urlopen(req, timeout=timeout) as resp:  # noqa: S310
+        with urlopen(req, timeout=timeout) as resp:
             payload = resp.read()
     except (URLError, HTTPError):
         raise
@@ -180,13 +181,14 @@ def download_dcb(
 def _legacy_filename(date: datetime, product: str) -> str:
     """Filename for an AIUB CODE monthly DCB (.Z compressed)."""
     prefix = product.upper()
-    if prefix not in _LEGACY_PREFIXES:
+    if prefix not in _LEGACY_PRODUCTS:
         raise ValueError(
             f"unknown legacy CODE product {product!r}; expected one of "
-            f"{list(_LEGACY_PREFIXES)}"
+            f"{list(_LEGACY_PRODUCTS)}"
         )
     yy = date.year % 100
-    return f"{prefix}{yy:02d}{date.month:02d}.DCB.Z"
+    suffix = "_RINEX" if prefix in ("P1C1_RINEX", "P2C2") else ""
+    return f"{prefix[:4]}{yy:02d}{date.month:02d}{suffix}.DCB.Z"
 
 
 def _legacy_url(date: datetime, product: str) -> str:
@@ -202,7 +204,7 @@ def download_legacy_code_dcb(
     timeout: float = 60.0,
     user_agent: str = "rinexpy",
 ) -> Path:
-    """Fetch a monthly CODE DCB file from the AIUB public HTTP mirror.
+    """Fetch a monthly CODE DCB file from the AIUB public HTTPS mirror.
 
     The legacy CODE products are LZW-compressed (.Z) and require the
     optional ``[lzw]`` extra (``uv add 'rinexpy[lzw]'``) to decompress.
@@ -213,8 +215,9 @@ def download_legacy_code_dcb(
     date:
         Any date in the target month (year + month are used).
     product:
-        ``"P1P2"`` (default, the dominant DCB), ``"P1C1"``, or
-        ``"P2C2"``.
+        ``"P1P2"`` (default), ``"P1C1"``, ``"P1C1_RINEX"`` or ``"P2C2"``.
+        The last two select the RINEX-derived products with station
+        as well as satellite biases. Availability varies by month.
     cache_dir, timeout, user_agent:
         Same semantics as :func:`download_dcb`.
 
@@ -234,7 +237,7 @@ def download_legacy_code_dcb(
     url = _legacy_url(date, product)
     log.info("downloading legacy CODE DCB from %s", url)
     req = Request(url, headers={"User-Agent": user_agent})
-    with urlopen(req, timeout=timeout) as resp:  # noqa: S310
+    with urlopen(req, timeout=timeout) as resp:
         payload = resp.read()
 
     plain = _decompress_lzw(payload)
@@ -251,7 +254,7 @@ def _decompress_lzw(payload: bytes) -> bytes:
     if not payload.startswith(b"\x1f\x9d"):
         return payload
     try:
-        from ncompress import decompress as _unlzw  # type: ignore
+        from ncompress import decompress as _unlzw
     except ImportError:
         _unlzw = None
     if _unlzw is not None:
@@ -297,10 +300,11 @@ def load_monthly_code_dcb(
     cache_dir: Path | None = None,
     timeout: float = 60.0,
 ) -> list[dict[str, Any]]:
-    """One-shot: fetch the monthly CODE DCB and parse it via
-    :func:`rinexpy.dcb.read_code_dcb`. Output records share the same
-    schema as :func:`load_daily_dcb` so callers can swap one for the
-    other."""
+    """Fetch a monthly CODE DCB and read its differential signal biases.
+
+    See :func:`download_legacy_code_dcb` for product names. Query both
+    observation codes with :func:`rinexpy.dcb.get_bias`.
+    """
     path = download_legacy_code_dcb(
         date, product=product, cache_dir=cache_dir, timeout=timeout,
     )

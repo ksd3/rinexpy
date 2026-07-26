@@ -191,6 +191,7 @@
 60. **Keep missing ionosphere cells in their own longitude slots.** The [IONEX reader](https://files.igs.org/pub/data/format/ionex1.pdf) now honors row coordinates and changing scale factors. On a CODE map with a deliberately missing cell at longitude −105°, none of the 55 following cells shifted. Invalid cells remain unknown and overlapping rows are rejected.
 61. **Keep the actual times of ionosphere maps.** IONEX now respects the declared interval, handles irregular UTC maps and midnight rollover, and rejects missing or repeated epoch labels and truncated blocks. A header without maps retains the spatial grid and an empty time coordinate.
 62. **Refuse hidden copies at the scalar filter interface.** The native in-place API requires writable, contiguous float64 state and covariance buffers, int32 indices and finite measurement parameters. This prevents apparent success when only a temporary array changed or a wide index wrapped. The native suite passed 1,969 tests at this point.
+63. **Fetch the correct monthly CODE archive.** The downloader now uses the [AIUB HTTPS archive](https://www.aiub.unibe.ch/download/CODE/) and the actual P2C2 RINEX filename. A separate `P1C1_RINEX` choice keeps full station products distinct from satellite-only files. Three live checks recovered 249, 458 and 32 biases respectively. Coverage depends on the month.
 
 ## Measurements and verification
 

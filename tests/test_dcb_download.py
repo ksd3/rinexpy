@@ -9,24 +9,22 @@ redirected to ``tmp_path`` to avoid polluting the user's real
 from __future__ import annotations
 
 import gzip
-import io
 from datetime import datetime
 from unittest.mock import patch
 
 import pytest
 
 from rinexpy.dcb_download import (
+    _build_filename,
+    _build_url,
+    _legacy_filename,
+    _legacy_url,
     auto_load_dcb,
     download_dcb,
     download_legacy_code_dcb,
     load_daily_dcb,
     load_monthly_code_dcb,
-    _build_filename,
-    _build_url,
-    _legacy_filename,
-    _legacy_url,
 )
-
 
 _SAMPLE_BSX = b"""\
 %=BIA 1.00 IGS 2024:047:00000 IGS 2024:040:00000 2024:046:86399 R 00000003
@@ -52,10 +50,10 @@ class _FakeResponse:
     def read(self) -> bytes:
         return self._payload
 
-    def __enter__(self) -> "_FakeResponse":
+    def __enter__(self) -> _FakeResponse:
         return self
 
-    def __exit__(self, *a) -> None:  # noqa: D401
+    def __exit__(self, *a) -> None:
         return None
 
 
@@ -166,7 +164,7 @@ def test_legacy_filename_rejects_unknown_product():
 
 def test_legacy_url_targets_aiub():
     url = _legacy_url(datetime(2014, 6, 1), "P1C1")
-    assert url == "http://ftp.aiub.unibe.ch/CODE/2014/P1C11406.DCB.Z"
+    assert url == "https://www.aiub.unibe.ch/download/CODE/2014/P1C11406.DCB.Z"
 
 
 def test_download_legacy_code_dcb_plain_payload(tmp_path):
@@ -211,7 +209,7 @@ def test_auto_load_dcb_routes_pre_2017_to_aiub(tmp_path):
         records = auto_load_dcb(datetime(2010, 6, 15), cache_dir=tmp_path)
     assert m.call_count == 1
     url = m.call_args[0][0].full_url
-    assert "aiub.unibe.ch/CODE/2010/" in url
+    assert "aiub.unibe.ch/download/CODE/2010/" in url
     assert records[0]["bias_type"] == "DSB"
 
 
@@ -225,3 +223,26 @@ def test_auto_load_dcb_routes_post_2017_to_bkg(tmp_path):
     url = m.call_args[0][0].full_url
     assert "igs.bkg.bund.de" in url
     assert records[0]["bias_type"] == "OSB"
+
+
+def test_p2c2_uses_rinex_product_and_distinct_cache(tmp_path):
+    date = datetime(2015, 6, 1)
+    with patch("rinexpy.dcb_download.urlopen", return_value=_FakeResponse(_SAMPLE_CODE_TEXT)) as m:
+        path = download_legacy_code_dcb(date, product="p2c2", cache_dir=tmp_path)
+    assert m.call_args[0][0].full_url == (
+        "https://www.aiub.unibe.ch/download/CODE/2015/P2C21506_RINEX.DCB.Z"
+    )
+    assert path.name == "P2C21506_RINEX.DCB"
+    with patch("rinexpy.dcb_download.urlopen") as fresh:
+        assert download_legacy_code_dcb(date, product="P2C2", cache_dir=tmp_path) == path
+    fresh.assert_not_called()
+
+
+def test_legacy_p1c1_and_rinex_derived_products_do_not_collide(tmp_path):
+    date = datetime(2024, 4, 1)
+    with patch("rinexpy.dcb_download.urlopen", return_value=_FakeResponse(_SAMPLE_CODE_TEXT)) as m:
+        standard = download_legacy_code_dcb(date, product="P1C1", cache_dir=tmp_path)
+        stations = download_legacy_code_dcb(date, product="P1C1_RINEX", cache_dir=tmp_path)
+    assert m.call_count == 2
+    assert standard.name == "P1C12404.DCB"
+    assert stations.name == "P1C12404_RINEX.DCB"
