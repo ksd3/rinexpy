@@ -52,13 +52,14 @@ from .geodesy import (
     standard_atmosphere,
     vmf1,
 )
-from .gpstime import GPS_EPOCH, gps_seconds_to_datetime
+from .gpstime import GPS_EPOCH, _require_gps_time, gps_seconds_to_datetime
 from .gpt2w import gpt2w
 from .interp import interpolate_sp3
 from .kalman import StaticPPPFilter
 from .kalman_ztd import StaticPPPFilterZTD
 from .multifreq import F1, F2, LAMBDA_L1, LAMBDA_L2
 from .positioning import _OMEGA_EARTH, spp_solve
+from .sp3 import _xyz_order
 from .tides import sun_position_ecef
 
 log = logging.getLogger(__name__)
@@ -430,10 +431,18 @@ def ppp_solve(
     ValueError
         If no valid observation-code quadruple is available in ``obs``,
         if the SP3 / CLK time ranges do not overlap the obs window,
-        or if no initial station position can be determined.
+        if products have duplicate satellite labels or an explicit
+        non-GPS time system, or if no initial position can be determined.
+        Untagged times are assumed to be GPS time.
     """
     if clk is None and ssr is None:
         raise ValueError("PPP requires CLK or SSR clock corrections")
+    for name, product in (("OBS", obs), ("SP3", sp3), ("CLK", clk)):
+        if product is not None:
+            _require_gps_time(product.attrs.get("time_system"), name)
+            if not product.get_index("sv").is_unique:
+                raise ValueError(f"{name} requires unique satellite labels")
+    sp3 = _xyz_order(sp3)
     if sp3.sizes["time"] == 0:
         raise ValueError("empty SP3 orbit time axis")
 
@@ -516,8 +525,7 @@ def ppp_solve(
     c2[c2 <= 0] = np.nan
     if dcb_records is not None:
         index = dcb_records if isinstance(dcb_records, BiasIndex) else BiasIndex(dcb_records)
-        if index.time_system not in ("", "G", "GPS", "GPST"):
-            raise ValueError("PPP requires bias records in GPS time")
+        _require_gps_time(index.time_system, "Bias-SINEX")
         # Bias-SINEX 1.00 §6.1, eq. 3c: subtract the OSB from the observable.
         for j, sv, code1_name, code2_name in bias_keys:
             c1[:, j] -= index.osb_m(times, prn=sv, obs_code=code1_name, station=station_id)

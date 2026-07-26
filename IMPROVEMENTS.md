@@ -192,6 +192,7 @@
 61. **Keep the actual times of ionosphere maps.** IONEX now respects the declared interval, handles irregular UTC maps and midnight rollover, and rejects missing or repeated epoch labels and truncated blocks. A header without maps retains the spatial grid and an empty time coordinate.
 62. **Refuse hidden copies at the scalar filter interface.** The native in-place API requires writable, contiguous float64 state and covariance buffers, int32 indices and finite measurement parameters. This prevents apparent success when only a temporary array changed or a wide index wrapped. The native suite passed 1,969 tests at this point.
 63. **Fetch the correct monthly CODE archive.** The downloader now uses the [AIUB HTTPS archive](https://www.aiub.unibe.ch/download/CODE/) and the actual P2C2 RINEX filename. A separate `P1C1_RINEX` choice keeps full station products distinct from satellite-only files. Three live checks recovered 249, 458 and 32 biases respectively. Coverage depends on the month.
+64. **Respect station, orbit and clock coordinates before positioning.** PPP now reorders labelled SP3 axes into XYZ and rejects duplicate satellite labels or a declared non-GPS time scale. Untagged custom arrays are assumed to be in GPS time. Restoring a reversed axis order reproduced the same trace. A UTC-tagged orbit can no longer be silently compared against GPS epoch labels.
 
 ## Measurements and verification
 

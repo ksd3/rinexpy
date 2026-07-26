@@ -12,6 +12,13 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
+
+def _require_gps_time(scale: str | None, product: str) -> None:
+    """Accept missing tags for custom arrays, reject known time scale conflicts."""
+    if scale and str(scale).strip().upper() not in {"G", "GPS", "GPST"}:
+        raise ValueError(f"{product} requires GPS time, got {scale!r}")
+
+
 #: GPS epoch (00:00:00 UTC, 1980-01-06).
 GPS_EPOCH = datetime(1980, 1, 6)
 

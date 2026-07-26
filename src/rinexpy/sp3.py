@@ -382,14 +382,20 @@ def _format_header(
     return "".join(lines)
 
 
-def _pack_records(ds: xr.Dataset) -> np.ndarray:
-    """Pack P and optional V records in satellite-major order."""
+def _xyz_order(ds: xr.Dataset) -> xr.Dataset:
+    """Put labelled coordinates into Cartesian order before using raw arrays."""
     if "ECEF" in ds.coords:
         axes = [str(axis).lower() for axis in ds.ECEF.values]
         if axes != list("xyz"):
-            if set(axes) != set("xyz"):
+            if sorted(axes) != list("xyz"):
                 raise ValueError("SP3 requires x, y and z coordinates")
             ds = ds.isel(ECEF=[axes.index(axis) for axis in "xyz"])
+    return ds
+
+
+def _pack_records(ds: xr.Dataset) -> np.ndarray:
+    """Pack P and optional V records in satellite-major order."""
+    ds = _xyz_order(ds)
     pairs = [("position", "clock")]
     if any(
         name in ds

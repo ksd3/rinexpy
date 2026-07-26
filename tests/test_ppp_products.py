@@ -400,3 +400,24 @@ def test_subtract_osb_before_coarse_fix_and_observe_validity_windows(indexed):
     assert saved.identical(obs)
     with pytest.raises(ValueError, match="GPS time"):
         ppp_solve(obs, sp3, clk, dcb_records=[dict(records[0], time_system="UTC")])
+
+
+@pytest.mark.parametrize("i", range(3))
+def test_reject_conflicting_time_scales_and_repeated_satellites(i):
+    products = list(_synth_session(n_epochs=12)[:3])
+    source = products[i]
+    products[i] = source.assign_attrs(time_system="UTC")
+    with pytest.raises(ValueError, match="GPS time"):
+        ppp_solve(*products)
+    products[i] = source.isel(sv=np.repeat(np.arange(source.sizes["sv"]), 2))
+    with pytest.raises(ValueError, match="unique satellite"):
+        ppp_solve(*products)
+
+
+def test_precise_orbit_labels_determine_xyz_order():
+    obs, sp3, clk, _ = _synth_session(n_epochs=20)
+    expected = ppp_solve(obs, sp3, clk)
+    shuffled = sp3.sel(ECEF=["y", "x", "z"]).assign_coords(ECEF=["Y", "X", "Z"])
+    assert ppp_solve(obs, shuffled, clk)["trace"] == expected["trace"]
+    with pytest.raises(ValueError, match="coordinates"):
+        ppp_solve(obs, sp3.assign_coords(ECEF=["x", "x", "z"]), clk)
