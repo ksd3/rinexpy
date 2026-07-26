@@ -12,15 +12,13 @@
 //   P' = A (I - K H)^T = A - A H^T K^T = A - (A h) k^T = A - q k^T
 //        + K K^T r
 //
-// where q = A h. With H having only ~4 nonzeros (indices 0..3 always,
-// plus 4+sv_index when is_phase), computing hp and q is O(n) instead
-// of O(n^2). The remaining O(n^2) work is the outer-product updates,
-// which we do with two dense loops.
+// where q = A h. H has at most seven nonzeros in a PPP filter. Compute
+// each q entry from those columns, then fuse the remaining rank-one
+// updates into one pass over P. Only hp and k require scratch space.
 
 #include "kalman_update.hpp"
 
 #include <cmath>
-#include <cstring>
 #include <vector>
 
 namespace rinexpy_native {
@@ -32,22 +30,22 @@ inline std::size_t IJ(std::size_t i, std::size_t j, std::size_t n) noexcept {
     return i * n + j;
 }
 
-}  // namespace
-
-void kalman_scalar_update_sparse(
+void update_sparse(
     double* x, double* P, std::size_t n,
     const int* h_idx, const double* h_val, int hn,
-    double innov, double r) noexcept {
+    double innov, double r, double* scratch) noexcept {
     if (hn <= 0) return;
-
-    // hp = H @ P; column-major access of P (P is symmetric so row=col).
-    std::vector<double> hp(n, 0.0);
-    for (std::size_t j = 0; j < n; ++j) {
-        double s_ = 0.0;
-        for (int a = 0; a < hn; ++a) {
-            s_ += h_val[a] * P[IJ(static_cast<std::size_t>(h_idx[a]), j, n)];
+    double* hp = scratch;
+    double* k = scratch + n;
+    // Accumulate H P one contiguous row at a time.
+    for (int a = 0; a < hn; ++a) {
+        const double* row = P + static_cast<std::size_t>(h_idx[a]) * n;
+        const double coeff = h_val[a];
+        if (a == 0) {
+            for (std::size_t j = 0; j < n; ++j) hp[j] = coeff * row[j];
+        } else {
+            for (std::size_t j = 0; j < n; ++j) hp[j] += coeff * row[j];
         }
-        hp[j] = s_;
     }
 
     // s = H P H^T + r = sum_a h_val[a] * hp[h_idx[a]] + r.
@@ -63,7 +61,6 @@ void kalman_scalar_update_sparse(
     // K = P H^T / s.  P H^T row i = sum_a h_val[a] P[i, h_idx[a]]. With
     // P symmetric this is hp by columns but using rows of P (same
     // values). For sparse H, compute K directly column-by-column.
-    std::vector<double> k(n);
     for (std::size_t i = 0; i < n; ++i) {
         double s_ = 0.0;
         for (int a = 0; a < hn; ++a) {
@@ -77,38 +74,31 @@ void kalman_scalar_update_sparse(
         x[i] += k[i] * innov;
     }
 
-    // A = P - outer(k, hp). Row-major: A[i,j] = P[i,j] - k[i] * hp[j].
-    // Compute and store A in P directly; that's the standard
-    // covariance update except we still need q = A @ h before doing
-    // the final correction. We compute q on the fly while writing A.
-
-    // First overwrite P with A (P_new = P - k * hp^T).
+    // q[i] is the dot product of row i of A with h. Evaluate its
+    // few terms before updating the row so A never has to be stored.
     for (std::size_t i = 0; i < n; ++i) {
-        const double ki = k[i];
-        for (std::size_t j = 0; j < n; ++j) {
-            P[IJ(i, j, n)] -= ki * hp[j];
-        }
-    }
-
-    // q = A h: q[i] = sum_a h_val[a] * A[i, h_idx[a]].
-    std::vector<double> q(n);
-    for (std::size_t i = 0; i < n; ++i) {
-        double s_ = 0.0;
-        for (int a = 0; a < hn; ++a) {
-            s_ += h_val[a] * P[IJ(i, static_cast<std::size_t>(h_idx[a]), n)];
-        }
-        q[i] = s_;
-    }
-
-    // Final: P' = A - outer(q, k) + outer(k, k) * r.
-    for (std::size_t i = 0; i < n; ++i) {
-        const double qi = q[i];
+        double* row = P + i * n;
         const double ki = k[i];
         const double ki_r = ki * r;
+        double qi = 0.0;
+        for (int a = 0; a < hn; ++a) {
+            const int j = h_idx[a];
+            qi += h_val[a] * (row[j] - ki * hp[j]);
+        }
         for (std::size_t j = 0; j < n; ++j) {
-            P[IJ(i, j, n)] += -qi * k[j] + ki_r * k[j];
+            row[j] = (row[j] - ki * hp[j]) + (-qi * k[j] + ki_r * k[j]);
         }
     }
+}
+
+}  // namespace
+
+void kalman_scalar_update_sparse(
+    double* x, double* P, std::size_t n,
+    const int* h_idx, const double* h_val, int hn,
+    double innov, double r) {
+    std::vector<double> scratch(2 * n);
+    update_sparse(x, P, n, h_idx, h_val, hn, innov, r, scratch.data());
 }
 
 void kalman_epoch_update(
@@ -116,6 +106,7 @@ void kalman_epoch_update(
     const double* sv, const double* code, const double* phase,
     const double* wet, const int* isb, std::size_t n_sv,
     double code_var, double phase_var) {
+    std::vector<double> scratch(2 * n);
     const int amb_start = static_cast<int>(n - n_sv);
     int indices[7] = {0, 1, 2, 3, 4, 0, 0};
     double values[7] = {0, 0, 0, 1, 0, 1, 1};
@@ -161,9 +152,8 @@ void kalman_epoch_update(
                 values[hn++] = 1.0;
                 predicted += x[amb];
             }
-            kalman_scalar_update_sparse(x, P, n, indices, values, hn,
-                                        obs[j] - predicted,
-                                        pass == 0 ? code_var : phase_var);
+            update_sparse(x, P, n, indices, values, hn, obs[j] - predicted,
+                          pass == 0 ? code_var : phase_var, scratch.data());
         }
     }
 }

@@ -125,6 +125,7 @@
 43. **Drop empty RINEX 2 indicator buffers after each batch.** The ABMF daily file used 108.1 MiB of traced peak memory with indicators, down from 120.5 MiB. Across the external network, the public reader retained all 22,279,900 finite observations and flags after the change.
 44. **Reuse GLONASS integration steps.** A bounded table of minute states and blocks of 8,192 queries avoid repeating full Runge–Kutta integrations. `benchmarks/bench_glonass.py` on the DLR day measured 11.6 ms versus 135.4 ms for 69,120 cached queries. A one-second day of 2,073,600 requests took about 378 ms. The optional cached table uses up to about 6 MiB.
 45. **Batch a full positioning epoch in the optional C++ extension.** The three PPP filters share a Joseph update with the same code, ambiguity and phase order. On 2,880 synthetic epochs, the scalar native loop took 118, 134 and 142 µs per epoch for GPS, wet delay and mixed systems. The new path took 29, 30 and 32 µs. The largest final state difference from NumPy was 0.11 micrometres. Older wheels retain the scalar path.
+46. **Reuse filter workspace and reduce covariance writes.** The Joseph update now reuses two vectors across every satellite and computes the final matrix in one pass. On the same 2,880-epoch benchmark this reduced GPS, wet-delay and mixed-system updates from 28.60, 30.12 and 31.66 µs to 23.46, 26.89 and 28.81 µs. The comparisons with NumPy gave the same maximum errors.
 
 ## Correctness and interoperability
 

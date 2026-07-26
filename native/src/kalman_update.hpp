@@ -37,7 +37,7 @@ namespace rinexpy_native {
 void kalman_scalar_update_sparse(
     double* x, double* P, std::size_t n,
     const int* h_indices, const double* h_values, int hn,
-    double innovation, double r) noexcept;
+    double innovation, double r);
 
 // One epoch in code -> initialize new ambiguities -> phase order.
 // The last n_sv entries of x are the carrier ambiguities. Optional wet
