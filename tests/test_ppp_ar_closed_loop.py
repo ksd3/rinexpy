@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-from pytest import approx
 
 from rinexpy.geodesy import lla_to_ecef
-from rinexpy.multifreq import F1, F2, LAMBDA_L1, LAMBDA_L2, LAMBDA_NL, LAMBDA_WL
+from rinexpy.multifreq import LAMBDA_L1, LAMBDA_L2
 from rinexpy.positioning import (
     iono_free_phase,
     iono_free_pseudorange,
@@ -142,6 +141,37 @@ def test_ar_falls_back_to_float_when_nothing_fixes():
         # If by chance some SVs got fixed, the result should still be
         # consistent in shape with the float.
         assert "position" in out["fixed"]
+
+
+def test_ar_skips_unobserved_phase_slots_and_reports_postfit_residuals():
+    s = _make_static_session(sigma_code_m=0.0, sigma_phase_m=0.0)
+    s["phase_if"][:, 2] = np.nan
+    clock_m = np.linspace(-250.0, 350.0, len(s["pr_if"]))[:, None]
+    out = ppp_solve_static_batch_with_ar(
+        s["pr_if"] + clock_m, s["phase_if"] + clock_m, s["sv_ecef"], s["sat_clock"],
+        p1_m=s["p1"], p2_m=s["p2"],
+        phi1_cycles=s["phi1"], phi2_cycles=s["phi2"],
+        tropo=s["tropo"], initial_position=tuple(s["truth_rx"]),
+    )
+    expected = np.ones(8, dtype=bool)
+    expected[2] = False
+    np.testing.assert_array_equal(out["fixed_ambig_mask"], expected)
+    for sol in (out["float"], out["fixed"]):
+        assert np.isnan(sol["ambiguities_m"][2])
+        np.testing.assert_allclose(_C * sol["clock_per_epoch"], clock_m[:, 0], atol=1e-5)
+        np.testing.assert_allclose(sol["code_residuals"], 0.0, atol=1e-5)
+        np.testing.assert_allclose(sol["phase_residuals"], 0.0, atol=1e-5)
+
+
+def test_ar_rejects_misaligned_raw_signals():
+    s = _make_static_session()
+    with pytest.raises(ValueError, match="raw code and phase"):
+        ppp_solve_static_batch_with_ar(
+            s["pr_if"], s["phase_if"], s["sv_ecef"], s["sat_clock"],
+            p1_m=s["p1"][:-1], p2_m=s["p2"],
+            phi1_cycles=s["phi1"], phi2_cycles=s["phi2"],
+            initial_position=tuple(s["truth_rx"]),
+        )
 
 
 def test_ar_returns_per_sv_integer_arrays_with_nan_for_unfixed():
