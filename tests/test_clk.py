@@ -174,3 +174,25 @@ def test_clock_dispatch_header_and_netcdf(wide, station, tmp_path):
     assert rp.rinexinfo(out)["# OF SOLN SATS"].strip() == "2"
     with rp.load(out) as stored:
         xr.testing.assert_identical(stored, clock)
+
+
+@pytest.mark.parametrize("unit,factor", [("ms", 1e3), ("us", 1e6), ("ns", 1e9), ("ps", 1e12)])
+def test_clocks_normalize_declared_subsecond_units(sample_clk, unit, factor):
+    import numpy as np
+
+    from rinexpy.clk import interpolate_clk, interpolate_clocks
+
+    ds = load_clk(sample_clk)
+    query = ds.time.values[0] + np.array([0, 150], dtype="timedelta64[s]")
+    reference = interpolate_clocks(ds, query)
+    ds["bias"] = (ds.bias * factor).assign_attrs(units=unit)
+    saved = ds.copy(deep=True)
+    np.testing.assert_allclose(interpolate_clocks(ds, query), reference, rtol=1e-14, atol=0)
+    for i, epoch in enumerate(query):
+        assert interpolate_clk(ds, "G01", epoch) == approx(reference[i, 0].item(), abs=1e-18)
+    assert saved.identical(ds)
+    ds.bias.attrs["units"] = "m"
+    with pytest.raises(ValueError, match="units"):
+        interpolate_clocks(ds, query)
+    with pytest.raises(ValueError, match="units"):
+        interpolate_clk(ds, "G01", query[0])

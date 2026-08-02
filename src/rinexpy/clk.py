@@ -210,6 +210,28 @@ def stitch_clk(*paths: FileLike, use: SystemSelection = None, tlim: TimeLimit = 
     )
 
 
+_SECONDS = {
+    "s": 1.0,
+    "sec": 1.0,
+    "second": 1.0,
+    "seconds": 1.0,
+    "ms": 1e-3,
+    "us": 1e-6,
+    "µs": 1e-6,
+    "μs": 1e-6,
+    "ns": 1e-9,
+    "ps": 1e-12,
+}
+
+
+def _bias_scale(ds: xr.Dataset) -> float:
+    """Convert declared clock bias units to seconds before combining products."""
+    units = str(ds["bias"].attrs.get("units", "s")).strip()
+    if units not in _SECONDS:
+        raise ValueError(f"unsupported clock bias units {units!r}")
+    return _SECONDS[units]
+
+
 def interpolate_clk(
     ds: xr.Dataset,
     sv: str,
@@ -222,7 +244,8 @@ def interpolate_clk(
     Parameters
     ----------
     ds:
-        Dataset from :func:`load_clk`, sorted on time.
+        Dataset from :func:`load_clk`, sorted on time. Untagged biases
+        are in seconds. Also accepts ms, us, ns and ps.
     sv:
         Satellite identifier.
     epoch:
@@ -243,6 +266,7 @@ def interpolate_clk(
         If the gap limit is negative or non-finite.
     """
     _check_max_gap(max_gap)
+    scale = _bias_scale(ds)
     times = ds["time"].values
     target = np.asarray(epoch, dtype="datetime64[ns]")[()]
     if not times.size or np.isnat(target) or target < times[0] or target > times[-1]:
@@ -254,12 +278,12 @@ def interpolate_clk(
     idx = int(np.searchsorted(times, target))
     values = ds["bias"].transpose("time", "sv").values
     if times[idx] == target:
-        return float(values[idx, j])
+        return float(values[idx, j] * scale)
     span = (times[idx] - times[idx - 1]) / np.timedelta64(1, "s")
     if max_gap is not None and span > max_gap:
         return float("nan")
     weight = (target - times[idx - 1]) / (times[idx] - times[idx - 1])
-    return float(values[idx - 1, j] * (1 - weight) + values[idx, j] * weight)
+    return float((values[idx - 1, j] * (1 - weight) + values[idx, j] * weight) * scale)
 
 
 def _check_max_gap(max_gap: float | None) -> None:
@@ -280,6 +304,7 @@ def interpolate_clocks(
     ----------
     ds:
         Dataset from :func:`load_clk` in strictly increasing time order.
+        Untagged biases are in seconds. Also accepts ms, us, ns and ps.
     times:
         One-dimensional query epochs in the clock product's time system.
         Queries may be unsorted or repeated.
@@ -304,6 +329,7 @@ def interpolate_clocks(
         vectors, or the gap limit is negative or non-finite.
     """
     _check_max_gap(max_gap)
+    scale = _bias_scale(ds)
     source = ds["time"].values.astype("datetime64[ns]", copy=False)
     query = np.asarray(times, dtype="datetime64[ns]")
     labels = ds["sv"].values if svs is None else np.asarray(svs, dtype=str)
@@ -335,6 +361,8 @@ def interpolate_clocks(
                 values[right[:, None] - 1, columns] * (1 - w) + values[right[:, None], columns] * w
             )
         out[:, columns < 0] = np.nan
+        if scale != 1.0:
+            out *= scale
 
     return xr.DataArray(
         out,
