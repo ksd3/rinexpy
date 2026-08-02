@@ -143,3 +143,33 @@ def test_only_recorded_utc_epochs_with_gap_and_midnight_rollover_are_returned():
 def test_reject_missing_duplicate_invalid_or_truncated_map_epochs(records):
     with pytest.raises(ValueError):
         _read(_header() + records)
+
+
+def test_bulk_cells_match_independent_integer_decoding_for_mixed_fields():
+    rng = np.random.default_rng(320)
+    expected = np.full((9, 73), np.nan)
+    lon = (-180, 180, 5)
+    data = ""
+    irregular = ["+345", " 12  ", "  7 9", "    -", "1_005", "1.500", "  +00", "ABC", "9999"]
+    for row, lat in enumerate(range(4, -5, -1)):
+        fields = [str(v) for v in rng.integers(-9999, 100000, 73)]
+        fields[: len(irregular)] = irregular
+        fields[16:32] = [""] * 16  # Full record of unavailable fields.
+        for j, text in enumerate(fields):
+            if text.strip().lstrip("+-").isdigit() and int(text) != 9999:
+                expected[row, j] = int(text) / 10
+        data += _row(lat, fields, lon=lon)
+    result = _read(_header(lat=(4, -4, -1), lon=lon) + _map(1, data))
+    np.testing.assert_allclose(result.tec.values[0], expected, rtol=1e-15, atol=1e-15)
+
+
+def test_truncated_row_and_mid_row_scale_changes_preserve_slots_across_records():
+    data = _row(0, [10] * 16 + [20] * 2).splitlines(keepends=True)
+    first = "".join(data[:2]) + _record("EXPONENT", "    -2") + data[2]
+    # The final latitude has only one data line for 21 declared cells.
+    ds = _read(_header() + _map(1, first + _row(-2.5, [30] * 16)))
+    np.testing.assert_allclose(ds.tec.values[0, 1, :16], 1.0)
+    np.testing.assert_allclose(ds.tec.values[0, 1, 16:18], 0.2)
+    assert np.isnan(ds.tec.values[0, 1, 18:]).all()
+    np.testing.assert_allclose(ds.tec.values[0, 2, :16], 0.3)
+    assert np.isnan(ds.tec.values[0, 2, 16:]).all()

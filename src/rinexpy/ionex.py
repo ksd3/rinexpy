@@ -151,6 +151,62 @@ def _parse_epoch(line: str) -> datetime:
     return epoch
 
 
+# Each I5 position contributes its digit times the corresponding power of
+# ten. A non-digit larger than the largest other four places in magnitude
+# leaves a negative total, directing the field to the general parser.
+_I5 = np.full((5, 256), -100_000, dtype=np.int32)
+_I5[:, ord(" ")] = 0
+_I5[:, ord("0") : ord("9") + 1] = np.arange(10) * np.array([10000, 1000, 100, 10, 1])[:, None]
+
+
+def _map_values(records: list[str]) -> np.ndarray:
+    """Convert one map's fixed-width records without splitting on whitespace."""
+    raw = "".join(records).encode("ascii", "replace")
+    cells = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 5)
+    values = _I5[0, cells[:, 0]]
+    unusual = cells[:, -1] == 32
+    for j in (1, 2, 3, 4):
+        values += _I5[j, cells[:, j]]
+        # Only leading blanks belong to ordinary right-aligned fields.
+        unusual |= (cells[:, j] == 32) & (cells[:, j - 1] != 32)
+    unusual |= values < 0
+    if unusual.any():
+        # Preserve signed numbers, blanks and malformed cells in place.
+        for i in np.flatnonzero(unusual).tolist():
+            field = raw[5 * i : 5 * i + 5]
+            try:
+                values[i] = int(field) if b"_" not in field else 9999
+            except ValueError:
+                values[i] = 9999
+    result = values.astype(float)
+    result[values == 9999] = np.nan
+    return result
+
+
+def _assemble_map(
+    records: list[str],
+    layout: list[tuple[int, tuple[int, ...], float]],
+    n_lat: int,
+    all_columns: tuple[int, ...],
+) -> np.ndarray:
+    """Reshape regular grids directly and scatter partial rows by their coordinates."""
+    values = _map_values(records)
+    shape = n_lat, len(all_columns)
+    if len(layout) == n_lat and all(
+        row == i and columns is all_columns and scale == layout[0][2]
+        for i, (row, columns, scale) in enumerate(layout)
+    ):
+        values *= layout[0][2]
+        return values.reshape(shape)
+    grid = np.full(shape, np.nan)
+    offset = 0
+    for row, columns, scale in layout:
+        end = offset + len(columns)
+        grid[row, columns] = values[offset:end] * scale
+        offset = end
+    return grid
+
+
 def _iter_tec_maps(f, header: dict) -> Iterator[tuple[datetime, np.ndarray]]:
     """Yield ``(time, grid)`` tuples for each ``START OF TEC MAP`` block.
 
@@ -165,39 +221,48 @@ def _iter_tec_maps(f, header: dict) -> Iterator[tuple[datetime, np.ndarray]]:
     full_row = (header["lon1"], header["lon2"], header["dlon"])
     all_columns = tuple(range(n_lon))
     row_cache: dict[str, tuple[int, tuple[int, ...]]] = {}
-    cur_grid: np.ndarray | None = None
+    records: list[str] | None = None
+    layout: list[tuple[int, tuple[int, ...], float]] = []
     cur_time: datetime | None = None
-    columns: tuple[int, ...] = ()
     rows: dict[int, tuple[int, ...]] = {}
-    pos = 0
-    row = 0
+    remaining = 0
 
     for line in f:
         label = line[60:].strip()
         if label == "EXPONENT":
             # Header values remain in force until the next change.
             scale = _scale(int(line[:6]))
+            if records is not None and remaining:
+                row, columns, prior = layout.pop()
+                if len(columns) > remaining:
+                    layout.append((row, columns[:-remaining], prior))
+                layout.append((row, columns[-remaining:], scale))
         elif label == "START OF TEC MAP":
-            if cur_grid is not None:
+            if records is not None:
                 raise ValueError("missing IONEX END OF TEC MAP before next map")
-            cur_grid = np.full((n_lat, n_lon), np.nan)
+            records = []
             cur_time = None
-            columns = ()
+            remaining = 0
+            layout.clear()
             rows.clear()
         elif label == "END OF TEC MAP":
-            if cur_grid is None or cur_time is None:
+            if records is None or cur_time is None:
                 raise ValueError("IONEX TEC map missing start or EPOCH OF CURRENT MAP")
-            yield cur_time, cur_grid
-            cur_grid = None
+            if remaining:
+                records.append(" " * (5 * remaining))
+            yield cur_time, _assemble_map(records, layout, n_lat, all_columns)
+            records = None
         elif label == "END OF FILE":
             break
-        elif cur_grid is None or label == "COMMENT":
+        elif records is None or label == "COMMENT":
             continue
         elif label == "EPOCH OF CURRENT MAP":
             if cur_time is not None:
                 raise ValueError("repeated EPOCH OF CURRENT MAP within an IONEX TEC map")
             cur_time = _parse_epoch(line)
         elif label == "LAT/LON1/LON2/DLON/H":
+            if remaining:
+                records.append(" " * (5 * remaining))
             key = line[:32]
             if key not in row_cache:
                 lat, lon1, lon2, dlon, _ = _coordinates(line, 5)
@@ -215,25 +280,13 @@ def _iter_tec_maps(f, header: dict) -> Iterator[tuple[datetime, np.ndarray]]:
             if occupied and not set(occupied).isdisjoint(columns):
                 raise ValueError(f"repeated IONEX latitude row: {key!r}")
             rows[row] = occupied + columns
-            pos = 0
-        else:
-            if not columns or pos >= len(columns) or (len(line) < 80 and not line.strip()):
-                continue
-            for off in range(0, 5 * min(16, len(columns) - pos), 5):
-                # A sentinel, blank or malformed field still consumes
-                # exactly one longitude, including at a line boundary.
-                col = columns[pos]
-                pos += 1
-                field = line[off : off + 5]
-                if "_" in field:
-                    continue
-                try:
-                    v = int(field)
-                except ValueError:
-                    continue
-                if v != 9999:
-                    cur_grid[row, col] = v * scale
-    if cur_grid is not None:
+            layout.append((row, columns, scale))
+            remaining = len(columns)
+        elif remaining and (len(line) >= 80 or line.strip()):
+            width = min(remaining, 16) * 5
+            records.append(line[:width].rstrip("\r\n").ljust(width))
+            remaining -= width // 5
+    if records is not None:
         raise ValueError("truncated IONEX file, missing END OF TEC MAP")
 
 
