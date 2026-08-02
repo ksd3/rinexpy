@@ -421,3 +421,28 @@ def test_precise_orbit_labels_determine_xyz_order():
     assert ppp_solve(obs, shuffled, clk)["trace"] == expected["trace"]
     with pytest.raises(ValueError, match="coordinates"):
         ppp_solve(obs, sp3.assign_coords(ECEF=["x", "x", "z"]), clk)
+
+
+@pytest.mark.parametrize("wet", [True, False])
+def test_initial_receiver_clock_shift_does_not_move_the_station(wet):
+    from rinexpy.multifreq import LAMBDA_L1, LAMBDA_L2
+
+    obs, sp3, clk, truth = _synth_session(n_epochs=20)
+    reference = ppp_solve(obs, sp3, clk, initial_position_ecef=truth, estimate_zwd=wet)
+    milliseconds = 1.0e-3
+    common = milliseconds * 299_792_458.0
+    for code in ("C1C", "C2W"):
+        obs[code].values[:] += common
+    obs["L1C"].values[:] += common / LAMBDA_L1
+    obs["L2W"].values[:] += common / LAMBDA_L2
+    shifted = ppp_solve(obs, sp3, clk, initial_position_ecef=truth, estimate_zwd=wet)
+    for a, b in zip(reference["trace"], shifted["trace"], strict=True):
+        np.testing.assert_allclose(a["position"], b["position"], atol=1e-5, rtol=0)
+        assert b["clock_bias_s"] - a["clock_bias_s"] == pytest.approx(milliseconds, abs=1e-12)
+
+
+@pytest.mark.parametrize("mask", [np.nan, 91.0, -91.0])
+def test_reject_invalid_elevation_mask(mask):
+    obs, sp3, clk, _ = _synth_session(n_epochs=12)
+    with pytest.raises(ValueError, match="elevation_mask"):
+        ppp_solve(obs, sp3, clk, elevation_mask_deg=mask)

@@ -435,6 +435,8 @@ def ppp_solve(
         non-GPS time system, or if no initial position can be determined.
         Untagged times are assumed to be GPS time.
     """
+    if not np.isfinite(elevation_mask_deg) or not -90 <= elevation_mask_deg <= 90:
+        raise ValueError("elevation_mask_deg must be finite and between -90 and 90 degrees")
     if clk is None and ssr is None:
         raise ValueError("PPP requires CLK or SSR clock corrections")
     for name, product in (("OBS", obs), ("SP3", sp3), ("CLK", clk)):
@@ -682,6 +684,21 @@ def ppp_solve(
         usable = np.isfinite(pr_if) | np.isfinite(ph_if)
         if not usable.any():
             continue
+
+        if last_time is None:
+            # Start the filter near the receiver clock's actual range bias.
+            # An offset of just 1 ms is 300 km, far outside the configured
+            # prior. A single bad code should not set the clock for all SVs.
+            valid_code = np.isfinite(pr_if)
+            if valid_code.any():
+                rho = np.linalg.norm(sv_ecef[valid_code] - rx_guess, axis=1)
+                clock_m = (
+                    pr_if[valid_code] + _C * sat_clock_s[valid_code] - rho - tropo_m[valid_code]
+                )
+                if isinstance(flt, StaticPPPFilterZTD):
+                    assert wet_mapping is not None
+                    clock_m -= wet_mapping[valid_code] * flt.zwd_m
+                flt.x[3] = float(np.median(clock_m))
 
         dt = 0.0 if last_time is None else float((times[k] - last_time) / np.timedelta64(1, "s"))
         # A phase ambiguity only remains valid on one continuous arc.
