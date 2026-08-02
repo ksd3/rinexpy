@@ -195,6 +195,7 @@
 63. **Fetch the correct monthly CODE archive.** The downloader now uses the [AIUB HTTPS archive](https://www.aiub.unibe.ch/download/CODE/) and the actual P2C2 RINEX filename. A separate `P1C1_RINEX` choice keeps full station products distinct from satellite-only files. Three live checks recovered 249, 458 and 32 biases respectively. Coverage depends on the month.
 64. **Respect station, orbit and clock coordinates before positioning.** PPP now reorders labelled SP3 axes into XYZ and rejects duplicate satellite labels or a declared non-GPS time scale. Untagged custom arrays are assumed to be in GPS time. Restoring a reversed axis order reproduced the same trace. A UTC-tagged orbit can no longer be silently compared against GPS epoch labels.
 65. **Normalize declared clock units.** The scalar and array interpolators now convert ms, µs, ns and ps to seconds and refuse unknown units. A clock imported from an SP3 product in microseconds previously entered a position solution a million times too large. Untagged clocks retain the seconds convention.
+66. **Keep a known TEC value next to a missing cell.** Ionosphere map interpolation now ignores neighbours with zero weight, joins both types of global longitude grids at the dateline and checks time gaps. Two lost CODE grid values were recovered at 31.3 and 27.6 TECU. In repeated scalar queries the exact-node median fell from 33.6 to 16.2 µs.
 
 ## Measurements and verification
 

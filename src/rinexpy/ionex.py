@@ -12,7 +12,8 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterator
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
+from numbers import Real
 from pathlib import Path
 
 import numpy as np
@@ -236,100 +237,163 @@ def _iter_tec_maps(f, header: dict) -> Iterator[tuple[datetime, np.ndarray]]:
         raise ValueError("truncated IONEX file, missing END OF TEC MAP")
 
 
+def _tec_grid(ds: xr.Dataset) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Expose coordinates in increasing order while retaining views of the TEC grid."""
+    variables = ds.variables
+    required = ("time", "lat", "lon")
+    grid = variables["tec"]
+    if grid.dims != required:
+        if set(grid.dims) != set(required) or grid.ndim != 3:
+            raise ValueError("TEC requires time, lat and lon dimensions")
+        grid = grid.transpose(*required)
+    values = grid.values
+    time = variables["time"].values
+    if time.dtype.kind != "M" or np.isnat(time).any():
+        raise ValueError("IONEX time coordinates must be valid datetimes")
+    times = time.astype("datetime64[ns]", copy=False).view(np.int64)
+    lat = np.asarray(variables["lat"].values, dtype=float)
+    lon = np.asarray(variables["lon"].values, dtype=float)
+    if len(times) > 1 and times[0] > times[-1]:
+        times, values = times[::-1], values[::-1]
+    if len(lat) > 1 and lat[0] > lat[-1]:
+        lat, values = lat[::-1], values[:, ::-1]
+    if len(lon) > 1 and lon[0] > lon[-1]:
+        lon, values = lon[::-1], values[:, :, ::-1]
+    for name, axis in zip(required, (times, lat, lon), strict=True):
+        if (
+            axis.ndim != 1
+            or (axis.size and not (math.isfinite(axis[0]) and math.isfinite(axis[-1])))
+            or (axis.size > 1 and not (axis[1:] > axis[:-1]).all())
+        ):
+            raise ValueError(f"IONEX {name} coordinates must be finite and strictly monotonic")
+    return times, lat, lon, values
+
+
+def _gap_limit_ns(ds: xr.Dataset, max_gap_s: float | None) -> float:
+    if max_gap_s is None:
+        interval = ds.attrs.get("interval", 0)
+        return float(interval) * 1e9 if interval > 0 else math.inf
+    if isinstance(max_gap_s, bool) or not isinstance(max_gap_s, Real) or not max_gap_s > 0:
+        raise ValueError("max_gap_s must be positive")
+    return float(max_gap_s) * 1e9
+
+
+def _utc_ns(epoch: datetime | np.datetime64) -> int:
+    """Preserve exact numpy timestamps and avoid implicit local timezone conversion."""
+    if isinstance(epoch, datetime) and epoch.tzinfo is not None:
+        epoch = epoch.astimezone(UTC).replace(tzinfo=None)
+    stamp = epoch if isinstance(epoch, np.datetime64) else np.datetime64(epoch)
+    ns = stamp.astype("datetime64[ns]")
+    if stamp.dtype != ns.dtype and ns.astype(stamp.dtype) != stamp:
+        return int(np.iinfo(np.int64).min)
+    return int(ns.astype(np.int64))
+
+
+def _bracket(axis: np.ndarray, x: int | float) -> tuple[int, int, float]:
+    """Collapse exact coordinates so zero-weight neighbors cannot contaminate a node."""
+    right = int(axis.searchsorted(x))
+    if axis[right] == x:
+        return right, right, 0.0
+    left = right - 1
+    return left, right, float((x - axis[left]) / (axis[right] - axis[left]))
+
+
+def _global_seam(lon: np.ndarray) -> bool:
+    """Does the last regular longitude cell end at an implicit wraparound node?"""
+    if lon.size < 2:
+        return False
+    step = 360.0 / lon.size
+    return abs(lon[-1] - lon[0] + step - 360) < 1e-8 and bool(
+        (np.abs(np.diff(lon) - step) < 1e-8).all()
+    )
+
+
+def _longitude(lon: np.ndarray, x: float) -> tuple[int, int, float] | None:
+    if not lon[0] <= x <= lon[-1]:
+        # Retain an explicitly supplied final node. Map other longitudes
+        # to their east-positive equivalent, including 0..360 products.
+        x = float((x - lon[0]) % 360 + lon[0])
+    if x <= lon[-1]:
+        return _bracket(lon, x)
+    if _global_seam(lon):
+        return len(lon) - 1, 0, float((x - lon[-1]) / (lon[0] + 360 - lon[-1]))
+    return None
+
+
+def _bilinear(
+    values: np.ndarray, row: tuple[int, int, float], column: tuple[int, int, float]
+) -> float:
+    y0, y1, wy = row
+    x0, x1, wx = column
+    first = float(values[y0, x0])
+    if x0 != x1:
+        first = first * (1 - wx) + float(values[y0, x1]) * wx
+    if y0 == y1:
+        return first
+    second = float(values[y1, x0])
+    if x0 != x1:
+        second = second * (1 - wx) + float(values[y1, x1]) * wx
+    return first * (1 - wy) + second * wy
+
+
 def interp_tec(
     ds: xr.Dataset,
     lat_deg: float,
     lon_deg: float,
-    epoch: datetime,
+    epoch: datetime | np.datetime64,
+    *,
+    max_gap_s: float | None = None,
 ) -> float:
-    """Bilinear-in-space, linear-in-time TEC interpolation in TECU.
+    """Bilinear spatial and linear temporal interpolation of vertical TEC.
 
     Parameters
     ----------
     ds:
-        IONEX dataset from :func:`load_ionex`.
+        IONEX maps from :func:`load_ionex`.
     lat_deg, lon_deg:
-        Sub-ionospheric point geodetic latitude/longitude (degrees).
+        Geocentric latitude and east longitude of the ionospheric
+        pierce point in degrees. Equivalent longitudes are accepted.
+        Regular global grids interpolate across the antimeridian even
+        when the last longitude stops one step short of a full circle.
     epoch:
-        Time at which to interpolate.
+        UTC epoch, as a datetime or numpy datetime64. Aware datetimes
+        are converted to UTC. Convert GPS observation times before use.
+    max_gap_s:
+        Maximum gap between maps in seconds. Default to the file's
+        declared positive interval, with no limit for variable or unknown
+        intervals. Use positive infinity to allow all gaps.
 
     Returns
     -------
     float
-        Vertical TEC at the (lat, lon, t) point in TECU. Returns NaN
-        outside the ds's grid bounds.
+        Vertical TEC in TECU. Outside the spatial or temporal domain,
+        across a gap or when a required map cell is missing, return NaN.
+        Exact grid points use only their own values.
     """
-    target = np.datetime64(epoch, "ns")
-    # Pull .values once: xarray __getitem__ for time / lat / lon /
-    # tec inside the hot inner closures was the dominant cost (each
-    # access is ~5 us). Hoisting them and dropping argsort in favour
-    # of searchsorted brings this loop from ~84 us to ~50 us per call.
-    times = ds.time.values
-    lat_axis = ds.lat.values
-    lon_axis = ds.lon.values
-    tec_v = ds.tec.values
-    if target < times[0] or target > times[-1]:
-        return float("nan")
-    after = int(np.searchsorted(times, target))
-    before = max(0, after - 1)
-    if after >= times.size:
-        after = times.size - 1
+    times, lat, lon, values = _tec_grid(ds)
+    limit = _gap_limit_ns(ds, max_gap_s)
+    target = _utc_ns(epoch)
+    if (
+        not times.size
+        or not lat.size
+        or not lon.size
+        or not times[0] <= target <= times[-1]
+        or not lat[0] <= lat_deg <= lat[-1]
+        or not math.isfinite(lon_deg)
+    ):
+        return math.nan
+    before, after, weight = _bracket(times, target)
+    if times[after] - times[before] > limit:
+        return math.nan
+    row = _bracket(lat, lat_deg)
+    column = _longitude(lon, lon_deg)
+    if column is None:
+        return math.nan
+    first = _bilinear(values[before], row, column)
     if before == after:
-        w_t = 0.0
-    else:
-        dt_total = (times[after] - times[before]).astype("timedelta64[ns]").astype(float)
-        dt_partial = (target - times[before]).astype("timedelta64[ns]").astype(float)
-        w_t = 0.0 if dt_total == 0 else dt_partial / dt_total
-
-    # Range check via direct comparison (avoid min/max which scan the
-    # whole array).
-    lat_lo, lat_hi = (
-        (lat_axis[-1], lat_axis[0]) if lat_axis[0] > lat_axis[-1] else (lat_axis[0], lat_axis[-1])
-    )
-    if lat_deg < lat_lo or lat_deg > lat_hi:
-        return float("nan")
-    if lon_deg < lon_axis[0] or lon_deg > lon_axis[-1]:
-        return float("nan")
-
-    # Bracketing indices: use searchsorted, handling descending lat.
-    if lat_axis[0] > lat_axis[-1]:
-        la1 = int(np.searchsorted(-lat_axis, -lat_deg))
-        la0 = max(0, la1 - 1)
-        if la1 >= lat_axis.size:
-            la1 = lat_axis.size - 1
-    else:
-        la1 = int(np.searchsorted(lat_axis, lat_deg))
-        la0 = max(0, la1 - 1)
-        if la1 >= lat_axis.size:
-            la1 = lat_axis.size - 1
-    lo1 = int(np.searchsorted(lon_axis, lon_deg))
-    lo0 = max(0, lo1 - 1)
-    if lo1 >= lon_axis.size:
-        lo1 = lon_axis.size - 1
-
-    w_la = (
-        0.0
-        if lat_axis[la1] == lat_axis[la0]
-        else (lat_deg - lat_axis[la0]) / (lat_axis[la1] - lat_axis[la0])
-    )
-    w_lo = (
-        0.0
-        if lon_axis[lo1] == lon_axis[lo0]
-        else (lon_deg - lon_axis[lo0]) / (lon_axis[lo1] - lon_axis[lo0])
-    )
-
-    def bilinear(t_idx: int) -> float:
-        v00 = tec_v[t_idx, la0, lo0]
-        v01 = tec_v[t_idx, la0, lo1]
-        v10 = tec_v[t_idx, la1, lo0]
-        v11 = tec_v[t_idx, la1, lo1]
-        v0 = v00 * (1 - w_lo) + v01 * w_lo
-        v1 = v10 * (1 - w_lo) + v11 * w_lo
-        return v0 * (1 - w_la) + v1 * w_la
-
-    v_before = bilinear(before)
-    v_after = bilinear(after)
-    return float(v_before * (1 - w_t) + v_after * w_t)
+        return first
+    second = _bilinear(values[after], row, column)
+    return first * (1 - weight) + second * weight
 
 
 def slant_tec(vertical_tec_tecu: float, el_deg: float) -> float:
