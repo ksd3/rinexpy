@@ -83,3 +83,98 @@ def test_empty_ranges_and_invalid_inputs(pair):
         rp.gps_transmit_states(obs.isel(sv=[1, 1]), nav)
     with pytest.raises(ValueError, match="no GPS"):
         rp.gps_transmit_states(obs.sel(sv=["E07", "E19"]), nav)
+
+
+def _noiseless_gps(pair):
+    """Simulate ranges with a large receiver clock offset and no atmosphere."""
+    obs, nav = pair
+    obs = obs.sel(sv=nav.sv.values[nav.sv.values != "G08"]).isel(time=[1])
+    reference = np.array(obs.attrs["position"])
+    receive = obs.time.values[0]
+    receiver_clock = 0.003
+    delay = np.full(obs.sizes["sv"], 0.07)
+    c = 299792458.0
+    for _ in range(5):
+        tx = receive - np.rint((receiver_clock + delay) * 1e9).astype("timedelta64[ns]")
+        state = rp.broadcast_state(nav, obs.sv.values, tx)
+        distance = []
+        for pos, tau in zip(state["position_m"], delay, strict=True):
+            # Rotate the receiver forward to compare positions in the TX frame.
+            a = 7.2921151467e-5 * tau
+            rotation = np.array([[np.cos(a), -np.sin(a), 0], [np.sin(a), np.cos(a), 0], [0, 0, 1]])
+            distance.append(np.linalg.norm(pos - rotation @ reference))
+        delay = np.array(distance) / c
+    obs["C1"].values[:] = c * (delay + receiver_clock - state["clock_bias_s"] + state["tgd_s"])
+    return obs, nav, reference, receiver_clock
+
+
+def test_spp_position_and_clock_from_synthetic_ranges_on_real_orbits(pair):
+    obs, nav, truth, clock = _noiseless_gps(pair)
+    fix = rp.spp_from_rinex(
+        obs,
+        nav,
+        initial_guess=(0.0, 0.0, 0.0),
+        apply_tropo=False,
+        apply_klobuchar=False,
+        elevation_mask_deg=0,
+    )
+    assert fix.status.item() == "ok" and fix.n_used.item() == 6
+    np.testing.assert_allclose(fix.position.values[0], truth, rtol=0, atol=0.001)
+    assert fix.clock_bias_s.item() == pytest.approx(clock, abs=1e-11)
+    assert abs(fix.residual_m).max() < 1e-3
+    assert fix.PDOP.item() > 0
+
+
+def test_rinex_spp_raim_preserves_original_labels_and_rejects_millisecond_blunder(pair):
+    obs, nav, truth, _ = _noiseless_gps(pair)
+    obs["C1"].loc[{"sv": "G03"}] += 299792.458
+    options = {
+        "elevation_mask_deg": 0,
+        "apply_tropo": False,
+        "apply_klobuchar": False,
+        "raim": True,
+    }
+    failed = rp.spp_from_rinex(obs, nav, **options, max_exclusions=0)
+    assert failed.status.item() == "raim_failed"
+    assert failed.position.isnull().all() and not failed.excluded.any()
+    good = rp.spp_from_rinex(obs, nav, **options)
+    assert good.status.item() == "ok"
+    assert good.excluded.sum().item() == 1 and good.excluded.sel(sv="G03").item()
+    assert good.residual_m.sel(sv="G03").isnull()
+    assert good.n_used.item() == 5
+    np.testing.assert_allclose(good.position.values[0], truth, rtol=0, atol=0.001)
+
+
+def test_rinex_spp_dataset_and_file_inputs_include_all_epochs(pair):
+    obs, nav = pair
+    path = fixture("14601736.18o")
+    nav_path = fixture("14601736.18n")
+    full = rp.spp_from_rinex(path, nav_path)
+    assert full.equals(rp.spp_from_rinex(obs, nav))
+    assert full.attrs["klobuchar"] == full.attrs["saastamoinen"] == 1
+    assert full.sizes["time"] == 3
+    assert np.all(full.status.values == "ok")
+    assert full.isel(time=[2]).equals(rp.spp_from_rinex(path, nav_path, epoch=-1))
+    assert np.linalg.norm(full.position.values[0] - obs.attrs["position"]) < 4.0
+    dual = rp.spp_from_rinex(path, nav_path, dual_frequency=True)
+    assert dual.attrs["klobuchar"] == 0 and dual.attrs["combination"] == "L1/L2"
+    with pytest.raises(IndexError, match="epoch"):
+        rp.spp_from_rinex(obs, nav, epoch=3)
+
+
+def test_spp_unavailable_data_and_missing_models(pair):
+    obs, nav = pair
+    obs["C1"].values[1] = np.nan
+    ds = rp.spp_from_rinex(obs, nav)
+    assert ds.status.values.tolist() == ["ok", "insufficient_satellites", "ok"]
+    assert ds.position.isel(time=1).isnull().all() and not ds.used.isel(time=1).any()
+    nav.attrs.clear()
+    assert rp.spp_from_rinex(obs, nav).attrs["klobuchar"] == 0
+    for options in (
+        {"apply_klobuchar": True},
+        {"dual_frequency": True, "apply_klobuchar": True},
+        {"elevation_mask_deg": np.nan},
+        {"raim": True, "max_exclusions": -1},
+    ):
+        with pytest.raises(ValueError):
+            rp.spp_from_rinex(obs, nav, **options)

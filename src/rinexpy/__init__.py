@@ -82,7 +82,7 @@ from .positioning import spp_solve
 from .ppp import ppp_solve
 from .sinex import load_sinex, sinex_position
 from .sp3 import load_sp3, stitch_sp3, write_sp3
-from .spp import gps_transmit_states
+from .spp import gps_transmit_states, spp_from_rinex
 from .streaming import iter_obs3_epochs, iter_obs_chunks
 from .tro import load_tro
 from .writer import to_rinex_obs
@@ -152,6 +152,7 @@ __all__ = [
     "rinexobs3",
     "sinex_position",
     "slant_tec",
+    "spp_from_rinex",
     "spp_solve",
     "stitch_clk",
     "stitch_sp3",

@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import re
+from contextlib import ExitStack
+from pathlib import Path
 from typing import Literal
 
 import numpy as np
 import xarray as xr
 
+from .api import rinexnav, rinexobs
 from .broadcast import BroadcastEphemeris
+from .geodesy import azimuth_elevation, dop, klobuchar, saastamoinen
 from .gpstime import _require_gps_time
-from .positioning import iono_free_pseudorange
+from .positioning import _OMEGA_EARTH, iono_free_pseudorange, spp_solve
 
 _C = 299_792_458.0
 _Code = str | tuple[str, str] | None
@@ -186,5 +190,263 @@ def gps_transmit_states(
             "time_system": "GPS",
             "selection": selection,
             "combination": "L1/L2" if dual_frequency else "L1",
+        },
+    )
+
+
+def _receive_frame(position: np.ndarray, receiver: np.ndarray) -> np.ndarray:
+    """Rotate transmit-time ECEF using geometric flight time, excluding receiver clock."""
+    angle = _OMEGA_EARTH / _C * np.linalg.norm(position - receiver, axis=-1)
+    cosine, sine = np.cos(angle), np.sin(angle)
+    x, y, z = position.T
+    return np.column_stack((cosine * x + sine * y, -sine * x + cosine * y, z))
+
+
+def _source_data(
+    stack: ExitStack,
+    obs: xr.Dataset | Path | str,
+    nav: xr.Dataset | Path | str,
+    epoch: int | None,
+    dual: bool,
+) -> tuple[xr.Dataset, xr.Dataset]:
+    """Open only the needed product and close only files owned by the solver."""
+    if not isinstance(obs, xr.Dataset):
+        meas = ["C1", "P1", "C2", "P2"] if dual else ["C1", "P1"]
+        obs = stack.enter_context(rinexobs(obs, use="G", meas=meas))
+    if not isinstance(nav, xr.Dataset):
+        text = Path(nav).suffix.lower() != ".nc"
+        nav = stack.enter_context(rinexnav(nav, use="G", records=text))
+    if epoch is not None:
+        if isinstance(epoch, bool) or not isinstance(epoch, (int, np.integer)):
+            raise ValueError("epoch must be an integer observation index")
+        n = obs.sizes["time"]
+        if not -n <= epoch < n:
+            raise IndexError(f"epoch {epoch} outside the {n} observation epochs")
+        obs = obs.isel(time=[epoch])
+    return obs, nav
+
+
+def spp_from_rinex(
+    obs: xr.Dataset | Path | str,
+    nav: xr.Dataset | Path | str,
+    *,
+    epoch: int | None = None,
+    dual_frequency: bool = False,
+    codes: _Code = None,
+    elevation_mask_deg: float = 7.0,
+    initial_guess: tuple[float, float, float] | None = None,
+    max_age_s: float = 7200.0,
+    selection: _Selection = "nearest",
+    apply_tropo: bool = True,
+    apply_klobuchar: bool | None = None,
+    raim: bool = False,
+    sigma_pr: float = 5.0,
+    p_fa: float = 1e-4,
+    max_exclusions: int = 2,
+) -> xr.Dataset:
+    """Solve independent GPS single-point positions from RINEX OBS and NAV.
+
+    Parameters
+    ----------
+    obs, nav:
+        Observation and navigation paths or loaded datasets in GPS time.
+        Supports mixed files and compact navigation records. Requires
+        healthy GPS LNAV messages covering the observation time.
+    epoch:
+        Zero-based observation index. Negative indices count from the end.
+        By default every epoch is solved independently, including on moving
+        receivers. The time dimension is retained for a single result.
+    dual_frequency, codes, max_age_s, selection:
+        Code combination and ephemeris policy for :func:`gps_transmit_states`.
+    elevation_mask_deg:
+        Exclude satellites below this elevation after a preliminary fix.
+    initial_guess:
+        ECEF coordinates in metres to initialize the preliminary solve.
+        Defaults to the RINEX approximate position, or the origin if absent.
+    apply_tropo:
+        Correct for the Saastamoinen slant delay in a standard atmosphere.
+        This mode targets near-Earth receivers with coarse heights from
+        -2 to 20 km. Disable it above the atmosphere.
+    apply_klobuchar:
+        Use broadcast ionosphere coefficients. By default enabled for L1
+        when a GPS alpha/beta header is available. True makes them mandatory.
+        The dual-frequency combination already removes the first-order delay.
+    raim, sigma_pr, p_fa, max_exclusions:
+        Enable residual testing and exclusion as in :func:`spp_solve`.
+        Requires at least five usable satellites. Specify the code noise
+        in metres for the chosen combination. A loose preliminary test
+        protects elevation and atmosphere estimates against gross errors.
+        The final test uses the requested noise and exclusion limit.
+        This is a diagnostic test.
+
+    Returns
+    -------
+    xarray.Dataset
+        ``position(time, ECEF)`` in metres, receiver clock bias in seconds,
+        latitude and longitude in degrees, ellipsoidal height in metres,
+        dilution of precision and post-fit residuals per satellite.
+        Check ``status`` before use. Unsolved and failed RAIM epochs retain
+        their time label and NaN positions. ``used`` and ``excluded``
+        identify the fitted and rejected ranges in the last attempted fit.
+        The ``code_l1`` and optional ``code_l2`` coordinates identify signals.
+        Positions refer to the observed antenna, with no marker correction.
+
+    Examples
+    --------
+    >>> import rinexpy as rp
+    >>> fix = rp.spp_from_rinex("station.18o", "station.18n", epoch=0)  # doctest: +SKIP
+    """
+    if not 0 <= elevation_mask_deg < 90:
+        raise ValueError("elevation_mask_deg must be between 0 and 90 degrees, excluding 90")
+    if dual_frequency and apply_klobuchar:
+        raise ValueError("cannot apply Klobuchar to an ionosphere-free code combination")
+    if raim and (
+        not np.isfinite(sigma_pr)
+        or sigma_pr <= 0
+        or not 0 < p_fa < 1
+        or not isinstance(max_exclusions, (int, np.integer))
+        or isinstance(max_exclusions, bool)
+        or max_exclusions < 0
+    ):
+        raise ValueError("invalid RAIM settings")
+    with ExitStack() as stack:
+        obs, nav = _source_data(stack, obs, nav, epoch, dual_frequency)
+        if initial_guess is None:
+            initial_guess = obs.attrs.get("position", (0.0, 0.0, 0.0))
+        prior = np.asarray(initial_guess, dtype=float)
+        if prior.shape != (3,) or not np.isfinite(prior).all():
+            raise ValueError("initial_guess must contain three finite ECEF coordinates")
+        coeffs = nav.attrs.get("ionospheric_corr_GPS")
+        iono = None
+        if not dual_frequency and apply_klobuchar is not False:
+            if coeffs is not None:
+                iono = np.asarray(coeffs, dtype=float)
+                if iono.shape != (8,) or not np.isfinite(iono).all():
+                    raise ValueError("invalid GPS Klobuchar coefficients")
+            elif apply_klobuchar:
+                raise ValueError("navigation header has no GPS Klobuchar coefficients")
+        data = gps_transmit_states(
+            obs,
+            nav,
+            codes=codes,
+            dual_frequency=dual_frequency,
+            max_age_s=max_age_s,
+            selection=selection,
+        ).load()
+
+    xyz = data.position.values
+    corrected = data.corrected_range_m.values
+    valid = data.valid.values
+    n = data.sizes["time"]
+    position = np.full((n, 3), np.nan)
+    geodetic = np.full((n, 3), np.nan)
+    clocks = np.full(n, np.nan)
+    residuals = np.full_like(corrected, np.nan)
+    used, excluded = (np.zeros_like(valid) for _ in range(2))
+    angles, el = (np.full_like(corrected, np.nan) for _ in range(2))
+    n_iter = np.zeros(n, dtype=np.int16)
+    status = np.full(n, "insufficient_satellites", dtype="U24")
+    dops = {key: np.full(n, np.nan) for key in ("GDOP", "PDOP", "HDOP", "VDOP", "TDOP")}
+    minimum = 5 if raim else 4
+    times = data.time.values.astype("datetime64[ns]", copy=False)
+    sow = (times - np.datetime64("1980-01-06", "ns")) / np.timedelta64(1, "s") % 604800
+    for k in np.flatnonzero(valid.sum(axis=1) >= minimum):
+        indices = np.flatnonzero(valid[k])
+        satellites = xyz[k, indices]
+        pr = corrected[k, indices]
+        try:
+            rough = spp_solve(satellites, pr, initial_guess=tuple(prior))
+            # A single code offset of one light-millisecond can put the
+            # preliminary height hundreds of km above the station. Recover
+            # the geometry first. Reconsider all ranges in the final fit.
+            if raim and np.max(np.abs(rough["residuals"])) > 1_000:
+                rough = spp_solve(
+                    satellites,
+                    pr,
+                    initial_guess=tuple(prior),
+                    raim=True,
+                    sigma_pr=max(sigma_pr, 100.0),
+                    p_fa=p_fa,
+                    max_exclusions=max_exclusions,
+                )
+                if rough["raim_failed"]:
+                    status[k] = "raim_failed"
+                    excluded[k, indices[rough["excluded_svs"]]] = True
+                    continue
+            receiver = np.asarray(rough["position"])
+            lla = rough["lla"]
+            if not np.isfinite(lla).all() or (apply_tropo and not -2000 <= lla[2] <= 20_000):
+                status[k] = "invalid_coarse_fix"
+                continue
+            rotated = _receive_frame(satellites, receiver)
+            azimuth, elevation = azimuth_elevation(receiver, rotated)
+            angles[k, indices] = azimuth
+            el[k, indices] = elevation
+            keep = np.flatnonzero((elevation >= elevation_mask_deg) & (elevation > 0.0))
+            if keep.size < minimum:
+                continue
+            indices = indices[keep]
+            rotated = rotated[keep]
+            pr = pr[keep]
+            if apply_tropo:
+                pr -= saastamoinen(elevation[keep], lla[2])
+            if iono is not None:
+                alpha, beta = tuple(iono[:4]), tuple(iono[4:])
+                for i, j in enumerate(keep):
+                    pr[i] -= klobuchar(alpha, beta, lla, azimuth[j], elevation[j], sow[k])
+            sol = spp_solve(
+                rotated,
+                pr,
+                initial_guess=rough["position"],
+                raim=raim,
+                sigma_pr=sigma_pr,
+                p_fa=p_fa,
+                max_exclusions=max_exclusions,
+            )
+        except RuntimeError:
+            status[k] = "no_convergence"
+            continue
+        if raim:
+            excluded[k, indices[sol["excluded_svs"]]] = True
+            keep = np.asarray(sol["used_svs"])
+            indices = indices[keep]
+            rotated = rotated[keep]
+        used[k, indices] = True
+        residuals[k, indices] = sol["residuals"]
+        n_iter[k] = sol["n_iter"]
+        if sol.get("raim_failed", False):
+            status[k] = "raim_failed"
+            continue
+        status[k] = "ok"
+        position[k] = sol["position"]
+        geodetic[k] = sol["lla"]
+        clocks[k] = sol["clock_bias"]
+        for name, value in dop(rotated, sol["position"]).items():
+            dops[name][k] = value
+
+    dims = ("time", "sv")
+    return xr.Dataset(
+        {
+            "position": (("time", "ECEF"), position, {"units": "m"}),
+            "latitude_deg": ("time", geodetic[:, 0], {"units": "degrees_north"}),
+            "longitude_deg": ("time", geodetic[:, 1], {"units": "degrees_east"}),
+            "height_m": ("time", geodetic[:, 2], {"units": "m"}),
+            "clock_bias_s": ("time", clocks, {"units": "s"}),
+            "n_used": ("time", used.sum(axis=1)),
+            "n_iter": ("time", n_iter),
+            "status": ("time", status),
+            "used": (dims, used),
+            "excluded": (dims, excluded),
+            "azimuth_deg": (dims, angles, {"units": "degrees"}),
+            "elevation_deg": (dims, el, {"units": "degrees"}),
+            "residual_m": (dims, residuals, {"units": "m"}),
+            **{key: ("time", values) for key, values in dops.items()},
+        },
+        coords=data.coords,
+        attrs={
+            **data.attrs,
+            "klobuchar": int(iono is not None),
+            "saastamoinen": int(apply_tropo),
+            "raim": int(raim),
         },
     )
