@@ -221,7 +221,11 @@ class RealtimeOrbitClock:
         broadcast_clock_s: float,
         elapsed_s: float = 0.0,
     ) -> float:
-        """Add the live SSR clock correction (in seconds)."""
+        """Add the SSR polynomial to the broadcast satellite clock bias.
+
+        The input bias is satellite time minus system time in seconds.
+        ``elapsed_s`` is measured from the correction reference epoch.
+        """
         entry = self.ssr_clock_for(prn)
         if entry is None:
             return broadcast_clock_s
@@ -233,11 +237,11 @@ class RealtimeOrbitClock:
         delta_m = (
             entry.c0_m
             + entry.c1_m_per_s * elapsed_s
-            + 0.5 * entry.c2_m_per_s2 * elapsed_s * elapsed_s
+            + entry.c2_m_per_s2 * elapsed_s * elapsed_s
         )
-        # IGS SSR convention: orbit / clock corrections are subtracted
-        # from the broadcast to obtain the precise quantity.
-        return broadcast_clock_s - delta_m / _C
+        # IGS SSR §4.2 subtracts the correction from the time tag, so
+        # the satellite clock bias (subtracted from the tag) increases.
+        return broadcast_clock_s + delta_m / _C
 
 
 def ntrip_message_loop(

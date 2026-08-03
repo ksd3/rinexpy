@@ -98,15 +98,15 @@ def test_apply_orbit_correction_with_velocity():
     np.testing.assert_allclose(corrected, pos - np.array([10.0, 0.0, 0.0]), atol=1e-9)
 
 
-def test_apply_clock_correction_subtracts_in_seconds():
+def test_apply_clock_correction_adds_to_bias_in_seconds():
     cache = RealtimeOrbitClock()
     cache.ingest({
         "msg_id": 1058,
         "satellites": [{"prn": 5, "c0_m": 299.792458, "c1_m_per_s": 0, "c2_m_per_s2": 0}],
     })
-    # c0 = 1 us in meters (= 299.792458 m); should subtract 1 us from broadcast.
+    # c0 = 1 us in meters (= 299.792458 m); add 1 us to the broadcast clock bias.
     corrected = cache.apply_clock_correction(5, broadcast_clock_s=1e-3)
-    assert corrected == pytest.approx(1e-3 - 1e-6, abs=1e-15)
+    assert corrected == pytest.approx(1e-3 + 1e-6, rel=0, abs=1e-15)
 
 
 def test_ingest_routes_broadcast_ephemerides():

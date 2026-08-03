@@ -90,3 +90,12 @@ except ImportError:
     pass
 else:
     __all__.append("spp_solve_postfit")
+
+
+# Identifies wheels with the IGS SSR 1.00 §4.2 clock bias sign and C2 scale.
+try:
+    from ._ext import apply_ssr_clock_bias as apply_ssr_clock_bias
+except ImportError:
+    pass
+else:
+    __all__.append("apply_ssr_clock_bias")

@@ -168,9 +168,30 @@ def test_ssr_ppp_clock_correction_changes_clock_bias_estimate():
     # receiver-clock estimate by 3 m / c, leaving position close to
     # unchanged.
     c = 299_792_458.0
-    diff_m = c * abs(out_ssr["clock_bias_s"] - out_base["clock_bias_s"])
+    diff_m = c * (out_ssr["clock_bias_s"] - out_base["clock_bias_s"])
     pos_diff = np.linalg.norm(
         np.array(out_ssr["position"]) - np.array(out_base["position"])
     )
     assert diff_m == approx(3.0, abs=0.5)
     assert pos_diff < 0.5
+
+
+def test_ssr_clock_polynomial_matches_live_and_stored_paths(monkeypatch):
+    from rinexpy import _native
+    from rinexpy.realtime import RealtimeOrbitClock
+
+    msg = {
+        "msg_id": 1058,
+        "header": {"epoch_time_s": 100},
+        "satellites": [{"prn": 3, "c0_m": 3.5, "c1_m_per_s": -0.1, "c2_m_per_s2": 0.002}],
+    }
+    cache = RealtimeOrbitClock()
+    cache.ingest(msg)
+    stored = SSRCorrections([msg])
+    correction = (3.5 - 0.1 * 20 + 0.002 * 20**2) / 299792458.0
+    assert stored.clock_correction_s("G03", 120) == approx(correction, abs=1e-19)
+    for native in (True, False):
+        monkeypatch.setattr(_native, "have_apply_ssr", lambda flag=native: flag)
+        assert cache.apply_clock_correction(3, 5e-5, elapsed_s=20) == approx(
+            5e-5 + correction, rel=0, abs=1e-19
+        )

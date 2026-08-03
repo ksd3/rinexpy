@@ -59,8 +59,8 @@ double apply_ssr_clock_correction(double broadcast_clock_s,
                                   double c0, double c1, double c2,
                                   double elapsed_s) noexcept {
     const double delta_m = c0 + c1 * elapsed_s
-                         + 0.5 * c2 * elapsed_s * elapsed_s;
-    return broadcast_clock_s - delta_m / C_LIGHT;
+                         + c2 * elapsed_s * elapsed_s;
+    return broadcast_clock_s + delta_m / C_LIGHT;
 }
 
 }  // namespace rinexpy_native

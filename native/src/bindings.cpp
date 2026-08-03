@@ -823,4 +823,5 @@ NB_MODULE(_ext, m) {
         nb::arg("elapsed_s"),
         "Apply an SSR clock-polynomial correction to a broadcast clock\n"
         "bias. Returns the precise clock bias in seconds.");
+    m.attr("apply_ssr_clock_bias") = m.attr("apply_ssr_clock_correction");
 }

@@ -207,7 +207,7 @@ def _aligned_products(
                         continue
                     if ssr.has_clock(sv):
                         base = clocks[i, j] if clk is not None else 0.0
-                        clocks[i, j] = base - ssr.clock_correction_s(sv, sow)
+                        clocks[i, j] = base + ssr.clock_correction_s(sv, sow)
                     pos[i, j] -= ssr.orbit_correction_ecef(sv, pos[i, j], velocity[i, j], sow)
             coordinates = pos[i]
             if light_time:

@@ -25,10 +25,9 @@ Sign conventions follow RTCM 10403.3 §3.5.9 / §3.5.10:
 - Orbit corrections (1057-style): the radial / along-track / cross-
   track delta is defined as ``X_broadcast - X_precise``, so the
   precise position is ``X_broadcast - delta_orbit``.
-- Clock corrections (1058-style): the c0/c1/c2 polynomial gives the
-  delta as ``t_broadcast - t_precise`` in meters of range, so the
-  precise satellite-clock value (s) is
-  ``t_broadcast_s - (c0 + c1*dt + c2*dt^2) / c``.
+- Clock corrections (1058-style) add the full range polynomial to
+  the broadcast clock bias in seconds. To obtain the system time,
+  subtract that corrected bias from the satellite time tag.
 - Code biases (1059-style): the bias is added to the raw pseudorange
   to obtain the bias-corrected pseudorange.
 
@@ -236,10 +235,7 @@ class SSRCorrections:
     def clock_correction_s(
         self, sv: str, epoch_seconds_of_week: float
     ) -> float:
-        """Return the clock correction in **seconds** for one SV at one
-        epoch. The convention is ``t_precise_s = t_broadcast_s -
-        clock_correction_s``.
-        """
+        """Return seconds to add to the satellite-minus-system clock bias."""
         rec = self._clock.get(sv)
         if rec is None:
             return 0.0

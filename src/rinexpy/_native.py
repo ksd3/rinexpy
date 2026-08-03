@@ -132,12 +132,15 @@ except ImportError:  # pragma: no cover
 # SSR orbit + clock correction application kernels.
 try:
     from rinexpy_native import (  # type: ignore[attr-defined]
-        apply_ssr_clock_correction as _apply_ssr_clock_correction,
         apply_ssr_orbit_correction as _apply_ssr_orbit_correction,
     )
 except ImportError:  # pragma: no cover
-    _apply_ssr_clock_correction = None  # type: ignore[assignment]
     _apply_ssr_orbit_correction = None  # type: ignore[assignment]
+
+try:
+    from rinexpy_native import apply_ssr_clock_bias as _apply_ssr_clock_correction
+except ImportError:  # Older wheels use a different sign and a half-scaled C2.
+    _apply_ssr_clock_correction = None
 
 
 def is_available() -> bool:
@@ -397,12 +400,10 @@ def apply_ssr_orbit_correction(r_in, v_in, rac0, racdot, elapsed_s: float):
 
 def apply_ssr_clock_correction(broadcast_clock_s: float, c0: float, c1: float,
                                c2: float, elapsed_s: float) -> float:
-    """SSR clock-polynomial correction via the C++ kernel."""
+    """Add SSR to a clock bias, including on legacy orbit-only backends."""
     if _apply_ssr_clock_correction is None:
-        raise ImportError(
-            "rinexpy_native.apply_ssr_clock_correction is not installed; "
-            "rebuild rinexpy-native >= 0.2.0 via `uv sync --extra native`."
-        )
+        delta_m = c0 + c1 * elapsed_s + c2 * elapsed_s * elapsed_s
+        return broadcast_clock_s + delta_m / 299_792_458.0
     return _apply_ssr_clock_correction(
         float(broadcast_clock_s), float(c0), float(c1), float(c2),
         float(elapsed_s),

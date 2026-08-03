@@ -33,9 +33,9 @@ void apply_ssr_orbit_correction(const double* r_in, const double* v_in,
 //
 // `broadcast_clock_s`   broadcast clock bias (s)
 // `c0`, `c1`, `c2`      SSR clock polynomial coefficients (m, m/s, m/s^2)
-// `elapsed_s`           seconds since correction received
+// `elapsed_s`           seconds since correction reference epoch
 //
-// IGS convention: precise = broadcast - delta / c.
+// IGS convention: clock bias = broadcast bias + delta / c.
 double apply_ssr_clock_correction(double broadcast_clock_s,
                                   double c0, double c1, double c2,
                                   double elapsed_s) noexcept;
