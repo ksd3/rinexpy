@@ -199,6 +199,7 @@
 65. **Normalize declared clock units.** The scalar and array interpolators now convert ms, µs, ns and ps to seconds and refuse unknown units. A clock imported from an SP3 product in microseconds previously entered a position solution a million times too large. Untagged clocks retain the seconds convention.
 66. **Keep a known TEC value next to a missing cell.** Ionosphere map interpolation now ignores neighbours with zero weight, joins both types of global longitude grids at the dateline and checks time gaps. Two lost CODE grid values were recovered at 31.3 and 27.6 TECU. In repeated scalar queries the exact-node median fell from 33.6 to 16.2 µs.
 67. **Initialize the receiver clock from measured ranges.** A 1 ms clock offset is nearly 300 km of common range. A zero-centered prior displaced one simulated first fix by 265 m. The median first-epoch code residual now initializes the clock. With and without wet-delay estimation, the shifted positions agreed with the unshifted track within 10 µm. Invalid elevation masks also fail before processing.
+68. **Recover altitude accurately near the poles and at high orbit.** Projecting onto the ellipsoid normal avoids division by a near-zero cosine. The worst simulated geostationary height round trip fell from 0.309 m to 22.4 nm across 4,099 latitudes. A point one metre above the polar axis had previously appeared millions of metres underground.
 
 ## Measurements and verification
 

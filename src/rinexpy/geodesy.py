@@ -20,41 +20,78 @@ _WGS84_A = 6378137.0
 _WGS84_F = 1 / 298.257223563
 _WGS84_B = _WGS84_A * (1 - _WGS84_F)
 _WGS84_E2 = 1 - (_WGS84_B / _WGS84_A) ** 2
+_WGS84_AE2 = _WGS84_A * _WGS84_E2
+_WGS84_BE2P = _WGS84_B * _WGS84_E2 / (1 - _WGS84_E2)
 
 #: GPS L1 frequency in Hz.
 _F1 = 1.57542e9
 
 
-def ecef_to_lla(x: float, y: float, z: float) -> tuple[float, float, float]:
-    """Convert WGS-84 ECEF (m) to geodetic ``(lat, lon, alt)`` in degrees, m.
+def _interior_latitude(p: float, z: float) -> float:
+    """Bracket the same-hemisphere ellipsoid normal deep inside Earth."""
+    lo, hi = 0.0, math.pi * 0.5
+    for _ in range(54):
+        phi = (lo + hi) * 0.5
+        s, c = math.sin(phi), math.cos(phi)
+        e2n = _WGS84_AE2 / math.sqrt(1.0 - _WGS84_E2 * s * s)
+        if p * s > (abs(z) + e2n * s) * c:
+            hi = phi
+        else:
+            lo = phi
+    return math.copysign((lo + hi) * 0.5, z)
 
-    Closed-form Bowring (1985). Accurate to ~mm well into orbit altitude.
+
+def ecef_to_lla(x: float, y: float, z: float) -> tuple[float, float, float]:
+    """Convert WGS-84 ECEF metres to geodetic latitude, longitude and height.
+
+    Angles are in degrees and ellipsoidal height is in metres. The
+    geocentre retains the historical south-pole convention. A non-finite
+    coordinate produces three NaNs.
+
+    Start with Bowring's latitude, project height onto the ellipsoid
+    normal and refine latitude with one Newton step. This avoids dividing
+    by cos(latitude) near the poles and improves orbital-height accuracy.
     """
-    p = np.hypot(x, y)
-    lon = np.arctan2(y, x)
+    x, y, z = float(x), float(y), float(z)
+    p = math.hypot(x, y)
+    if not (math.isfinite(p) and math.isfinite(z)):
+        return math.nan, math.nan, math.nan
+    lon = math.degrees(math.atan2(y, x))
     if p == 0:
-        lat = np.pi / 2 if z > 0 else -np.pi / 2
-        alt = abs(z) - _WGS84_B
-        return np.degrees(lat), np.degrees(lon), alt
-    theta = np.arctan2(z * _WGS84_A, p * _WGS84_B)
-    lat = np.arctan2(
-        z + _WGS84_E2 / (1 - _WGS84_E2) * _WGS84_B * np.sin(theta) ** 3,
-        p - _WGS84_E2 * _WGS84_A * np.cos(theta) ** 3,
-    )
-    n = _WGS84_A / np.sqrt(1 - _WGS84_E2 * np.sin(lat) ** 2)
-    alt = p / np.cos(lat) - n
-    return np.degrees(lat), np.degrees(lon), alt
+        return (90.0 if z > 0 else -90.0), lon, abs(z) - _WGS84_B
+    if z == 0:
+        return 0.0, lon, p - _WGS84_A
+    if p < 0.5 * _WGS84_A and abs(z) < 0.5 * _WGS84_A:
+        lat = _interior_latitude(p, z)
+    else:
+        theta = math.atan2(z, p * (1.0 - _WGS84_F))
+        u, v = math.sin(theta), math.cos(theta)
+        lat = math.atan2(z + _WGS84_BE2P * u * u * u, p - _WGS84_AE2 * v * v * v)
+    s, c = math.sin(lat), math.cos(lat)
+    d = 1.0 - _WGS84_E2 * s * s
+    root = math.sqrt(d)
+    alt = p * c + z * s - _WGS84_A * root
+    # The derivative of the northward displacement is -(M + height),
+    # where M is the meridional radius of curvature.
+    n = _WGS84_A / root
+    m = n * (1.0 - _WGS84_E2) / d
+    if m + alt > 0.0:
+        lat += (z * c - p * s + _WGS84_E2 * n * s * c) / (m + alt)
+    return math.degrees(lat), lon, alt
 
 
 def lla_to_ecef(lat_deg: float, lon_deg: float, alt: float) -> tuple[float, float, float]:
-    """Convert WGS-84 ``(lat, lon, alt)`` (degrees, m) to ECEF (m)."""
-    lat = np.radians(lat_deg)
-    lon = np.radians(lon_deg)
-    n = _WGS84_A / np.sqrt(1 - _WGS84_E2 * np.sin(lat) ** 2)
-    x = (n + alt) * np.cos(lat) * np.cos(lon)
-    y = (n + alt) * np.cos(lat) * np.sin(lon)
-    z = (n * (1 - _WGS84_E2) + alt) * np.sin(lat)
-    return float(x), float(y), float(z)
+    """Convert geodetic angles in degrees and ellipsoidal height in metres to WGS-84 XYZ."""
+    lat = math.radians(lat_deg)
+    lon = math.radians(lon_deg)
+    height = float(alt)
+    if not (math.isfinite(lat) and math.isfinite(lon) and math.isfinite(height)):
+        return math.nan, math.nan, math.nan
+    s = math.sin(lat)
+    n = _WGS84_A / math.sqrt(1.0 - _WGS84_E2 * s * s)
+    radius = (n + height) * math.cos(lat)
+    z = (n * (1.0 - _WGS84_E2) + height) * s
+    return radius * math.cos(lon), radius * math.sin(lon), z
 
 
 def azimuth_elevation(
