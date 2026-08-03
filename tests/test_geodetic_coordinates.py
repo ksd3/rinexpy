@@ -51,3 +51,59 @@ def test_incomplete_coordinate_triples_are_missing(coordinate):
         values[axis] = coordinate
         assert np.isnan(ecef_to_lla(*values)).all()
         assert np.isnan(lla_to_ecef(*values)).all()
+
+
+def test_coordinate_grid_broadcasts_and_preserves_array_shapes():
+    lat = np.array([-89.99, 0.0, 35.6, 88.0])[:, None]
+    lon = np.array([-180.0, -1.0, 10.0, 180.0])[None, :]
+    xyz = lla_to_ecef(lat, lon, 1500.0)
+    assert all(component.shape == (4, 4) for component in xyz)
+    for i, j in np.ndindex(4, 4):
+        point = tuple(x[i, j] for x in xyz)
+        expected = lla_to_ecef(lat[i, 0], lon[0, j], 1500.0)
+        np.testing.assert_allclose(point, expected, rtol=0, atol=1e-8)
+    recovered = ecef_to_lla(*xyz)
+    for component, target in zip(recovered, (lat, lon, 1500.0)):
+        np.testing.assert_allclose(component, np.broadcast_to(target, (4, 4)), atol=1e-8, rtol=0)
+
+
+def test_mixed_track_handles_invalid_interior_and_polar_xyz_independently():
+    points = np.array([
+        [0.0, 0.0, _B + 100.0],
+        [1e-15, 0.0, -_B - 100.0],
+        [np.nan, 1.0, 4.0],
+        [0.0, 0.0, 0.0],
+        [1.0, 1.0, 1.0],
+        [-_A, -0.0, 0.0],
+        [0.0, 0.0, np.inf],
+        [2e7, -1e7, 3e7],
+    ])
+    original = points.copy()
+    with np.errstate(all="raise"):
+        angles = ecef_to_lla(*points.T)
+        rebuilt = np.column_stack(lla_to_ecef(*angles))
+    np.testing.assert_array_equal(points, original)
+    expected = [ecef_to_lla(*row) for row in points]
+    np.testing.assert_allclose(np.column_stack(angles), expected, atol=1e-8, rtol=0)
+    finite = np.isfinite(points).all(axis=1)
+    np.testing.assert_allclose(rebuilt[finite], points[finite], atol=1e-7, rtol=0)
+    assert np.isnan(rebuilt[~finite]).all()
+
+
+def test_long_strided_track_crosses_block_boundaries():
+    latitudes = np.linspace(-79.0, 89.0, 257)[::-1, None]
+    longitudes = np.linspace(-175.0, 175.0, 137)[None, :]
+    xyz = np.stack(lla_to_ecef(latitudes, longitudes, 123.0), axis=-1)
+    lat, lon, height = ecef_to_lla(xyz[..., 0], xyz[..., 1], xyz[..., 2])
+    np.testing.assert_allclose(lat, np.broadcast_to(latitudes, lat.shape), atol=1e-11)
+    np.testing.assert_allclose(lon, np.broadcast_to(longitudes, lon.shape), atol=1e-11)
+    np.testing.assert_allclose(height, 123.0, atol=1e-7, rtol=0)
+
+
+@pytest.mark.parametrize("transform", [ecef_to_lla, lla_to_ecef])
+def test_empty_and_scalar_array_shapes(transform):
+    assert all(output.shape == (2, 0) for output in transform(np.empty((2, 0)), 4.0, 5.0))
+    assert all(output.shape == () for output in transform(3.0, np.array(4.0), 5.0))
+    assert all(output.shape == (2,) for output in transform(3.0, 4.0, np.arange(2)))
+    with pytest.raises(ValueError):
+        transform(np.arange(2), np.arange(3), 1.0)

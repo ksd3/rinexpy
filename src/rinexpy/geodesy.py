@@ -23,6 +23,9 @@ _WGS84_E2 = 1 - (_WGS84_B / _WGS84_A) ** 2
 _WGS84_AE2 = _WGS84_A * _WGS84_E2
 _WGS84_BE2P = _WGS84_B * _WGS84_E2 / (1 - _WGS84_E2)
 
+_SCALARS = (float, int, np.floating, np.integer)
+_ArrayCoordinates = tuple[np.ndarray, np.ndarray, np.ndarray]
+
 #: GPS L1 frequency in Hz.
 _F1 = 1.57542e9
 
@@ -41,17 +44,97 @@ def _interior_latitude(p: float, z: float) -> float:
     return math.copysign((lo + hi) * 0.5, z)
 
 
-def ecef_to_lla(x: float, y: float, z: float) -> tuple[float, float, float]:
+def _transform_coordinates(transform, x, y, z) -> _ArrayCoordinates:
+    inputs = np.broadcast_arrays(
+        np.asarray(x, dtype=float), np.asarray(y, dtype=float), np.asarray(z, dtype=float)
+    )
+    block_size = 16_384
+    if inputs[0].size <= block_size:
+        return transform(*inputs)
+
+    # Bound trigonometric temporaries on long tracks. The buffered
+    # iterator also handles transposed XYZ and zero-stride broadcasts.
+    shape = inputs[0].shape
+    a = np.empty(inputs[0].size)
+    b = np.empty_like(a)
+    c = np.empty_like(a)
+    start = 0
+    for u, v, w in np.nditer(
+        inputs, flags=["buffered", "external_loop"], order="C", buffersize=block_size
+    ):
+        end = start + u.size
+        a[start:end], b[start:end], c[start:end] = transform(u, v, w)
+        start = end
+    return a.reshape(shape), b.reshape(shape), c.reshape(shape)
+
+
+def _ecef_to_lla_arrays(x, y, z) -> _ArrayCoordinates:
+    p = np.hypot(x, y)
+    finite = np.isfinite(p) & np.isfinite(z)
+    theta = np.arctan2(z, p * (1.0 - _WGS84_F))
+    u = np.sin(theta)
+    v = np.cos(theta)
+    lat = np.asarray(np.arctan2(z + _WGS84_BE2P * u * u * u, p - _WGS84_AE2 * v * v * v))
+    lon = np.degrees(np.arctan2(y, x))
+
+    # The Bowring estimate becomes ambiguous deep inside the Earth.
+    # Bracket only those points, preserving vector operations on tracks.
+    interior = (p < 0.5 * _WGS84_A) & (np.abs(z) < 0.5 * _WGS84_A) & (z != 0) & (p != 0)
+    for i in np.flatnonzero(interior):
+        lat.flat[i] = _interior_latitude(p.flat[i], z.flat[i])
+
+    with np.errstate(invalid="ignore", divide="ignore"):
+        s = np.sin(lat)
+        c = np.cos(lat)
+        d = 1.0 - _WGS84_E2 * s * s
+        root = np.sqrt(d)
+        alt = p * c + z * s - _WGS84_A * root
+        n = _WGS84_A / root
+        m = n * (1.0 - _WGS84_E2) / d
+        lat += (z * c - p * s + _WGS84_E2 * n * s * c) / (m + alt)
+        lat = np.degrees(lat)
+    if np.any(z == 0):
+        lat = np.where(z == 0, 0.0, lat)
+        alt = np.where(z == 0, p - _WGS84_A, alt)
+    if np.any(p == 0):
+        lat = np.where(p == 0, np.where(z > 0, 90.0, -90.0), lat)
+        alt = np.where(p == 0, np.abs(z) - _WGS84_B, alt)
+    if finite.all():
+        return np.asarray(lat), np.asarray(lon), np.asarray(alt)
+    return np.where(finite, lat, np.nan), np.where(finite, lon, np.nan), np.where(finite, alt, np.nan)
+
+
+@overload
+def ecef_to_lla(x: float, y: float, z: float) -> tuple[float, float, float]: ...
+
+
+@overload
+def ecef_to_lla(x: np.ndarray, y: Any, z: Any) -> _ArrayCoordinates: ...
+
+
+@overload
+def ecef_to_lla(x: Any, y: np.ndarray, z: Any) -> _ArrayCoordinates: ...
+
+
+@overload
+def ecef_to_lla(x: Any, y: Any, z: np.ndarray) -> _ArrayCoordinates: ...
+
+
+def ecef_to_lla(x, y, z) -> tuple[float, float, float] | _ArrayCoordinates:
     """Convert WGS-84 ECEF metres to geodetic latitude, longitude and height.
 
     Angles are in degrees and ellipsoidal height is in metres. The
     geocentre retains the historical south-pole convention. A non-finite
-    coordinate produces three NaNs.
+    coordinate produces three NaNs. Scalar inputs give three floats.
+    Array inputs broadcast together and return three arrays of that
+    shape. For an ``(n, 3)`` track use ``lat, lon, h = ecef_to_lla(*xyz.T)``.
 
     Start with Bowring's latitude, project height onto the ellipsoid
     normal and refine latitude with one Newton step. This avoids dividing
     by cos(latitude) near the poles and improves orbital-height accuracy.
     """
+    if not (isinstance(x, _SCALARS) and isinstance(y, _SCALARS) and isinstance(z, _SCALARS)):
+        return _transform_coordinates(_ecef_to_lla_arrays, x, y, z)
     x, y, z = float(x), float(y), float(z)
     p = math.hypot(x, y)
     if not (math.isfinite(p) and math.isfinite(z)):
@@ -80,8 +163,51 @@ def ecef_to_lla(x: float, y: float, z: float) -> tuple[float, float, float]:
     return math.degrees(lat), lon, alt
 
 
-def lla_to_ecef(lat_deg: float, lon_deg: float, alt: float) -> tuple[float, float, float]:
-    """Convert geodetic angles in degrees and ellipsoidal height in metres to WGS-84 XYZ."""
+def _lla_to_ecef_arrays(lat_deg, lon_deg, alt) -> _ArrayCoordinates:
+    lat = np.radians(lat_deg)
+    lon = np.radians(lon_deg)
+    finite = np.isfinite(lat) & np.isfinite(lon) & np.isfinite(alt)
+    with np.errstate(invalid="ignore"):
+        s = np.sin(lat)
+        n = _WGS84_A / np.sqrt(1.0 - _WGS84_E2 * s * s)
+        radius = (n + alt) * np.cos(lat)
+        x = radius * np.cos(lon)
+        y = radius * np.sin(lon)
+        z = (n * (1.0 - _WGS84_E2) + alt) * s
+    if finite.all():
+        return np.asarray(x), np.asarray(y), np.asarray(z)
+    return np.where(finite, x, np.nan), np.where(finite, y, np.nan), np.where(finite, z, np.nan)
+
+
+@overload
+def lla_to_ecef(lat_deg: float, lon_deg: float, alt: float) -> tuple[float, float, float]: ...
+
+
+@overload
+def lla_to_ecef(lat_deg: np.ndarray, lon_deg: Any, alt: Any) -> _ArrayCoordinates: ...
+
+
+@overload
+def lla_to_ecef(lat_deg: Any, lon_deg: np.ndarray, alt: Any) -> _ArrayCoordinates: ...
+
+
+@overload
+def lla_to_ecef(lat_deg: Any, lon_deg: Any, alt: np.ndarray) -> _ArrayCoordinates: ...
+
+
+def lla_to_ecef(lat_deg, lon_deg, alt) -> tuple[float, float, float] | _ArrayCoordinates:
+    """Convert geodetic latitude, longitude and ellipsoidal height to WGS-84 XYZ.
+
+    Angles are in degrees, height and XYZ in metres. Scalar inputs give
+    three floats. Array inputs broadcast together and return three arrays.
+    A non-finite input produces three NaNs at that location.
+    """
+    if not (
+        isinstance(lat_deg, _SCALARS)
+        and isinstance(lon_deg, _SCALARS)
+        and isinstance(alt, _SCALARS)
+    ):
+        return _transform_coordinates(_lla_to_ecef_arrays, lat_deg, lon_deg, alt)
     lat = math.radians(lat_deg)
     lon = math.radians(lon_deg)
     height = float(alt)
