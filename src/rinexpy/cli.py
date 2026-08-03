@@ -6,6 +6,7 @@ Subcommands:
 - ``times``   — print just the epoch timestamps.
 - ``info``    — print the parsed header.
 - ``convert`` — batch-convert a directory to NetCDF.
+- ``ppp``     — estimate a static GPS position from SP3 and CLK products.
 - ``spp``     — solve a GPS fix from observations and broadcast navigation.
 - ``splice`` and ``decimate`` — join or downsample observations.
 
@@ -134,6 +135,17 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="cap the number of epochs processed (default all)",
+    )
+
+    p_ppp.add_argument("--no-prior", action="store_true", help="Initialize from measured code")
+    p_ppp.add_argument("--wind-up", action="store_true", help="Correct carrier phase wind-up")
+    p_ppp.add_argument("--estimate-zwd", action="store_true", help="Estimate zenith wet delay")
+    p_ppp.add_argument("--antex", help="ANTEX calibrations for the receiver antenna")
+    p_ppp.add_argument("--marker", action="store_true", help="Apply antenna-to-marker offsets")
+    p_ppp.add_argument("--adaptive-slips", action="store_true", help="Check for unreported slips")
+    p_ppp.add_argument("--max-gf-step-m", type=float, help="Optional geometry-free step guard")
+    p_ppp.add_argument(
+        "--elevation-mask", type=float, default=7.0, help="Minimum elevation in degrees"
     )
 
     # Splice: concatenate two or more files along the time axis.
@@ -301,12 +313,61 @@ def _cmd_rtk(ns: argparse.Namespace) -> int:
 
 
 def _cmd_ppp(ns: argparse.Namespace) -> int:
-    """Implement ``rinexpy ppp`` — precise point positioning."""
-    print(
-        "rinexpy ppp: not fully wired yet — use the kalman_ztd / "
-        "StaticPPPFilterZTD API directly. See test_ppp_realdata.py."
-    )
-    return 1
+    """Estimate a static GPS position and optionally the zenith wet delay."""
+    from contextlib import ExitStack
+
+    from .antex import load_antex, receiver_antenna
+    from .clk import load_clk
+    from .netcdf import open_product
+    from .ppp import ppp_solve
+    from .qc import detect_slips
+    from .sp3 import load_sp3
+
+    if ns.n_epochs is not None and ns.n_epochs < 1:
+        raise ValueError("--n-epochs must be positive")
+    if ns.max_gf_step_m is not None and not ns.adaptive_slips:
+        raise ValueError("--max-gf-step-m requires --adaptive-slips")
+    with ExitStack() as stack:
+        obs = stack.enter_context(rinexobs(ns.obs, use="G", useindicators=True))
+        orbit = (
+            stack.enter_context(open_product(Path(ns.sp3).expanduser(), "SP3"))
+            if Path(ns.sp3).suffix.lower() == ".nc"
+            else load_sp3(ns.sp3, mask_missing=True)
+        )
+        clocks = (
+            stack.enter_context(open_product(Path(ns.clk).expanduser(), "CLK"))
+            if Path(ns.clk).suffix.lower() == ".nc"
+            else load_clk(ns.clk, use="G")
+        )
+        antenna = None
+        if ns.antex:
+            antenna = receiver_antenna(load_antex(ns.antex), obs)
+            if antenna is None:
+                raise ValueError("no matching receiver antenna in calibration file")
+        masks = None
+        if ns.adaptive_slips:
+            masks = detect_slips(
+                obs, bands=(1, 2), adaptive=True, as_mask=True, max_gf_step_m=ns.max_gf_step_m
+            )["slips_by_sv"]
+        fix = ppp_solve(
+            obs,
+            orbit,
+            clocks,
+            initial_position_ecef=(0.0, 0.0, 0.0) if ns.no_prior else None,
+            elevation_mask_deg=ns.elevation_mask,
+            max_epochs=ns.n_epochs,
+            estimate_zwd=ns.estimate_zwd,
+            antenna=antenna,
+            apply_marker_offset=ns.marker,
+            apply_wind_up=ns.wind_up,
+            slip_masks=masks,
+        )
+    print(f"static GPS estimate from {fix['n_epochs']} epochs")
+    _print_position(fix["position"], fix["lla"], fix["clock_bias_s"])
+    if ns.estimate_zwd:
+        print(f"final zenith wet delay  {fix['zwd_m']:.4f} m")
+        print(f"final zenith total delay  {fix['ztd_m']:.4f} m")
+    return 0
 
 
 def _cmd_splice(ns: argparse.Namespace) -> int:

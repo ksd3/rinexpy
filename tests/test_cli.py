@@ -165,3 +165,23 @@ def test_spp_reports_unsolved_or_unsupported_requests(capsys):
     for options in (["-t", "3"], ["-u", "E"], ["--elevation-mask", "89"]):
         assert main([*args, *options]) == 1
         assert "position ECEF" not in capsys.readouterr().out
+
+
+def test_ppp_on_archive_of_matched_products(tmp_path, capsys):
+    pytest.importorskip("netCDF4")
+    from rinexpy.netcdf import write_dataset
+
+    from .test_ppp_driver import _synth_session
+
+    obs, orbit, clk, truth = _synth_session(n_epochs=24)
+    archive = tmp_path / "session.nc"
+    obs.attrs["position"] = truth
+    for name, data in [("OBS", obs), ("SP3", orbit), ("CLK", clk)]:
+        write_dataset(data, archive, group=name)
+    args = ["ppp", str(archive), str(archive), str(archive)]
+    assert main([*args, "--n-epochs", "20", "--estimate-zwd", "--adaptive-slips"]) == 0
+    result = capsys.readouterr().out
+    assert "20 epochs" in result and "zenith wet delay" in result
+    assert "position ECEF" in result
+    assert main([*args, "--n-epochs", "0"]) == 1
+    assert main([*args, "--max-gf-step-m", "0.5"]) == 1
