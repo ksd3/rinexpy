@@ -23,13 +23,19 @@ from ._io import opener
 from ._types import FileLike
 
 
-def load_ionex(fn: FileLike) -> xr.Dataset:
+def load_ionex(
+    fn: FileLike, *, include_rms: bool = False, include_height: bool = False
+) -> xr.Dataset:
     """Read an IONEX file into an ``xarray.Dataset``.
 
     Parameters
     ----------
     fn:
         Path or open text stream of an ``.inx`` / ``.i`` file.
+    include_rms:
+        Read associated RMS maps in TECU, when present.
+    include_height:
+        Read associated single-layer height maps, when present.
 
     Returns
     -------
@@ -39,22 +45,67 @@ def load_ionex(fn: FileLike) -> xr.Dataset:
         (``1 TECU = 1e16 electrons/m^2``). Missing epochs are never
         synthesized. When present, ``attrs["interval"]`` is the file's
         nominal interval in seconds, or zero for a variable cadence.
+
+        Optional ``rms`` and ``height_map`` fields align with the TEC map
+        epochs. Missing auxiliary maps are NaN. Height maps give the
+        actual height in km relative to the product's base radius, with
+        the header's HGT1 reference added to the stored offsets.
+
+        Three-dimensional products retain the ``height`` coordinate in km.
+        Their ``tec`` and ``rms`` values refer to individual layers. For
+        example, select a single layer with ``ds.sel(height=350)``.
+        For products reporting integrated TEC per vertical cell, sum
+        using ``ds.tec.sum("height", skipna=False)`` to preserve holes.
     """
+    selected = {"tec"}
+    for name, include in (("rms", include_rms), ("height_map", include_height)):
+        if not isinstance(include, (bool, np.bool_)):
+            raise ValueError("include_rms and include_height must be Boolean")
+        if include:
+            selected.add(name)
+    maps: dict[str, dict[datetime, np.ndarray]] = {name: {} for name in selected}
     with opener(fn) as f:
         header = _parse_ionex_header(f)
-        maps = list(_iter_tec_maps(f, header))
+        for name, epoch, values in _iter_maps(f, header, selected):
+            if epoch in maps[name]:
+                raise ValueError(f"duplicate IONEX {name} map at {epoch}")
+            maps[name][epoch] = values
 
-    times = np.array([m[0] for m in maps], dtype="datetime64[ns]")
+    epochs = list(maps["tec"])
+    times = np.array(epochs, dtype="datetime64[ns]")
     if np.any(times[1:] <= times[:-1]):
         raise ValueError("IONEX TEC map epochs must be strictly increasing")
     lat = header["lat_axis"]
     lon = header["lon_axis"]
-    grid = np.stack([m[1] for m in maps]) if maps else np.empty((0, lat.size, lon.size))
-
-    ds = xr.Dataset(
-        {"tec": (("time", "lat", "lon"), grid, {"units": "TECU"})},
-        coords={"time": times, "lat": lat, "lon": lon},
-    )
+    coords = {"time": times, "lat": lat, "lon": lon}
+    dims: tuple[str, ...] = ("time", "lat", "lon")
+    if "height_axis" in header:
+        coords["height"] = header["height_axis"]
+        dims = ("time", "height", "lat", "lon")
+    shape = tuple(coords[axis].size for axis in dims)
+    grid = np.stack(list(maps.pop("tec").values())) if epochs else np.empty(shape)
+    ds = xr.Dataset({"tec": (dims, grid, {"units": "TECU"})}, coords=coords)
+    if "height" in coords:
+        ds.height.attrs["units"] = "km"
+        ds.attrs["height_step_km"] = header["dhgt"]
+    elif "hgt1" in header:
+        ds.attrs["height_km"] = header["hgt1"]
+    for name in ("rms", "height_map"):
+        if not maps.get(name):
+            continue
+        auxiliary = maps[name]
+        if auxiliary.keys() - set(epochs):
+            raise ValueError(f"IONEX {name} map has no corresponding TEC epoch")
+        axes = ("time", "lat", "lon") if name == "height_map" else dims
+        aligned = np.full(tuple(coords[axis].size for axis in axes), np.nan)
+        for i, epoch in enumerate(epochs):
+            if epoch in auxiliary:
+                aligned[i] = auxiliary[epoch]
+        if name == "height_map":
+            if "hgt1" not in header:
+                raise ValueError("IONEX height maps require an HGT1 reference")
+            aligned += header["hgt1"]
+        ds[name] = (axes, aligned, {"units": "km" if name == "height_map" else "TECU"})
     ds.lat.attrs["units"] = "degrees_north"
     ds.lon.attrs["units"] = "degrees_east"
     ds.attrs["time_system"] = "UTC"
@@ -85,6 +136,8 @@ def _parse_ionex_header(f) -> dict:
             hdr["n_maps"] = int(line[:6])
         elif label == "EXPONENT":
             hdr["EXPONENT"] = int(line[:6])
+        elif label == "HGT1 / HGT2 / DHGT":
+            hdr["hgt1"], hdr["hgt2"], hdr["dhgt"] = _coordinates(line, 3)
         elif label == "LAT1 / LAT2 / DLAT":
             hdr["lat1"], hdr["lat2"], hdr["dlat"] = _coordinates(line, 3)
         elif label == "LON1 / LON2 / DLON":
@@ -93,12 +146,22 @@ def _parse_ionex_header(f) -> dict:
             hdr["MAP DIMENSION"] = int(line[:6])
         elif label == "BASE RADIUS":
             hdr["BASE RADIUS"] = float(line[:8])
+            if not math.isfinite(hdr["BASE RADIUS"]) or hdr["BASE RADIUS"] <= 0:
+                raise ValueError("IONEX BASE RADIUS must be positive and finite")
     else:
         raise ValueError("missing IONEX END OF HEADER")
 
     if "lat1" not in hdr or "lon1" not in hdr:
         raise ValueError("IONEX header missing lat/lon axis records")
 
+    if hdr.get("MAP DIMENSION", 2) not in (2, 3):
+        raise ValueError("IONEX MAP DIMENSION must be 2 or 3")
+    if hdr.get("MAP DIMENSION") == 3:
+        if "hgt1" not in hdr:
+            raise ValueError("three-dimensional IONEX maps require a height grid")
+        hdr["height_axis"] = _build_axis(hdr["hgt1"], hdr["hgt2"], hdr["dhgt"])
+    elif "hgt1" in hdr and hdr["hgt1"] != hdr["hgt2"]:
+        raise ValueError("single-layer IONEX maps require equal HGT1 and HGT2")
     hdr["lat_axis"] = _build_axis(hdr["lat1"], hdr["lat2"], hdr["dlat"])
     hdr["lon_axis"] = _build_axis(hdr["lon1"], hdr["lon2"], hdr["dlon"])
     hdr.setdefault("EXPONENT", -1)
@@ -207,24 +270,33 @@ def _assemble_map(
     return grid
 
 
-def _iter_tec_maps(f, header: dict) -> Iterator[tuple[datetime, np.ndarray]]:
-    """Yield ``(time, grid)`` tuples for each ``START OF TEC MAP`` block.
+_START_MAP = {
+    "START OF TEC MAP": "tec",
+    "START OF RMS MAP": "rms",
+    "START OF HEIGHT MAP": "height_map",
+}
+_END_MAP = {key.replace("START", "END"): value for key, value in _START_MAP.items()}
 
-    ``grid`` is a 2-D ``(n_lat, n_lon)`` float array in TECU. The
-    ``EXPONENT`` from the header (or any per-map override) is applied.
-    """
+
+def _iter_maps(f, header: dict, selected: set[str]) -> Iterator[tuple[str, datetime, np.ndarray]]:
+    """Read TEC and associated maps in either type-major or time-major order."""
     n_lat = header["lat_axis"].size
     n_lon = header["lon_axis"].size
     scale = _scale(header["EXPONENT"])
     latitude = {value: i for i, value in enumerate(header["lat_axis"])}
     longitude = {value: i for i, value in enumerate(header["lon_axis"])}
+    height = {value: i for i, value in enumerate(header.get("height_axis", ()))}
     full_row = (header["lon1"], header["lon2"], header["dlon"])
     all_columns = tuple(range(n_lon))
-    row_cache: dict[str, tuple[int, tuple[int, ...]]] = {}
+    row_cache: dict[tuple[bool, str], tuple[int, tuple[int, ...]]] = {}
     records: list[str] | None = None
     layout: list[tuple[int, tuple[int, ...], float]] = []
-    cur_time: datetime | None = None
     rows: dict[int, tuple[int, ...]] = {}
+    epochs: dict[int, datetime] = {}
+    kind: str | None = None
+    number: int | None = None
+    current: datetime | None = None
+    layered = False
     remaining = 0
 
     for line in f:
@@ -237,48 +309,70 @@ def _iter_tec_maps(f, header: dict) -> Iterator[tuple[datetime, np.ndarray]]:
                 if len(columns) > remaining:
                     layout.append((row, columns[:-remaining], prior))
                 layout.append((row, columns[-remaining:], scale))
-        elif label == "START OF TEC MAP":
-            if records is not None:
-                raise ValueError("missing IONEX END OF TEC MAP before next map")
-            records = []
-            cur_time = None
+        elif label in _START_MAP:
+            if kind is not None:
+                raise ValueError(f"missing end of IONEX {kind} map before next map")
+            kind = _START_MAP[label]
+            number = int(line[:6]) if line[:6].strip() else None
+            current = None
+            records = [] if kind in selected else None
+            layered = bool(height) and kind != "height_map"
             remaining = 0
             layout.clear()
             rows.clear()
-        elif label == "END OF TEC MAP":
-            if records is None or cur_time is None:
-                raise ValueError("IONEX TEC map missing start or EPOCH OF CURRENT MAP")
-            if remaining:
-                records.append(" " * (5 * remaining))
-            yield cur_time, _assemble_map(records, layout, n_lat, all_columns)
-            records = None
+        elif label in _END_MAP:
+            if kind is None or _END_MAP[label] != kind:
+                raise ValueError(f"unmatched IONEX {label}")
+            if number is not None and line[:6].strip() and int(line[:6]) != number:
+                raise ValueError(f"mismatched IONEX {kind} map number")
+            if records is not None:
+                # A given map number only needs an epoch at its first
+                # occurrence. RMS or height may come before or after TEC.
+                if current is None and number is not None:
+                    current = epochs.get(number)
+                if current is None:
+                    raise ValueError(f"IONEX {kind} map missing EPOCH OF CURRENT MAP")
+                if remaining:
+                    records.append(" " * (5 * remaining))
+                n_rows = n_lat * len(height) if layered else n_lat
+                grid = _assemble_map(records, layout, n_rows, all_columns)
+                if layered:
+                    grid = grid.reshape(len(height), n_lat, n_lon)
+                yield kind, current, grid
+            kind, records = None, None
         elif label == "END OF FILE":
             break
+        elif label == "EPOCH OF CURRENT MAP" and kind is not None:
+            if current is not None:
+                raise ValueError(f"repeated EPOCH OF CURRENT MAP within an IONEX {kind} map")
+            current = _parse_epoch(line)
+            if number is not None:
+                if number in epochs and epochs[number] != current:
+                    raise ValueError(f"conflicting IONEX epochs for map {number}")
+                epochs[number] = current
         elif records is None or label == "COMMENT":
             continue
-        elif label == "EPOCH OF CURRENT MAP":
-            if cur_time is not None:
-                raise ValueError("repeated EPOCH OF CURRENT MAP within an IONEX TEC map")
-            cur_time = _parse_epoch(line)
         elif label == "LAT/LON1/LON2/DLON/H":
             if remaining:
                 records.append(" " * (5 * remaining))
-            key = line[:32]
+            key = layered, line[:32]
             if key not in row_cache:
-                lat, lon1, lon2, dlon, _ = _coordinates(line, 5)
+                lat, lon1, lon2, dlon, h = _coordinates(line, 5)
                 try:
                     row = latitude[lat]
+                    if layered:
+                        row += height[h] * n_lat
                     if (lon1, lon2, dlon) == full_row:
                         columns = all_columns
                     else:
                         columns = tuple(longitude[x] for x in _build_axis(lon1, lon2, dlon))
                 except KeyError as exc:
-                    raise ValueError(f"IONEX row outside header grid: {key!r}") from exc
+                    raise ValueError(f"IONEX row outside header grid: {line[:32]!r}") from exc
                 row_cache[key] = row, columns
             row, columns = row_cache[key]
             occupied = rows.get(row, ())
             if occupied and not set(occupied).isdisjoint(columns):
-                raise ValueError(f"repeated IONEX latitude row: {key!r}")
+                raise ValueError(f"repeated IONEX latitude row: {line[:32]!r}")
             rows[row] = occupied + columns
             layout.append((row, columns, scale))
             remaining = len(columns)
@@ -286,8 +380,8 @@ def _iter_tec_maps(f, header: dict) -> Iterator[tuple[datetime, np.ndarray]]:
             width = min(remaining, 16) * 5
             records.append(line[:width].rstrip("\r\n").ljust(width))
             remaining -= width // 5
-    if records is not None:
-        raise ValueError("truncated IONEX file, missing END OF TEC MAP")
+    if kind is not None:
+        raise ValueError(f"truncated IONEX file, missing end of {kind} map")
 
 
 def _tec_grid(ds: xr.Dataset) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -296,6 +390,8 @@ def _tec_grid(ds: xr.Dataset) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.nd
     required = ("time", "lat", "lon")
     grid = variables["tec"]
     if grid.dims != required:
+        if "height" in grid.dims:
+            raise ValueError("select a layer with ds.sel(height=...) or integrate the TEC layers")
         if set(grid.dims) != set(required) or grid.ndim != 3:
             raise ValueError("TEC requires time, lat and lon dimensions")
         grid = grid.transpose(*required)
