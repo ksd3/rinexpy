@@ -6,6 +6,8 @@ Subcommands:
 - ``times``   — print just the epoch timestamps.
 - ``info``    — print the parsed header.
 - ``convert`` — batch-convert a directory to NetCDF.
+- ``spp``     — solve a GPS fix from observations and broadcast navigation.
+- ``splice`` and ``decimate`` — join or downsample observations.
 
 The CLI is intentionally argparse-based so we have zero runtime deps beyond
 NumPy/xarray; users wanting fancier UX can wrap a Typer/Click frontend
@@ -92,21 +94,34 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     # SPP: solve a single-point position from one epoch of OBS+NAV.
-    p_spp = sub.add_parser("spp", help="single-point positioning fix from OBS + NAV")
+    p_spp = sub.add_parser("spp", help="GPS single-point positioning fix from OBS + NAV")
     p_spp.add_argument("obs", help="OBS file")
     p_spp.add_argument("nav", help="NAV file")
-    p_spp.add_argument("-t", "--epoch", type=int, default=0,
-                       help="epoch index to fix (default 0)")
-    p_spp.add_argument("-u", "--use", nargs="+", choices=list("CEGIJRS"),
-                       default=["G"])
+    p_spp.add_argument("-t", "--epoch", type=int, default=0, help="epoch index to fix (default 0)")
+    p_spp.add_argument("-u", "--use", nargs="+", choices=list("CEGIJRS"), default=["G"])
+
+    p_spp.add_argument(
+        "--dual-frequency", action="store_true", help="Use ionosphere-free L1/L2 code"
+    )
+    p_spp.add_argument("--raim", action="store_true", help="Test and exclude faulty ranges")
+    p_spp.add_argument("--sigma-pr", type=float, default=5.0, help="Range noise in metres for RAIM")
+    p_spp.add_argument(
+        "--elevation-mask", type=float, default=7.0, help="Minimum elevation in degrees"
+    )
+    p_spp.add_argument("--selection", choices=["nearest", "available"], default="nearest")
 
     # RTK: fix a rover position with a base receiver.
     p_rtk = sub.add_parser("rtk", help="RTK fix from rover + base OBS + NAV")
     p_rtk.add_argument("rover", help="rover OBS file")
     p_rtk.add_argument("base", help="base OBS file")
     p_rtk.add_argument("nav", help="NAV file")
-    p_rtk.add_argument("--base-pos", nargs=3, type=float, metavar=("X", "Y", "Z"),
-                       help="known base ECEF coordinates in metres")
+    p_rtk.add_argument(
+        "--base-pos",
+        nargs=3,
+        type=float,
+        metavar=("X", "Y", "Z"),
+        help="known base ECEF coordinates in metres",
+    )
     p_rtk.add_argument("-t", "--epoch", type=int, default=0)
 
     # PPP: solve precise point position with IGS SP3 + CLK.
@@ -114,23 +129,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_ppp.add_argument("obs", help="OBS file")
     p_ppp.add_argument("sp3", help="precise SP3 ephemeris")
     p_ppp.add_argument("clk", help="precise clock products")
-    p_ppp.add_argument("--n-epochs", type=int, default=None,
-                       help="cap the number of epochs processed (default all)")
+    p_ppp.add_argument(
+        "--n-epochs",
+        type=int,
+        default=None,
+        help="cap the number of epochs processed (default all)",
+    )
 
     # Splice: concatenate two or more files along the time axis.
     p_splice = sub.add_parser("splice", help="concatenate OBS files along time")
-    p_splice.add_argument("files", nargs="+",
-                          help="input files (sorted by epoch)")
-    p_splice.add_argument("-o", "--out", required=True,
-                          help="new NetCDF path (.nc)")
+    p_splice.add_argument("files", nargs="+", help="input files (sorted by epoch)")
+    p_splice.add_argument("-o", "--out", required=True, help="new NetCDF path (.nc)")
 
     # Decimate: down-sample to a coarser cadence.
-    p_dec = sub.add_parser("decimate",
-                           help="down-sample OBS file to a coarser cadence")
+    p_dec = sub.add_parser("decimate", help="down-sample OBS file to a coarser cadence")
     p_dec.add_argument("file")
     p_dec.add_argument("-o", "--out", required=True, help="output NetCDF path")
-    p_dec.add_argument("--interval", type=float, required=True,
-                       help="target seconds between epochs")
+    p_dec.add_argument(
+        "--interval", type=float, required=True, help="target seconds between epochs"
+    )
 
     return parser
 
@@ -234,58 +251,68 @@ def _cmd_convert(ns: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_spp(ns: argparse.Namespace) -> int:
-    """Implement ``rinexpy spp`` — one-epoch single-point positioning."""
-    import numpy as np
+def _print_position(xyz, lla, clock_s: float) -> None:
+    """Print the frame, coordinate order and units alongside a receiver fix."""
+    print(f"position ECEF (m)  {xyz[0]:.4f}  {xyz[1]:.4f}  {xyz[2]:.4f}")
+    print(f"lat / lon / height  {lla[0]:.8f} deg / {lla[1]:.8f} deg / {lla[2]:.3f} m")
+    print(f"receiver clock bias  {clock_s * 1e9:.2f} ns")
 
-    from .api import load
-    from .keplerian import keplerian2ecef
-    from .positioning import spp_solve
-    obs = load(ns.obs, use=ns.use)
-    nav = load(ns.nav)
-    pseudoranges_codes = [c for c in obs.data_vars if c.startswith("C1")]
-    if not pseudoranges_codes:
-        log.error("no C1* code obs in %s", ns.obs)
-        return 1
-    code = pseudoranges_codes[0]
-    pr_da = obs[code].isel(time=ns.epoch).dropna(dim="sv")
-    sv_list = list(pr_da.sv.values)
-    pr = pr_da.values
-    sv_ecef = np.zeros((len(sv_list), 3))
-    for i, sv in enumerate(sv_list):
-        nav_sv = nav.sel(sv=sv).dropna(dim="time", how="all")
-        if nav_sv.time.size == 0:
-            sv_ecef[i] = np.nan
-            continue
-        X, Y, Z = keplerian2ecef(nav_sv.isel(time=0))
-        sv_ecef[i] = (float(X.values), float(Y.values), float(Z.values))
-    mask = np.isfinite(sv_ecef).all(axis=1) & np.isfinite(pr)
-    sol = spp_solve(sv_ecef[mask], pr[mask])
-    lat, lon, alt = sol["lla"]
-    print(f"position ECEF: {sol['position']}")
-    print(f"lat / lon / alt: {lat:.6f} deg / {lon:.6f} deg / {alt:.1f} m")
-    print(f"clock bias: {sol['clock_bias'] * 1e9:.2f} ns")
-    print(f"converged in {sol['n_iter']} iterations")
+
+def _cmd_spp(ns: argparse.Namespace) -> int:
+    """Solve one GPS observation epoch using its applicable broadcasts."""
+    from .spp import spp_from_rinex
+
+    if set(ns.use) != {"G"}:
+        raise ValueError("spp currently supports GPS only (-u G)")
+    track = spp_from_rinex(
+        ns.obs,
+        ns.nav,
+        epoch=ns.epoch,
+        dual_frequency=ns.dual_frequency,
+        raim=ns.raim,
+        sigma_pr=ns.sigma_pr,
+        elevation_mask_deg=ns.elevation_mask,
+        selection=ns.selection,
+    )
+    fix = track.isel(time=0)
+    if fix.status.item() != "ok":
+        raise ValueError(f"no GPS fix at epoch {ns.epoch} ({fix.status.item()})")
+    used = fix.sv.values[fix.used.values]
+    print(f"{fix.time.values} GPS, {used.size} satellites  {' '.join(used)}")
+    _print_position(
+        fix.position.values,
+        (fix.latitude_deg.item(), fix.longitude_deg.item(), fix.height_m.item()),
+        fix.clock_bias_s.item(),
+    )
+    print(f"PDOP  {fix.PDOP.item():.2f}")
+    if ns.raim:
+        rejected = fix.sv.values[fix.excluded.values]
+        print(f"RAIM exclusions  {' '.join(rejected) if rejected.size else 'none'}")
     return 0
 
 
 def _cmd_rtk(ns: argparse.Namespace) -> int:
     """Implement ``rinexpy rtk`` — single-baseline RTK fix."""
-    print("rinexpy rtk: not fully wired yet — use rinexpy.rtk.rtk_fix() "
-          "directly for now. See docs/COOKBOOK.md.")
+    print(
+        "rinexpy rtk: not fully wired yet — use rinexpy.rtk.rtk_fix() "
+        "directly for now. See docs/COOKBOOK.md."
+    )
     return 1
 
 
 def _cmd_ppp(ns: argparse.Namespace) -> int:
     """Implement ``rinexpy ppp`` — precise point positioning."""
-    print("rinexpy ppp: not fully wired yet — use the kalman_ztd / "
-          "StaticPPPFilterZTD API directly. See test_ppp_realdata.py.")
+    print(
+        "rinexpy ppp: not fully wired yet — use the kalman_ztd / "
+        "StaticPPPFilterZTD API directly. See test_ppp_realdata.py."
+    )
     return 1
 
 
 def _cmd_splice(ns: argparse.Namespace) -> int:
     """Implement ``rinexpy splice`` — concatenate OBS files along time."""
     from .tools import concat_files
+
     out = _new_observation_output(ns.files, ns.out)
     ds = concat_files(ns.files, strict=True, useindicators=True, product="obs")
     write_dataset(ds, out, group="OBS")

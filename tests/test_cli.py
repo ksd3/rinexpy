@@ -147,3 +147,21 @@ def test_splice_preserves_observations_and_never_writes_partial_results(tmp_path
     original = out.read_bytes()
     assert main(["splice", source, "-o", str(out)]) == 1
     assert original == out.read_bytes()
+
+
+def test_spp_prints_real_fix_and_selected_satellites(capsys):
+    args = ["spp", str(fixture("14601736.18o")), str(fixture("14601736.18n"))]
+    assert main([*args, "--raim"]) == 0
+    output = capsys.readouterr().out
+    assert "5 satellites  G03 G07 G09 G23 G30" in output
+    assert "position ECEF (m)" in output and "RAIM exclusions  none" in output
+    assert "2018-06-22T06:17:30" in output
+    assert main([*args, "--dual-frequency", "--epoch", "-1"]) == 0
+    assert "2018-06-22T06:18:00" in capsys.readouterr().out
+
+
+def test_spp_reports_unsolved_or_unsupported_requests(capsys):
+    args = ["spp", str(fixture("14601736.18o")), str(fixture("14601736.18n"))]
+    for options in (["-t", "3"], ["-u", "E"], ["--elevation-mask", "89"]):
+        assert main([*args, *options]) == 1
+        assert "position ECEF" not in capsys.readouterr().out
