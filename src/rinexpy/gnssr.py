@@ -35,6 +35,51 @@ from __future__ import annotations
 import numpy as np
 
 
+def _as_vector(values: np.ndarray) -> np.ndarray:
+    if np.ma.isMaskedArray(values):
+        return np.ma.asarray(values, dtype=float).filled(np.nan)
+    return np.asarray(values, dtype=float)
+
+
+def _detrend(
+    snr_db: np.ndarray,
+    elevation_rad: np.ndarray,
+    order: int,
+    minimum: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    """Fit paired data only, retaining the correspondence with the original arc."""
+    snr = _as_vector(snr_db)
+    elev = _as_vector(elevation_rad)
+    if snr.shape != elev.shape or snr.ndim != 1:
+        raise ValueError("snr_db and elevation_rad must be 1-D arrays of equal length")
+    if isinstance(order, bool) or not isinstance(order, (int, np.integer)) or order < 0:
+        raise ValueError("polynomial order must be a nonnegative integer")
+    valid = np.isfinite(snr) & np.isfinite(elev)
+    needed = max(minimum, int(order) + 2)
+    if np.count_nonzero(valid) < needed:
+        raise ValueError(f"need at least {needed} finite SNR/elevation pairs for a stable fit")
+    angles = elev[valid]
+    if (np.abs(angles) > np.pi / 2 + 1e-7).any():
+        raise ValueError("elevation_rad must be in radians between -pi/2 and pi/2")
+    x = np.sin(angles)
+    span = np.ptp(x)
+    if not span:
+        raise ValueError("a reflector arc must span distinct elevations")
+
+    # A narrow arc may have a large common offset. Fit in [-1, 1] to
+    # condition the polynomial and check rank even with repeated angles.
+    z = 2.0 * (x - x.min()) / span - 1.0
+    centered = snr[valid]
+    scale = float(np.max(np.abs(centered)))
+    centered -= centered.mean()
+    coeffs, diagnostics = np.polynomial.polynomial.polyfit(z, centered, order, full=True)
+    if diagnostics[1] < order + 1:
+        raise ValueError("too few distinct elevations for the requested polynomial order")
+    residual = np.full_like(snr, np.nan)
+    residual[valid] = centered - np.polynomial.polynomial.polyval(z, coeffs)
+    return residual, x, valid, scale
+
+
 def detrend_snr(
     snr_db: np.ndarray,
     elevation_rad: np.ndarray,
@@ -60,39 +105,31 @@ def detrend_snr(
     Returns
     -------
     ndarray
-        Detrended SNR residual, same shape as ``snr_db``.
+        Detrended SNR residual, same shape as ``snr_db``. Masked and
+        nonfinite pairs are excluded from the fit and left as NaN.
+        At least ``order + 2`` usable samples are required, with enough
+        distinct elevations to estimate all coefficients.
     """
-    s = np.asarray(snr_db, dtype=float)
-    x = np.sin(np.asarray(elevation_rad, dtype=float))
-    coeffs = np.polyfit(x, s, order)
-    trend = np.polyval(coeffs, x)
-    return s - trend
+    return _detrend(snr_db, elevation_rad, order, 0)[0]
 
 
-def _lomb_scargle(
-    x: np.ndarray, y: np.ndarray, freqs: np.ndarray
-) -> np.ndarray:
-    """Normalized Lomb-Scargle periodogram for unevenly-spaced samples.
-
-    Independent re-implementation so we don't pull in scipy for this
-    module. Returns the spectral power at each frequency in ``freqs``.
-    """
-    x = np.asarray(x, dtype=float)
-    y = np.asarray(y, dtype=float) - np.mean(y)
-    omega = 2.0 * np.pi * np.asarray(freqs, dtype=float)
-    px = np.empty(omega.size, dtype=float)
-    for i, w in enumerate(omega):
-        # Time-offset tau (eq. 18, Scargle 1982).
-        tan2wt = np.sum(np.sin(2 * w * x)) / np.sum(np.cos(2 * w * x))
-        tau = np.arctan(tan2wt) / (2 * w) if w != 0 else 0.0
-        c = np.cos(w * (x - tau))
-        s = np.sin(w * (x - tau))
-        cy = np.sum(y * c)
-        sy = np.sum(y * s)
-        cc = np.sum(c * c)
-        ss = np.sum(s * s)
-        px[i] = 0.5 * ((cy * cy) / cc + (sy * sy) / ss)
-    return px
+def _lomb_scargle(x: np.ndarray, y: np.ndarray, freqs: np.ndarray) -> np.ndarray:
+    """Unnormalized Lomb-Scargle power for unevenly spaced samples."""
+    y = y - np.mean(y)
+    power = np.zeros(freqs.size)
+    tolerance = np.finfo(float).eps * x.size
+    for i, w in enumerate(2.0 * np.pi * freqs):
+        if not w:
+            continue
+        theta = w * x
+        # The phase rotation makes the two basis functions orthogonal.
+        # At Nyquist one of them can vanish, leaving just one projection.
+        phase = 0.5 * np.arctan2(np.sin(2 * theta).sum(), np.cos(2 * theta).sum())
+        for basis in (np.cos(theta - phase), np.sin(theta - phase)):
+            norm = basis @ basis
+            if norm > tolerance:
+                power[i] += 0.5 * (y @ basis) ** 2 / norm
+    return power
 
 
 def snr_to_sea_height(
@@ -117,11 +154,11 @@ def snr_to_sea_height(
     wavelength_m:
         Carrier wavelength (e.g. 0.1903 for GPS L1).
     height_search_m:
-        ``(h_min, h_max)`` reflector-height search bounds (m). Default
+        Increasing nonnegative ``(h_min, h_max)`` bounds (m). Default
         ``(0.5, 50)`` covers most ground- / sea-level geodetic
         installations.
     n_freqs:
-        Number of frequencies to evaluate in the search range.
+        Integer number of frequencies, at least two, including both bounds.
     detrend_order:
         Polynomial order forwarded to :func:`detrend_snr`.
 
@@ -130,23 +167,46 @@ def snr_to_sea_height(
     dict
         ``{"height_m": float, "peak_power": float,
         "frequencies_per_sin_elev": ndarray, "power": ndarray,
-        "detrended": ndarray}``.
-    """
-    snr = np.asarray(snr_db, dtype=float)
-    elev = np.asarray(elevation_rad, dtype=float)
-    if snr.shape != elev.shape or snr.ndim != 1:
-        raise ValueError("snr_db and elevation_rad must be 1-D arrays of equal length")
-    if snr.size < 8:
-        raise ValueError("need at least 8 samples for a stable fit")
+        "detrended": ndarray}``. Power is the unnormalized Lomb-Scargle
+        periodogram, approximately ``N * amplitude**2 / 4`` at the peak
+        of a well-sampled sinusoid. Missing pairs in ``detrended`` are NaN.
 
-    residual = detrend_snr(snr, elev, order=detrend_order)
-    x = np.sin(elev)
-    # f in cycles per unit-of-sin(elev); h = f * wavelength / 2.
-    h_min, h_max = height_search_m
-    f_min = 2.0 * h_min / wavelength_m
-    f_max = 2.0 * h_max / wavelength_m
+    Raises
+    ------
+    ValueError
+        If fewer than eight finite pairs remain, the trend cannot be
+        estimated, there is no residual oscillation or search settings
+        are invalid. A single peak alone does not establish the presence
+        of a particular reflector.
+    """
+    if isinstance(n_freqs, bool) or not isinstance(n_freqs, (int, np.integer)) or n_freqs < 2:
+        raise ValueError("n_freqs must be an integer of at least 2")
+    if (
+        isinstance(wavelength_m, (bool, np.bool_))
+        or not isinstance(wavelength_m, (int, float, np.integer, np.floating))
+        or not np.isfinite(wavelength_m)
+        or wavelength_m <= 0
+    ):
+        raise ValueError("wavelength_m must be positive and finite")
+    wavelength_m = float(wavelength_m)
+    bounds = np.asarray(height_search_m, dtype=float)
+    if bounds.shape != (2,) or not np.isfinite(bounds).all() or not 0 <= bounds[0] < bounds[1]:
+        raise ValueError("height_search_m must be two finite heights with 0 <= min < max")
+    # f in cycles per unit of sin(elevation), h = f * wavelength / 2.
+    with np.errstate(over="ignore"):
+        f_min, f_max = 2.0 * bounds / wavelength_m
+    if f_max > np.finfo(float).max / (4 * np.pi) or f_min == f_max:
+        raise ValueError("height_search_m and wavelength_m must give distinct finite frequencies")
+
+    residual, x, valid, scale = _detrend(snr_db, elevation_rad, detrend_order, 8)
+    y = residual[valid]
+    if np.max(np.abs(y)) <= 32.0 * np.finfo(float).eps * scale:
+        raise ValueError("no residual oscillation after detrending SNR")
+
     freqs = np.linspace(f_min, f_max, int(n_freqs))
-    power = _lomb_scargle(x, residual, freqs)
+    power = _lomb_scargle(x, y, freqs)
+    if not np.isfinite(power).all() or power.max() <= 0:
+        raise ValueError("no finite, positive spectral peak in the search range")
     peak_idx = int(np.argmax(power))
     peak_freq = float(freqs[peak_idx])
     height_m = peak_freq * wavelength_m / 2.0

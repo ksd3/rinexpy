@@ -201,6 +201,7 @@
 66. **Keep a known TEC value next to a missing cell.** Ionosphere map interpolation now ignores neighbours with zero weight, joins both types of global longitude grids at the dateline and checks time gaps. Two lost CODE grid values were recovered at 31.3 and 27.6 TECU. In repeated scalar queries the exact-node median fell from 33.6 to 16.2 µs.
 67. **Initialize the receiver clock from measured ranges.** A 1 ms clock offset is nearly 300 km of common range. A zero-centered prior displaced one simulated first fix by 265 m. The median first-epoch code residual now initializes the clock. With and without wet-delay estimation, the shifted positions agreed with the unshifted track within 10 µm. Invalid elevation masks also fail before processing.
 68. **Recover altitude accurately near the poles and at high orbit.** Projecting onto the ellipsoid normal avoids division by a near-zero cosine. The worst simulated geostationary height round trip fell from 0.309 m to 22.4 nm across 4,099 latitudes. A point one metre above the polar axis had previously appeared millions of metres underground.
+69. **Avoid false minimum reflector heights when SNR is missing.** One gap in a 4.5 m simulated reflection arc once yielded an all-NaN spectrum and a false 0.5 m answer. The fit now uses finite pairs and returned 4.516 m on a 4.84 cm grid. At CEBR, 32 of 83 eligible arcs had gaps. Their spectra exactly matched explicit masking. Constant or rank-deficient input fails clearly.
 
 ## Measurements and verification
 

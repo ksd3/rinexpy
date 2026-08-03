@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 from pytest import approx
 
 from rinexpy.gnssr import detrend_snr, snr_to_sea_height
@@ -10,15 +11,21 @@ from rinexpy.gnssr import detrend_snr, snr_to_sea_height
 _LAMBDA_L1 = 0.190293672798365
 
 
-def _synth_snr(elev_rad: np.ndarray, height_m: float, *, amplitude: float = 2.0,
-               noise: float = 0.0, seed: int = 0) -> np.ndarray:
+def _synth_snr(
+    elev_rad: np.ndarray,
+    height_m: float,
+    *,
+    amplitude: float = 2.0,
+    noise: float = 0.0,
+    seed: int = 0,
+) -> np.ndarray:
     """Build a Larson-style synthetic SNR arc:
 
-        SNR = trend(sin elev) + amplitude * cos(2 pi f sin elev)
+    SNR = trend(sin elev) + amplitude * cos(2 pi f sin elev)
     """
     rng = np.random.default_rng(seed)
     s = np.sin(elev_rad)
-    trend = 45.0 - 30.0 * s + 10.0 * s ** 2  # smooth direct-signal envelope
+    trend = 45.0 - 30.0 * s + 10.0 * s**2  # smooth direct-signal envelope
     f = 2.0 * height_m / _LAMBDA_L1
     osc = amplitude * np.cos(2 * np.pi * f * s)
     eps = rng.normal(scale=noise, size=elev_rad.shape) if noise > 0 else 0.0
@@ -43,7 +50,6 @@ def test_snr_to_sea_height_recovers_known_height():
 
 
 def test_snr_to_sea_height_short_arc_raises():
-    import pytest
     elev = np.deg2rad(np.linspace(5, 10, 4))
     snr = _synth_snr(elev, height_m=2.0)
     with pytest.raises(ValueError):
@@ -51,8 +57,88 @@ def test_snr_to_sea_height_short_arc_raises():
 
 
 def test_snr_to_sea_height_dimensional_check():
-    import pytest
     elev = np.deg2rad(np.linspace(5, 30, 100))
     snr = _synth_snr(elev, height_m=2.0)
     with pytest.raises(ValueError):
         snr_to_sea_height(snr[:50], elev, wavelength_m=_LAMBDA_L1)
+
+
+def test_missing_pairs_are_excluded_without_changing_sample_alignment():
+    el = np.deg2rad(np.linspace(5, 30, 450))
+    obs = _synth_snr(el, 4.5, amplitude=3.0)
+    obs[[12, 27]] = [np.nan, np.inf]
+    el[[0, 31, 44]] = [np.nan, np.inf, -np.inf]
+    snr = np.ma.masked_array(obs, mask=np.arange(obs.size) == 60)
+    good = np.isfinite(obs) & np.isfinite(el) & ~snr.mask
+    saved = obs.copy()
+    with np.errstate(all="raise"):
+        result = snr_to_sea_height(snr, el, wavelength_m=_LAMBDA_L1)
+        expected = snr_to_sea_height(obs[good], el[good], wavelength_m=_LAMBDA_L1)
+    assert result["height_m"] == approx(4.5, abs=0.025)
+    assert result["peak_power"] == expected["peak_power"]
+    np.testing.assert_array_equal(result["power"], expected["power"])
+    np.testing.assert_array_equal(result["detrended"][good], expected["detrended"])
+    assert np.isnan(result["detrended"][~good]).all()
+    np.testing.assert_array_equal(detrend_snr(snr, el), result["detrended"])
+    np.testing.assert_array_equal(obs, saved)
+
+
+def test_no_estimate_from_insufficient_or_degenerate_data():
+    elev = np.deg2rad(np.linspace(5, 30, 80))
+    snr = _synth_snr(elev, 2.0)
+    missing = snr.copy()
+    missing[7:] = np.nan
+    for values in (missing, np.full_like(snr, np.nan)):
+        with pytest.raises(ValueError, match="8 finite"):
+            snr_to_sea_height(values, elev, wavelength_m=_LAMBDA_L1)
+    for angles in (np.full_like(snr, 0.2), np.repeat([0.2, 0.3], 40)):
+        with pytest.raises(ValueError, match="distinct elevations"):
+            detrend_snr(snr, angles)
+    for values in (np.ones_like(snr), _synth_snr(elev, 2.0, amplitude=0.0)):
+        np.testing.assert_allclose(detrend_snr(values, elev), 0, atol=2e-13)
+        with pytest.raises(ValueError, match="no residual"):
+            snr_to_sea_height(values, elev, wavelength_m=_LAMBDA_L1)
+    with pytest.raises(ValueError, match="radians"):
+        detrend_snr(snr, np.rad2deg(elev))
+    with pytest.raises(ValueError, match="equal length"):
+        detrend_snr(snr, elev[:, None])
+
+
+@pytest.mark.parametrize(
+    ("param", "bad_value"),
+    [
+        ("wavelength_m", 0.0),
+        ("wavelength_m", -1.0),
+        ("wavelength_m", np.nan),
+        ("wavelength_m", np.inf),
+        ("height_search_m", (2, 2)),
+        ("height_search_m", (3, 1)),
+        ("height_search_m", (-0.1, 2)),
+        ("height_search_m", (0.5, np.inf)),
+        ("height_search_m", (np.nan, 8.0)),
+        ("height_search_m", (1, 3, 4)),
+        ("n_freqs", 1),
+        ("n_freqs", 12.5),
+        ("detrend_order", -1),
+        ("detrend_order", 2.5),
+        ("detrend_order", 9),
+    ],
+)
+def test_invalid_search_settings(param, bad_value):
+    el = np.deg2rad(np.linspace(5, 30, 10))
+    kwargs = {"wavelength_m": _LAMBDA_L1, param: bad_value}
+    with pytest.raises(ValueError):
+        snr_to_sea_height(_synth_snr(el, 3.0), el, **kwargs)
+
+
+def test_zero_frequency_and_rank_one_nyquist_projection():
+    # Sin(elevation) samples one half-cycle per observation at the last bin.
+    x = np.arange(16) / 32
+    y = (-1.0) ** np.arange(16)
+    with np.errstate(all="raise"):
+        out = snr_to_sea_height(
+            y, np.arcsin(x), wavelength_m=0.25, height_search_m=(0, 2), n_freqs=17, detrend_order=0
+        )
+    assert out["power"][0] == 0
+    assert out["peak_power"] == approx(8)
+    assert out["height_m"] == approx(2)
