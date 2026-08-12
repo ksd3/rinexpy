@@ -142,3 +142,54 @@ def test_zero_frequency_and_rank_one_nyquist_projection():
     assert out["power"][0] == 0
     assert out["peak_power"] == approx(8)
     assert out["height_m"] == approx(2)
+
+
+@pytest.mark.parametrize(
+    ("n_samples", "n_freqs"),
+    [(9, 7), (23, 16), (67, 257), (180, 1024), (1031, 513), (2670, 128)],
+)
+def test_uneven_sample_power_matches_independent_sinusoid_fits(n_samples, n_freqs):
+    rng = np.random.default_rng(n_samples)
+    el = np.deg2rad(np.sort(rng.uniform(5.0, 30.0, n_samples)))
+    snr = _synth_snr(el, 3.5, noise=0.2)
+    result = snr_to_sea_height(
+        snr,
+        el,
+        wavelength_m=_LAMBDA_L1,
+        n_freqs=n_freqs,
+        height_search_m=(0.0005, 42.0),
+    )
+    # Solve the two-column least-squares problem without transforming
+    # coordinates, using a frequency grid with a nonzero starting point.
+    x = np.sin(el)
+    y = snr - np.polyval(np.polyfit(x, snr, 4), x)
+    y -= y.mean()
+    ref = []
+    for f in result["frequencies_per_sin_elev"]:
+        theta = 2 * np.pi * f * x
+        basis = np.column_stack((np.cos(theta), np.sin(theta)))
+        model = basis @ np.linalg.lstsq(basis, y, rcond=None)[0]
+        ref.append(0.5 * (model @ model))
+    np.testing.assert_allclose(result["power"], ref, atol=3e-12 * max(ref), rtol=3e-11)
+    reverse = snr_to_sea_height(
+        snr[::-1],
+        el[::-1],
+        wavelength_m=_LAMBDA_L1,
+        n_freqs=n_freqs,
+        height_search_m=(0.0005, 42.0),
+    )
+    np.testing.assert_allclose(reverse["power"], ref, atol=3e-12 * max(ref), rtol=3e-11)
+
+
+def test_periodic_grid_nodes_and_exact_aliases():
+    from rinexpy.gnssr import _lomb_scargle
+
+    x = np.arange(128) / 256
+    y = np.cos(2 * np.pi * 24 * x)
+    freqs = np.arange(513, dtype=float)
+    with np.errstate(all="raise"):
+        power = _lomb_scargle(x, y, freqs)
+    assert np.isfinite(power).all()
+    assert (power >= 0).all()
+    np.testing.assert_allclose(power[[24, 232, 280, 488]], 32.0, atol=2e-12)
+    np.testing.assert_allclose(power[[0, 256, 512]], 0.0, atol=2e-12)

@@ -32,6 +32,9 @@ References
 
 from __future__ import annotations
 
+from functools import lru_cache
+from math import comb
+
 import numpy as np
 
 
@@ -113,9 +116,8 @@ def detrend_snr(
     return _detrend(snr_db, elevation_rad, order, 0)[0]
 
 
-def _lomb_scargle(x: np.ndarray, y: np.ndarray, freqs: np.ndarray) -> np.ndarray:
-    """Unnormalized Lomb-Scargle power for unevenly spaced samples."""
-    y = y - np.mean(y)
+def _direct_power(x: np.ndarray, y: np.ndarray, freqs: np.ndarray) -> np.ndarray:
+    """Direct orthogonal projections for singular or nearly singular bins."""
     power = np.zeros(freqs.size)
     tolerance = np.finfo(float).eps * x.size
     for i, w in enumerate(2.0 * np.pi * freqs):
@@ -129,6 +131,95 @@ def _lomb_scargle(x: np.ndarray, y: np.ndarray, freqs: np.ndarray) -> np.ndarray
             norm = basis @ basis
             if norm > tolerance:
                 power[i] += 0.5 * (y @ basis) ** 2 / norm
+    return power
+
+
+@lru_cache(maxsize=2)
+def _stencil(radius: int) -> tuple[np.ndarray, np.ndarray]:
+    """Barycentric weights at equally spaced nodes relative to the centre."""
+    offsets = np.arange(-radius, radius + 1, dtype=np.intp)
+    weights = np.array([(-1.0) ** i * comb(2 * radius, int(i) + radius) for i in offsets])
+    return offsets, weights / weights[radius]
+
+
+def _fourier_sums(
+    grid: np.ndarray, values: np.ndarray, size: int, count: int, radius: int
+) -> np.ndarray:
+    """Evaluate nonuniform Fourier sums on consecutive, centred FFT bins.
+
+    Spread each input over nearby periodic grid points with Lagrange
+    weights (Press & Rybicki, 1989, doi:10.1086/167197). The requested
+    bins have angular phase increments of at most pi/4 (pi/8 on longer
+    arcs). At distance <= 1/2 grid step, the per-exponential interpolation
+    error is bounded by 0.5 * theta**(2r+1) * (r!)**2 / (2r+1)!.
+    Radii 18 and 11 respectively bring this below float64 epsilon.
+    """
+    offsets, factors = _stencil(radius)
+    signal = np.zeros(size, dtype=complex)
+    # Bound scratch arrays independently of the length of a high-rate arc.
+    for start in range(0, grid.size, 1024):
+        block = slice(start, start + 1024)
+        nearest = np.rint(grid[block])
+        delta = (grid[block] - nearest)[:, None]
+        weights = delta - offsets
+        # Scale all barycentric ratios by delta, making the centre weight
+        # exactly one, including for a sample right on a grid point.
+        weights[:, radius] = 1.0
+        np.divide(delta, weights, out=weights)
+        weights *= factors
+        weights[:, radius] = 1.0
+        samples = values[block] / weights.sum(axis=1)
+        nodes = nearest.astype(np.intp)[:, None] + offsets
+        nodes &= size - 1  # periodic indices on a power-of-two grid
+        np.add.at(signal, nodes.ravel(), (weights * samples[:, None]).ravel())
+
+    result = np.fft.fft(signal)
+    mid = count // 2
+    return np.concatenate((result[-mid:], result[: count - mid]))
+
+
+def _lomb_scargle(x: np.ndarray, y: np.ndarray, freqs: np.ndarray) -> np.ndarray:
+    """Unnormalized Lomb-Scargle power for unevenly spaced samples.
+
+    Use two nonuniform Fourier transforms on the requested frequency
+    grid. No interpolation or resampling of the SNR arc is required.
+    """
+    y = y - np.mean(y)
+    x = x - 0.5 * (x.max() + x.min())
+    count = freqs.size
+    if count < 16:
+        return _direct_power(x, y, freqs)
+    step = (freqs[-1] - freqs[0]) / (count - 1)
+    scale = max(abs(freqs[-1]), abs(freqs[0]))
+    if scale > 2**20 or np.max(np.abs(np.diff(freqs) - step)) > 16 * np.finfo(float).eps * scale:
+        return _direct_power(x, y, freqs)
+
+    # Shift the search band to zero before gridding. For dense arcs the
+    # narrower spread on a larger grid outweighs the cost of a larger FFT.
+    size = 4 << (count - 1).bit_length()
+    radius = 18
+    if x.size > 2 * count:
+        size *= 2
+        radius = 11
+    grid = x * (step * size)
+    phase = np.exp((-2j * np.pi * freqs[count // 2]) * x)
+    data = _fourier_sums(grid, y * phase, size, count, radius)
+    window = _fourier_sums(grid * 2, phase * phase, size, count, radius)
+
+    # Solve the two-coefficient (cos, -sin) least-squares problem at each
+    # frequency. Twice its Gram matrix has diagonal N +/- Re(window)
+    # and off-diagonal Im(window). Avoid cancellation at spectral aliases.
+    cc = x.size + window.real
+    ss = x.size - window.real
+    cs = window.imag
+    determinant = cc * ss - cs * cs
+    regular = determinant > 1e-3 * x.size**2
+    a, b = data.real, data.imag
+    projected = ss * a * a + cc * b * b - 2 * cs * a * b
+    power = np.empty(count)
+    np.divide(projected, determinant, out=power, where=regular)
+    if not regular.all():
+        power[~regular] = _direct_power(x, y, freqs[~regular])
     return power
 
 
