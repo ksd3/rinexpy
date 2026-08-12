@@ -39,7 +39,6 @@ from ._ext import (
     decode_obs_batch,
     gpt2w_eval_cell,
     interpolate_sp3_lagrange,
-    kalman_epoch_update,
     kalman_scalar_update_sparse,
     lambda_ils,
     read_bits,
@@ -69,7 +68,6 @@ __all__ = [
     "gpt2w_eval_cell",
     "hatch_filter_native",
     "interpolate_sp3_lagrange",
-    "kalman_epoch_update",
     "kalman_scalar_update_sparse",
     "lambda_ils",
     "read_bits",
@@ -83,6 +81,13 @@ except ImportError:
     pass
 else:
     __all__.append("decode_obs_values")
+
+try:
+    from ._ext import kalman_epoch_update as kalman_epoch_update
+except ImportError:
+    pass
+else:
+    __all__.append("kalman_epoch_update")
 
 try:
     from ._ext import spp_solve_postfit as spp_solve_postfit
