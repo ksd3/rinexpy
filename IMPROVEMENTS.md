@@ -133,6 +133,7 @@
 47. **Eliminate one clock unknown per epoch in batch PPP.** After weighting and centering ranges by epoch the static and constrained solvers only need a small common system. In `benchmarks/bench_positioning.py`, 576 epochs fell from 571 ms and 195 MiB traced peak to 1.01 ms and 1.11 MiB. A 1 Hz day with synthetic noise on SP3 geometry took 160 ms and 158 MiB on the new solver. Missing clocks remain NaN. Code and phase residuals are separate and evaluated after fitting.
 48. **Decode regular IONEX rows in bulk.** A NumPy path handles complete maps and the row parser retains blanks, partial bands and changes in scale. On CODG day 133 of 2018, median load time fell from 21.03 ms to 5.63 ms with exact agreement on all 129,575 unchanged cells.
 49. **Convert entire receiver tracks between geodetic and ECEF coordinates.** Both directions support broadcasting and limit intermediate work to 16,384 positions at a time. For 86,400 samples, `benchmarks/bench_geodesy.py` measured 1.53 ms forward and 4.40 ms inverse versus 28.66 and 51.89 ms with the new scalar functions in a loop. Nonfinite positions stay missing.
+50. **Sample ionosphere maps along a track or grid.** `interp_tec` broadcasts latitude, longitude and UTC arrays in bounded batches. On a CODE map, 10,000 queries took 1.21 ms versus 184.91 ms using the improved scalar loop. All 129,575 original grid cells were recovered exactly. Missing maps and dateline crossings use the same rules in both paths.
 
 ## Correctness and interoperability
 

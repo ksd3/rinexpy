@@ -114,3 +114,74 @@ def test_empty_singleton_nonfinite_queries_and_invalid_axes():
     repeated = _grid(np.ones((2, 2, 2)), lon=(1, 1))
     with pytest.raises(ValueError, match="monotonic"):
         interp_tec(repeated, 0, 1, T0)
+
+
+def test_broadcast_exact_nodes_reproduce_missing_cells_on_all_axes():
+    rng = np.random.default_rng(429)
+    values = rng.uniform(0, 100, (5, 37, 72))
+    values[rng.random(values.shape) < 0.15] = np.nan
+    ds = _grid(
+        values,
+        lat=np.linspace(90, -90, 37),
+        lon=np.arange(0, 360, 5),
+        time=T0 + np.arange(5).astype("timedelta64[h]"),
+    )
+    result = interp_tec(
+        ds,
+        ds.lat.values[None, :, None],
+        ds.lon.values[None, None, :],
+        ds.time.values[:, None, None],
+    )
+    np.testing.assert_equal(result, values)
+
+
+def test_batch_multidimensional_chunks_match_independent_trilinear_model():
+    def model(hours, lat, lon):
+        return (2 + hours) * (3 - lat / 10) * (1 + (lon + 100) / 20)
+
+    values = model(*np.ix_([0, 1], [0, 5], [-105, -100]))
+    ds = _grid(values).transpose("lon", "lat", "time")
+    rng = np.random.default_rng(2018)
+    y = rng.uniform(0, 5, (537, 1))
+    x = rng.uniform(-105, -100, (1, 129))
+    t = rng.integers(0, 3600, (537, 129))[:, ::-1]  # Reverse strides and cross block boundaries.
+    epochs = T0 + t.astype("timedelta64[s]")
+    expected = model(t / 3600, y, x)
+    before = epochs.copy()
+    np.testing.assert_allclose(interp_tec(ds, y, x, epochs), expected, rtol=2e-15, atol=1e-14)
+    np.testing.assert_equal(epochs, before)
+    np.testing.assert_allclose(interp_tec(ds, y, x, epochs.astype("M8[s]")), expected)
+
+
+def test_mixed_validity_timezone_and_fractional_seconds_in_broadcast_queries():
+    times = [T0, T0 + np.timedelta64(4, "ns")]
+    ds = _grid([[[1, 5]], [[5, 9]]], lat=(0,), lon=(0, 180), time=times)
+    x = [0, 90, 180, 270, np.nan, 720, 0, np.inf]
+    t = T0 + np.array([0, 1, 2, 3, 4, 4, 5, 1], dtype="timedelta64[ns]")
+    np.testing.assert_allclose(interp_tec(ds, 0, x, t), [1, 4, 7, 6, np.nan, 5, np.nan, np.nan])
+    dates = [
+        datetime(2018, 5, 13, 2, tzinfo=timezone(timedelta(hours=2))),
+        datetime(2018, 5, 13),
+        np.datetime64("NaT"),
+    ]
+    np.testing.assert_allclose(interp_tec(ds, 0, [0, 90, 180], dates), [1, 3, np.nan])
+    assert isinstance(interp_tec(ds, np.array(0.0), 0, T0), float)
+    assert interp_tec(ds, np.empty((0, 2)), 0, T0).shape == (0, 2)
+    saved = ds.time.values.copy()
+    mismatch = ds.assign_coords(time=[T0, T1])
+    mismatch.attrs["interval"] = 60
+    t = T0 + np.array([0, 30, 60], dtype="timedelta64[m]")
+    np.testing.assert_allclose(interp_tec(mismatch, 0, 0, t), [1, np.nan, 5])
+    np.testing.assert_equal(ds.time.values, saved)
+
+
+def test_batch_partial_grid_and_invalid_shapes():
+    ds = _grid(np.arange(8).reshape(2, 2, 2))
+    ys = np.array([1, 2, -10, np.nan, 3, 1])
+    xs = np.array([-103, -100, -100, 300, 500, 257])
+    result = interp_tec(ds, ys, xs, T0)
+    expected = [interp_tec(ds, y, x, T0) for y, x in zip(ys, xs, strict=True)]
+    np.testing.assert_allclose(result, expected)
+    assert np.isnan(interp_tec(_read(_header()), ys, xs, T0)).all()
+    with pytest.raises(ValueError):
+        interp_tec(ds, [1, 2], [3, 4, 5], T0)

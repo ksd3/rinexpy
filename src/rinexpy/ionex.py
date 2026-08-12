@@ -18,6 +18,7 @@ from pathlib import Path
 
 import numpy as np
 import xarray as xr
+from numpy.typing import ArrayLike
 
 from ._io import opener
 from ._types import FileLike
@@ -485,14 +486,121 @@ def _bilinear(
     return first * (1 - wy) + second * wy
 
 
+def _query_times(epoch: datetime | np.datetime64 | ArrayLike) -> np.ndarray:
+    """Convert once per supplied epoch, before broadcasting to all stations or pixels."""
+    stamps = np.asarray(epoch)
+    if stamps.dtype.kind == "M":
+        ns = stamps.astype("datetime64[ns]", copy=False)
+        if stamps.dtype != ns.dtype:
+            ns[ns.astype(stamps.dtype) != stamps] = np.datetime64("NaT")
+        return ns.view(np.int64)
+    if stamps.dtype.kind not in "OUS" and stamps.size:
+        raise ValueError("epoch must contain datetimes")
+    return np.fromiter(
+        (_utc_ns(t) for t in stamps.flat), dtype=np.int64, count=stamps.size
+    ).reshape(stamps.shape)
+
+
+def _brackets(
+    axis: np.ndarray, points: np.ndarray, *, seam: bool = False
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return indices and upper weights. Invalid points have NaN weights."""
+    valid = (points >= axis[0]) & (points <= (axis[0] + 360 if seam else axis[-1]))
+    if not valid.all():
+        points = np.where(valid, points, axis[0])
+    right = axis.searchsorted(points)
+    left = right - 1
+    if seam:
+        right[right == len(axis)] = 0
+    exact = points == axis[right]
+    left[exact] = right[exact]
+    span = axis[right] - axis[left]
+    if seam:
+        span[right < left] += 360
+    weights = np.zeros(points.size)
+    np.divide(points - axis[left], span, out=weights, where=~exact)
+    weights[~valid] = np.nan
+    return left, right, weights
+
+
+def _longitudes(
+    lon: np.ndarray, x: np.ndarray, seam: bool
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    outside = (x < lon[0]) | (x > lon[-1])
+    if outside.any():
+        with np.errstate(invalid="ignore"):
+            x = np.where(outside, (x - lon[0]) % 360 + lon[0], x)
+    return _brackets(lon, x, seam=seam)
+
+
+def _bilinear_batch(
+    grid: np.ndarray,
+    index: np.ndarray,
+    rows: tuple[np.ndarray, np.ndarray, np.ndarray],
+    columns: tuple[np.ndarray, np.ndarray, np.ndarray],
+) -> np.ndarray:
+    y0, y1, wy = rows
+    x0, x1, wx = columns
+    first = grid[index, y0, x0]
+    blend_x = wx.any()
+    if blend_x:
+        first = first * (1 - wx) + grid[index, y0, x1] * wx
+    if not wy.any():
+        return first
+    second = grid[index, y1, x0]
+    if blend_x:
+        second = second * (1 - wx) + grid[index, y1, x1] * wx
+    return first * (1 - wy) + second * wy
+
+
+def _interp_batch(
+    times: np.ndarray,
+    lat: np.ndarray,
+    lon: np.ndarray,
+    values: np.ndarray,
+    lat_deg: ArrayLike,
+    lon_deg: ArrayLike,
+    epoch: datetime | np.datetime64 | ArrayLike,
+    limit: float,
+) -> float | np.ndarray:
+    """Broadcast lazily and keep temporary arrays bounded even for full-day grids."""
+    y = np.asarray(lat_deg, dtype=float)
+    x = np.asarray(lon_deg, dtype=float)
+    t = _query_times(epoch)
+    shape = np.broadcast_shapes(y.shape, x.shape, t.shape)
+    if not times.size or not lat.size or not lon.size:
+        return np.full(shape, np.nan) if shape else math.nan
+    output = np.empty(shape)
+    seam = _global_seam(lon)
+    with np.nditer(
+        [y, x, t, output],
+        flags=["external_loop", "zerosize_ok", "buffered"],
+        op_flags=[["readonly"], ["readonly"], ["readonly"], ["writeonly"]],
+        buffersize=16_384,
+    ) as iterator:
+        for latitude, longitude, stamps, out in iterator:
+            before, after, wt = _brackets(times, stamps)
+            rows = _brackets(lat, latitude)
+            columns = _longitudes(lon, longitude, seam)
+            first = _bilinear_batch(values, before, rows, columns)
+            if wt.any():
+                second = _bilinear_batch(values, after, rows, columns)
+                out[:] = first * (1 - wt) + second * wt
+                if math.isfinite(limit):
+                    out[times[after] - times[before] > limit] = np.nan
+            else:
+                out[:] = first
+    return output if shape else float(output)
+
+
 def interp_tec(
     ds: xr.Dataset,
-    lat_deg: float,
-    lon_deg: float,
-    epoch: datetime | np.datetime64,
+    lat_deg: ArrayLike,
+    lon_deg: ArrayLike,
+    epoch: datetime | np.datetime64 | ArrayLike,
     *,
     max_gap_s: float | None = None,
-) -> float:
+) -> float | np.ndarray:
     """Bilinear spatial and linear temporal interpolation of vertical TEC.
 
     Parameters
@@ -505,8 +613,9 @@ def interp_tec(
         Regular global grids interpolate across the antimeridian even
         when the last longitude stops one step short of a full circle.
     epoch:
-        UTC epoch, as a datetime or numpy datetime64. Aware datetimes
-        are converted to UTC. Convert GPS observation times before use.
+        UTC epoch or array of epochs, as datetime or numpy datetime64.
+        Aware datetimes are converted to UTC. Convert GPS observation
+        times before use.
     max_gap_s:
         Maximum gap between maps in seconds. Default to the file's
         declared positive interval, with no limit for variable or unknown
@@ -514,28 +623,42 @@ def interp_tec(
 
     Returns
     -------
-    float
+    float or ndarray
         Vertical TEC in TECU. Outside the spatial or temporal domain,
         across a gap or when a required map cell is missing, return NaN.
-        Exact grid points use only their own values.
+        Exact grid points use only their own values. Array inputs follow
+        NumPy broadcasting and return an array of the broadcast shape.
+
+    Examples
+    --------
+    Query station positions for every epoch using one call.
+
+    >>> interp_tec(ds, station_lats, station_lons, epochs[:, None])  # doctest: +SKIP
     """
     times, lat, lon, values = _tec_grid(ds)
     limit = _gap_limit_ns(ds, max_gap_s)
+    if not (
+        isinstance(lat_deg, Real)
+        and isinstance(lon_deg, Real)
+        and isinstance(epoch, (datetime, np.datetime64))
+    ):
+        return _interp_batch(times, lat, lon, values, lat_deg, lon_deg, epoch, limit)
     target = _utc_ns(epoch)
+    latitude, longitude = float(lat_deg), float(lon_deg)
     if (
         not times.size
         or not lat.size
         or not lon.size
         or not times[0] <= target <= times[-1]
-        or not lat[0] <= lat_deg <= lat[-1]
-        or not math.isfinite(lon_deg)
+        or not lat[0] <= latitude <= lat[-1]
+        or not math.isfinite(longitude)
     ):
         return math.nan
     before, after, weight = _bracket(times, target)
     if times[after] - times[before] > limit:
         return math.nan
-    row = _bracket(lat, lat_deg)
-    column = _longitude(lon, lon_deg)
+    row = _bracket(lat, latitude)
+    column = _longitude(lon, longitude)
     if column is None:
         return math.nan
     first = _bilinear(values[before], row, column)

@@ -1,0 +1,82 @@
+"""Time map ingestion and verify broadcast TEC interpolation against scalar queries.
+
+Use a local IONEX product. For example, after caching a CODE daily map,
+
+    uv run python benchmarks/bench_ionex.py /tmp/igs_real_cache/codg1330.18i
+
+All coordinates are sampled inside the declared extents. Input data are
+unchanged, so required missing cells and temporal gaps propagate as NaN.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Callable
+from pathlib import Path
+from statistics import median
+from timeit import repeat
+
+import numpy as np
+
+from rinexpy.ionex import interp_tec, load_ionex
+
+
+def measure(label: str, function: Callable, runs: int) -> float:
+    function()
+    duration = median(repeat(function, number=1, repeat=runs))
+    print(f"{label:28s} {1000 * duration:9.3f} ms")
+    return duration
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("path", type=Path)
+    parser.add_argument("--queries", type=int, default=200_000)
+    parser.add_argument("--repeat", type=int, default=5)
+    parser.add_argument("--height", type=float, help="Select one layer in km for 3-D products")
+    args = parser.parse_args()
+    if args.queries < 1 or args.repeat < 1:
+        parser.error("queries and repeat must be positive")
+    ds = load_ionex(args.path)
+    if "height" in ds.dims:
+        if args.height is None:
+            parser.error("select a height for 3-D products")
+        ds = ds.sel(height=args.height)
+    if not ds.tec.size:
+        parser.error("no TEC observations")
+    print(f"{args.path.name}, {ds.tec.size:,} cells, median of {args.repeat} after warm-up")
+    measure("load TEC", lambda: load_ionex(args.path), args.repeat)
+    measure(
+        "load with RMS and height",
+        lambda: load_ionex(args.path, include_rms=True, include_height=True),
+        args.repeat,
+    )
+    yy, xx, tt = ds.lat.values, ds.lon.values, ds.time.values
+
+    def nodes():
+        return interp_tec(ds, yy[None, :, None], xx[None, None, :], tt[:, None, None])
+
+    np.testing.assert_equal(nodes(), ds.tec.values)
+    measure("all exact grid cells", nodes, args.repeat)
+    rng = np.random.default_rng(391)
+    y = rng.uniform(yy.min(), yy.max(), args.queries)
+    x = rng.uniform(xx.min(), xx.max(), args.queries)
+    seconds = int((tt[-1] - tt[0]) / np.timedelta64(1, "s"))
+    t = tt[0] + rng.integers(0, max(seconds, 1), args.queries).astype("timedelta64[s]")
+    n = min(args.queries, 10_000)
+
+    def scalar():
+        return np.array([interp_tec(ds, y[k], x[k], t[k]) for k in range(n)])
+
+    def batch():
+        return interp_tec(ds, y[:n], x[:n], t[:n])
+
+    np.testing.assert_allclose(batch(), scalar(), rtol=1e-13, atol=1e-13)
+    slow = measure(f"{n:,} scalar queries", scalar, args.repeat)
+    fast = measure(f"{n:,} paired queries", batch, args.repeat)
+    print(f"{slow / fast:.1f}x versus the scalar loop")
+    measure(f"{args.queries:,} paired queries", lambda: interp_tec(ds, y, x, t), args.repeat)
+
+
+if __name__ == "__main__":
+    main()
