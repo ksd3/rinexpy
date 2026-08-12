@@ -10,15 +10,15 @@ single :class:`SSRCorrections` object that:
   clock, 1059 code-bias, plus the constellation-specific equivalents
   1063/1240/...);
 - exposes per-(sv, epoch) orbit + clock corrections so callers can
-  shift broadcast / SP3 positions and clocks to precise values;
+  refine the matching broadcast positions and clocks;
 - exposes per-(sv, obs_code) code biases so callers can correct
   pseudoranges.
 
 The intended consumer is :func:`rinexpy.ppp.ppp_solve`, which accepts an
 optional ``ssr=SSRCorrections(...)`` argument and applies the
-corrections in its per-epoch loop. This is the PPP-side half of the
-roadmap's SSR acceptance criterion: ``rtcm3.iter_messages`` returns
-decoded dicts; PPP consumes them in place of CLK.
+corrections in its per-epoch loop. The caller must supply broadcast
+orbit and clock values with the matching issue of data. The corrections
+alone do not encode an absolute satellite clock.
 
 Sign conventions follow RTCM 10403.3 §3.5.9 / §3.5.10:
 
@@ -131,7 +131,8 @@ class SSRCorrections:
         from rinexpy.ssr import SSRCorrections
         ssr = SSRCorrections(iter_messages(stream))
 
-    Then pass to PPP: ``ppp_solve(obs, sp3, clk=None, ssr=ssr)``.
+    Use the matching broadcast values in PPP, for example
+    ``ppp_solve(obs, broadcast_orbits, broadcast_clocks, ssr=ssr)``.
 
     The class is intentionally minimal: each SV's *latest* orbit /
     clock / code-bias message is kept. A future revision can stack a
@@ -201,7 +202,7 @@ class SSRCorrections:
         epoch, in meters. The convention is ``X_precise = X_broadcast -
         delta_X_ecef``.
 
-        ``sat_pos_ecef`` and ``sat_vel_ecef`` are the broadcast / SP3
+        ``sat_pos_ecef`` and ``sat_vel_ecef`` are the broadcast
         position and velocity at the same epoch (needed to build the
         radial-along-cross frame).
         """

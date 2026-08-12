@@ -206,8 +206,7 @@ def _aligned_products(
                     if not np.isfinite(pos[i, j]).all():
                         continue
                     if ssr.has_clock(sv):
-                        base = clocks[i, j] if clk is not None else 0.0
-                        clocks[i, j] = base + ssr.clock_correction_s(sv, sow)
+                        clocks[i, j] += ssr.clock_correction_s(sv, sow)
                     pos[i, j] -= ssr.orbit_correction_ecef(sv, pos[i, j], velocity[i, j], sow)
             coordinates = pos[i]
             if light_time:
@@ -303,9 +302,9 @@ def ppp_solve(
         coordinates in kilometres. For compatibility, unlabelled custom
         datasets are assumed to supply metres.
     clk:
-        CLK xarray Dataset spanning the obs epochs. May be ``None`` if
-        an SSR correction set is supplied that includes clock messages -
-        in that case the SSR clock takes the place of CLK.
+        CLK dataset spanning the observation epochs. With SSR, supply
+        the matching broadcast clock here or in the broadcast orbit
+        grid's ``clock`` variable. SSR messages contain differences only.
     initial_position_ecef:
         Receiver position prior (m). Defaults to the observation header.
         With a missing or all-zero prior, initialize from the first
@@ -402,10 +401,11 @@ def ppp_solve(
     ssr:
         Optional :class:`rinexpy.ssr.SSRCorrections` (or any object with
         the same ``orbit_correction_ecef``, ``clock_correction_s``,
-        ``code_bias_m`` methods). When supplied, per-epoch SSR orbit
-        corrections shift the SP3 satellite positions, SSR clocks
-        replace CLK lookups for SVs with an SSR clock entry, and SSR
-        code biases are subtracted from each band's pseudorange.
+        ``code_bias_m`` methods). Supply broadcast orbits and clocks for
+        the issue of data to which these corrections refer. Do not stack
+        SSR orbit or clock corrections on precise products. Check their
+        reference point and validity at each observation. A single SSR
+        snapshot is suitable only within its validity interval.
 
     Returns
     -------
@@ -437,8 +437,17 @@ def ppp_solve(
     """
     if not np.isfinite(elevation_mask_deg) or not -90 <= elevation_mask_deg <= 90:
         raise ValueError("elevation_mask_deg must be finite and between -90 and 90 degrees")
-    if clk is None and ssr is None:
-        raise ValueError("PPP requires CLK or SSR clock corrections")
+    if ssr is not None:
+        kind = str(sp3.attrs.get("orbit_type", "")).strip().upper()
+        if kind and kind != "BCT":
+            raise ValueError("SSR requires a matching broadcast orbit, not a precise SP3 product")
+        if clk is None and "clock" in sp3:
+            clock = sp3["clock"]
+            if clock.attrs.get("units") == "us":
+                clock = clock.where(abs(clock) < 999999.999999)
+            clk = clock.to_dataset(name="bias")
+    if clk is None:
+        raise ValueError("PPP requires CLK or matching broadcast clock values with SSR")
     for name, product in (("OBS", obs), ("SP3", sp3), ("CLK", clk)):
         if product is not None:
             _require_gps_time(product.attrs.get("time_system"), name)
