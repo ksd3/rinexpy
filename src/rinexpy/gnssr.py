@@ -28,6 +28,8 @@ References
 - Larson, K. M., J. Lofgren, R. Haas. (2013). *Coastal sea level
   measurements using a single geodetic GPS receiver.* Advances in
   Space Research 51 (8): 1301-1310.
+- Zechmeister, M. and M. Kürster (2009). *The generalised Lomb-Scargle
+  periodogram.* Astronomy and Astrophysics 496, 577-584.
 """
 
 from __future__ import annotations
@@ -140,7 +142,9 @@ def detrend_snr(
     return _detrend(snr_db, elevation_rad, order, 0, linearize, detrend_axis)[0]
 
 
-def _direct_power(x: np.ndarray, y: np.ndarray, freqs: np.ndarray) -> np.ndarray:
+def _direct_power(
+    x: np.ndarray, y: np.ndarray, freqs: np.ndarray, floating_mean: bool
+) -> np.ndarray:
     """Direct orthogonal projections for singular or nearly singular bins."""
     power = np.zeros(freqs.size)
     tolerance = np.finfo(float).eps * x.size
@@ -148,6 +152,16 @@ def _direct_power(x: np.ndarray, y: np.ndarray, freqs: np.ndarray) -> np.ndarray
         if not w:
             continue
         theta = w * x
+        if floating_mean:
+            # Subtract the constant term before projecting. At aliases
+            # keep only the independent columns above phase roundoff.
+            basis = np.column_stack((np.cos(theta), np.sin(theta)))
+            basis -= basis.mean(axis=0)
+            vectors, singular, _ = np.linalg.svd(basis, full_matrices=False)
+            cutoff = np.finfo(float).eps * np.sqrt(x.size) * max(32.0, 8 * np.abs(theta).max())
+            components = vectors[:, singular > cutoff].T @ y
+            power[i] = 0.5 * (components @ components)
+            continue
         # The phase rotation makes the two basis functions orthogonal.
         # At Nyquist one of them can vanish, leaving just one projection.
         phase = 0.5 * np.arctan2(np.sin(2 * theta).sum(), np.cos(2 * theta).sum())
@@ -202,21 +216,24 @@ def _fourier_sums(
     return np.concatenate((result[-mid:], result[: count - mid]))
 
 
-def _lomb_scargle(x: np.ndarray, y: np.ndarray, freqs: np.ndarray) -> np.ndarray:
+def _lomb_scargle(
+    x: np.ndarray, y: np.ndarray, freqs: np.ndarray, *, floating_mean: bool = False
+) -> np.ndarray:
     """Unnormalized Lomb-Scargle power for unevenly spaced samples.
 
     Use two nonuniform Fourier transforms on the requested frequency
-    grid. No interpolation or resampling of the SNR arc is required.
+    grid and a third for the optional floating mean. No interpolation
+    or resampling of the SNR arc is required.
     """
     y = y - np.mean(y)
     x = x - 0.5 * (x.max() + x.min())
     count = freqs.size
     if count < 16:
-        return _direct_power(x, y, freqs)
+        return _direct_power(x, y, freqs, floating_mean)
     step = (freqs[-1] - freqs[0]) / (count - 1)
     scale = max(abs(freqs[-1]), abs(freqs[0]))
     if scale > 2**20 or np.max(np.abs(np.diff(freqs) - step)) > 16 * np.finfo(float).eps * scale:
-        return _direct_power(x, y, freqs)
+        return _direct_power(x, y, freqs, floating_mean)
 
     # Shift the search band to zero before gridding. For dense arcs the
     # narrower spread on a larger grid outweighs the cost of a larger FFT.
@@ -236,6 +253,13 @@ def _lomb_scargle(x: np.ndarray, y: np.ndarray, freqs: np.ndarray) -> np.ndarray
     cc = x.size + window.real
     ss = x.size - window.real
     cs = window.imag
+    if floating_mean:
+        # Eliminate the fitted intercept by centring both basis columns.
+        # Y is already centred, so its two cross-products are unchanged.
+        sums = _fourier_sums(grid, phase, size, count, radius)
+        cc -= (2 / x.size) * sums.real**2
+        ss -= (2 / x.size) * sums.imag**2
+        cs -= (2 / x.size) * sums.real * sums.imag
     determinant = cc * ss - cs * cs
     regular = determinant > 1e-3 * x.size**2
     a, b = data.real, data.imag
@@ -243,7 +267,7 @@ def _lomb_scargle(x: np.ndarray, y: np.ndarray, freqs: np.ndarray) -> np.ndarray
     power = np.empty(count)
     np.divide(projected, determinant, out=power, where=regular)
     if not regular.all():
-        power[~regular] = _direct_power(x, y, freqs[~regular])
+        power[~regular] = _direct_power(x, y, freqs[~regular], floating_mean)
     return power
 
 
@@ -258,6 +282,7 @@ def snr_to_sea_height(
     linearize: bool = False,
     detrend_axis: _DetrendAxis = "sin",
     spectrum_elevation_rad: tuple[float, float] | None = None,
+    floating_mean: bool = False,
 ) -> dict:
     """SNR-based interferometric altimetry retrieval (Larson 2008/2013).
 
@@ -287,6 +312,11 @@ def snr_to_sea_height(
         This allows fitting the direct signal over a wider elevation
         range than the reflected signal, for example 5-30 degrees for
         the fit and 5-25 degrees for the spectrum.
+    floating_mean:
+        Fit a constant at each frequency in addition to the sine and
+        cosine, following Zechmeister and Kürster (2009). Useful when
+        gaps or an elevation mask sample some phases more than others.
+        By default the mean is subtracted once before the spectral fit.
 
     Returns
     -------
@@ -318,6 +348,8 @@ def snr_to_sea_height(
         are invalid. A single peak alone does not establish the presence
         of a particular reflector.
     """
+    if not isinstance(floating_mean, (bool, np.bool_)):
+        raise ValueError("floating_mean must be a boolean")
     if isinstance(n_freqs, bool) or not isinstance(n_freqs, (int, np.integer)) or n_freqs < 2:
         raise ValueError("n_freqs must be an integer of at least 2")
     if (
@@ -355,7 +387,7 @@ def snr_to_sea_height(
         raise ValueError("no residual oscillation after detrending SNR")
 
     freqs = np.linspace(f_min, f_max, int(n_freqs))
-    power = _lomb_scargle(x, y, freqs)
+    power = _lomb_scargle(x, y, freqs, floating_mean=floating_mean)
     if not np.isfinite(power).all() or power.max() <= 0:
         raise ValueError("no finite, positive spectral peak in the search range")
     peak_idx = int(np.argmax(power))

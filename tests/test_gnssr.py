@@ -181,14 +181,15 @@ def test_uneven_sample_power_matches_independent_sinusoid_fits(n_samples, n_freq
     np.testing.assert_allclose(reverse["power"], ref, atol=3e-12 * max(ref), rtol=3e-11)
 
 
-def test_periodic_grid_nodes_and_exact_aliases():
+@pytest.mark.parametrize("floating_mean", [True, False])
+def test_periodic_grid_nodes_and_exact_aliases(floating_mean):
     from rinexpy.gnssr import _lomb_scargle
 
     x = np.arange(128) / 256
     y = np.cos(2 * np.pi * 24 * x)
     freqs = np.arange(513, dtype=float)
     with np.errstate(all="raise"):
-        power = _lomb_scargle(x, y, freqs)
+        power = _lomb_scargle(x, y, freqs, floating_mean=floating_mean)
     assert np.isfinite(power).all()
     assert (power >= 0).all()
     np.testing.assert_allclose(power[[24, 232, 280, 488]], 32.0, atol=2e-12)
@@ -266,3 +267,41 @@ def test_invalid_amplitude_and_window_settings(kwargs):
     elev = np.deg2rad(np.linspace(5, 30, 251))
     with pytest.raises(ValueError):
         snr_to_sea_height(_synth_snr(elev, 2.0), elev, wavelength_m=_LAMBDA_L1, **kwargs)
+
+
+@pytest.mark.parametrize("count", [9, 271, 2048])
+def test_floating_mean_matches_three_column_regression(count):
+    from rinexpy.gnssr import _lomb_scargle
+
+    rng = np.random.default_rng(count)
+    x = np.sort(rng.uniform(0.08, 0.45, 72))
+    y = 115.0 + np.cos(2 * np.pi * 7.5 * x) + rng.normal(0, 0.05, len(x))
+    f = np.linspace(0.001, 30, count)
+    power = _lomb_scargle(x, y, f, floating_mean=True)
+    # Improvement in sum of squared errors over a constant model.
+    baseline = np.sum((y - y.mean()) ** 2)
+    for i in [*np.linspace(0, count - 1, 21, dtype=int), np.argmax(power)]:
+        angle = 2 * np.pi * f[i] * x
+        design = np.column_stack([np.ones_like(x), np.cos(angle), np.sin(angle)])
+        fit = design @ np.linalg.lstsq(design, y, rcond=None)[0]
+        expected = 0.5 * (baseline - np.sum((fit - y) ** 2))
+        assert power[i] == approx(expected, abs=3e-10)
+
+
+def test_floating_mean_recovers_height_from_uneven_phase_coverage():
+    x = np.linspace(0.1, 0.35, 256)
+    snr = 20 + np.cos(2 * np.pi * 9 * x + 0.75)
+    snr[(x >= 0.18) & (x <= 0.29)] = np.nan
+    result = snr_to_sea_height(
+        snr,
+        np.arcsin(x),
+        wavelength_m=0.2,
+        detrend_order=0,
+        floating_mean=True,
+        height_search_m=(0.1, 2.0),
+        n_freqs=1901,
+    )
+    assert result["height_m"] == approx(0.9, abs=1e-12)
+    assert result["peak_power"] == approx(0.5 * np.nansum((snr - np.nanmean(snr)) ** 2))
+    with pytest.raises(ValueError, match="floating_mean"):
+        snr_to_sea_height(snr, np.arcsin(x), wavelength_m=0.2, floating_mean="False")

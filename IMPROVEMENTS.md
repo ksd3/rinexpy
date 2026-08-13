@@ -87,6 +87,7 @@
 76. **Fit static positions over broken carrier tracks.** Pass an aligned `slip_mask` or enable `split_on_gaps` in `ppp_solve_static_batch` to give each uninterrupted track its own phase offset. Completed tracks leave the working matrix as soon as they end. In a 2,880-epoch simulation with 232 restarts, the 3D error fell from 11.37 m to 0.34 mm. These are injected offsets with known geometry.
 77. **Fix whole cycles separately on each track.** `ppp_solve_static_batch_with_ar` now reports integer candidates and fix status by arc. A short or noisy final arc no longer erases a successful earlier fix. Noise-free simulated days with 284 and 2,640 arcs recovered both known integer sequences exactly.
 78. **Inspect a reflected signal before interpreting the height.** `snr_to_sea_height` can [convert dB-Hz to linear amplitude](https://www.kristinelarson.net/wp-content/uploads/2015/10/Larson_TideGauge.pdf), fit a trend over a wider elevation range, then search a narrower range. Peak amplitude relative to background, a boundary warning and nominal height resolution help distinguish a plausible reflection from a weak or clipped peak.
+79. **Allow an unknown mean on short reflection tracks.** `snr_to_sea_height(..., floating_mean=True)` fits a separate intercept for each trial frequency as in [Zechmeister and Kürster](https://www.aanda.org/articles/aa/pdf/2009/11/aa11296-08.pdf#page=2). This helps with partial cycles and uneven sampling. Tests compare with direct least squares, including nearly singular cases.
 
 ## Speedups and optimizations
 
