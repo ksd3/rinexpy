@@ -221,6 +221,7 @@
 72. **Keep legacy extension installs usable during an upgrade.** An editable install may point at new Python files while its C++ binary is still older. The new epoch filter now loads independently, so existing readers, the scalar filter and orbit corrections stay available until the next build. Both the older and rebuilt environments passed focused checks.
 73. **Require a real base clock for SSR.** Satellite clock messages are corrections to broadcast biases. Treating an absent clock as zero could shift a solution by kilometres. PPP now accepts a matching CLK or clocks embedded in a broadcast orbit grid, masks unavailable samples and rejects identified non-broadcast orbit products with SSR. Use the matching issue of data and a current correction set. A synthetic set of distinct satellite corrections recovered the original position trace within 1 µm.
 74. **Keep exact grid points near holes.** At zenith, floating-point angle conversions could move a receiver an imperceptible distance off its grid point. Interpolation could then require an unavailable neighbour. The zenith case now preserves the input coordinates.
+75. **Convert times immediately before a leap second.** GPS-to-UTC conversion now finds [leap transitions](https://hpiers.obspm.fr/iers/bul/bulc/Leap_Second.dat) on the continuous GPS timeline. The last ordinary second of 2016 previously came back one second early. Tests cover all 18 positive transitions since 1980. The unrepresentable UTC second 60 produces an explicit exception.
 
 ## Measurements and verification
 

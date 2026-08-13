@@ -1,16 +1,20 @@
-"""GPS time conversions and the IGS leap-second table.
+"""GPS time conversions with leap transitions from IERS Bulletin C.
 
-The IGS publishes leap-second corrections as TAI-UTC; GPS time runs at
-TAI-19s, so GPS-UTC = TAI-UTC - 19. This module hard-codes the leap
-seconds from the IERS Bulletin C up to 2017 (the most recent leap as of
-publication); newer leaps can be appended to ``LEAP_SECONDS``.
+GPS time runs continuously at TAI minus 19 seconds. The effective
+UTC dates and TAI minus UTC offsets come from the IERS table at
+https://hpiers.obspm.fr/iers/bul/bulc/Leap_Second.dat. The last known
+offset remains in force until a new record is added to ``LEAP_SECONDS``.
 
-All datetimes are naive and treated as UTC.
+Naive UTC inputs are interpreted directly. Aware inputs are converted
+to UTC. Returned Python datetimes are naive UTC.
 """
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from bisect import bisect_right
+from datetime import UTC, datetime, timedelta
+from functools import lru_cache
+from operator import itemgetter
 
 
 def _require_gps_time(scale: str | None, product: str) -> None:
@@ -25,8 +29,7 @@ GPS_EPOCH = datetime(1980, 1, 6)
 #: Seconds in one GPS week.
 SECONDS_PER_WEEK = 604_800
 
-#: (date, leap_seconds) pairs from IERS Bulletin C. Each entry is the
-#: UTC-TAI offset in effect *after* that date. GPS-UTC = -(offset + 19).
+#: (UTC effective date, TAI minus UTC in seconds). GPS-UTC = TAI-UTC - 19.
 LEAP_SECONDS: list[tuple[datetime, int]] = [
     (datetime(1981, 7, 1), 20),
     (datetime(1982, 7, 1), 21),
@@ -49,20 +52,36 @@ LEAP_SECONDS: list[tuple[datetime, int]] = [
 ]
 
 
+def _naive_utc(t: datetime) -> datetime:
+    return t if t.tzinfo is None else t.astimezone(UTC).replace(tzinfo=None)
+
+
+@lru_cache(maxsize=2)
+def _gps_transitions(
+    history: tuple[tuple[datetime, int], ...],
+) -> tuple[tuple[datetime, ...], tuple[timedelta, ...]]:
+    """Express each UTC boundary in GPST using the offset effective there."""
+    offsets = (timedelta(0), *(timedelta(seconds=n - 19) for _, n in history))
+    edges = tuple(date + shift for (date, _), shift in zip(history, offsets[1:], strict=True))
+    return edges, offsets
+
+
+def _utc_from_gps_calendar(t: datetime) -> datetime:
+    edges, offsets = _gps_transitions(tuple(LEAP_SECONDS))
+    index = bisect_right(edges, t)
+    utc = t - offsets[index]
+    if index < len(LEAP_SECONDS) and utc >= LEAP_SECONDS[index][0]:
+        raise ValueError("datetime cannot represent a positive UTC leap second")
+    return utc
+
+
 def leap_seconds_at(t: datetime) -> int:
     """Return TAI-UTC in seconds for UTC datetime ``t``.
 
     Returns 19 (= GPS offset) for any time before the GPS epoch.
     """
-    if t < GPS_EPOCH:
-        return 19
-    last = 19
-    for date, n in LEAP_SECONDS:
-        if t >= date:
-            last = n
-        else:
-            break
-    return last
+    index = bisect_right(LEAP_SECONDS, _naive_utc(t), key=itemgetter(0))
+    return LEAP_SECONDS[index - 1][1] if index else 19
 
 
 def datetime_to_gps(t: datetime) -> tuple[int, float]:
@@ -71,7 +90,7 @@ def datetime_to_gps(t: datetime) -> tuple[int, float]:
     Parameters
     ----------
     t:
-        UTC datetime (naive, assumed UTC).
+        Datetime, assumed UTC when naive.
 
     Returns
     -------
@@ -80,33 +99,36 @@ def datetime_to_gps(t: datetime) -> tuple[int, float]:
     sow:
         Seconds into the GPS week, in [0, 604800).
     """
-    delta = t - GPS_EPOCH + timedelta(seconds=leap_seconds_at(t) - 19)
-    total = delta.total_seconds()
-    week = int(total // SECONDS_PER_WEEK)
-    sow = total - week * SECONDS_PER_WEEK
-    return week, sow
+    t = _naive_utc(t)
+    delta = t - GPS_EPOCH
+    # Keep whole weeks out of floating-point arithmetic so fractional
+    # seconds retain their precision even far from the GPS epoch.
+    seconds = delta.days * 86400 + delta.seconds + leap_seconds_at(t) - 19
+    week, sow = divmod(seconds, SECONDS_PER_WEEK)
+    return week, sow + delta.microseconds / 1e6
 
 
 def gps_to_datetime(week: int, sow: float) -> datetime:
     """Convert ``(gps_week, seconds_of_week)`` to a UTC ``datetime``.
 
     Inverts :func:`datetime_to_gps` to within microsecond precision.
+    A GPS instant during the UTC second labelled 23:59:60 raises
+    ValueError because Python datetimes cannot represent that second.
     """
-    gps_t = GPS_EPOCH + timedelta(seconds=week * SECONDS_PER_WEEK + sow)
-    # Subtract leap-second offset to get UTC.
-    return gps_t - timedelta(seconds=leap_seconds_at(gps_t) - 19)
+    gps_t = GPS_EPOCH + timedelta(weeks=float(week), seconds=float(sow))
+    return _utc_from_gps_calendar(gps_t)
 
 
 def datetime_to_gps_seconds(t: datetime) -> float:
     """Return continuous GPS-seconds since the GPS epoch (no week wrap)."""
+    t = _naive_utc(t)
     delta = t - GPS_EPOCH + timedelta(seconds=leap_seconds_at(t) - 19)
     return delta.total_seconds()
 
 
 def gps_seconds_to_datetime(s: float) -> datetime:
-    """Inverse of :func:`datetime_to_gps_seconds`."""
-    gps_t = GPS_EPOCH + timedelta(seconds=s)
-    return gps_t - timedelta(seconds=leap_seconds_at(gps_t) - 19)
+    """Inverse of :func:`datetime_to_gps_seconds`. Leap seconds raise ValueError."""
+    return _utc_from_gps_calendar(GPS_EPOCH + timedelta(seconds=float(s)))
 
 
 def gps_week_rollover(week_mod_1024: int, reference: datetime) -> int:
