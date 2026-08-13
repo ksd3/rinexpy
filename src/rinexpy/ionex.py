@@ -668,32 +668,143 @@ def interp_tec(
     return first * (1 - weight) + second * weight
 
 
-def slant_tec(vertical_tec_tecu: float, el_deg: float) -> float:
-    """Map vertical TEC to slant TEC for a satellite at elevation ``el_deg``.
+def _radius_ratio(height_km: float, earth_radius_km: float, station_height_km: float) -> float:
+    """Receiver radius divided by ionospheric shell radius."""
+    for name, value in (
+        ("height_km", height_km),
+        ("earth_radius_km", earth_radius_km),
+        ("station_height_km", station_height_km),
+    ):
+        if isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(value):
+            raise ValueError(f"{name} must be a finite number")
+    earth_radius_km = float(earth_radius_km)
+    station_height_km = float(station_height_km)
+    height_km = float(height_km)
+    if earth_radius_km <= 0 or height_km <= 0:
+        raise ValueError("earth_radius_km and height_km must be positive")
+    ratio = (earth_radius_km + station_height_km) / (earth_radius_km + height_km)
+    if not 0 < ratio < 1:
+        raise ValueError("station_height_km must place the receiver inside the shell")
+    return ratio
 
-    Uses the standard thin-shell mapping function with ionosphere height
-    ~ 350 km (the IONEX default). Output is in TECU.
+
+def _pierce_angles(
+    latitude: np.ndarray, longitude: np.ndarray, visible: np.ndarray
+) -> tuple[float, float] | tuple[np.ndarray, np.ndarray]:
+    """Mask invalid paths and normalize east longitude to [-180, 180)."""
+    lat = np.where(visible, latitude, np.nan)
+    lon = np.where(visible, (longitude + 180) % 360 - 180, np.nan)
+    if lat.ndim == 0:
+        return float(lat), float(lon)
+    return lat, lon
+
+
+def pierce_point(
+    lat_deg: ArrayLike,
+    lon_deg: ArrayLike,
+    az_deg: ArrayLike,
+    el_deg: ArrayLike,
+    *,
+    height_km: float = 350.0,
+    earth_radius_km: float = 6371.0,
+    station_height_km: float = 0.0,
+) -> tuple[float, float] | tuple[np.ndarray, np.ndarray]:
+    """Intersect the satellite direction with a spherical ionospheric shell.
 
     Parameters
     ----------
-    vertical_tec_tecu:
-        Vertical TEC at the sub-ionospheric point.
-    el_deg:
-        Satellite elevation angle in degrees.
+    lat_deg, lon_deg:
+        Geocentric latitude and east longitude of the receiver, in degrees.
+    az_deg, el_deg:
+        Azimuth clockwise from north and elevation above the local
+        spherical horizon in degrees.
+    height_km, earth_radius_km, station_height_km:
+        Shell height and station height above the same spherical Earth.
+        Defaults are a 350 km shell and a station on a 6371 km sphere.
+        Check the map model. For example, CODE often reports 450 km in
+        ``ds.attrs["height_km"]``.
 
     Returns
     -------
-    float
-        Slant TEC in TECU.
+    tuple
+        Pierce point latitude and east longitude in degrees, with longitude
+        in ``[-180, 180)``. Scalar inputs give floats and array inputs follow
+        NumPy broadcasting. Nonfinite angles, invalid latitudes and elevations
+        outside ``(0, 90]`` give NaN.
+
+    Notes
+    -----
+    Uses the spherical central angle from IGS SSR v1.00, pp. 21-22.
+    For that convention specify ``earth_radius_km=6370``. The longitude
+    uses both horizontal components so paths crossing a pole reach the
+    opposite meridian.
     """
-    if el_deg <= 0:
-        return float("inf")
-    z = np.radians(90.0 - el_deg)
-    earth_radius = 6371.0
-    iono_h = 350.0
-    sin_zp = np.sin(z) * earth_radius / (earth_radius + iono_h)
-    cos_zp = np.sqrt(1 - sin_zp**2)
-    return float(vertical_tec_tecu / cos_zp)
+    ratio = _radius_ratio(height_km, earth_radius_km, station_height_km)
+    lat, lon, az, el = np.broadcast_arrays(
+        *(np.asarray(x, dtype=float) for x in (lat_deg, lon_deg, az_deg, el_deg))
+    )
+    visible = (np.abs(lat) <= 90) & np.isfinite(lon) & np.isfinite(az) & (el > 0) & (el <= 90)
+    with np.errstate(invalid="ignore"):
+        phi = np.deg2rad(lat)
+        bearing = np.deg2rad(az)
+        zenith = np.deg2rad(90 - el)
+        central = zenith - np.arcsin(ratio * np.sin(zenith))
+        # Project the unit pierce-point vector onto the receiver's
+        # east, north and radial directions. Rotate north/radial back
+        # into the meridian plane before taking the longitude.
+        horizontal = np.sin(central)
+        east = horizontal * np.sin(bearing)
+        north = horizontal * np.cos(bearing)
+        up = np.cos(central)
+        sin_lat, cos_lat = np.sin(phi), np.cos(phi)
+        radial = up * cos_lat - north * sin_lat
+        z = up * sin_lat + north * cos_lat
+        latitude = np.rad2deg(np.arctan2(z, np.hypot(radial, east)))
+        longitude = lon + np.rad2deg(np.arctan2(east, radial))
+        return _pierce_angles(latitude, longitude, visible)
 
 
-__all__ = ["interp_tec", "load_ionex", "slant_tec"]
+def slant_tec(
+    vertical_tec_tecu: ArrayLike,
+    el_deg: ArrayLike,
+    *,
+    height_km: float = 350.0,
+    earth_radius_km: float = 6371.0,
+    station_height_km: float = 0.0,
+) -> float | np.ndarray:
+    """Map vertical TEC at a pierce point to slant TEC in TECU.
+
+    Use the same spherical shell as :func:`pierce_point`. For receiver
+    elevation ``E`` in degrees and receiver-to-shell radius ratio ``q``,
+    the thin-shell mapping factor is ``1 / sqrt(1 - (q * cos(E))**2)``.
+    Both heights are in kilometers relative to the specified Earth radius.
+
+    The legacy 350 km shell and 6371 km Earth radius remain the defaults.
+    Use parameters appropriate for the map product. The geometry does
+    not include analysis-center-specific empirical mapping corrections.
+
+    Scalar inputs return a float. Arrays broadcast to a common shape.
+    Elevations at or below the horizon retain the legacy infinite result.
+    Nonfinite elevations or values above 90 degrees give NaN.
+    """
+    ratio = _radius_ratio(height_km, earth_radius_km, station_height_km)
+    if isinstance(vertical_tec_tecu, Real) and isinstance(el_deg, Real):
+        elevation = float(el_deg)
+        if not math.isfinite(elevation) or elevation > 90:
+            return math.nan
+        if elevation <= 0:
+            return math.inf
+        sine = ratio * math.cos(math.radians(elevation))
+        return float(vertical_tec_tecu) / math.sqrt(1 - sine * sine)
+
+    vtec, el = np.broadcast_arrays(
+        np.asarray(vertical_tec_tecu, dtype=float), np.asarray(el_deg, dtype=float)
+    )
+    with np.errstate(invalid="ignore"):
+        sine = ratio * np.cos(np.deg2rad(el))
+        result = np.where(el <= 0, np.inf, vtec / np.sqrt(1 - sine * sine))
+        result = np.where(np.isfinite(el) & (el <= 90), result, np.nan)
+    return float(result) if result.ndim == 0 else result
+
+
+__all__ = ["interp_tec", "load_ionex", "pierce_point", "slant_tec"]
