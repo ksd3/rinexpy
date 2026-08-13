@@ -75,6 +75,7 @@ from .ionex import (
     pierce_point_ecef,
     slant_tec,
 )
+from .ionosphere import roti
 from .keplerian import keplerian2ecef
 from .lambda_ar import lambda_resolve
 from .met import load_met
@@ -160,6 +161,7 @@ __all__ = [
     "rinexobs",
     "rinexobs2",
     "rinexobs3",
+    "roti",
     "sinex_position",
     "slant_tec",
     "spp_from_rinex",
