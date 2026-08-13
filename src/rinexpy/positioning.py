@@ -20,6 +20,7 @@ from datetime import datetime
 from functools import lru_cache
 
 import numpy as np
+from numpy.typing import ArrayLike
 
 from . import _native
 from .dcb import BiasIndex, correct_pseudorange
@@ -787,6 +788,8 @@ def ppp_solve_static_batch(
     sigma_phase: float = 0.005,
     max_iter: int = 10,
     tol: float = 1e-3,
+    slip_mask: ArrayLike | None = None,
+    split_on_gaps: bool = False,
 ) -> dict:
     """Static-receiver float-ambiguity carrier-phase PPP across many epochs.
 
@@ -807,8 +810,11 @@ def ppp_solve_static_batch(
     the position and observed phase ambiguities. The full design matrix
     would need one column per epoch and is never materialized.
 
-    A phase ambiguity must stay constant in its satellite slot. Split
-    an arc at cycle slips or repair the phase observations beforehand.
+    By default each satellite has one ambiguity for the session. Use
+    ``slip_mask`` for discontinuities, ``split_on_gaps`` for breaks in
+    tracking, or both. Each resulting phase arc has its own ambiguity.
+    Completed arcs are eliminated in time order so the working matrix
+    has at most one active ambiguity slot per satellite.
 
     Parameters
     ----------
@@ -834,6 +840,16 @@ def ppp_solve_static_batch(
     max_iter, tol:
         LSQ outer-iteration cap and convergence threshold on the
         position update norm, in meters.
+    slip_mask:
+        Optional Boolean array with the same epoch and satellite order
+        as ``pr_if``. True starts a new phase ambiguity for that satellite
+        before the current sample. A flag on a missing sample takes
+        effect at the next usable phase. If both inputs are labelled,
+        their time, satellite and picosecond coordinates must agree.
+    split_on_gaps:
+        Also start a new ambiguity after one or more missing phase rows
+        or unavailable products. Mark time jumps without intervening
+        rows directly in ``slip_mask``.
 
     Returns
     -------
@@ -845,6 +861,13 @@ def ppp_solve_static_batch(
         observations. Empty epochs have NaN clocks. Satellites without
         phase have NaN ambiguities. Missing positions, satellite clocks
         or tropospheric corrections disable both measurements for that slot.
+
+        With either arc option, ``ambiguities_m`` reports the last usable
+        arc per satellite. ``arc_id`` has shape ``(n_epoch, n_sv)`` and
+        indexes ``arc_ambiguities_m``, with -1 where no phase was used.
+        ``arc_sv_index``, ``arc_start_index`` and ``arc_stop_index`` give
+        the zero-based satellite column and half-open epoch span of each
+        arc, in satellite order then chronological order.
 
     Raises
     ------
@@ -858,7 +881,7 @@ def ppp_solve_static_batch(
         pr_if, phase_if, sv_ecef, sat_clock_s,
         tropo=tropo, initial_position=initial_position,
         sigma_code=sigma_code, sigma_phase=sigma_phase, ambig_constraints={},
-        max_iter=max_iter, tol=tol,
+        max_iter=max_iter, tol=tol, slip_mask=slip_mask, split_on_gaps=split_on_gaps,
     )
 
 
@@ -1006,12 +1029,16 @@ def _ppp_solve_static_batch_with_constraints(
     ambig_constraints: dict[int, float],
     max_iter: int,
     tol: float,
+    slip_mask: ArrayLike | None = None,
+    split_on_gaps: bool = False,
 ) -> dict:
     """Eliminate the diagonal clock block via a Schur complement.
 
     A fixed integer ambiguity contributes a 1 mm Gaussian prior. Float
     and constrained fits share the same observations and weight model.
     """
+    from ._ambiguity_arcs import ArcElimination, phase_segments
+
     pr = np.asarray(pr_if, dtype=float)
     ph = np.asarray(phase_if, dtype=float)
     sv = np.asarray(sv_ecef, dtype=float)
@@ -1043,7 +1070,18 @@ def _ppp_solve_static_batch_with_constraints(
     epoch, sat = np.nonzero(observed)
     tracked_phase = has_phase.any(axis=0)
     tracked = np.flatnonzero(tracked_phase)
-    n_state = 3 + tracked.size
+    arcs = phase_segments(has_phase, pr_if, slip_mask, split_on_gaps)
+    if arcs is None:
+        labels = sat
+        active = tracked
+        n_groups = n_sv
+    else:
+        # Rows with no phase have zero phase weight. Give them an in-range
+        # placeholder so all measurement rows share the same gather.
+        labels = np.maximum(arcs.ids[epoch, sat], 0)
+        active = np.arange(arcs.sv_index.size)
+        n_groups = max(1, active.size)
+    n_state = 3 + active.size
     n_obs = np.count_nonzero(has_code) + np.count_nonzero(has_phase) + len(ambig_constraints)
     n_clocks = np.count_nonzero(observed.any(axis=1))
     if n_obs < n_state + n_clocks:
@@ -1064,11 +1102,18 @@ def _ppp_solve_static_batch_with_constraints(
 
     # Centre the unknowns near the solution even for receivers whose
     # phase counters differ from the geometric range by millions of metres.
-    amb = np.zeros(n_sv)
-    paired = has_code & has_phase
-    paired_sv = np.flatnonzero(paired.any(axis=0))
-    first = paired.argmax(axis=0)[paired_sv]
-    amb[paired_sv] = ph[first, paired_sv] - pr[first, paired_sv]
+    amb = np.zeros(n_groups)
+    if arcs is None:
+        paired = has_code & has_phase
+        paired_sv = np.flatnonzero(paired.any(axis=0))
+        first = paired.argmax(axis=0)[paired_sv]
+        amb[paired_sv] = ph[first, paired_sv] - pr[first, paired_sv]
+    else:
+        pair_rows = np.flatnonzero(use_code & use_phase)
+        first = np.full(n_groups, epoch.size, dtype=np.intp)
+        np.minimum.at(first, labels[pair_rows], pair_rows)
+        first = first[first < epoch.size]
+        amb[labels[first]] = phase[first] - code[first]
 
     # Scale all weights together, retaining the inverse-variance ratios.
     scale = min(sigma_code, sigma_phase)
@@ -1091,7 +1136,7 @@ def _ppp_solve_static_batch_with_constraints(
         # The optimal clock range at fixed XYZ and ambiguity is the
         # weighted mean of all corrected observations minus predictions.
         rc = code - ranges
-        rp = phase - ranges - amb[sat]
+        rp = phase - ranges - amb[labels]
         clocks = mean(code_w * rc + phase_w * rp)
         rc -= clocks[epoch]
         rp -= clocks[epoch]
@@ -1100,20 +1145,34 @@ def _ppp_solve_static_batch_with_constraints(
     # For phase indicator matrix B and diagonal clock weights D, the
     # ambiguity block is diag(sum(B)) - B.T @ inv(D) @ B. It is constant
     # throughout the position iterations.
-    normal = np.empty((n_state, n_state))
-    rhs = np.empty(n_state)
-    coupling = wp * has_phase[:, tracked]
-    normal[3:, 3:] = np.diag(coupling.sum(axis=0)) - coupling.T @ (coupling * inverse[:, None])
-    del coupling
     fixed = np.array(list(ambig_constraints), dtype=int)
     targets = np.array(list(ambig_constraints.values()), dtype=float)
+    prior = np.zeros(active.size)
     if fixed.size:
-        if not np.isin(fixed, tracked).all() or not np.isfinite(targets).all():
+        if not np.isin(fixed, active).all() or not np.isfinite(targets).all():
             raise ValueError("fixed ambiguities must be finite and have usable phase observations")
-        slots = 3 + np.searchsorted(tracked, fixed)
-        prior_weight = (scale / 0.001) ** 2
+        slots = np.searchsorted(active, fixed)
+        prior[slots] = (scale / 0.001) ** 2
         amb[fixed] = targets
-        normal[slots, slots] += prior_weight
+
+    coupling = wp * has_phase[:, tracked]
+    factor = None
+    if arcs is not None and active.size > tracked.size:
+        factor = ArcElimination(arcs, tracked, coupling, inverse, prior)
+        normal = np.empty((3, 3))
+    else:
+        normal = np.empty((n_state, n_state))
+        normal[3:, 3:] = (
+            np.diag(coupling.sum(axis=0) + prior) - coupling.T @ (coupling * inverse[:, None])
+        )
+    del coupling
+    rhs = np.empty(normal.shape[0])
+    # Test rank against the original design scale. Eliminating many short
+    # phase arcs can leave a small matrix dominated by round-off.
+    rank_floor = 64.0 * np.finfo(float).eps * sums.sum()
+    # One row per observed ambiguity. The first three columns couple to
+    # position and the last holds the weighted phase residual.
+    terms = np.empty((active.size, 4))
 
     for iteration in range(1, max_iter + 1):
         u = rx - xyz
@@ -1128,35 +1187,55 @@ def _ppp_solve_static_batch_with_constraints(
         for axis in range(3):
             column = u[:, axis]
             column -= mean(weights * column)[epoch]
-            normal[axis, 3:] = np.bincount(sat, phase_w * column, minlength=n_sv)[tracked]
-        normal[3:, :3] = normal[:3, 3:].T
+            terms[:, axis] = np.bincount(labels, phase_w * column, minlength=n_groups)[active]
         normal[:3, :3] = u.T @ (weights[:, None] * u)
         rhs[:3] = np.einsum("ij,i->j", u, code_w * rc + phase_w * rp)
-        rhs[3:] = np.bincount(sat, phase_w * rp, minlength=n_sv)[tracked]
+        terms[:, 3] = np.bincount(labels, phase_w * rp, minlength=n_groups)[active]
         if fixed.size:
-            rhs[slots] += prior_weight * (targets - amb[fixed])
+            terms[slots, 3] += prior[slots] * (targets - amb[fixed])
+        if factor is None:
+            normal[:3, 3:] = terms[:, :3].T
+            normal[3:, :3] = terms[:, :3]
+            rhs[3:] = terms[:, 3]
+        else:
+            solved = factor.solve(terms)
+            normal -= terms[:, :3].T @ solved[:, :3]
+            rhs -= terms[:, :3].T @ solved[:, 3]
 
         try:
-            update, _, rank, _ = np.linalg.lstsq(normal, rhs, rcond=None)
+            update, _, rank, singular_values = np.linalg.lstsq(normal, rhs, rcond=None)
         except np.linalg.LinAlgError as exc:
             raise RuntimeError(f"PPP static-batch solve failed: {exc}") from exc
-        if rank < n_state:
+        if rank < normal.shape[0] or singular_values[-1] <= rank_floor:
             raise RuntimeError("PPP static-batch geometry or ambiguity system is rank deficient")
         rx += update[:3]
-        amb[tracked] += update[3:]
+        if factor is None:
+            amb[active] += update[3:]
+        else:
+            amb[active] += solved[:, 3] - solved[:, :3] @ update
         if np.linalg.norm(update[:3]) < tol:
             np.subtract(rx, xyz, out=u)
             rc, rp, clocks = residuals(np.sqrt(np.einsum("ij,ij->i", u, u)))
             clocks[sums == 0] = np.nan
-            amb[~tracked_phase] = np.nan
-            return {
+            latest = np.full(n_sv, np.nan)
+            latest[tracked] = amb[tracked] if arcs is None else amb[arcs.last[tracked]]
+            result = {
                 "position": (float(rx[0]), float(rx[1]), float(rx[2])),
                 "clock_per_epoch": clocks / _C,
-                "ambiguities_m": amb,
+                "ambiguities_m": latest,
                 "n_iter": iteration,
                 "code_residuals": rc[use_code],
                 "phase_residuals": rp[use_phase],
             }
+            if arcs is not None:
+                result.update(
+                    arc_id=arcs.ids,
+                    arc_sv_index=arcs.sv_index,
+                    arc_start_index=arcs.start,
+                    arc_stop_index=arcs.stop,
+                    arc_ambiguities_m=amb[active],
+                )
+            return result
     raise RuntimeError(f"PPP static-batch did not converge in {max_iter} iterations")
 
 

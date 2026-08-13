@@ -6,7 +6,8 @@ on a full day at 30 seconds. Older versions build dense matrices and can
 require several gigabytes for that size.
 
 Orbit geometry comes from the bundled IGS product. Ranges, clocks, noise
-and the constant phase ambiguity per satellite are synthetic. Timing
+and the constant phase ambiguity per satellite are synthetic. With ``--slips``,
+inject known offsets and compare fits with and without resets. Timing
 excludes product I/O, interpolation, masking and observation generation.
 The memory figure is peak allocation tracked by tracemalloc during one
 solve. It omits any private BLAS or LAPACK workspace.
@@ -55,10 +56,21 @@ def observations(n: int):
     return rx, sv, satellite, tropo, code, phase
 
 
+def _measure(solve, repeat):
+    result = solve()
+    elapsed = statistics.median(timeit.repeat(solve, number=1, repeat=repeat))
+    tracemalloc.start()
+    solve()
+    _, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    return result, elapsed * 1e3, peak / 2**20
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--epochs", type=int, default=96)
     parser.add_argument("--repeat", type=int, default=5)
+    parser.add_argument("--slips", action="store_true", help="inject and model phase offsets")
     args = parser.parse_args()
     if args.repeat < 1 or not 1 <= args.epochs <= 86_400:
         parser.error("choose 1 to 86,400 epochs and a positive repeat count")
@@ -95,17 +107,38 @@ def main() -> None:
             code, phase, sv, satellite, tropo=tropo, initial_position=initial
         )
 
-    sol = batch()
-    elapsed = statistics.median(timeit.repeat(batch, number=1, repeat=args.repeat))
-    tracemalloc.start()
-    batch()
-    _, peak = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
+    sol, ms, mib = _measure(batch, args.repeat)
     err = np.linalg.norm(sol["position"] - rx)
     if not np.isfinite(err) or err > 5.0:
         raise RuntimeError("static batch solution missed the 5 m tolerance")
     print(f"{args.epochs:,} epochs, {np.isfinite(code).sum():,} code/phase pairs")
-    print(f"Static batch {elapsed * 1e3:.3f} ms, {peak / 2**20:.2f} MiB, 3D error {err:.5f} m")
+    print(f"Static batch {ms:.3f} ms, {mib:.2f} MiB, 3D error {err:.5f} m")
+    if not args.slips:
+        return
+
+    # Flags are known here. Real tracks need independent slip detection
+    # or receiver indicators.
+    rng = np.random.default_rng(71)
+    rate = min(0.01, 86_400 / args.epochs / 300)
+    flags = (rng.random(phase.shape) < rate) & np.isfinite(phase)
+    jumped = phase + np.cumsum(rng.normal(0.0, 10.0, phase.shape) * flags, axis=0)
+    ignored = ppp_solve_static_batch(
+        code, jumped, sv, satellite, tropo=tropo, initial_position=initial
+    )
+
+    def segmented():
+        return ppp_solve_static_batch(
+            code, jumped, sv, satellite, tropo=tropo, initial_position=initial,
+            slip_mask=flags, split_on_gaps=True,
+        )
+
+    fitted, ms, mib = _measure(segmented, args.repeat)
+    print(f"{flags.sum():,} injected offsets, {len(fitted['arc_sv_index']):,} phase arcs")
+    print(
+        f"Segmented fit {ms:.3f} ms, {mib:.2f} MiB, "
+        f"3D error {np.linalg.norm(ignored['position'] - rx):.5f} m without resets, "
+        f"{np.linalg.norm(fitted['position'] - rx):.5f} m with resets"
+    )
 
 
 if __name__ == "__main__":
