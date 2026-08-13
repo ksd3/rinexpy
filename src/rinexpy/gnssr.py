@@ -34,8 +34,11 @@ from __future__ import annotations
 
 from functools import lru_cache
 from math import comb
+from typing import Literal
 
 import numpy as np
+
+_DetrendAxis = Literal["sin", "elevation"]
 
 
 def _as_vector(values: np.ndarray) -> np.ndarray:
@@ -49,6 +52,8 @@ def _detrend(
     elevation_rad: np.ndarray,
     order: int,
     minimum: int,
+    linearize: bool,
+    detrend_axis: _DetrendAxis,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
     """Fit paired data only, retaining the correspondence with the original arc."""
     snr = _as_vector(snr_db)
@@ -57,6 +62,10 @@ def _detrend(
         raise ValueError("snr_db and elevation_rad must be 1-D arrays of equal length")
     if isinstance(order, bool) or not isinstance(order, (int, np.integer)) or order < 0:
         raise ValueError("polynomial order must be a nonnegative integer")
+    if detrend_axis not in ("sin", "elevation"):
+        raise ValueError("detrend_axis must be 'sin' or 'elevation'")
+    if not isinstance(linearize, (bool, np.bool_)):
+        raise ValueError("linearize must be a boolean")
     valid = np.isfinite(snr) & np.isfinite(elev)
     needed = max(minimum, int(order) + 2)
     if np.count_nonzero(valid) < needed:
@@ -71,8 +80,15 @@ def _detrend(
 
     # A narrow arc may have a large common offset. Fit in [-1, 1] to
     # condition the polynomial and check rank even with repeated angles.
-    z = 2.0 * (x - x.min()) / span - 1.0
+    predictor = x if detrend_axis == "sin" else angles
+    z = 2.0 * (predictor - predictor.min()) / np.ptp(predictor) - 1.0
     centered = snr[valid]
+    if linearize:
+        # GNSS-IR estimates voltage amplitude, the square root of power.
+        with np.errstate(over="ignore", under="ignore"):
+            centered = 10.0 ** (centered / 20.0)
+        if not np.isfinite(centered).all() or (centered == 0).any():
+            raise ValueError("SNR values cannot be converted from dB-Hz to linear amplitude")
     scale = float(np.max(np.abs(centered)))
     centered -= centered.mean()
     coeffs, diagnostics = np.polynomial.polynomial.polyfit(z, centered, order, full=True)
@@ -88,8 +104,10 @@ def detrend_snr(
     elevation_rad: np.ndarray,
     *,
     order: int = 4,
+    linearize: bool = False,
+    detrend_axis: _DetrendAxis = "sin",
 ) -> np.ndarray:
-    """Polynomial-detrend SNR observations versus ``sin(elevation)``.
+    """Remove the smooth direct-signal trend from an SNR arc.
 
     The direct-signal SNR rises roughly with antenna gain pattern,
     which is smooth in elevation. Removing a low-order polynomial in
@@ -98,12 +116,18 @@ def detrend_snr(
     Parameters
     ----------
     snr_db:
-        ``(n,)`` SNR observations in dB-Hz (or linear power; the fit
-        is unit-agnostic).
+        ``(n,)`` SNR observations. Defaults to fitting the supplied units.
     elevation_rad:
         ``(n,)`` satellite elevation in radians, monotonic in time.
     order:
         Polynomial order (default 4).
+    linearize:
+        Convert dB-Hz observations to linear amplitude with
+        ``10**(snr_db / 20)`` before fitting. Use this with RINEX signal
+        strengths in dB-Hz for the voltage-domain model of Larson et al.
+    detrend_axis:
+        Fit a polynomial in ``"sin"`` of elevation (default) or in
+        ``"elevation"`` angle, as in the gnssrefl software.
 
     Returns
     -------
@@ -113,7 +137,7 @@ def detrend_snr(
         At least ``order + 2`` usable samples are required, with enough
         distinct elevations to estimate all coefficients.
     """
-    return _detrend(snr_db, elevation_rad, order, 0)[0]
+    return _detrend(snr_db, elevation_rad, order, 0, linearize, detrend_axis)[0]
 
 
 def _direct_power(x: np.ndarray, y: np.ndarray, freqs: np.ndarray) -> np.ndarray:
@@ -231,6 +255,9 @@ def snr_to_sea_height(
     height_search_m: tuple[float, float] = (0.5, 50.0),
     n_freqs: int = 1024,
     detrend_order: int = 4,
+    linearize: bool = False,
+    detrend_axis: _DetrendAxis = "sin",
+    spectrum_elevation_rad: tuple[float, float] | None = None,
 ) -> dict:
     """SNR-based interferometric altimetry retrieval (Larson 2008/2013).
 
@@ -250,17 +277,38 @@ def snr_to_sea_height(
         installations.
     n_freqs:
         Integer number of frequencies, at least two, including both bounds.
-    detrend_order:
-        Polynomial order forwarded to :func:`detrend_snr`.
+    detrend_order, linearize, detrend_axis:
+        Options for :func:`detrend_snr`. Use ``linearize=True`` to fit
+        RINEX dB-Hz data as amplitudes. By default the supplied values
+        are fitted directly.
+    spectrum_elevation_rad:
+        Optional inclusive elevation bounds in radians applied **after**
+        the trend fit. Trim the input arc to the desired fit window.
+        This allows fitting the direct signal over a wider elevation
+        range than the reflected signal, for example 5-30 degrees for
+        the fit and 5-25 degrees for the spectrum.
 
     Returns
     -------
     dict
         ``{"height_m": float, "peak_power": float,
         "frequencies_per_sin_elev": ndarray, "power": ndarray,
-        "detrended": ndarray}``. Power is the unnormalized Lomb-Scargle
-        periodogram, approximately ``N * amplitude**2 / 4`` at the peak
-        of a well-sampled sinusoid. Missing pairs in ``detrended`` are NaN.
+        "detrended": ndarray, ...}``. Power is the unnormalized
+        Lomb-Scargle periodogram. ``detrended`` covers the whole fit
+        window, with NaN at missing pairs. The boolean ``spectrum_mask``
+        selects the ``n_samples`` pairs used for the spectrum.
+
+        ``amplitude`` and ``peak_amplitude`` use ``2 * sqrt(power / n_samples)``
+        in the detrended signal's units. ``peak_to_noise`` divides this
+        peak by mean amplitude across the searched band. It is a quality
+        diagnostic for screening weak signals. ``edge_peak`` marks
+        a peak at either search boundary. ``height_resolution_m`` is
+        the nominal one-cycle spacing ``wavelength / (2 * span(sin(e)))``,
+        which may be much larger than the grid step.
+
+        The reported height is antenna-to-reflector distance. Retrieving
+        sea level or snow depth requires a reference height. The input
+        angles are used as supplied, without a refraction correction.
 
     Raises
     ------
@@ -289,9 +337,21 @@ def snr_to_sea_height(
     if f_max > np.finfo(float).max / (4 * np.pi) or f_min == f_max:
         raise ValueError("height_search_m and wavelength_m must give distinct finite frequencies")
 
-    residual, x, valid, scale = _detrend(snr_db, elevation_rad, detrend_order, 8)
+    residual, x, valid, scale = _detrend(
+        snr_db, elevation_rad, detrend_order, 8, linearize, detrend_axis
+    )
+    if spectrum_elevation_rad is not None:
+        limits = np.asarray(spectrum_elevation_rad, dtype=float)
+        if limits.shape != (2,) or not -np.pi / 2 <= limits[0] < limits[1] <= np.pi / 2:
+            raise ValueError("spectrum_elevation_rad must increase within [-pi/2, pi/2]")
+        lo, hi = np.sin(limits)
+        band = (x >= lo) & (x <= hi)
+        valid[np.flatnonzero(valid)] = band
+        x = x[band]
+        if x.size < 8 or not np.ptp(x):
+            raise ValueError("spectrum requires 8 finite pairs spanning distinct elevations")
     y = residual[valid]
-    if np.max(np.abs(y)) <= 32.0 * np.finfo(float).eps * scale:
+    if np.ptp(y) <= 32.0 * np.finfo(float).eps * scale:
         raise ValueError("no residual oscillation after detrending SNR")
 
     freqs = np.linspace(f_min, f_max, int(n_freqs))
@@ -301,12 +361,20 @@ def snr_to_sea_height(
     peak_idx = int(np.argmax(power))
     peak_freq = float(freqs[peak_idx])
     height_m = peak_freq * wavelength_m / 2.0
+    amplitude = 2.0 * np.sqrt(power / x.size)
     return {
         "height_m": height_m,
         "peak_power": float(power[peak_idx]),
         "frequencies_per_sin_elev": freqs,
         "power": power,
         "detrended": residual,
+        "spectrum_mask": valid,
+        "n_samples": x.size,
+        "amplitude": amplitude,
+        "peak_amplitude": float(amplitude[peak_idx]),
+        "peak_to_noise": float(amplitude[peak_idx] / amplitude.mean()),
+        "edge_peak": peak_idx in (0, freqs.size - 1),
+        "height_resolution_m": float(wavelength_m / (2 * np.ptp(x))),
     }
 
 

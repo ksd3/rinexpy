@@ -193,3 +193,76 @@ def test_periodic_grid_nodes_and_exact_aliases():
     assert (power >= 0).all()
     np.testing.assert_allclose(power[[24, 232, 280, 488]], 32.0, atol=2e-12)
     np.testing.assert_allclose(power[[0, 256, 512]], 0.0, atol=2e-12)
+
+
+def test_linear_amplitude_fit_and_spectral_window_on_original_indices():
+    # The direct signal extends above the elevation mask of the spectral
+    # fit. The published GNSS-IR workflow fits it before trimming.
+    degrees = np.linspace(5, 30, 251)
+    elev = np.deg2rad(degrees)
+    wave = 299_792_458.0 / 1_227_600_000.0
+    trend = 100 + 8 * degrees - 0.1 * degrees**2
+    theta = 4 * np.pi * 1.7 * np.sin(elev) / wave + 0.3
+    amplitude = trend + 12.0 * np.cos(theta)
+    snr_db = 20 * np.log10(amplitude)
+    snr_db[[16, 72, 215]] = np.nan
+    elev[11] = np.nan
+    valid = np.isfinite(snr_db) & np.isfinite(elev)
+    expected_mask = valid & (degrees <= 25)
+    direct = np.polyval(np.polyfit(degrees[valid], amplitude[valid], 4), degrees)
+    expected_residual = amplitude - direct
+    expected_residual[~valid] = np.nan
+    out = snr_to_sea_height(
+        snr_db,
+        elev,
+        wavelength_m=wave,
+        linearize=True,
+        detrend_axis="elevation",
+        spectrum_elevation_rad=tuple(np.deg2rad([5, 25])),
+        height_search_m=(0.5, 8),
+        n_freqs=1501,
+    )
+    np.testing.assert_allclose(out["detrended"], expected_residual, atol=2e-12)
+    np.testing.assert_array_equal(out["spectrum_mask"], expected_mask)
+    assert out["n_samples"] == expected_mask.sum()
+    assert out["height_m"] == approx(1.7, abs=0.025)
+    assert out["peak_amplitude"] == approx(12.0, rel=0.15)
+    assert out["peak_to_noise"] == approx(out["amplitude"].max() / out["amplitude"].mean())
+    assert not out["edge_peak"]
+    assert out["height_resolution_m"] == approx(wave / (2 * np.ptp(np.sin(elev[expected_mask]))))
+    np.testing.assert_allclose(out["amplitude"], 2 * np.sqrt(out["power"] / expected_mask.sum()))
+    np.testing.assert_allclose(
+        detrend_snr(snr_db, elev, linearize=True, detrend_axis="elevation"),
+        out["detrended"],
+    )
+
+
+def test_linearize_is_opt_in_and_boundary_peak_is_flagged():
+    x = np.arange(256) / 512
+    linear = 80.0 + 2.0 * np.cos(2 * np.pi * 16 * x)
+    snr = 20.0 * np.log10(linear)
+    elev = np.arcsin(x)
+    options = {"wavelength_m": 0.25, "height_search_m": (2.0, 4.0), "detrend_order": 0}
+    raw = snr_to_sea_height(linear, elev, **options)
+    converted = snr_to_sea_height(snr, elev, linearize=True, **options)
+    np.testing.assert_allclose(raw["power"], converted["power"], atol=1e-11)
+    assert raw["height_m"] == approx(2.0)
+    assert raw["peak_amplitude"] == approx(2.0)
+    assert raw["edge_peak"] is True
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"linearize": "False"},
+        {"detrend_axis": "time"},
+        {"spectrum_elevation_rad": (0.5, 0.2)},
+        {"spectrum_elevation_rad": (5, 25)},
+        {"spectrum_elevation_rad": (0.1, np.nan)},
+        {"spectrum_elevation_rad": (0.02, 0.0874)},
+    ],
+)
+def test_invalid_amplitude_and_window_settings(kwargs):
+    elev = np.deg2rad(np.linspace(5, 30, 251))
+    with pytest.raises(ValueError):
+        snr_to_sea_height(_synth_snr(elev, 2.0), elev, wavelength_m=_LAMBDA_L1, **kwargs)
