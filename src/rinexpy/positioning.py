@@ -903,6 +903,8 @@ def ppp_solve_static_batch_with_ar(
     sigma_nl_cycles: float = 0.15,
     max_iter: int = 10,
     tol: float = 1e-3,
+    slip_mask: ArrayLike | None = None,
+    split_on_gaps: bool = False,
 ) -> dict:
     """Closed-loop static PPP with integer ambiguity resolution.
 
@@ -910,7 +912,7 @@ def ppp_solve_static_batch_with_ar(
 
     1. Float solve via :func:`ppp_solve_static_batch` using the iono-free
        code + phase observations.
-    2. For each SV, attempt
+    2. For each SV or uninterrupted tracking arc, attempt
        :func:`rinexpy.multifreq.fix_iono_free_ambiguity` on the raw L1/L2
        code + phase observations using the float iono-free ambiguity
        from step 1.
@@ -919,13 +921,14 @@ def ppp_solve_static_batch_with_ar(
        observation rows (sigma 1 mm). Ambiguities that didn't fix stay
        as float unknowns.
 
-    Returns the float solution AND the AR-improved solution alongside
-    a per-SV fixed-mask, so callers can compare and decide which to use.
+    Keep both the float and constrained fits for comparison. An accepted
+    integer hypothesis can be wrong, especially on short or noisy arcs.
+    Use bias-corrected observations for meaningful integer tests.
 
     Parameters
     ----------
     pr_if, phase_if, sv_ecef, sat_clock_s, tropo, initial_position,
-    sigma_code, sigma_phase, max_iter, tol:
+    sigma_code, sigma_phase, max_iter, tol, slip_mask, split_on_gaps:
         As for :func:`ppp_solve_static_batch`.
     p1_m, p2_m, phi1_cycles, phi2_cycles:
         ``(n_epoch, n_sv)`` raw L1 / L2 code (m) and phase (cycles).
@@ -943,8 +946,11 @@ def ppp_solve_static_batch_with_ar(
            "n1_per_sv": ndarray[int|nan] of shape (n_sv,),
            "n2_per_sv": ndarray[int|nan] of shape (n_sv,),
            "ar_applied": bool}``.
-        If no SVs got fixed, ``fixed`` is the float solution and
-        ``ar_applied`` is False.
+        If no ambiguities were fixed, ``fixed`` is the float solution and
+        ``ar_applied`` is False. With either arc option, ``fixed_arc_mask``,
+        ``n1_per_arc`` and ``n2_per_arc`` follow the same arc order as
+        ``float["arc_ambiguities_m"]``. Per-SV arrays then summarize the
+        last usable arc, even if an earlier arc had a successful fix.
     """
     from .multifreq import fix_iono_free_ambiguity
 
@@ -952,68 +958,76 @@ def ppp_solve_static_batch_with_ar(
     raw = [np.asarray(x, dtype=float) for x in (p1_m, p2_m, phi1_cycles, phi2_cycles)]
     if any(x.shape != shape for x in raw):
         raise ValueError("raw code and phase arrays must match pr_if shape")
-    p1_m, p2_m, phi1_cycles, phi2_cycles = raw
-
     float_sol = ppp_solve_static_batch(
         pr_if, phase_if, sv_ecef, sat_clock_s,
         tropo=tropo,
         initial_position=initial_position,
         sigma_code=sigma_code, sigma_phase=sigma_phase,
         max_iter=max_iter, tol=tol,
+        slip_mask=slip_mask, split_on_gaps=split_on_gaps,
     )
 
     n_sv = shape[1]
-    fixed_mask = np.zeros(n_sv, dtype=bool)
-    fixed_ambig = np.full(n_sv, np.nan)
-    n1_arr = np.full(n_sv, np.nan)
-    n2_arr = np.full(n_sv, np.nan)
-    for j in range(n_sv):
-        if not np.isfinite(float_sol["ambiguities_m"][j]):
+    segmented = "arc_id" in float_sol
+    ambiguities = float_sol["arc_ambiguities_m"] if segmented else float_sol["ambiguities_m"]
+    fixed_mask = np.zeros(ambiguities.size, dtype=bool)
+    n1_arr = np.full(ambiguities.size, np.nan)
+    n2_arr = np.full(ambiguities.size, np.nan)
+    constraints: dict[int, float] = {}
+
+    for group, ambiguity in enumerate(ambiguities):
+        if not np.isfinite(ambiguity):
             continue
+        if segmented:
+            j = float_sol["arc_sv_index"][group]
+            span = slice(float_sol["arc_start_index"][group], float_sol["arc_stop_index"][group])
+            keep = float_sol["arc_id"][span, j] == group
+            # Omit missing phase or product rows inside the original arc.
+            samples = [x[span, j][keep] for x in raw]
+        else:
+            samples = [x[:, group] for x in raw]
         ar = fix_iono_free_ambiguity(
-            p1_m[:, j], p2_m[:, j],
-            phi1_cycles[:, j], phi2_cycles[:, j],
-            float(float_sol["ambiguities_m"][j]),
+            samples[0], samples[1], samples[2], samples[3], float(ambiguity),
             sigma_wl_cycles=sigma_wl_cycles,
             sigma_nl_cycles=sigma_nl_cycles,
         )
         if ar["wl_fixed"] and ar["nl_fixed"] and ar["parity_ok"]:
-            fixed_mask[j] = True
-            fixed_ambig[j] = ar["fixed_iono_free_ambig_m"]
-            n1_arr[j] = ar["n1"]
-            n2_arr[j] = ar["n2"]
+            fixed_mask[group] = True
+            constraints[group] = ar["fixed_iono_free_ambig_m"]
+            n1_arr[group] = ar["n1"]
+            n2_arr[group] = ar["n2"]
 
-    if not fixed_mask.any():
-        return {
-            "float": float_sol,
-            "fixed": float_sol,
-            "fixed_ambig_mask": fixed_mask,
-            "n1_per_sv": n1_arr,
-            "n2_per_sv": n2_arr,
-            "ar_applied": False,
-        }
-
-    # Re-solve with fixed-ambiguity SVs held via tight pseudo-observation
-    # rows (sigma 1 mm). The float ambiguities for these SVs stay as
-    # unknowns but get pulled to the integer values by the pseudo-obs.
-    fixed_sol = _ppp_solve_static_batch_with_constraints(
-        pr_if, phase_if, sv_ecef, sat_clock_s,
-        tropo=tropo,
-        initial_position=float_sol["position"],
-        sigma_code=sigma_code, sigma_phase=sigma_phase,
-        ambig_constraints={
-            j: fixed_ambig[j] for j in range(n_sv) if fixed_mask[j]
-        },
-        max_iter=max_iter, tol=tol,
-    )
-    return {
+    fixed_sol = float_sol
+    if constraints:
+        fixed_sol = _ppp_solve_static_batch_with_constraints(
+            pr_if, phase_if, sv_ecef, sat_clock_s,
+            tropo=tropo, initial_position=float_sol["position"],
+            sigma_code=sigma_code, sigma_phase=sigma_phase,
+            ambig_constraints=constraints,
+            max_iter=max_iter, tol=tol,
+            slip_mask=slip_mask, split_on_gaps=split_on_gaps,
+        )
+    result = {
         "float": float_sol,
         "fixed": fixed_sol,
         "fixed_ambig_mask": fixed_mask,
         "n1_per_sv": n1_arr,
         "n2_per_sv": n2_arr,
-        "ar_applied": True,
+        "ar_applied": bool(constraints),
     }
+    if segmented:
+        last = np.full(n_sv, -1, dtype=np.intp)
+        np.maximum.at(last, float_sol["arc_sv_index"], np.arange(ambiguities.size))
+        # Append an explicit empty slot for untracked satellites.
+        result.update(
+            fixed_arc_mask=fixed_mask,
+            n1_per_arc=n1_arr,
+            n2_per_arc=n2_arr,
+            fixed_ambig_mask=np.append(fixed_mask, False)[last],
+            n1_per_sv=np.append(n1_arr, np.nan)[last],
+            n2_per_sv=np.append(n2_arr, np.nan)[last],
+        )
+    return result
 
 
 def _ppp_solve_static_batch_with_constraints(

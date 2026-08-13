@@ -174,6 +174,58 @@ def test_ar_rejects_misaligned_raw_signals():
         )
 
 
+def test_ar_resolves_different_integers_on_either_side_of_slips():
+    s = _make_static_session(sigma_code_m=0.0, sigma_phase_m=0.0)
+    slips = np.zeros(s["pr_if"].shape, dtype=bool)
+    n1 = np.broadcast_to(s["N1"], slips.shape).copy()
+    n2 = np.broadcast_to(s["N2"], slips.shape).copy()
+    for epoch, j, delta1, delta2 in [(10, 0, 15, -3), (38, 0, 17, 11), (38, 4, -4, 8)]:
+        n1[epoch:, j] += delta1
+        n2[epoch:, j] += delta2
+        slips[epoch, j] = True
+    s["phi1"] += n1 - s["N1"]
+    s["phi2"] += n2 - s["N2"]
+    phase = iono_free_phase(s["phi1"] * LAMBDA_L1, s["phi2"] * LAMBDA_L2)
+    phase[:, 3] = np.nan
+    phase[35:41, 4] = np.nan  # The flag in this column occurs in a data gap.
+    out = ppp_solve_static_batch_with_ar(
+        s["pr_if"], phase, s["sv_ecef"], s["sat_clock"],
+        p1_m=s["p1"], p2_m=s["p2"],
+        phi1_cycles=s["phi1"], phi2_cycles=s["phi2"],
+        tropo=s["tropo"], initial_position=tuple(s["truth_rx"]), slip_mask=slips,
+    )
+    assert out["ar_applied"]
+    k = out["float"]["arc_start_index"]
+    j = out["float"]["arc_sv_index"]
+    assert out["fixed_arc_mask"].sum() == len(k) == 10
+    np.testing.assert_array_equal(out["n1_per_arc"], n1[k, j])
+    np.testing.assert_array_equal(out["n2_per_arc"], n2[k, j])
+    assert not out["fixed_ambig_mask"][3]
+    assert np.isnan(out["n1_per_sv"][3])
+    assert out["n1_per_sv"][0] == n1[-1, 0]
+    assert out["n2_per_sv"][4] == n2[-1, 4]
+    np.testing.assert_array_equal(out["fixed"]["arc_id"], out["float"]["arc_id"])
+    np.testing.assert_allclose(out["fixed"]["phase_residuals"], 0.0, atol=1e-6)
+
+
+def test_ar_reports_an_unfixed_last_arc_without_losing_earlier_fix():
+    s = _make_static_session(sigma_code_m=0.0, sigma_phase_m=0.0)
+    s["phase_if"][39, 0] = np.nan
+    s["p1"][40:, 0] = np.nan
+    out = ppp_solve_static_batch_with_ar(
+        s["pr_if"], s["phase_if"], s["sv_ecef"], s["sat_clock"],
+        p1_m=s["p1"], p2_m=s["p2"],
+        phi1_cycles=s["phi1"], phi2_cycles=s["phi2"],
+        tropo=s["tropo"], initial_position=tuple(s["truth_rx"]), split_on_gaps=True,
+    )
+    assert out["ar_applied"]
+    np.testing.assert_array_equal(out["fixed_arc_mask"][:2], [True, False])
+    assert out["n1_per_arc"][0] == s["N1"][0]
+    assert np.isnan(out["n1_per_arc"][1])
+    assert np.isnan(out["n1_per_sv"][0])
+    assert not out["fixed_ambig_mask"][0]
+
+
 def test_ar_returns_per_sv_integer_arrays_with_nan_for_unfixed():
     """The n1_per_sv / n2_per_sv arrays have NaN at unfixed SVs."""
     s = _make_static_session(n_epoch=60, n_sv=6)
