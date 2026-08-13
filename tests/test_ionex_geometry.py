@@ -8,6 +8,14 @@ import pytest
 from rinexpy.ionex import pierce_point, pierce_point_ecef, slant_tec
 
 
+def test_zenith_keeps_exact_coordinates_for_interpolation_at_grid_nodes():
+    lat = np.array([30.0, 52.1, 0, -12.5, -87.5])
+    lon = np.array([17.7, -17.3, 0.1, -0.7, 177.5])
+    at_lat, at_lon = pierce_point(lat, lon, 130, 90)
+    np.testing.assert_equal(at_lat, lat)
+    np.testing.assert_equal(at_lon, lon)
+
+
 def test_cardinal_rays_crossing_the_antimeridian_and_poles():
     # Radius ratio 1/sqrt(2) and elevation 45 degrees give a shell
     # incidence angle of 30 degrees and a central angle of 15 degrees.

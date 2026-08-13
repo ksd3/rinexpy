@@ -693,7 +693,9 @@ def _pierce_angles(
 ) -> tuple[float, float] | tuple[np.ndarray, np.ndarray]:
     """Mask invalid paths and normalize east longitude to [-180, 180)."""
     lat = np.where(visible, latitude, np.nan)
-    lon = np.where(visible, (longitude + 180) % 360 - 180, np.nan)
+    canonical = (longitude >= -180) & (longitude < 180)
+    wrapped = np.where(canonical, longitude, (longitude + 180) % 360 - 180)
+    lon = np.where(visible, wrapped, np.nan)
     if lat.ndim == 0:
         return float(lat), float(lon)
     return lat, lon
@@ -759,7 +761,9 @@ def pierce_point(
         sin_lat, cos_lat = np.sin(phi), np.cos(phi)
         radial = up * cos_lat - north * sin_lat
         z = up * sin_lat + north * cos_lat
-        latitude = np.rad2deg(np.arctan2(z, np.hypot(radial, east)))
+        # At zenith the receiver may lie exactly on an available node
+        # beside a missing cell. Preserve that coordinate bit for bit.
+        latitude = np.where(el == 90, lat, np.rad2deg(np.arctan2(z, np.hypot(radial, east))))
         longitude = lon + np.rad2deg(np.arctan2(east, radial))
         return _pierce_angles(latitude, longitude, visible)
 
