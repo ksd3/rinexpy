@@ -553,6 +553,9 @@ def _bilinear_batch(
     return first * (1 - wy) + second * wy
 
 
+_NS_PER_DEGREE = 86400e9 / 360  # Mean solar rotation in IONEX equation 3.
+
+
 def _interp_batch(
     times: np.ndarray,
     lat: np.ndarray,
@@ -562,6 +565,7 @@ def _interp_batch(
     lon_deg: ArrayLike,
     epoch: datetime | np.datetime64 | ArrayLike,
     limit: float,
+    rotate: bool,
 ) -> float | np.ndarray:
     """Broadcast lazily and keep temporary arrays bounded even for full-day grids."""
     y = np.asarray(lat_deg, dtype=float)
@@ -581,10 +585,19 @@ def _interp_batch(
         for latitude, longitude, stamps, out in iterator:
             before, after, wt = _brackets(times, stamps)
             rows = _brackets(lat, latitude)
-            columns = _longitudes(lon, longitude, seam)
+            if rotate and wt.any():
+                # Only interior epochs have a nonzero shift. Substitute
+                # a valid epoch before differencing to avoid NaT overflow.
+                query = np.where(np.isfinite(wt), stamps, times[before])
+                x0 = longitude + (query - times[before]) / _NS_PER_DEGREE
+                x1 = longitude + (query - times[after]) / _NS_PER_DEGREE
+                columns = _longitudes(lon, x0, seam)
+                next_columns = _longitudes(lon, x1, seam)
+            else:
+                columns = next_columns = _longitudes(lon, longitude, seam)
             first = _bilinear_batch(values, before, rows, columns)
             if wt.any():
-                second = _bilinear_batch(values, after, rows, columns)
+                second = _bilinear_batch(values, after, rows, next_columns)
                 out[:] = first * (1 - wt) + second * wt
                 if math.isfinite(limit):
                     out[times[after] - times[before] > limit] = np.nan
@@ -600,6 +613,7 @@ def interp_tec(
     epoch: datetime | np.datetime64 | ArrayLike,
     *,
     max_gap_s: float | None = None,
+    rotate: bool = False,
 ) -> float | np.ndarray:
     """Bilinear spatial and linear temporal interpolation of vertical TEC.
 
@@ -620,6 +634,12 @@ def interp_tec(
         Maximum gap between maps in seconds. Default to the file's
         declared positive interval, with no limit for variable or unknown
         intervals. Use positive infinity to allow all gaps.
+    rotate:
+        Use rotated interpolation as in equation 3 of IONEX 1.0.
+        Evaluate each bracketing map at longitude shifted east by
+        15 degrees per hour from that map's epoch to the query epoch.
+        This approximates motion with the Sun. Both shifted positions
+        must be covered. The default uses fixed longitude (equation 2).
 
     Returns
     -------
@@ -635,6 +655,8 @@ def interp_tec(
 
     >>> interp_tec(ds, station_lats, station_lons, epochs[:, None])  # doctest: +SKIP
     """
+    if not isinstance(rotate, (bool, np.bool_)):
+        raise ValueError("rotate must be a Boolean")
     times, lat, lon, values = _tec_grid(ds)
     limit = _gap_limit_ns(ds, max_gap_s)
     if not (
@@ -642,7 +664,7 @@ def interp_tec(
         and isinstance(lon_deg, Real)
         and isinstance(epoch, (datetime, np.datetime64))
     ):
-        return _interp_batch(times, lat, lon, values, lat_deg, lon_deg, epoch, limit)
+        return _interp_batch(times, lat, lon, values, lat_deg, lon_deg, epoch, limit, rotate)
     target = _utc_ns(epoch)
     latitude, longitude = float(lat_deg), float(lon_deg)
     if (
@@ -658,13 +680,17 @@ def interp_tec(
     if times[after] - times[before] > limit:
         return math.nan
     row = _bracket(lat, latitude)
-    column = _longitude(lon, longitude)
-    if column is None:
+    if rotate and before != after:
+        column = _longitude(lon, longitude + (target - times[before]) / _NS_PER_DEGREE)
+        next_column = _longitude(lon, longitude + (target - times[after]) / _NS_PER_DEGREE)
+    else:
+        column = next_column = _longitude(lon, longitude)
+    if column is None or next_column is None:
         return math.nan
     first = _bilinear(values[before], row, column)
     if before == after:
         return first
-    second = _bilinear(values[after], row, column)
+    second = _bilinear(values[after], row, next_column)
     return first * (1 - weight) + second * weight
 
 

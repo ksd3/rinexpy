@@ -185,3 +185,42 @@ def test_batch_partial_grid_and_invalid_shapes():
     assert np.isnan(interp_tec(_read(_header()), ys, xs, T0)).all()
     with pytest.raises(ValueError):
         interp_tec(ds, [1, 2], [3, 4, 5], T0)
+
+
+def test_rotated_global_interpolation_tracks_a_moving_field_across_the_dateline():
+    # A field that moves west by 15 degrees per hour. After one hour
+    # each original extremum is exactly one grid cell farther west.
+    lon = np.arange(-180, 180, 15)
+    pattern = 15 + 8 * np.cos(np.deg2rad(lon))
+    times = [T0, T0 + np.timedelta64(2, "h")]
+    values = np.stack([pattern, np.roll(pattern, -2)])[:, None, :]
+    ds = _grid(values, lon=lon, lat=(0,), time=times)
+    expected = np.roll(pattern, -1)
+    rotated = interp_tec(ds, 0, lon, T1, rotate=True)
+    np.testing.assert_allclose(rotated, expected, rtol=0, atol=1e-13)
+    assert interp_tec(ds, 0, 165, T1, rotate=True) == pytest.approx(7.0)
+    assert interp_tec(ds, 0, 165, T1) > 7.1
+    targets = np.array([*times, np.datetime64("NaT")])[:, None]
+    exact = interp_tec(ds, 0, lon, targets, rotate=True)
+    np.testing.assert_equal(exact[:2], values[:, 0, :])
+    assert np.isnan(exact[-1]).all()
+
+
+def test_rotation_uses_each_maps_own_time_shift_and_requires_both_cells():
+    # 15 minutes after the first map, 45 minutes before the second.
+    # Required longitudes are +3.75 and -11.25 degrees respectively.
+    ds = _grid(
+        [[[np.nan, np.nan, 16]], [[20, np.nan, np.nan]]],
+        lat=(0,),
+        lon=(-11.25, 0, 3.75),
+    )
+    target = T0 + np.timedelta64(15, "m")
+    assert np.isnan(interp_tec(ds, 0, 0, target))
+    assert interp_tec(ds, 0, 0, target, rotate=True) == 17
+    values = interp_tec(ds, 0, [0, 0.01, -0.01], target, rotate=True)
+    np.testing.assert_equal(values, [17, np.nan, np.nan])
+    assert np.isnan(interp_tec(ds, 0, 0, target, rotate=True, max_gap_s=300))
+    ds.tec.values[1, 0, 0] = np.nan
+    assert np.isnan(interp_tec(ds, 0, 0, target, rotate=True))
+    with pytest.raises(ValueError, match="rotate"):
+        interp_tec(ds, 0, 0, target, rotate="false")

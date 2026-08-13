@@ -3,6 +3,7 @@
 Use a local IONEX product. For example, after caching a CODE daily map,
 
     uv run python benchmarks/bench_ionex.py /tmp/igs_real_cache/codg1330.18i
+    uv run --with scipy python benchmarks/bench_ionex.py codg1330.18i --compare-scipy
 
 All coordinates are sampled inside the declared extents. Input data are
 unchanged, so required missing cells and temporal gaps propagate as NaN.
@@ -34,6 +35,11 @@ def main() -> None:
     parser.add_argument("--queries", type=int, default=200_000)
     parser.add_argument("--repeat", type=int, default=5)
     parser.add_argument("--height", type=float, help="Select one layer in km for 3-D products")
+    parser.add_argument(
+        "--compare-scipy",
+        action="store_true",
+        help="Compare against a prepared RegularGridInterpolator",
+    )
     args = parser.parse_args()
     if args.queries < 1 or args.repeat < 1:
         parser.error("queries and repeat must be positive")
@@ -75,7 +81,33 @@ def main() -> None:
     slow = measure(f"{n:,} scalar queries", scalar, args.repeat)
     fast = measure(f"{n:,} paired queries", batch, args.repeat)
     print(f"{slow / fast:.1f}x versus the scalar loop")
-    measure(f"{args.queries:,} paired queries", lambda: interp_tec(ds, y, x, t), args.repeat)
+    elapsed = measure(
+        f"{args.queries:,} paired queries", lambda: interp_tec(ds, y, x, t), args.repeat
+    )
+    measure(
+        f"{args.queries:,} rotated queries",
+        lambda: interp_tec(ds, y, x, t, rotate=True),
+        args.repeat,
+    )
+    if args.compare_scipy:
+        from scipy import __version__
+        from scipy.interpolate import RegularGridInterpolator
+
+        # Leave interpolator construction and time conversion outside
+        # the reference timing. SciPy expects numeric time coordinates.
+        axis = (tt - tt[0]) / np.timedelta64(1, "s")
+        reference = RegularGridInterpolator((axis, yy, xx), ds.tec.values)
+        points = np.column_stack(((t - tt[0]) / np.timedelta64(1, "s"), y, x))
+        expected = reference(points)
+        actual = interp_tec(ds, y, x, t)
+        shared = np.isfinite(expected) & np.isfinite(actual)
+        # A missing neighbor with zero interpolation weight or a temporal
+        # gap can result in different availability. Report the overlap.
+        print(f"{shared.sum():,}/{len(points):,} queries finite in both implementations")
+        np.testing.assert_allclose(actual[shared], expected[shared], rtol=1e-12, atol=1e-12)
+        baseline = measure(f"SciPy {__version__} linear", lambda: reference(points), args.repeat)
+        if shared.all():
+            print(f"{baseline / elapsed:.2f}x versus SciPy for these fixed-longitude queries")
 
 
 if __name__ == "__main__":
