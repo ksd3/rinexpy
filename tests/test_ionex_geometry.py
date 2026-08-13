@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
 import numpy as np
 import pytest
 
-from rinexpy.ionex import pierce_point, pierce_point_ecef, slant_tec
+from rinexpy.ionex import interp_tec, ionospheric_delay, pierce_point, pierce_point_ecef, slant_tec
+
+from .test_ionex_grid import _fields, _header, _map, _read, _record, _row
 
 
 def test_zenith_keeps_exact_coordinates_for_interpolation_at_grid_nodes():
@@ -132,3 +136,32 @@ def test_ecef_invalid_segments_do_not_create_ghost_pierce_points():
     assert np.isnan(pierce_point_ecef([7100e3, 0, 0], satellites[0])).all()
     with pytest.raises(ValueError, match="dimension"):
         pierce_point_ecef([1, 2], satellites)
+
+
+def test_orekit_zenith_gps_l1_delay_reference():
+    # Independent published target in Orekit's GlobalIonosphereMapModelTest.testDelayAtIPP.
+    # https://github.com/CS-SI/Orekit/blob/develop/src/test/java/org/orekit/models/earth/ionosphere/GlobalIonosphereMapModelTest.java
+    # Only these two measured values from gpsg0150.19i contribute to the interpolation.
+    lon = (-130, -130, 0)
+    header = _header(
+        lat=(30, 30, 0), lon=lon, extra=_record("HGT1 / HGT2 / DHGT", _fields(350, 350, 0))
+    )
+    maps = _map(4, _row(30, [106], lon=lon, height=350))
+    maps += _map(5, _row(30, [92], lon=lon, height=350))
+    ds = _read(header + maps.replace("  2018     5    13", "  2019     1    15"))
+    lat, longitude = pierce_point(30, -130, 0, 90, height_km=ds.attrs["height_km"])
+    vertical = interp_tec(ds, lat, longitude, datetime(2019, 1, 15, 3, 43, 12))
+    assert vertical == pytest.approx(9.592, abs=1e-12)
+    delay = ionospheric_delay(slant_tec(vertical, 90))
+    assert isinstance(delay, float)
+    assert delay == pytest.approx(1.557, abs=0.0005)
+
+
+def test_first_order_delay_broadcasts_across_carrier_frequencies():
+    counts = np.array([[1], [10], [np.nan]])
+    frequencies = np.array([1_000_000_000, 2_000_000_000], dtype=np.int32)
+    result = ionospheric_delay(counts, frequencies)
+    np.testing.assert_allclose(result, [[0.403, 0.10075], [4.03, 1.0075], [np.nan, np.nan]])
+    for bad in [0, -1, True, np.nan, np.inf, [1e9, 0]]:
+        with pytest.raises(ValueError, match="frequency_hz"):
+            ionospheric_delay(20, bad)

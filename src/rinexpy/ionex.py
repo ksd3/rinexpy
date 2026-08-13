@@ -853,4 +853,36 @@ def slant_tec(
     return float(result) if result.ndim == 0 else result
 
 
-__all__ = ["interp_tec", "load_ionex", "pierce_point", "pierce_point_ecef", "slant_tec"]
+def ionospheric_delay(
+    slant_tec_tecu: ArrayLike,
+    frequency_hz: ArrayLike = 1575.42e6,
+) -> float | np.ndarray:
+    """Convert slant TEC to first-order code delay in meters.
+
+    For slant content ``S`` in TECU and positive carrier frequency ``f``
+    in Hz, the code delay is ``40.3e16 * S / f**2`` (ESA Navipedia,
+    *Ionospheric Delay*, equations 10-13). Subtract this delay from
+    a pseudorange. The corresponding carrier phase advance has opposite
+    sign, so add the same quantity to carrier phase expressed in meters.
+    Higher-order ionospheric terms are omitted.
+
+    The default frequency is GPS L1. Use :func:`slant_tec` to map vertical
+    TEC to the satellite path first. Both inputs follow NumPy broadcasting.
+    Scalar input returns a float.
+    """
+    frequency = np.asarray(frequency_hz)
+    if frequency.dtype.kind not in "iuf" or not (np.isfinite(frequency) & (frequency > 0)).all():
+        raise ValueError("frequency_hz must be positive and finite")
+    scale = 40.3e16 / np.square(frequency, dtype=float)
+    delay = np.asarray(slant_tec_tecu, dtype=float) * scale
+    return float(delay) if delay.ndim == 0 else delay
+
+
+__all__ = [
+    "interp_tec",
+    "ionospheric_delay",
+    "load_ionex",
+    "pierce_point",
+    "pierce_point_ecef",
+    "slant_tec",
+]

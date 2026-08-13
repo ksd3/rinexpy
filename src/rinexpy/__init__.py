@@ -67,7 +67,14 @@ from .headers import (
     rinexinfo,
 )
 from .interp import interpolate_sp3
-from .ionex import interp_tec, load_ionex, slant_tec
+from .ionex import (
+    interp_tec,
+    ionospheric_delay,
+    load_ionex,
+    pierce_point,
+    pierce_point_ecef,
+    slant_tec,
+)
 from .keplerian import keplerian2ecef
 from .lambda_ar import lambda_resolve
 from .met import load_met
@@ -109,6 +116,7 @@ __all__ = [
     "interpolate_clk",
     "interpolate_clocks",
     "interpolate_sp3",
+    "ionospheric_delay",
     "iter_nav4_records",
     "iter_obs3_epochs",
     "iter_obs_chunks",
@@ -137,6 +145,8 @@ __all__ = [
     "obstime3",
     "opener",
     "pcv_corrections_for_observations",
+    "pierce_point",
+    "pierce_point_ecef",
     "ppp_solve",
     "read_bsx",
     "receiver_antenna",
