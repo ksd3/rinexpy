@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from rinexpy.ionex import pierce_point, slant_tec
+from rinexpy.ionex import pierce_point, pierce_point_ecef, slant_tec
 
 
 def test_cardinal_rays_crossing_the_antimeridian_and_poles():
@@ -78,3 +78,49 @@ def test_reject_invalid_ionospheric_shell(geometry):
         pierce_point(0, 0, 0, 45, **geometry)
     with pytest.raises(ValueError):
         slant_tec(10, 45, **geometry)
+
+
+def test_direct_ecef_intersection_matches_independent_azimuth_elevation_rays():
+    rng = np.random.default_rng(487)
+    n = 1024
+    phi = rng.uniform(-np.pi / 2, np.pi / 2, (8, 1))
+    lam = rng.uniform(-np.pi, np.pi, (8, 1))
+    el = rng.uniform(0.001, np.pi / 2, (8, n))
+    az = rng.uniform(-np.pi, np.pi, (8, n))
+    east = np.stack((-np.sin(lam), np.cos(lam), np.zeros_like(lam)), axis=-1)
+    up = np.stack((np.cos(phi) * np.cos(lam), np.cos(phi) * np.sin(lam), np.sin(phi)), axis=-1)
+    north = np.cross(up, east)
+    direction = (
+        np.sin(el)[..., None] * up
+        + (np.cos(el) * np.cos(az))[..., None] * north
+        + (np.cos(el) * np.sin(az))[..., None] * east
+    )
+    receiver = (6371e3 - 2300) * up
+    satellite = receiver + 23e6 * direction
+    expected = pierce_point(
+        *map(np.rad2deg, (phi, lam, az, el)), station_height_km=-2.3, height_km=450
+    )
+    result = pierce_point_ecef(receiver, satellite, height_km=450)
+    np.testing.assert_allclose(result, expected, rtol=0, atol=2e-10)
+    assert result[0].shape == result[1].shape == (8, n)
+
+
+def test_ecef_invalid_segments_do_not_create_ghost_pierce_points():
+    receiver = [6371e3, 0, 0]
+    satellites = [
+        [26000e3, 0, 0],  # overhead
+        [6721e3, 0, 0],  # right on the 350 km shell
+        [6500e3, 0, 0],  # too low to intersect the shell
+        [-26000e3, 0, 0],  # far side of Earth
+        [6371e3, 26000e3, 0],  # tangent to the receiver's horizon
+        [np.nan, np.nan, np.nan],
+        receiver,
+    ]
+    lat, lon = pierce_point_ecef(receiver, satellites)
+    np.testing.assert_equal(lat[:2], 0)
+    np.testing.assert_equal(lon[:2], 0)
+    assert np.isnan(lat[2:]).all() and np.isnan(lon[2:]).all()
+    assert pierce_point_ecef(receiver, satellites[0]) == (0.0, 0.0)
+    assert np.isnan(pierce_point_ecef([7100e3, 0, 0], satellites[0])).all()
+    with pytest.raises(ValueError, match="dimension"):
+        pierce_point_ecef([1, 2], satellites)

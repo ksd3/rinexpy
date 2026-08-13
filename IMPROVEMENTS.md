@@ -82,6 +82,7 @@
 71. **Load ionosphere-map uncertainty and height layers.** `load_ionex(path, include_rms=True, include_height=True)` keeps aligned uncertainties and height maps. Three-dimensional products retain their height axis for layer selection. All 129,575 cells of 25 CODE RMS maps matched an independent row decoder. The 450 km shell height is now available for mapping.
 72. **Run precise positioning at the command line.** `rinexpy ppp OBS SP3 CLK` now estimates a static GPS position and receiver clock from local text or grouped NetCDF files. Optional receiver calibrations, antenna offsets, wet delay, phase wind-up and slip checks are available. A CEBR run with only the central-day orbit and clock files used 2,851 epochs. Adjacent products are needed to cover the remaining day boundary.
 73. **Locate ionospheric pierce points.** `ionex.pierce_point` maps station latitude and longitude and a grid of azimuths and elevations to a spherical shell. Set the radius and altitude to match the map or [reference model](https://files.igs.org/pub/data/format/igs_ssr_v1.pdf#page=21). Rays below or on the horizon have no reported intersection. A day of 86,400 directions took 10.6 ms.
+74. **Intersect satellite tracks with a TEC map.** `pierce_point_ecef` accepts station and satellite positions in metres and masks satellites below the spherical horizon or inside the chosen shell. On 3,072 real SP3 positions the 1,077 visible intersections agreed with an independent local angle calculation to within 6 × 10⁻¹⁴ degrees.
 
 ## Speedups and optimizations
 

@@ -764,6 +764,48 @@ def pierce_point(
         return _pierce_angles(latitude, longitude, visible)
 
 
+def pierce_point_ecef(
+    receiver_ecef_m: ArrayLike,
+    satellite_ecef_m: ArrayLike,
+    *,
+    height_km: float = 350.0,
+    earth_radius_km: float = 6371.0,
+) -> tuple[float, float] | tuple[np.ndarray, np.ndarray]:
+    """Find the pierce point directly from receiver and satellite positions.
+
+    The inputs are Earth-centered, Earth-fixed Cartesian positions in
+    meters, with shape ``(..., 3)``. Leading dimensions broadcast. For
+    example, use one receiver of shape ``(3,)`` and satellite positions
+    of shape ``(time, sv, 3)``. Convert SP3 positions from km to m first.
+
+    The returned geocentric latitude and east longitude are in degrees.
+    Longitude is in ``[-180, 180)``. A valid line of sight starts inside
+    the shell above the receiver's local spherical horizon and reaches
+    the shell. Other paths and missing positions yield NaN. The radius
+    and shell height parameters are in km, as in :func:`pierce_point`.
+    """
+    _radius_ratio(height_km, earth_radius_km, 0.0)
+    radius_m = 1000 * (float(earth_radius_km) + float(height_km))
+    receiver = np.asarray(receiver_ecef_m, dtype=float)
+    satellite = np.asarray(satellite_ecef_m, dtype=float)
+    if receiver.shape[-1:] != (3,) or satellite.shape[-1:] != (3,):
+        raise ValueError("ECEF positions must have a final dimension of three coordinates")
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        direction = satellite - receiver
+        # Solve |receiver + u * direction|² = radius². Use the positive
+        # root in a form that avoids subtracting nearly equal distances.
+        radial = np.einsum("...i,...i->...", receiver, direction)
+        norm2 = np.einsum("...i,...i->...", direction, direction)
+        delta = radius_m * radius_m - np.einsum("...i,...i->...", receiver, receiver)
+        fraction = delta / (radial + np.sqrt(radial * radial + norm2 * delta))
+        visible = (radial > 0) & (delta > 0) & (fraction > 0) & (fraction <= 1)
+        hit = receiver + fraction[..., None] * direction
+        x, y, z = np.moveaxis(hit, -1, 0)
+        latitude = np.rad2deg(np.arctan2(z, np.hypot(x, y)))
+        longitude = np.rad2deg(np.arctan2(y, x))
+        return _pierce_angles(latitude, longitude, visible)
+
+
 def slant_tec(
     vertical_tec_tecu: ArrayLike,
     el_deg: ArrayLike,
@@ -807,4 +849,4 @@ def slant_tec(
     return float(result) if result.ndim == 0 else result
 
 
-__all__ = ["interp_tec", "load_ionex", "pierce_point", "slant_tec"]
+__all__ = ["interp_tec", "load_ionex", "pierce_point", "pierce_point_ecef", "slant_tec"]
