@@ -1156,6 +1156,53 @@ def hatch_filter(
     return out
 
 
+def hatch_filter_divergence_free(
+    pr_m: np.ndarray,
+    phase1_m: np.ndarray,
+    phase2_m: np.ndarray,
+    *,
+    f1: float = _F_L1,
+    f2: float = _F_L2,
+    window: int = 100,
+    slips: np.ndarray | None = None,
+) -> np.ndarray:
+    """Smooth primary code with two phases that track its ionospheric drift.
+
+    A changing ionosphere delays code and advances phase. The ordinary
+    single-carrier Hatch filter can therefore develop a bias that increases
+    with its window. Here the propagation phase is
+
+    ``L1 + 2 * (L1 - L2) / ((f1 / f2)**2 - 1)``.
+
+    This has the same first-order ionospheric delay as the primary code.
+    The smoothed code retains that delay and still needs an ionospheric
+    correction for positioning. Closely spaced frequencies amplify phase
+    noise in this combination.
+
+    Pass aligned one-dimensional pseudorange at ``f1`` and carrier phases at
+    ``f1`` and ``f2``, all in meters. Multiply cycles by each carrier's wavelength
+    first. Frequencies are in Hz and default to GPS L1 and L2. To smooth
+    secondary code, reverse both the phases and the frequencies.
+
+    Returns a series in meters. As in :func:`hatch_filter`, ``window`` is the
+    maximum number of epochs. Flag cycle slips on either phase and breaks
+    in tracking with ``slips`` to restart at the current raw code. A nonfinite
+    sample in any series yields NaN and resets the next valid sample.
+
+    References
+    ----------
+    ESA Navipedia, "Code-Carrier Divergence Effect", equations 7 and 8.
+    https://gssc.esa.int/navipedia/index.php/Code-Carrier_Divergence_Effect
+    """
+    weight = _divergence_weight(f1, f2)
+    code, first, second = _series(pr_m, phase1_m, phase2_m)
+    with np.errstate(invalid="ignore"):
+        propagation = first - second
+        propagation *= weight
+        propagation += first
+    return hatch_filter(code, propagation, window=window, slips=slips)
+
+
 def _apply_jumps(phase: np.ndarray, events: np.ndarray, jumps: np.ndarray) -> np.ndarray:
     """Subtract cumulative integer corrections, writing each epoch once."""
     if not jumps.any():
@@ -1350,6 +1397,7 @@ __all__ = [
     "detect_slips_mw_adaptive",
     "detect_slips_phase_only",
     "hatch_filter",
+    "hatch_filter_divergence_free",
     "mp1",
     "mp2",
     "multipath_rms",

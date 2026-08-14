@@ -89,6 +89,7 @@ from .obs2 import obstime2, rinexobs2
 from .obs3 import obstime3, rinexobs3
 from .positioning import spp_solve
 from .ppp import ppp_solve
+from .qc import code_multipath, detect_slips, hatch_filter, hatch_filter_divergence_free
 from .sinex import load_sinex, sinex_position
 from .sp3 import load_sp3, stitch_sp3, write_sp3
 from .spp import gps_transmit_states, spp_from_rinex
@@ -104,6 +105,8 @@ __all__ = [
     "apply_antex_pcv",
     "batch_convert",
     "broadcast_state",
+    "code_multipath",
+    "detect_slips",
     "find_antenna",
     "get_bias",
     "gettime",
@@ -114,6 +117,8 @@ __all__ = [
     "gps_transmit_states",
     "gpst_to_utc",
     "gpt2w",
+    "hatch_filter",
+    "hatch_filter_divergence_free",
     "interp_eop",
     "interp_tec",
     "interpolate_clk",

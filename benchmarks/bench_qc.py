@@ -44,6 +44,10 @@ def _synthetic(n: int, spacing: int, runs: int) -> None:
     truth2 = rho / (299_792_458 / 1227.6e6)
     l1 = truth1 + 4 * jumps
     l2 = truth2 - 2 * jumps
+    delay = 4.0 + np.sin(0.002 * t)
+    dispersive_code = rho + delay
+    phase1 = l1 * (299_792_458 / 1575.42e6) - delay
+    phase2 = l2 * (299_792_458 / 1227.6e6) - delay * (1575.42 / 1227.6) ** 2
     print(f"{n:,} epochs, {flags.sum():,} injected slips")
 
     def single():
@@ -55,18 +59,28 @@ def _synthetic(n: int, spacing: int, runs: int) -> None:
     def hatch():
         return qc.hatch_filter(code, rho, slips=flags)
 
+    def divergence_free():
+        return qc.hatch_filter_divergence_free(dispersive_code, phase1, phase2, slips=flags)
+
     def multipath():
         return qc.multipath_rms(code - rho + 123 * jumps, slips=flags)
 
     np.testing.assert_allclose(single(), phase, rtol=0, atol=1e-7)
     np.testing.assert_allclose(dual(), (truth1, truth2), rtol=0, atol=1e-7)
+    has_two_phase = hasattr(qc, "hatch_filter_divergence_free")
+    if has_two_phase:
+        np.testing.assert_allclose(divergence_free(), dispersive_code, rtol=0, atol=1e-6)
     _measure("single repair", single, runs)
     _measure("dual repair", dual, runs)
     _measure("multipath RMS", multipath, runs)
     if qc._native.have_hatch_filter():
         _measure("Hatch (native)", hatch, runs)
+        if has_two_phase:
+            _measure("Two-phase Hatch (native)", divergence_free, runs)
     with patch.object(qc._native, "have_hatch_filter", new=lambda: False):
         _measure("Hatch (Python)", hatch, runs)
+        if has_two_phase:
+            _measure("Two-phase Hatch (Python)", divergence_free, runs)
 
 
 def _real(path: Path, runs: int) -> None:

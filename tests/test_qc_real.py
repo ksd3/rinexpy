@@ -20,6 +20,7 @@ from rinexpy.qc import (
     detect_slips_geometry_free,
     detect_slips_mw,
     hatch_filter,
+    hatch_filter_divergence_free,
     mp1,
     multipath_rms,
 )
@@ -131,6 +132,24 @@ def test_real_hatch_filter_smooths_real_pr(ceda_obs):
     assert np.all(np.isfinite(smoothed))
     # Bias between smoothed and raw stays bounded over the short arc.
     assert np.max(np.abs(smoothed - pr)) < 50.0
+
+
+def test_real_galileo_divergence_correction_matches_geometry_free_drift(ceda_obs):
+    sv, start, end = _longest_contiguous_arc(ceda_obs, "L1C", "L5Q", "C1C")
+    segment = ceda_obs.sel(sv=sv).isel(time=slice(start, end))
+    first = segment.L1C.values * _LAMBDA_E1
+    second = segment.L5Q.values * _LAMBDA_E5A
+    code = segment.C1C.values
+    single = hatch_filter(code, first, window=len(code))
+    dual = hatch_filter_divergence_free(
+        code, first, second, window=len(code), f1=_F_E1, f2=_F_E5A
+    )
+    # Throughout the window ramp the difference must track the weighted
+    # geometry-free phase minus its cumulative mean, even on noisy data.
+    gf = first - second
+    drift = gf - np.cumsum(gf) / np.arange(1, len(code) + 1)
+    expected = 2 * drift / ((_F_E1 / _F_E5A) ** 2 - 1)
+    np.testing.assert_allclose(dual - single, expected, rtol=0, atol=5e-7)
 
 
 def test_real_multipath_first_diff_in_noise_band(ceda_obs):
