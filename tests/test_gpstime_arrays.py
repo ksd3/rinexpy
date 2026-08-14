@@ -117,3 +117,30 @@ def test_new_leap_table_entry_updates_both_axes(monkeypatch):
     assert gps.gpst_to_utc(old + np.timedelta64(1, "s")) == np.datetime64(boundary)
     with pytest.raises(ValueError, match="leap second"):
         gps.gpst_to_utc(old)
+
+
+def test_nominal_orbit_epochs_agree_at_irn_and_bdt_origins():
+    # RINEX 4.02 4.1.4-6. NavIC shares the first GPS week rollover
+    # instant. BDT started at the beginning of 2006 UTC.
+    irn = np.datetime64("1999-08-22T00:00:00", "ns")
+    start = np.datetime64("1999-08-21T23:59:47", "ns")
+    for scale in ("GPS", "G", "GPST", "GAL", "QZS", "IRN", "", None):
+        assert gps._nominal_gpst(irn, scale) == gps.utc_to_gpst(start)
+    bdt = np.array([["2006-01-01", "NaT", "2024-04-09T00:00:00.123456789"]], dtype="datetime64[ns]")
+    result = gps._nominal_gpst(bdt, "BDT")
+    np.testing.assert_array_equal(result, bdt + np.timedelta64(14, "s"))
+    assert result[0, 0] == gps.utc_to_gpst(bdt[0, 0])
+
+
+def test_nominal_glonass_grid_crosses_leap_seconds_and_rejects_wrapping():
+    times = np.array(["2016-12-31T23:59:59.001", "2017-01-01T00:00:00.002"], dtype="datetime64[ns]")
+    for system in ("GLO", "utc "):
+        np.testing.assert_array_equal(
+            gps._nominal_gpst(times, system), times + np.array([17, 18], dtype="timedelta64[s]")
+        )
+    with pytest.raises(ValueError, match="unsupported"):
+        gps._nominal_gpst(times, "MIXED")
+    with pytest.raises(ValueError, match="outside"):
+        gps._nominal_gpst(np.datetime64("2262-04-11T23:47:16.854775807"), "BDT")
+    with pytest.raises(ValueError, match="represented"):
+        gps._nominal_gpst(np.datetime64("2500-01-01"), "GPS")

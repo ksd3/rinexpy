@@ -203,6 +203,32 @@ def gpst_to_utc(
     return _calendar_conversion(times, to_utc=True, leap_second=leap_second)
 
 
+def _nominal_gpst(times: datetime | ArrayLike, time_system: str | None) -> np.ndarray:
+    """Align RINEX calendar labels for orbit geometry on a nominal GPS grid.
+
+    RINEX 4.02 section 4.1 defines the integer-second relationships.
+    Reported GLO epochs follow UTC, including its leap seconds. BDT
+    trails GPS by 14 s. NavIC time started 13 s ahead of UTC in 1999,
+    matching GPS at that epoch and subsequently. GAL, QZS and IRN
+    therefore share the GPS integer offset. Unlabelled input assumes GPS.
+
+    This deliberately omits sub-microsecond system-time corrections.
+    Keep the native time scale for evaluating broadcast clock polynomials.
+    """
+    scale = (time_system or "").strip().upper()
+    if scale in ("UTC", "GLO"):
+        return np.asarray(utc_to_gpst(times))
+    if scale not in ("", "GPS", "GPST", "G", "GAL", "QZS", "IRN", "BDT"):
+        raise ValueError(f"unsupported orbit time system {time_system!r}")
+    stamps = _datetime_ns(times, utc=False)
+    values = stamps.view("datetime64[ns]")
+    if scale == "BDT":
+        if (stamps > np.iinfo(np.int64).max - 14_000_000_000).any():
+            raise ValueError("GPST result outside datetime64[ns] range")
+        return np.asarray(values + np.timedelta64(14, "s"))
+    return values
+
+
 def leap_seconds_at(t: datetime) -> int:
     """Return TAI-UTC in seconds for UTC datetime ``t``.
 
