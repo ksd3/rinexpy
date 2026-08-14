@@ -67,6 +67,11 @@ def fetch_sourcetable(
         ``CAS;`` (caster) and ``NET;`` (network) lines come back with
         ``type`` set to ``"CAS"`` / ``"NET"`` and the raw fields under
         ``raw``.
+
+    Raises
+    ------
+    ConnectionError
+        The caster rejected the request or closed before the end marker.
     """
     sock = _open_connection(host, port, timeout=timeout)
     request = (
@@ -83,8 +88,22 @@ def fetch_sourcetable(
     finally:
         sock.close()
 
-    body = b"".join(chunks).decode("ascii", errors="ignore")
-    return _parse_sourcetable(body)
+    return _checked_sourcetable(b"".join(chunks))
+
+
+def _checked_sourcetable(response: bytes) -> list[dict]:
+    """Distinguish an empty but complete table from a failed connection."""
+    first, _, body = response.partition(b"\n")
+    status = first.split(maxsplit=2)
+    if (
+        len(status) < 2
+        or status[0] not in (b"SOURCETABLE", b"HTTP/1.0", b"HTTP/1.1")
+        or status[1] != b"200"
+    ):
+        raise ConnectionError(f"NTRIP caster rejected sourcetable request: {first[:80]!r}")
+    if b"ENDSOURCETABLE" not in body.splitlines():
+        raise ConnectionError("incomplete NTRIP response, missing ENDSOURCETABLE")
+    return _parse_sourcetable(body.decode("utf-8", errors="replace"))
 
 
 def _parse_sourcetable(text: str) -> list[dict]:
@@ -243,7 +262,7 @@ async def afetch_sourcetable(
             await writer.wait_closed()
         except (asyncio.CancelledError, OSError):
             pass
-    return _parse_sourcetable(body.decode("ascii", errors="ignore"))
+    return _checked_sourcetable(body)
 
 
 async def astream(

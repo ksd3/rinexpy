@@ -9,35 +9,24 @@ some mountpoints accept. We don't pull RTCM data here because that
 would tie this test to a particular mountpoint's availability; just
 the sourcetable parse is enough to exercise the live NTRIP read path.
 
-Marked at a 10-second socket timeout and skips gracefully on any
+Uses a 15-second socket timeout and skips gracefully on any
 network failure so CI without internet just skips this test.
 """
 
 from __future__ import annotations
-
-import socket
 
 import pytest
 
 from rinexpy.ntrip import fetch_sourcetable
 
 
-def _network_ok() -> bool:
-    try:
-        s = socket.create_connection(("rtk2go.com", 2101), timeout=5)
-    except (OSError, socket.timeout):
-        return False
-    s.close()
-    return True
-
-
 @pytest.fixture(scope="module")
 def sourcetable():
-    if not _network_ok():
-        pytest.skip("rtk2go.com:2101 unreachable; skip live NTRIP test")
+    # Avoid opening an extra connection with no request just to probe
+    # availability. Only network errors should skip the live checks.
     try:
         return fetch_sourcetable("rtk2go.com", port=2101, timeout=15.0)
-    except Exception as e:
+    except OSError as e:
         pytest.skip(f"sourcetable fetch failed: {e}")
 
 
