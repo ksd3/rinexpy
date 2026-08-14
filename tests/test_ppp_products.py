@@ -446,3 +446,44 @@ def test_reject_invalid_elevation_mask(mask):
     obs, sp3, clk, _ = _synth_session(n_epochs=12)
     with pytest.raises(ValueError, match="elevation_mask"):
         ppp_solve(obs, sp3, clk, elevation_mask_deg=mask)
+
+
+def test_transmission_in_middle_of_one_second_orbit_stays_in_bounds():
+    from rinexpy.kalman import StaticPPPFilter
+    from rinexpy.ppp import _aligned_products, _transmit_positions
+
+    _, orbit, _, rx = _synth_session(n_epochs=10)
+    orbit = orbit.isel(time=slice(0, 3), sv=[0]).copy(deep=True)
+    origin = np.datetime64("2024-05-01T00:00:00", "ns")
+    orbit["time"] = origin + np.array([-500, 0, 500], dtype="timedelta64[ms]")
+    position = np.array([[19463251.0, 11397522.0, 14589000.0]])
+    velocity = np.array([[-2025.0, 635.0, 2134.0]])
+    accel = np.array([[0.125, 0.125, -0.375]])
+    t = np.array([-0.5, 0, 0.5])[:, None, None]
+    orbit.position.values[:] = position + t * velocity + t * t * accel / 2
+    times = origin + np.array([-300, 0, 300], dtype="timedelta64[ms]")
+    results = list(
+        _aligned_products(
+            orbit,
+            None,
+            times,
+            ["G01"],
+            1,
+            None,
+            None,
+            None,
+            receiver=StaticPPPFilter(1, tuple(rx)),
+            light_time=True,
+            relativity=False,
+        )
+    )
+    assert len(results) == 3
+    for k, _, observed, _ in results:
+        dt = (times[k] - origin) / np.timedelta64(1, "s")
+        expected, _ = _transmit_positions(
+            rx,
+            position + dt * velocity + dt**2 * accel / 2,
+            velocity + dt * accel,
+            accel,
+        )
+        np.testing.assert_allclose(observed, expected, atol=1e-7, rtol=0)

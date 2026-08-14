@@ -187,8 +187,12 @@ def _aligned_products(
             # Three orbit evaluations per epoch for *all* satellites,
             # instead of repeatedly interpolating every satellite per SV.
             # Prefer a backwards stencil as signal emission precedes arrival.
-            direction = np.where(epochs - np.timedelta64(1, "s") >= t[0], -1, 1)
-            step = (direction * 500).astype("timedelta64[ms]")
+            # With one to two seconds of data, a full second need not
+            # fit on either side. Halve the stencil for these short arcs.
+            step_ms = 250 if t[-1] - t[0] < np.timedelta64(2, "s") else 500
+            room = np.timedelta64(2 * step_ms, "ms")
+            direction = np.where(epochs - room >= t[0], -1, 1)
+            step = (direction * step_ms).astype("timedelta64[ms]")
             half = interpolate_sp3(
                 orbit, epochs + step, extrapolate=False, max_gap=max_orbit_gap
             ).position.values
@@ -196,7 +200,8 @@ def _aligned_products(
                 orbit, epochs + 2 * step, extrapolate=False, max_gap=max_orbit_gap
             ).position.values
             velocity = (4 * (half - pos) - (full - pos)) * direction[:, None, None]
-            acceleration = 4 * ((full - half) - (half - pos))
+            velocity *= 500 / step_ms
+            acceleration = (1000 / step_ms) ** 2 * ((full - half) - (half - pos))
 
         for i, k in enumerate(indices):
             epoch = _as_datetime(epochs[i])
