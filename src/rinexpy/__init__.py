@@ -57,6 +57,7 @@ from .clk import interpolate_clk, interpolate_clocks, load_clk, stitch_clk
 from .dcb import BiasIndex, get_bias, read_bsx
 from .eop import interp_eop, load_eop
 from .glonass import glonass_channels, glonass_dual_phase
+from .gnssr import reflector_heights, snr_to_sea_height
 from .gpstime import gpst_to_utc, utc_to_gpst
 from .gpt2w import gpt2w, load_gpt2w_grid
 from .headers import (
@@ -159,6 +160,7 @@ __all__ = [
     "read_bsx",
     "receiver_antenna",
     "receiver_offset_enu",
+    "reflector_heights",
     "rinexheader",
     "rinexinfo",
     "rinexnav",
@@ -171,6 +173,7 @@ __all__ = [
     "roti",
     "sinex_position",
     "slant_tec",
+    "snr_to_sea_height",
     "spp_from_rinex",
     "spp_solve",
     "stitch_clk",

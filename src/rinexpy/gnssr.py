@@ -17,8 +17,9 @@ Functions in this module:
 
 - :func:`detrend_snr` removes the direct-signal SNR trend (low-order
   polynomial in ``sin(elevation)``).
-- :func:`snr_to_sea_height` runs the full retrieval pipeline and returns
-  the reflector height.
+- :func:`snr_to_sea_height` estimates height from one arc.
+- :func:`reflector_heights` processes rising and setting arcs across a
+  RINEX observation session.
 
 References
 ----------
@@ -34,19 +35,43 @@ References
 
 from __future__ import annotations
 
+import re
+from collections.abc import Iterator
 from functools import lru_cache
 from math import comb
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
+import xarray as xr
+
+from ._signals import _frequencies, epoch_steps
+from .glonass import _slot_assignments
 
 _DetrendAxis = Literal["sin", "elevation"]
+
+
+class _UnusableArc(ValueError):
+    """A data-quality rejection confined to one track."""
 
 
 def _as_vector(values: np.ndarray) -> np.ndarray:
     if np.ma.isMaskedArray(values):
         return np.ma.asarray(values, dtype=float).filled(np.nan)
     return np.asarray(values, dtype=float)
+
+
+def _check_order(order: int) -> None:
+    if isinstance(order, bool) or not isinstance(order, (int, np.integer)) or order < 0:
+        raise ValueError("polynomial order must be a nonnegative integer")
+
+
+def _search_bounds(height_search_m: tuple[float, float], n_freqs: int) -> np.ndarray:
+    if isinstance(n_freqs, bool) or not isinstance(n_freqs, (int, np.integer)) or n_freqs < 2:
+        raise ValueError("n_freqs must be an integer of at least 2")
+    bounds = np.asarray(height_search_m, dtype=float)
+    if bounds.shape != (2,) or not np.isfinite(bounds).all() or not 0 <= bounds[0] < bounds[1]:
+        raise ValueError("height_search_m must be two finite heights with 0 <= min < max")
+    return bounds
 
 
 def _detrend(
@@ -62,8 +87,7 @@ def _detrend(
     elev = _as_vector(elevation_rad)
     if snr.shape != elev.shape or snr.ndim != 1:
         raise ValueError("snr_db and elevation_rad must be 1-D arrays of equal length")
-    if isinstance(order, bool) or not isinstance(order, (int, np.integer)) or order < 0:
-        raise ValueError("polynomial order must be a nonnegative integer")
+    _check_order(order)
     if detrend_axis not in ("sin", "elevation"):
         raise ValueError("detrend_axis must be 'sin' or 'elevation'")
     if not isinstance(linearize, (bool, np.bool_)):
@@ -71,14 +95,14 @@ def _detrend(
     valid = np.isfinite(snr) & np.isfinite(elev)
     needed = max(minimum, int(order) + 2)
     if np.count_nonzero(valid) < needed:
-        raise ValueError(f"need at least {needed} finite SNR/elevation pairs for a stable fit")
+        raise _UnusableArc(f"need at least {needed} finite SNR/elevation pairs for a stable fit")
     angles = elev[valid]
     if (np.abs(angles) > np.pi / 2 + 1e-7).any():
         raise ValueError("elevation_rad must be in radians between -pi/2 and pi/2")
     x = np.sin(angles)
     span = np.ptp(x)
     if not span:
-        raise ValueError("a reflector arc must span distinct elevations")
+        raise _UnusableArc("a reflector arc must span distinct elevations")
 
     # A narrow arc may have a large common offset. Fit in [-1, 1] to
     # condition the polynomial and check rank even with repeated angles.
@@ -90,12 +114,12 @@ def _detrend(
         with np.errstate(over="ignore", under="ignore"):
             centered = 10.0 ** (centered / 20.0)
         if not np.isfinite(centered).all() or (centered == 0).any():
-            raise ValueError("SNR values cannot be converted from dB-Hz to linear amplitude")
+            raise _UnusableArc("SNR values cannot be converted from dB-Hz to linear amplitude")
     scale = float(np.max(np.abs(centered)))
     centered -= centered.mean()
     coeffs, diagnostics = np.polynomial.polynomial.polyfit(z, centered, order, full=True)
     if diagnostics[1] < order + 1:
-        raise ValueError("too few distinct elevations for the requested polynomial order")
+        raise _UnusableArc("too few distinct elevations for the requested polynomial order")
     residual = np.full_like(snr, np.nan)
     residual[valid] = centered - np.polynomial.polynomial.polyval(z, coeffs)
     return residual, x, valid, scale
@@ -350,8 +374,7 @@ def snr_to_sea_height(
     """
     if not isinstance(floating_mean, (bool, np.bool_)):
         raise ValueError("floating_mean must be a boolean")
-    if isinstance(n_freqs, bool) or not isinstance(n_freqs, (int, np.integer)) or n_freqs < 2:
-        raise ValueError("n_freqs must be an integer of at least 2")
+    bounds = _search_bounds(height_search_m, n_freqs)
     if (
         isinstance(wavelength_m, (bool, np.bool_))
         or not isinstance(wavelength_m, (int, float, np.integer, np.floating))
@@ -360,9 +383,6 @@ def snr_to_sea_height(
     ):
         raise ValueError("wavelength_m must be positive and finite")
     wavelength_m = float(wavelength_m)
-    bounds = np.asarray(height_search_m, dtype=float)
-    if bounds.shape != (2,) or not np.isfinite(bounds).all() or not 0 <= bounds[0] < bounds[1]:
-        raise ValueError("height_search_m must be two finite heights with 0 <= min < max")
     # f in cycles per unit of sin(elevation), h = f * wavelength / 2.
     with np.errstate(over="ignore"):
         f_min, f_max = 2.0 * bounds / wavelength_m
@@ -381,15 +401,15 @@ def snr_to_sea_height(
         valid[np.flatnonzero(valid)] = band
         x = x[band]
         if x.size < 8 or not np.ptp(x):
-            raise ValueError("spectrum requires 8 finite pairs spanning distinct elevations")
+            raise _UnusableArc("spectrum requires 8 finite pairs spanning distinct elevations")
     y = residual[valid]
     if np.ptp(y) <= 32.0 * np.finfo(float).eps * scale:
-        raise ValueError("no residual oscillation after detrending SNR")
+        raise _UnusableArc("no residual oscillation after detrending SNR")
 
     freqs = np.linspace(f_min, f_max, int(n_freqs))
     power = _lomb_scargle(x, y, freqs, floating_mean=floating_mean)
     if not np.isfinite(power).all() or power.max() <= 0:
-        raise ValueError("no finite, positive spectral peak in the search range")
+        raise _UnusableArc("no finite, positive spectral peak in the search range")
     peak_idx = int(np.argmax(power))
     peak_freq = float(freqs[peak_idx])
     height_m = peak_freq * wavelength_m / 2.0
@@ -410,4 +430,332 @@ def snr_to_sea_height(
     }
 
 
-__all__ = ["detrend_snr", "snr_to_sea_height"]
+def _aligned_degrees(obs: xr.Dataset, data: xr.DataArray, name: str) -> np.ndarray:
+    """Align by labels and preserve the picosecond part of RINEX 4 epochs."""
+    if not isinstance(data, xr.DataArray):
+        raise ValueError(f"{name} requires a DataArray with time and sv coordinates")
+    if "sv" not in data.dims and "sv" in data.coords and data.sv.ndim == 0:
+        data = data.expand_dims("sv")
+    if set(data.dims) != {"time", "sv"} or not {"time", "sv"} <= set(data.coords):
+        raise ValueError(f"{name} requires time and sv coordinates")
+    if not data.get_index("sv").is_unique:
+        raise ValueError(f"{name} requires unique satellite labels")
+    obs_scale = str(obs.attrs.get("time_system", "")).strip().upper()
+    angle_scale = str(data.attrs.get("time_system", "")).strip().upper()
+    aliases = {"G": "GPS", "GPST": "GPS"}
+    if (
+        obs_scale
+        and angle_scale
+        and aliases.get(obs_scale, obs_scale) != aliases.get(angle_scale, angle_scale)
+    ):
+        raise ValueError(f"{name} time system differs from the observations")
+    units = str(data.attrs.get("units", "")).strip().lower()
+    if units not in {"", "deg", "degree", "degrees", "°"}:
+        raise ValueError(f"{name} must be in degrees")
+    if not np.array_equal(data.time.values, obs.time.values):
+        axis = data.get_index("time")
+        if (
+            not axis.is_unique
+            or len(axis) != obs.sizes["time"]
+            or not obs.get_index("time").is_unique
+            or (axis.get_indexer(obs.get_index("time")) < 0).any()
+        ):
+            raise ValueError(f"{name} times must match observation epochs")
+        data = data.reindex(time=obs.time)
+    if "time_residual_ps" in obs or "time_residual_ps" in data.coords:
+        zero = np.zeros(obs.sizes["time"], dtype=np.int16)
+        if not np.array_equal(
+            obs.get("time_residual_ps", zero), data.coords.get("time_residual_ps", zero)
+        ):
+            raise ValueError(f"{name} must match time_residual_ps")
+    if not data.get_index("sv").equals(obs.get_index("sv")):
+        data = data.reindex(sv=obs.sv)
+    angles = np.asarray(data.transpose("time", "sv").values, dtype=float)
+    if name == "elevation_deg" and np.any(np.isfinite(angles) & (np.abs(angles) > 90)):
+        raise ValueError("elevation_deg must lie between -90 and 90 degrees")
+    return angles
+
+
+def _passes(
+    elapsed: np.ndarray,
+    signal: np.ndarray,
+    elevation: np.ndarray,
+    fit_window: np.ndarray,
+    gap: float,
+) -> Iterator[np.ndarray]:
+    """Split at gaps, excursions outside the fit window and elevation reversals."""
+    low, high = fit_window
+    inside = (elevation >= low) & (elevation <= high)
+    indices = np.flatnonzero(inside & np.isfinite(signal) & (signal > 0))
+    if not indices.size:
+        return
+    # Bridge a few missing SNR samples, but never a known excursion above
+    # the fit window or below the horizon, even if the gap is short.
+    outside = np.cumsum(~inside & np.isfinite(elevation))
+    tolerance = 4 * np.finfo(float).eps * max(gap, elapsed[-1])
+    cuts = (np.diff(elapsed[indices]) > gap + tolerance) | (np.diff(outside[indices]) > 0)
+    for block in np.split(indices, np.flatnonzero(cuts) + 1):
+        steps = np.diff(elevation[block])
+        moving = np.flatnonzero(steps)
+        # A repeated angle at a turning point stays on the incoming pass.
+        turns = np.diff(np.sign(steps[moving])) != 0
+        yield from np.split(block, moving[1:][turns] + 1)
+
+
+def _arc_dataset(obs: xr.Dataset, rows: list[dict[str, Any]]) -> xr.Dataset:
+    """Build one row per pass, keeping a typed empty result on quiet days."""
+    time = obs.time.values
+    data = xr.Dataset(coords={"arc": np.arange(len(rows))})
+    for key in ("sv", "direction", "rejection_reason"):
+        data[key] = ("arc", np.array([row[key] for row in rows], dtype=str))
+    for key in ("time", "fit_start", "fit_end"):
+        indices = np.asarray([row[key] for row in rows], dtype=np.intp)
+        data[key] = ("arc", time[indices])
+        if "time_residual_ps" in obs:
+            data[key + "_residual_ps"] = ("arc", obs.time_residual_ps.values[indices])
+    for key in ("n_fit", "n_samples"):
+        data[key] = ("arc", np.asarray([row[key] for row in rows], dtype=np.int64))
+    for key in (
+        "wavelength_m",
+        "duration_s",
+        "elevation_min_deg",
+        "elevation_max_deg",
+        "azimuth_deg",
+        "height_m",
+        "peak_height_m",
+        "peak_amplitude",
+        "peak_to_noise",
+        "height_resolution_m",
+    ):
+        data[key] = ("arc", np.asarray([row.get(key, np.nan) for row in rows], dtype=float))
+    data["accepted"] = data.rejection_reason == ""
+    data = data.set_coords(["sv", "time"])
+    if "time_residual_ps" in data:
+        data = data.set_coords("time_residual_ps")
+    return data
+
+
+def reflector_heights(
+    obs: xr.Dataset,
+    *,
+    signal: str = "S1C",
+    elevation_deg: xr.DataArray,
+    azimuth_deg: xr.DataArray | None = None,
+    nav: xr.Dataset | None = None,
+    fit_elevation_deg: tuple[float, float] = (5.0, 30.0),
+    spectrum_elevation_deg: tuple[float, float] | None = None,
+    height_search_m: tuple[float, float] = (0.5, 8.0),
+    n_freqs: int = 1501,
+    detrend_order: int = 4,
+    max_gap_s: float | None = None,
+    min_samples: int = 20,
+    min_span_deg: float = 10.0,
+    min_peak_to_noise: float = 0.0,
+) -> xr.Dataset:
+    """Estimate antenna-to-reflector distance on rising and setting SNR arcs.
+
+    Parameters
+    ----------
+    obs, signal:
+        RINEX observations and one SNR code in dB-Hz. Nonpositive or
+        nonfinite strengths are treated as missing. Satellite wavelengths
+        follow the constellation, signal band and RINEX version.
+    elevation_deg, azimuth_deg:
+        Elevations and optional azimuths in degrees, labelled by observation
+        time and satellite. Angle rows must cover the same epochs, including
+        any RINEX 4 picosecond residuals. Satellites absent from the
+        elevation array produce no arcs.
+    nav:
+        Optional NAV data from the same period, used to resolve missing
+        GLONASS G1/G2 frequency channels. A missing assignment rejects
+        only the affected satellite's arcs. Conflicting assignments raise
+        a ValueError.
+    fit_elevation_deg, spectrum_elevation_deg:
+        Inclusive fit window and optional spectral subwindow, in degrees.
+        The default uses the entire fit window for both. Each pass is
+        fitted in linear amplitude against elevation angle, then evaluated
+        with a floating-mean Lomb-Scargle spectrum.
+    height_search_m, n_freqs, detrend_order:
+        See :func:`snr_to_sea_height`. Set the search range for the site.
+    max_gap_s:
+        Maximum elapsed seconds between usable samples. By default bridge
+        up to four median sampling intervals. Leaving the fit window or
+        reversing elevation direction always starts a new pass.
+    min_samples, min_span_deg, min_peak_to_noise:
+        Minimum sample count, elevation span and peak-to-mean amplitude
+        in the spectral window. Peaks on the search boundaries are rejected.
+
+    Returns
+    -------
+    xarray.Dataset
+        One row per candidate arc in satellite and input time order.
+        ``height_m`` is NaN for rejected arcs. Use ``accepted``,
+        ``rejection_reason`` and the unfiltered ``peak_height_m`` for review.
+        ``fit_start`` and ``fit_end`` bound the full arc. ``time`` is the
+        middle spectral sample (middle fit sample if the window is empty).
+        Duration, elevation span and azimuth at minimum elevation use the
+        spectral samples. A reference height is needed for relative sea
+        level or snow depth. Supplied angles are used without refraction
+        correction.
+
+    Examples
+    --------
+    To review the accepted tracks in a labelled elevation series::
+
+        tracks = reflector_heights(
+            obs, signal="S2L", elevation_deg=geometry.elevation_deg,
+            azimuth_deg=geometry.azimuth_deg, spectrum_elevation_deg=(5, 25),
+        )
+        usable = tracks.isel(arc=tracks.accepted)
+    """
+    if signal not in obs.data_vars or not re.fullmatch(r"S[1-9][A-Z]?", signal):
+        raise ValueError("signal must name a RINEX SNR observation such as S1C or S2")
+    if "sv" not in obs.dims and "sv" in obs.coords and obs.sv.ndim == 0:
+        obs = obs.expand_dims("sv")
+    if set(obs[signal].dims) != {"time", "sv"} or not {"time", "sv"} <= set(obs.coords):
+        raise ValueError("SNR observations require time and sv coordinates")
+    if not obs.get_index("sv").is_unique:
+        raise ValueError("SNR observations require unique satellite labels")
+    labels = obs.sv.values.astype(str)
+    if any(not re.fullmatch(r"[A-Z][0-9]{2}", sv) for sv in labels):
+        raise ValueError("SNR observations require satellite labels such as G01")
+    units = str(obs[signal].attrs.get("units", "")).lower().replace("-", "").replace(" ", "")
+    if units and units != "dbhz":
+        raise ValueError("RINEX signal strengths must be in dB-Hz")
+    _check_order(detrend_order)
+    _search_bounds(height_search_m, n_freqs)
+    fit = np.asarray(fit_elevation_deg, dtype=float)
+    window = (
+        fit if spectrum_elevation_deg is None else np.asarray(spectrum_elevation_deg, dtype=float)
+    )
+    if (
+        fit.shape != (2,)
+        or window.shape != (2,)
+        or not 0 <= fit[0] <= window[0] < window[1] <= fit[1] <= 90
+    ):
+        raise ValueError("the spectrum window must lie within the fit window and 0-90 degrees")
+    if not isinstance(min_samples, (int, np.integer)) or min_samples < 8:
+        raise ValueError("min_samples must be an integer of at least 8")
+    if not np.isfinite(min_span_deg) or min_span_deg < 0 or min_span_deg > window[1] - window[0]:
+        raise ValueError("min_span_deg must be between zero and the spectrum window width")
+    if not np.isfinite(min_peak_to_noise) or min_peak_to_noise < 0:
+        raise ValueError("min_peak_to_noise must be finite and nonnegative")
+
+    steps = epoch_steps(obs)
+    elapsed = np.r_[0.0, np.cumsum(steps)]
+    if max_gap_s is None:
+        max_gap_s = 4 * float(np.median(steps)) if steps.size else 1.0
+    if not np.isfinite(max_gap_s) or max_gap_s <= 0:
+        raise ValueError("max_gap_s must be finite and positive")
+
+    elevations = _aligned_degrees(obs, elevation_deg, "elevation_deg")
+    azimuths = (
+        _aligned_degrees(obs, azimuth_deg, "azimuth_deg") if azimuth_deg is not None else None
+    )
+    snr = obs[signal].transpose("time", "sv").values
+    systems = obs[signal].attrs.get("systems")
+    version = float(obs.attrs.get("version", 3.05))
+    band = signal[1]
+    fdma = [
+        sv
+        for j, sv in enumerate(labels)
+        if sv.startswith("R")
+        and band in "12"
+        and (not systems or "R" in systems)
+        and np.any(
+            np.isfinite(snr[:, j])
+            & (snr[:, j] > 0)
+            & (elevations[:, j] >= fit[0])
+            & (elevations[:, j] <= fit[1])
+        )
+    ]
+    channels = _slot_assignments(obs, fdma, nav) if fdma else {}
+    rows: list[dict[str, Any]] = []
+    for j, sv in enumerate(labels):
+        if systems and sv[0] not in systems:
+            continue
+        values, angles = snr[:, j], elevations[:, j]
+        frequency = _frequencies(sv[0], version, channels.get(sv)).get(band)
+        wavelength = np.nan if frequency is None else 299_792_458.0 / frequency
+        for pass_indices in _passes(elapsed, values, angles, fit, max_gap_s):
+            start, stop = pass_indices[0], pass_indices[-1]
+            el = angles[pass_indices]
+            keep = pass_indices[(el >= window[0]) & (el <= window[1])]
+            timing = keep if keep.size else pass_indices
+            direction = "rising" if el[-1] > el[0] else "setting" if el[-1] < el[0] else "flat"
+            row: dict[str, Any] = {
+                "sv": sv,
+                "direction": direction,
+                "time": timing[len(timing) // 2],
+                "fit_start": start,
+                "fit_end": stop,
+                "n_fit": pass_indices.size,
+                "n_samples": keep.size,
+                "wavelength_m": wavelength,
+            }
+            if keep.size:
+                row["duration_s"] = elapsed[keep[-1]] - elapsed[keep[0]]
+                row["elevation_min_deg"] = angles[keep].min()
+                row["elevation_max_deg"] = angles[keep].max()
+                if azimuths is not None:
+                    row["azimuth_deg"] = azimuths[keep[np.argmin(angles[keep])], j]
+            reason = ""
+            if frequency is None:
+                reason = (
+                    "missing GLONASS frequency channel"
+                    if sv in fdma
+                    else "unknown carrier frequency"
+                )
+            elif keep.size < min_samples:
+                reason = "too few spectral samples"
+            elif np.ptp(angles[keep]) < min_span_deg:
+                reason = "insufficient elevation span"
+            else:
+                try:
+                    result = snr_to_sea_height(
+                        values[pass_indices],
+                        np.deg2rad(el),
+                        wavelength_m=wavelength,
+                        height_search_m=height_search_m,
+                        n_freqs=n_freqs,
+                        detrend_order=detrend_order,
+                        linearize=True,
+                        detrend_axis="elevation",
+                        floating_mean=True,
+                        spectrum_elevation_rad=(np.deg2rad(window[0]), np.deg2rad(window[1])),
+                    )
+                except _UnusableArc as exc:
+                    reason = str(exc)
+                else:
+                    row["peak_height_m"] = result["height_m"]
+                    for field in ("peak_amplitude", "peak_to_noise", "height_resolution_m"):
+                        row[field] = result[field]
+                    if result["edge_peak"]:
+                        reason = "peak at search boundary"
+                    elif result["peak_to_noise"] < min_peak_to_noise:
+                        reason = "weak spectral peak"
+                    else:
+                        row["height_m"] = result["height_m"]
+            row["rejection_reason"] = reason
+            rows.append(row)
+    dataset = _arc_dataset(obs, rows)
+    dataset.attrs.update(
+        signal=signal,
+        time_system=obs.attrs.get("time_system", ""),
+        max_gap_s=max_gap_s,
+        fit_elevation_min_deg=fit[0],
+        fit_elevation_max_deg=fit[1],
+        spectrum_elevation_min_deg=window[0],
+        spectrum_elevation_max_deg=window[1],
+        height_min_m=height_search_m[0],
+        height_max_m=height_search_m[1],
+        n_freqs=n_freqs,
+        detrend_order=detrend_order,
+        min_samples=min_samples,
+        min_span_deg=min_span_deg,
+        min_peak_to_noise=min_peak_to_noise,
+    )
+    return dataset
+
+
+__all__ = ["detrend_snr", "reflector_heights", "snr_to_sea_height"]
