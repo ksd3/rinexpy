@@ -487,3 +487,62 @@ def test_transmission_in_middle_of_one_second_orbit_stays_in_bounds():
             accel,
         )
         np.testing.assert_allclose(observed, expected, atol=1e-7, rtol=0)
+
+
+@pytest.mark.parametrize("bias_s", [0.0002781, -0.0003974, 0.001])
+def test_light_time_with_receiver_bias_and_corresponding_time_tags(bias_s):
+    from rinexpy.multifreq import LAMBDA_L1, LAMBDA_L2
+
+    obs, sp3, clk, truth = _synth_session(n_epochs=60)
+    # Simulate a receiver tracking linear orbits. All derivatives come
+    # directly from the synthetic products. Iterate signal travel and
+    # Earth rotation independently of the PPP interpolation stencil.
+    c, omega = 299792458.0, 7.2921151467e-5
+    velocity = np.diff(sp3.position.values[:2], axis=0)[0] / 900
+    times = (obs.time.values - sp3.time.values[0]) / np.timedelta64(1, "s")
+    rx_orbit = sp3.position.values[0] + times[:, None, None] * velocity
+    measured = rx_orbit
+    for _ in range(6):
+        dt = np.linalg.norm(measured - truth, axis=-1) / c
+        tx = rx_orbit - velocity * dt[..., None]
+        angle = -omega * dt
+        horizontal = (tx[..., 0] + 1j * tx[..., 1]) * np.exp(1j * angle)
+        measured = np.stack((horizontal.real, horizontal.imag, tx[..., 2]), axis=-1)
+    rho = np.linalg.norm(measured - truth, axis=-1)
+    raw = rho + c * (bias_s - clk.bias.values[0])
+    obs["time"] = obs.time.values + np.timedelta64(round(bias_s * 1e9), "ns")
+    obs.C1C.values[:] = obs.C2W.values[:] = raw
+    obs.L1C.values[:] = raw / LAMBDA_L1 + 71
+    obs.L2W.values[:] = raw / LAMBDA_L2 - 543
+    # Continue on phase alone through an epoch with no measured travel times.
+    obs.C1C.values[30, :] = np.nan
+    result = ppp_solve(
+        obs,
+        sp3,
+        clk,
+        apply_tropo=False,
+        apply_light_time=True,
+        apply_relativity=False,
+        elevation_mask_deg=-90,
+    )
+    assert result["n_epochs"] == 60
+    errors = np.array([row["position"] for row in result["trace"]]) - truth
+    assert np.max(np.linalg.norm(errors, axis=-1)) < 0.0001
+    assert result["clock_bias_s"] == pytest.approx(bias_s, abs=1e-12)
+
+
+def test_travel_time_disregards_one_bad_code():
+    from rinexpy.ppp import _transmit_positions
+
+    rx = np.array([0, 0, 6378137])
+    xyz = np.tile([0.0, 0.0, 26_000_000.0], (5, 1))
+    velocity = np.tile([0.0, 0.0, 332.0], (5, 1))
+    c, bias = 299792458.0, -0.0004
+    exact_travel = (xyz[0, 2] - rx[2] - bias * 332) / (c + 332)
+    delay = np.full(5, exact_travel + bias)
+    delay[0] += 10e-3
+    delay[1] = np.nan
+    corrected, _ = _transmit_positions(
+        rx, xyz, velocity, np.zeros_like(xyz), measured_delay_s=delay
+    )
+    np.testing.assert_allclose(corrected[:, 2], rx[2] + c * exact_travel, rtol=0, atol=1e-6)

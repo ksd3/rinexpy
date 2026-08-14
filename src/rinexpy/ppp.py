@@ -126,18 +126,37 @@ def _transmit_positions(
     position: np.ndarray,
     velocity: np.ndarray,
     acceleration: np.ndarray,
+    *,
+    measured_delay_s: np.ndarray | None = None,
+    receiver_clock_s: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Move each orbit back by its own flight time and rotate to receive ECEF.
 
-    A local quadratic suffices for the sub-0.1 s GPS flight time. Three
-    fixed-point steps update the geometric range, independent of receiver
-    clock bias. Return satellite coordinates in m and the eccentricity
-    correction to the GPS clock in seconds.
+    An OBS timestamp is in the receiver's clock. Orbit motion between
+    that label and emission includes receiver bias. Rotation of the Earth
+    between emission and physical reception depends on flight time alone.
+    Use a robust common clock for links without a usable code pair.
+    Return satellite coordinates in m and the eccentricity correction to
+    the GPS clock in seconds.
     """
     corrected = position
-    for _ in range(3):
+    for step in range(3):
         dt = np.linalg.norm(corrected - rx, axis=1) / _C
-        delta = dt[:, None]
+        if step == 1 and measured_delay_s is not None:
+            # ESA Navipedia, Emission Time Computation, eq. (4). Remove
+            # geometric flight after the first motion and rotation update.
+            # A single bad range must not move all satellite coordinates.
+            offsets = measured_delay_s - dt
+            valid = np.isfinite(offsets) & (np.abs(offsets) < 0.5)
+            if valid.any():
+                receiver_clock_s = float(np.median(offsets[valid]))
+        if step == 0 and measured_delay_s is not None:
+            # Starting from measured emission times also works at a
+            # receiver clock reset, when the old filter clock is stale.
+            valid = np.abs(measured_delay_s - dt) < 0.5
+            delta = np.where(valid, measured_delay_s, dt + receiver_clock_s)[:, None]
+        else:
+            delta = (dt + receiver_clock_s)[:, None]
         transmit = position - delta * (velocity - 0.5 * delta * acceleration)
         angle = _OMEGA_EARTH * dt
         c, s = np.cos(angle), np.sin(angle)
@@ -162,6 +181,7 @@ def _aligned_products(
     receiver: StaticPPPFilter | StaticPPPFilterZTD,
     light_time: bool,
     relativity: bool,
+    codes: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> Iterator[tuple[int, datetime, np.ndarray, np.ndarray]]:
     """Align product columns once, then interpolate in bounded time blocks."""
     t = sp3["time"].values
@@ -215,8 +235,20 @@ def _aligned_products(
                     pos[i, j] -= ssr.orbit_correction_ecef(sv, pos[i, j], velocity[i, j], sow)
             coordinates = pos[i]
             if light_time:
+                delay = None
+                if codes is not None:
+                    # Code links OBS time to satellite time. Apply the
+                    # satellite clock sign before estimating receiver bias.
+                    delay = _iono_free_code(codes[0][k], codes[1][k]) / _C + clocks[i]
+                    if relativity:
+                        delay -= (2 / _C**2) * np.einsum("ij,ij->i", coordinates, velocity[i])
                 coordinates, rel = _transmit_positions(
-                    np.asarray(receiver.position), coordinates, velocity[i], acceleration[i]
+                    np.asarray(receiver.position),
+                    coordinates,
+                    velocity[i],
+                    acceleration[i],
+                    measured_delay_s=delay,
+                    receiver_clock_s=receiver.clock_bias_s,
                 )
                 if relativity:
                     clocks[i] += rel
@@ -357,8 +389,11 @@ def ppp_solve(
         Each defaults on for products tagged ``rinextype="sp3"`` by
         :func:`rinexpy.load_sp3` and off for untagged custom arrays.
         Disable corrections already applied to a product. These options
-        need an orbit spanning at least one second. Clock biases are
-        interpolated at reception time.
+        need an orbit spanning at least one second. Satellite clock biases
+        are interpolated at reception time. The light-time calculation uses
+        the median receiver offset from dual-frequency code and geometry
+        at each epoch, falling back to the last filter clock without codes.
+        Outlying offsets of half a second or more are ignored.
     apply_tropo:
         Apply troposphere corrections. The default uses the
         Saastamoinen slant model.
@@ -591,6 +626,7 @@ def ppp_solve(
         receiver=flt,
         light_time=apply_light_time,
         relativity=apply_relativity,
+        codes=(c1, c2),
     ):
         # Per-band raw observations (m).
         pr1 = c1[k]
