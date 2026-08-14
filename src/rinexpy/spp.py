@@ -87,6 +87,7 @@ def gps_transmit_states(
     codes: _Code = None,
     max_age_s: float = 7200.0,
     selection: _Selection = "nearest",
+    receiver_ecef_m: tuple[float, float, float] | np.ndarray | None = None,
 ) -> xr.Dataset:
     """Match GPS ranges to healthy LNAV states at each signal's emission.
 
@@ -107,6 +108,10 @@ def gps_transmit_states(
     max_age_s, selection:
         Ephemeris age and lookup policy as in :meth:`BroadcastEphemeris.state`.
         Use ``selection="available"`` for causal message selection.
+    receiver_ecef_m:
+        Optional fixed receiver XYZ in metres, such as ``obs.attrs["position"]``.
+        Also compute satellite directions and distances in the reception
+        frame. The receiver latitude and height refer to the WGS84 ellipsoid.
 
     Returns
     -------
@@ -117,7 +122,10 @@ def gps_transmit_states(
         in metres. Missing products have NaN states and NaT times. For
         L1 the clock includes the broadcast group delay if available.
         Additional code-specific biases are not estimated. The coordinates
-        have not yet been rotated to reception time.
+        in ``position`` are in the transmission frame. When a receiver is
+        supplied, ``reception_frame_position``, ``azimuth_deg``, ``elevation_deg``
+        and ``geometric_range_m`` include Earth rotation during signal flight.
+        No elevation mask or atmospheric refraction correction is applied.
 
     Notes
     -----
@@ -174,7 +182,7 @@ def gps_transmit_states(
     coords = {"time": source.time, "sv": labels, "ECEF": ["x", "y", "z"], "code_l1": ("sv", l1)}
     if dual_frequency:
         coords["code_l2"] = ("sv", l2)
-    return xr.Dataset(
+    result = xr.Dataset(
         {
             "position": ((*dims, "ECEF"), xyz, {"units": "m"}),
             "transmit_time": (dims, transmission),
@@ -193,12 +201,31 @@ def gps_transmit_states(
         },
     )
 
+    if receiver_ecef_m is not None:
+        receiver = np.asarray(receiver_ecef_m, dtype=float)
+        if receiver.shape != (3,) or not np.all(np.isfinite(receiver)) or not receiver.any():
+            raise ValueError("receiver_ecef_m must contain nonzero, finite ECEF coordinates")
+        projected = np.full_like(xyz, np.nan)
+        projected[where] = _receive_frame(xyz[where], receiver)
+        az, el = azimuth_elevation(receiver, projected)
+        result["reception_frame_position"] = ((*dims, "ECEF"), projected, {"units": "m"})
+        result["azimuth_deg"] = (dims, az, {"units": "degrees"})
+        result["elevation_deg"] = (dims, el, {"units": "degrees"})
+        distance = np.linalg.norm(projected - receiver, axis=-1)
+        result["geometric_range_m"] = (dims, distance, {"units": "m"})
+        result.attrs["receiver_ecef_m"] = receiver.tolist()
+    return result
+
 
 def _receive_frame(position: np.ndarray, receiver: np.ndarray) -> np.ndarray:
     """Rotate transmit-time ECEF using geometric flight time, excluding receiver clock."""
-    angle = _OMEGA_EARTH / _C * np.linalg.norm(position - receiver, axis=-1)
-    cosine, sine = np.cos(angle), np.sin(angle)
     x, y, z = position.T
+    factor = _OMEGA_EARTH / _C
+    # Correct the first geometric range for Earth rotation before
+    # computing the final angle. This avoids an extra rotation per link.
+    distance = np.linalg.norm(position - receiver, axis=-1)
+    angle = factor * (distance + factor * (x * receiver[1] - y * receiver[0]))
+    cosine, sine = np.cos(angle), np.sin(angle)
     return np.column_stack((cosine * x + sine * y, -sine * x + cosine * y, z))
 
 

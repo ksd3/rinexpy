@@ -178,3 +178,39 @@ def test_spp_unavailable_data_and_missing_models(pair):
     ):
         with pytest.raises(ValueError):
             rp.spp_from_rinex(obs, nav, **options)
+
+
+def test_fixed_receiver_geometry_in_reception_frame(pair):
+    obs, nav = pair
+    obs.coords["time_residual_ps"] = ("time", [10, 222, 666])
+    station = np.array(obs.attrs["position"])
+    raw = rp.gps_transmit_states(obs, nav)
+    data = rp.gps_transmit_states(obs, nav, receiver_ecef_m=station)
+    xr_pos = data.reception_frame_position
+    assert data.position.identical(raw.position)
+    assert data.elevation_deg.dims == ("time", "sv")
+    assert data.elevation_deg.time_residual_ps.identical(obs.time_residual_ps)
+    assert data.azimuth_deg.isnull().equals(~raw.valid)
+    assert data.geometric_range_m.isnull().equals(~raw.valid)
+    assert (xr_pos.isnull().all("ECEF") == ~raw.valid).all()
+    for i, j in zip(*np.where(raw.valid)):
+        point = raw.position.values[i, j]
+        corrected = point
+        # Independently iterate the Earth rotation matrix to convergence.
+        for _ in range(5):
+            a = 7.2921151467e-5 * np.linalg.norm(station - corrected) / 299792458.0
+            c, s = np.cos(a), np.sin(a)
+            corrected = np.array([[c, s, 0], [-s, c, 0], [0, 0, 1]]) @ point
+        np.testing.assert_allclose(xr_pos.values[i, j], corrected, rtol=0, atol=1e-8)
+        enu = rp.geodesy.ecef_to_enu(corrected, station)
+        el = np.rad2deg(np.arcsin(enu[2] / np.linalg.norm(enu)))
+        az = np.rad2deg(np.arctan2(*enu[:2])) % 360
+        assert data.elevation_deg.values[i, j] == pytest.approx(el, abs=1e-9)
+        assert data.azimuth_deg.values[i, j] == pytest.approx(az, abs=2e-8)
+        assert data.geometric_range_m.values[i, j] == pytest.approx(np.linalg.norm(enu), abs=3e-8)
+
+
+@pytest.mark.parametrize("bad", [[0, 0, 0], [1.0, np.nan, 2.0], [1.0], [[1, 2, 3]]])
+def test_invalid_geometry_receiver(pair, bad):
+    with pytest.raises(ValueError, match="receiver_ecef_m"):
+        rp.gps_transmit_states(*pair, receiver_ecef_m=bad)
