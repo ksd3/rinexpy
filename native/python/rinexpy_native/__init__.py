@@ -97,6 +97,13 @@ else:
     __all__.append("kalman_epoch_update")
 
 try:
+    from ._ext import ppp_transmit_positions as ppp_transmit_positions
+except ImportError:
+    pass
+else:
+    __all__.append("ppp_transmit_positions")
+
+try:
     from ._ext import spp_solve_postfit as spp_solve_postfit
 except ImportError:
     pass

@@ -107,6 +107,12 @@ try:
 except ImportError:  # pragma: no cover
     _kalman_epoch_update = None
 
+try:
+    from rinexpy_native import ppp_transmit_positions as ppp_transmit_positions
+except ImportError:  # pragma: no cover
+    ppp_transmit_positions = None
+
+
 # Hatch filter.
 try:
     from rinexpy_native import hatch_filter_native as _hatch_filter_native  # type: ignore[attr-defined]

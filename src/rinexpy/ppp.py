@@ -39,6 +39,7 @@ from typing import Any
 import numpy as np
 import xarray as xr
 
+from . import _native
 from ._signals import SignalPair, phase_arcs, select_signals, signal_values, validated_slip_masks
 from .antex import _pcv_array, receiver_offset_enu
 from .clk import interpolate_clocks
@@ -119,6 +120,7 @@ def _iono_free_phase(phi1_m: np.ndarray, phi2_m: np.ndarray) -> np.ndarray:
 
 
 _PRODUCT_BLOCK = 1024
+_EMPTY_DELAY = np.empty(0)
 
 
 def _transmit_positions(
@@ -139,6 +141,15 @@ def _transmit_positions(
     Return satellite coordinates in m and the eccentricity correction to
     the GPS clock in seconds.
     """
+    if _native.ppp_transmit_positions is not None:
+        return _native.ppp_transmit_positions(
+            rx,
+            position,
+            velocity,
+            acceleration,
+            _EMPTY_DELAY if measured_delay_s is None else measured_delay_s,
+            receiver_clock_s,
+        )
     corrected = position
     for step in range(3):
         dt = np.linalg.norm(corrected - rx, axis=1) / _C

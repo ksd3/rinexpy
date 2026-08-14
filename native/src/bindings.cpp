@@ -14,6 +14,7 @@
 #include "lambda_ils.hpp"
 #include "msm_decode.hpp"
 #include "nav_subframes.hpp"
+#include "ppp_geometry.hpp"
 #include "spp_solve.hpp"
 #include "ssr_apply.hpp"
 #include "text_diff.hpp"
@@ -94,7 +95,7 @@ template <typename T>
 nb::ndarray<nb::numpy, T, nb::device::cpu>
 make_owned_1d(const std::vector<T>& v) {
     T* data = new T[v.size()];
-    std::memcpy(data, v.data(), v.size() * sizeof(T));
+    if (!v.empty()) std::memcpy(data, v.data(), v.size() * sizeof(T));
     std::size_t shape[1] = { v.size() };
     nb::capsule owner(data, [](void* p) noexcept {
         delete[] static_cast<T*>(p);
@@ -106,7 +107,7 @@ template <typename T>
 nb::ndarray<nb::numpy, T, nb::device::cpu>
 make_owned_2d(const std::vector<T>& v, std::size_t rows, std::size_t cols) {
     T* data = new T[v.size()];
-    std::memcpy(data, v.data(), v.size() * sizeof(T));
+    if (!v.empty()) std::memcpy(data, v.data(), v.size() * sizeof(T));
     std::size_t shape[2] = { rows, cols };
     nb::capsule owner(data, [](void* p) noexcept {
         delete[] static_cast<T*>(p);
@@ -301,6 +302,30 @@ void kalman_scalar_update_py(
         x.data(), P.data(), n,
         h_indices.data(), h_values.data(), hn,
         innovation, r);
+}
+
+nb::tuple ppp_transmit_positions_py(
+        nb::ndarray<const double, nb::ndim<1>, nb::c_contig, nb::device::cpu> receiver,
+        nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu> position,
+        nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu> velocity,
+        nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu> acceleration,
+        nb::ndarray<const double, nb::ndim<1>, nb::c_contig, nb::device::cpu> delay,
+        double receiver_clock) {
+    const auto n = position.shape(0);
+    if (receiver.size() != 3 || position.shape(1) != 3 ||
+        velocity.shape(0) != n || acceleration.shape(0) != n ||
+        velocity.shape(1) != 3 || acceleration.shape(1) != 3 ||
+        (delay.size() != 0 && delay.size() != n)) {
+        throw std::invalid_argument("expected receiver XYZ and aligned satellite vectors and delays");
+    }
+    std::vector<double> xyz(position.size()), rel(n);
+    {
+        nb::gil_scoped_release release;
+        rinexpy_native::ppp_transmit_positions(
+            receiver.data(), position.data(), velocity.data(), acceleration.data(),
+            delay.size() ? delay.data() : nullptr, receiver_clock, n, xyz.data(), rel.data());
+    }
+    return nb::make_tuple(make_owned_2d(xyz, n, 3), make_owned_1d(rel));
 }
 
 void kalman_epoch_update_py(
@@ -715,6 +740,12 @@ NB_MODULE(_ext, m) {
         &decode_beidou_d2_page1_py,
         nb::arg("words"),
         "Decode a BeiDou D2 page 1 (clock parameters, GEO 500 bps).");
+
+    m.def(
+        "ppp_transmit_positions", &ppp_transmit_positions_py,
+        nb::arg("receiver"), nb::arg("position"), nb::arg("velocity"),
+        nb::arg("acceleration"), nb::arg("delay"), nb::arg("receiver_clock"),
+        "Return transmit positions rotated to reception ECEF and satellite relativity in seconds.");
 
     m.def(
         "kalman_epoch_update",

@@ -44,6 +44,7 @@ nanobind_add_module(
     src/lambda_ils.cpp
     src/msm_decode.cpp
     src/nav_subframes.cpp
+    src/ppp_geometry.cpp
     src/spp_solve.cpp
     src/ssr_apply.cpp
     src/text_diff.cpp
