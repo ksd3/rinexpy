@@ -20,7 +20,7 @@ def test_well_conditioned_problem_under_budget():
     default budget."""
     a_float = np.array([3.1, -1.9, 4.05])
     Q = np.eye(3) * 0.01
-    cands, sq, _ = integer_least_squares(a_float, Q, n_cands=2)
+    cands, _, _ = integer_least_squares(a_float, Q, n_cands=2)
     assert cands.shape == (2, 3)
     # Best should round to (3, -2, 4) up to LAMBDA decorrelation order.
     np.testing.assert_array_equal(np.sort(cands[0]), np.sort([3, -2, 4]))
@@ -41,15 +41,15 @@ def test_max_nodes_zero_aborts_immediately():
 def test_lambda_resolve_swallows_abort_into_dict():
     """When lambda_resolve hits the budget, it returns aborted=True
     rather than propagating the exception. accepted is forced False."""
-    # Build a near-singular Q by stacking nearly-identical rows so the
-    # ILS search can't shrink the bound. n=8 means up to 79^8 nodes
-    # without pruning.
+    # Before reduction this problem exhausted a 200 node budget.
     n = 8
     base = np.eye(n)
-    Q = base * 1e-6   # tight diagonal -> small D values -> wide search
+    Q = base * 1e-6
     Q[0, 1] = Q[1, 0] = 0.999e-6   # near-singular block
     a_float = np.random.default_rng(0).standard_normal(n) * 0.5
-    res = lambda_resolve(a_float, Q, max_nodes=200, ratio_threshold=3.0)
+    assert not lambda_resolve(a_float, Q, max_nodes=200)["aborted"]
+    # A budget below the number of dimensions cannot even reach a leaf.
+    res = lambda_resolve(a_float, Q, max_nodes=n - 1, ratio_threshold=3.0)
     assert res["aborted"] is True
     assert res["accepted"] is False
     # Even after abort, the dict still has a best-effort a_int.

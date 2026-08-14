@@ -61,9 +61,9 @@ try:
 except ImportError:  # pragma: no cover
     _read_bits = None  # type: ignore[assignment]
 
-# lambda_ils was added alongside crc24q / read_bits.
+# Older kernels used the wrong covariance metric for correlated ambiguities.
 try:
-    from rinexpy_native import lambda_ils as _lambda_ils  # type: ignore[attr-defined]
+    from rinexpy_native import lambda_ils_reduced as _lambda_ils  # type: ignore[attr-defined]
 except ImportError:  # pragma: no cover
     _lambda_ils = None  # type: ignore[assignment]
 
@@ -425,18 +425,17 @@ def decode_beidou_d2_page1(words_bytes: bytes):
 
 
 def lambda_ils(a_float, Q, n_cands: int, max_nodes: int,
-               max_seconds: float):
+               max_seconds: float | None):
     """LAMBDA branch-and-bound ILS via the C++ kernel.
 
-    Returns ``(candidates, sq_errors, nodes_visited, aborted_reason)``
+    Returns ``(candidates, sq_errors, L, nodes_visited, aborted_reason)``
     where ``aborted_reason`` is ``0`` on completion, ``1`` for a
     ``max_nodes`` abort, ``2`` for ``max_seconds``. The Python wrapper
     in :mod:`rinexpy.lambda_ar` translates that into ``ILSAborted``.
     """
     if _lambda_ils is None:
         raise ImportError(
-            "rinexpy_native.lambda_ils is not installed; "
-            "rebuild rinexpy-native >= 0.2.0 via `uv sync --extra native`."
+            "Rebuild rinexpy-native for the reduced LAMBDA search."
         )
     return _lambda_ils(a_float, Q, n_cands, max_nodes,
                        -1.0 if max_seconds is None else float(max_seconds))

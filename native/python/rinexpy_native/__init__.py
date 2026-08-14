@@ -83,6 +83,13 @@ else:
     __all__.append("decode_obs_values")
 
 try:
+    from ._ext import lambda_ils_reduced as lambda_ils_reduced
+except ImportError:
+    pass
+else:
+    __all__.append("lambda_ils_reduced")
+
+try:
     from ._ext import kalman_epoch_update as kalman_epoch_update
 except ImportError:
     pass

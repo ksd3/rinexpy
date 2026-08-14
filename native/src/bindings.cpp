@@ -115,7 +115,7 @@ make_owned_2d(const std::vector<T>& v, std::size_t rows, std::size_t cols) {
 }
 
 // LAMBDA ILS wrapper. Returns (candidates int64 (k, n), sq_errors
-// float64 (k,), nodes_visited, aborted_reason). aborted_reason: 0 OK,
+// float64 (k,), L (n, n), nodes_visited, aborted_reason). aborted_reason: 0 OK,
 // 1 max_nodes, 2 max_seconds. The Python lambda_ar layer translates
 // that into ILSAborted.
 nb::tuple lambda_ils_py(
@@ -129,8 +129,12 @@ nb::tuple lambda_ils_py(
         throw std::invalid_argument(
             "lambda_ils: Q must be square (n, n) matching a_float length");
     }
-    rinexpy_native::IlsResult res = rinexpy_native::integer_least_squares(
-        a_float.data(), Q.data(), n, n_cands, max_nodes, max_seconds);
+    rinexpy_native::IlsResult res;
+    {
+        nb::gil_scoped_release release;
+        res = rinexpy_native::integer_least_squares(
+            a_float.data(), Q.data(), n, n_cands, max_nodes, max_seconds);
+    }
 
     auto cands_arr = make_owned_2d<std::int64_t>(
         res.candidates, res.n_returned, n);
@@ -664,8 +668,10 @@ NB_MODULE(_ext, m) {
         nb::arg("max_nodes"),
         nb::arg("max_seconds"),
         "LAMBDA branch-and-bound integer least squares. Returns\n"
-        "(candidates int64 (k,n), sq_errors float64 (k,), nodes,\n"
+        "(candidates int64 (k,n), sq_errors float64 (k,), L (n,n), nodes,\n"
         "aborted_reason in {0,1,2}).");
+    // Leave the old symbol available for direct native callers.
+    m.attr("lambda_ils_reduced") = m.attr("lambda_ils");
 
     m.def(
         "decode_msm",

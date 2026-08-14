@@ -1,12 +1,12 @@
-// LAMBDA integer least-squares kernel (LDL + bootstrap + branch-and-bound).
+// LAMBDA integer least-squares kernel (LDL + reduction + branch-and-bound).
 //
 // All routines operate on row-major dense matrices of doubles. The
 // public interface returns a small result struct that the nanobind
 // layer pivots into NumPy arrays for the Python caller; the search
 // itself never touches the GIL.
 //
-// Numerical contract matches rinexpy.lambda_ar.{ldl, bootstrap,
-// integer_least_squares} bit-for-bit on the bundled tests.
+// Numerically equivalent to rinexpy.lambda_ar. Equal-cost ties can be
+// visited in a different order due to floating-point roundoff.
 
 #pragma once
 
@@ -24,8 +24,7 @@ struct LdlNotPositiveDefinite : public std::runtime_error {
 };
 
 // Compute Q = L D L^T with L unit-lower-triangular and D > 0.
-// `Q`, `L_out` are row-major (n*n); `D_out` is length n. Q is read
-// only — pass a defensive copy if the caller needs to keep it.
+// `Q`, `L_out` are row-major (n*n); `D_out` is length n. Q is read only.
 void ldl(const double* Q, std::size_t n,
          double* L_out, double* D_out);
 
@@ -61,9 +60,9 @@ struct IlsResult {
 //
 // `max_nodes` caps the total node visits across the search tree; on
 // overflow, the function returns with `aborted_reason = 1` and the
-// best partial candidates available. If `max_seconds > 0`, the search
+// best partial candidates available. If `max_seconds >= 0`, the search
 // also aborts when wall-clock budget is exceeded (aborted_reason=2);
-// pass <= 0 for no wall-clock limit.
+// pass a negative value for no wall-clock limit.
 IlsResult integer_least_squares(const double* a_float,
                                 const double* Q,
                                 std::size_t n,

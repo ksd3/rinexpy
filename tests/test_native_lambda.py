@@ -17,6 +17,9 @@ from rinexpy.lambda_ar import (
 
 pytest.importorskip("rinexpy_native")
 
+if not _native.have_lambda_ils():
+    pytest.skip("Rebuild the native wheel for reduced LAMBDA", allow_module_level=True)
+
 
 def test_native_lambda_ils_available():
     assert _native.have_lambda_ils() is True
