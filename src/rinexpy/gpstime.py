@@ -15,6 +15,10 @@ from bisect import bisect_right
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from operator import itemgetter
+from typing import Literal
+
+import numpy as np
+from numpy.typing import ArrayLike
 
 
 def _require_gps_time(scale: str | None, product: str) -> None:
@@ -73,6 +77,130 @@ def _utc_from_gps_calendar(t: datetime) -> datetime:
     if index < len(LEAP_SECONDS) and utc >= LEAP_SECONDS[index][0]:
         raise ValueError("datetime cannot represent a positive UTC leap second")
     return utc
+
+
+@lru_cache(maxsize=2)
+def _transition_ns(
+    history: tuple[tuple[datetime, int], ...],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Build the two transition axes from the same effective UTC dates."""
+    utc = np.array([date for date, _ in history], dtype="datetime64[ns]").view(np.int64)
+    offsets = np.array([0, *(n - 19 for _, n in history)], dtype=np.int64) * 1_000_000_000
+    return utc, utc + offsets[1:], offsets
+
+
+def _datetime_ns(times: datetime | ArrayLike, *, utc: bool) -> np.ndarray:
+    """Keep nanoseconds exact and reject dates which wrap during conversion."""
+    values = np.asarray(times)
+    if not values.size:
+        return np.empty(values.shape, dtype=np.int64)
+    if isinstance(times, (tuple, list)) and values.dtype.kind == "M":
+        # Mixed datetime64 units in a sequence can promote to ns and wrap
+        # before the bounds check. Inspect the original inputs in that case.
+        return np.asarray([_datetime_ns(t, utc=utc) for t in times])
+    if values.dtype.kind == "O":
+        from ._time import datetime_to_ns
+
+        # Python datetime objects have microsecond precision. Convert
+        # individually here to handle timezone-aware UTC inputs without
+        # reducing the precision of any datetime64 values in the array.
+        result = np.empty(values.shape, dtype=np.int64)
+        low, high = np.iinfo(np.int64).min, np.iinfo(np.int64).max
+        flat = result.reshape(-1)
+        for i, value in enumerate(values.flat):
+            if isinstance(value, datetime):
+                if value.tzinfo is not None and not utc:
+                    raise ValueError("GPST calendar labels must be timezone-naive")
+                if type(value) is datetime:
+                    stamp = datetime_to_ns(_naive_utc(value))
+                    if not low < stamp <= high:
+                        raise ValueError("times cannot be represented exactly as datetime64[ns]")
+                    flat[i] = stamp
+                    continue
+                # Timestamp and NaT from pandas are datetime subclasses.
+                value = _naive_utc(value)
+                convert = getattr(value, "to_datetime64", None)
+                value = convert() if convert is not None else np.datetime64(value)
+            if not isinstance(value, np.datetime64):
+                raise ValueError("times must contain datetimes")
+            flat[i] = _datetime_ns(value, utc=utc).item()
+        return result
+    if values.dtype.kind != "M":
+        raise ValueError("times must contain datetimes")
+    ns = values.astype("datetime64[ns]", copy=False)
+    if ns.dtype != values.dtype and np.any(~np.isnat(values) & (ns.astype(values.dtype) != values)):
+        raise ValueError("times cannot be represented exactly as datetime64[ns]")
+    return ns.view(np.int64)
+
+
+def _calendar_conversion(
+    times: datetime | ArrayLike,
+    *,
+    to_utc: bool,
+    leap_second: Literal["raise", "nat"] = "raise",
+) -> np.datetime64 | np.ndarray:
+    original = _datetime_ns(times, utc=not to_utc)
+    values = original.reshape(-1)
+    utc, gps, offsets = _transition_ns(tuple(LEAP_SECONDS))
+    axis = gps if to_utc else utc
+    # Typical observation files lie entirely after the last leap. One
+    # integer shift suffices. NaT takes the general path with offset zero.
+    if axis.size and (values >= axis[-1]).all():
+        delta = offsets[-1]
+        shifted = values - delta if to_utc else values + delta
+    else:
+        indices = axis.searchsorted(values, side="right")
+        if to_utc:
+            shifted = values - offsets[indices]
+            # A positive leap would place the UTC candidate at or beyond
+            # the next UTC transition while the previous offset applies.
+            possible = np.flatnonzero(indices < utc.size)
+            leap = possible[shifted[possible] >= utc[indices[possible]]]
+            if leap.size and leap_second == "raise":
+                raise ValueError(
+                    "datetime64 cannot represent a positive UTC leap second. "
+                    "Use leap_second='nat' to mark those epochs missing."
+                )
+            shifted[leap] = np.iinfo(np.int64).min
+        else:
+            shifted = values + offsets[indices]
+    if not to_utc and (shifted < values).any():
+        raise ValueError("GPST result outside datetime64[ns] range")
+    result = shifted.view("datetime64[ns]").reshape(original.shape)
+    return result[()] if result.ndim == 0 else result
+
+
+def utc_to_gpst(times: datetime | ArrayLike) -> np.datetime64 | np.ndarray:
+    """Convert UTC timestamps to GPS calendar readings at nanosecond precision.
+
+    Accepts datetime64 scalars and arrays or Python datetimes. Aware
+    Python datetimes are converted to UTC before applying the offset.
+    Returns a datetime64[ns] scalar or array of the same shape. NaT is
+    preserved. The labels use GPS time, for example for a GPS SP3 orbit.
+    Use :func:`datetime_to_gps` for a week and seconds-of-week pair.
+    """
+    return _calendar_conversion(times, to_utc=False)
+
+
+def gpst_to_utc(
+    times: datetime | ArrayLike,
+    *,
+    leap_second: Literal["raise", "nat"] = "raise",
+) -> np.datetime64 | np.ndarray:
+    """Convert GPS calendar labels to UTC for products such as IONEX.
+
+    Pass datetime64 scalars or arrays, or naive Python datetimes. Verify
+    that the input already uses GPS time. A GLONASS navigation epoch in
+    UTC needs no such conversion. This function preserves the input shape,
+    nanoseconds and NaT. Separate sub-nanosecond residuals are unchanged.
+
+    A GPST instant corresponding to UTC 23:59:60 cannot be represented
+    by datetime64[ns]. By default such an input raises ValueError. Set
+    ``leap_second="nat"`` to mark only the affected instants missing.
+    """
+    if leap_second not in ("raise", "nat"):
+        raise ValueError("leap_second must be 'raise' or 'nat'")
+    return _calendar_conversion(times, to_utc=True, leap_second=leap_second)
 
 
 def leap_seconds_at(t: datetime) -> int:
@@ -157,5 +285,7 @@ __all__ = [
     "gps_seconds_to_datetime",
     "gps_to_datetime",
     "gps_week_rollover",
+    "gpst_to_utc",
     "leap_seconds_at",
+    "utc_to_gpst",
 ]

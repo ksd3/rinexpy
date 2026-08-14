@@ -57,6 +57,7 @@ from .clk import interpolate_clk, interpolate_clocks, load_clk, stitch_clk
 from .dcb import BiasIndex, get_bias, read_bsx
 from .eop import interp_eop, load_eop
 from .glonass import glonass_channels, glonass_dual_phase
+from .gpstime import gpst_to_utc, utc_to_gpst
 from .gpt2w import gpt2w, load_gpt2w_grid
 from .headers import (
     navheader2,
@@ -111,6 +112,7 @@ __all__ = [
     "glonass_dual_phase",
     "glonass_state",
     "gps_transmit_states",
+    "gpst_to_utc",
     "gpt2w",
     "interp_eop",
     "interp_tec",
@@ -170,6 +172,7 @@ __all__ = [
     "stitch_sp3",
     "to_datetime",
     "to_rinex_obs",
+    "utc_to_gpst",
     "write_nav3",
     "write_sp3",
 ]
