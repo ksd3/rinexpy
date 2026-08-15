@@ -28,8 +28,9 @@ import math
 from datetime import UTC, datetime, timezone
 
 import numpy as np
+from numpy.typing import ArrayLike
 
-from .gpstime import leap_seconds_at
+from .gpstime import _datetime_ns, leap_seconds_at, utc_to_gpst
 
 #: Gravitational parameters (m^3 / s^2) and Earth radius (m), WGS-84-ish.
 GM_SUN = 1.32712442099e20
@@ -307,7 +308,7 @@ def _fractional_hours_ut(epoch) -> float:
     ) / 3600.0
 
 
-def _step2_fundamental_arguments(t: float, fhr: float):
+def _step2_fundamental_arguments(t: float | np.ndarray, fhr: float | np.ndarray):
     """Return (S, H, P, ZNS, PS, TAU) in degrees, reduced to [0, 360).
 
     Implements the Brown / Bretagnon mean-element series exactly as in
@@ -355,140 +356,126 @@ def _station_angles(station: np.ndarray) -> tuple[float, float, float]:
     return z / radius, horizontal / radius, math.atan2(y, x)
 
 
+def _tidal_time_arguments(epoch: datetime | ArrayLike) -> tuple[np.ndarray, np.ndarray]:
+    """TT centuries and UTC hours, with enough precision near midnight."""
+    ns = _datetime_ns(epoch, utc=True)
+    utc = ns.view("datetime64[ns]")
+    if np.isnat(utc).any():
+        raise ValueError("tide epochs must be valid UTC times")
+    # TAI - GPS is 19 s and TT - TAI is 32.184 s. Split whole days off
+    # before converting to double to retain sub-second time resolution.
+    gps_minus_utc = (np.asarray(utc_to_gpst(utc)).view(np.int64) - ns) * 1e-9
+    days, ticks = np.divmod(ns, 86_400_000_000_000)
+    seconds = ticks * 1e-9
+    tt_days = (days - 10957.5) + (seconds + 51.184 + gps_minus_utc) / 86400
+    return np.asarray(tt_days / 36525.0), np.asarray(seconds / 3600.0)
+
+
+def _frequency_terms(
+    station_ecef: np.ndarray,
+    t: np.ndarray,
+    fhr: np.ndarray,
+    *,
+    diurnal: bool = True,
+    long_period: bool = True,
+) -> np.ndarray:
+    """Sum the IERS Table 7.3 constituents using a fixed local basis."""
+    sp, cp, lon = _station_angles(np.asarray(station_ecef, dtype=float))
+    cl, sl = math.cos(lon), math.sin(lon)
+    sin_two = 2 * sp * cp
+    cos_two = cp**2 - sp**2
+    result = np.zeros((t.size, 3))
+    # One block has <= 31 x 4096 harmonic phases. All three components
+    # reuse their trigonometric functions and fundamental arguments.
+    for start in range(0, t.size, 4096):
+        idx = slice(start, start + 4096)
+        *args, tau = _step2_fundamental_arguments(t.ravel()[idx], fhr.ravel()[idx])
+        arguments = np.stack(args)
+        radial, north, east = np.zeros((3, len(tau)))
+        if diurnal:
+            table = _STEP2_DIURNAL
+            phase = np.deg2rad(table[:, :5] @ arguments + tau) + lon
+            sine, cosine = np.sin(phase), np.cos(phase)
+            radial += sin_two * (table[:, 5] @ sine + table[:, 6] @ cosine)
+            north += cos_two * (table[:, 7] @ sine + table[:, 8] @ cosine)
+            east += sp * (table[:, 7] @ cosine - table[:, 8] @ sine)
+        if long_period:
+            table = _STEP2_LONG_PERIOD
+            phase = np.deg2rad(table[:, :5] @ arguments)
+            sine, cosine = np.sin(phase), np.cos(phase)
+            radial += (1.5 * sp**2 - 0.5) * (table[:, 5] @ cosine + table[:, 7] @ sine)
+            north += sin_two * (table[:, 6] @ cosine + table[:, 8] @ sine)
+        horizontal = cp * radial - sp * north
+        result[idx, 0] = horizontal * cl - east * sl
+        result[idx, 1] = horizontal * sl + east * cl
+        result[idx, 2] = sp * radial + cp * north
+    result *= 1e-3  # mm to m
+    return result.reshape(*t.shape, 3)
+
+
 def _step2_diurnal_core(station_ecef: np.ndarray, t: float, fhr: float) -> np.ndarray:
-    """Diurnal-band step-2 displacement, low-level (T, FHR) interface.
-
-    Direct Python port of STEP2DIU.F. Inputs ``t`` (TT centuries since
-    J2000) and ``fhr`` (UT fractional hours) are decoupled from the
-    epoch representation so the IERS reference test case can be hit
-    exactly.
-    """
-    station = np.asarray(station_ecef, dtype=float)
-    S, H, P, ZNS, PS, TAU = _step2_fundamental_arguments(t, fhr)
-    sinphi, cosphi, zla = _station_angles(station)
-    cosla, sinla = math.cos(zla), math.sin(zla)
-
-    xc = np.zeros(3)
-    deg = math.pi / 180.0
-    sin2pc = 2.0 * sinphi * cosphi
-    csm = cosphi ** 2 - sinphi ** 2
-    for row in _STEP2_DIURNAL:
-        c_s, c_h, c_p, c_zns, c_ps, dRin, dRout, dTin, dTout = row
-        thetaf = (TAU + c_s * S + c_h * H + c_p * P + c_zns * ZNS + c_ps * PS) * deg
-        a = thetaf + zla
-        sa = math.sin(a)
-        ca = math.cos(a)
-        dr = dRin * sin2pc * sa + dRout * sin2pc * ca
-        dn = dTin * csm * sa + dTout * csm * ca
-        de = dTin * sinphi * ca - dTout * sinphi * sa
-        xc[0] += dr * cosla * cosphi - de * sinla - dn * sinphi * cosla
-        xc[1] += dr * sinla * cosphi + de * cosla - dn * sinphi * sinla
-        xc[2] += dr * sinphi + dn * cosphi
-    return xc / 1000.0
+    """Evaluate the diurnal term at supplied TT centuries and UTC hours."""
+    return _frequency_terms(station_ecef, np.asarray(t), np.asarray(fhr), long_period=False)
 
 
 def _step2_long_period_core(station_ecef: np.ndarray, t: float) -> np.ndarray:
-    """Long-period-band step-2 displacement, low-level T-only interface.
-
-    Direct Python port of STEP2LON.F. The east component is identically
-    zero in the long-period band (zonal tides only deform radially and
-    meridionally).
-    """
-    station = np.asarray(station_ecef, dtype=float)
-    # TAU drops out of the long-period band; pass a dummy fhr.
-    S, H, P, ZNS, PS, _ = _step2_fundamental_arguments(t, 0.0)
-    sinphi, cosphi, zla = _station_angles(station)
-    cosla, sinla = math.cos(zla), math.sin(zla)
-
-    xc = np.zeros(3)
-    deg = math.pi / 180.0
-    p2 = (3.0 * sinphi * sinphi - 1.0) / 2.0
-    sin2pc = 2.0 * sinphi * cosphi
-    for row in _STEP2_LONG_PERIOD:
-        c_s, c_h, c_p, c_zns, c_ps, dRin, dTin, dRout, dTout = row
-        thetaf = (c_s * S + c_h * H + c_p * P + c_zns * ZNS + c_ps * PS) * deg
-        ct = math.cos(thetaf)
-        st = math.sin(thetaf)
-        dr = dRin * p2 * ct + dRout * p2 * st
-        dn = dTin * sin2pc * ct + dTout * sin2pc * st
-        # east component is zero in this band
-        xc[0] += dr * cosla * cosphi - dn * sinphi * cosla
-        xc[1] += dr * sinla * cosphi - dn * sinphi * sinla
-        xc[2] += dr * sinphi + dn * cosphi
-    return xc / 1000.0
+    """Evaluate the long-period term at supplied TT centuries."""
+    return _frequency_terms(station_ecef, np.asarray(t), np.asarray(0.0), diurnal=False)
 
 
-def step2_diurnal_displacement(
-    station_ecef: np.ndarray,
-    epoch: "datetime | np.datetime64",
-) -> np.ndarray:
-    """Step-2 frequency-dependent correction in the diurnal band.
-
-    Full 31-row table from IERS Conventions 2010 (Mathews/Dehant/Gipson
-    1997), ported from the reference Fortran ``STEP2DIU.F``. Peak
-    contribution is the K1 row at ~12 mm, almost all of which is
-    cancelled by the step-1 nominal K1 amplitude; what's left is the
-    in-phase / out-of-phase anelasticity correction (sub-mm to a few
-    mm depending on row, latitude and epoch).
+def step2_diurnal_displacement(station_ecef: np.ndarray, epoch: datetime | ArrayLike) -> np.ndarray:
+    """Diurnal-band step-2 displacement for one fixed station.
 
     Parameters
     ----------
-    station_ecef:
-        ``(3,)`` ECEF station position in meters.
-    epoch:
-        Observation epoch (``datetime`` or ``numpy.datetime64``).
+    station_ecef : array_like
+        Station XYZ coordinates in metres.
+    epoch : datetime or array_like
+        UTC instant or array of UTC instants.
 
     Returns
     -------
     ndarray
-        ``(3,)`` ECEF displacement in meters.
+        ECEF displacement in metres, with a final XYZ axis.
     """
-    return _step2_diurnal_core(
-        station_ecef, _t_centuries_tt(epoch), _fractional_hours_ut(epoch)
-    )
+    return _frequency_terms(station_ecef, *_tidal_time_arguments(epoch), long_period=False)
 
 
-def step2_long_period_displacement(
-    station_ecef: np.ndarray,
-    epoch: "datetime | np.datetime64",
-) -> np.ndarray:
-    """Step-2 frequency-dependent correction in the long-period band.
-
-    Full 5-row table from IERS Conventions 2010 (Mathews/Dehant/Gipson
-    1997), ported from the reference Fortran ``STEP2LON.F``. Captures
-    the Mf, Mm, Ssa annual and semi-annual zonal contributions, each
-    well under 1 mm amplitude.
+def step2_long_period_displacement(station_ecef: np.ndarray, epoch: datetime | ArrayLike) -> np.ndarray:
+    """Long-period step-2 displacement for one fixed station.
 
     Parameters
     ----------
-    station_ecef:
-        ``(3,)`` ECEF station position in meters.
-    epoch:
-        Observation epoch (``datetime`` or ``numpy.datetime64``).
+    station_ecef : array_like
+        Station XYZ coordinates in metres.
+    epoch : datetime or array_like
+        UTC instant or array of UTC instants.
 
     Returns
     -------
     ndarray
-        ``(3,)`` ECEF displacement in meters. The east component is zero
-        in this band.
+        ECEF displacement in metres, with a final XYZ axis.
     """
-    return _step2_long_period_core(station_ecef, _t_centuries_tt(epoch))
+    return _frequency_terms(station_ecef, *_tidal_time_arguments(epoch), diurnal=False)
 
 
-def step2_displacement(
-    station_ecef: np.ndarray,
-    epoch: "datetime | np.datetime64",
-) -> np.ndarray:
-    """Total step-2 displacement: diurnal + long-period bands.
+def step2_displacement(station_ecef: np.ndarray, epoch: datetime | ArrayLike) -> np.ndarray:
+    """Frequency-dependent solid-Earth tide correction using IERS Table 7.3.
 
-    Equivalent to summing :func:`step2_diurnal_displacement` and
-    :func:`step2_long_period_displacement`; the convenience wrapper
-    matches the structure of the IERS reference ``DEHANTTIDEINEL.F``
-    which calls STEP2DIU followed by STEP2LON and accumulates both.
+    Parameters
+    ----------
+    station_ecef : array_like
+        One fixed station's geocentric XYZ coordinates in metres.
+    epoch : datetime or array_like
+        UTC instant or array of UTC instants. Uses the GPS-era leap table.
+
+    Returns
+    -------
+    ndarray
+        Diurnal and long-period displacement in metres, shape
+        ``epoch.shape + (3,)``. Add to the step-1 displacement.
     """
-    return step2_diurnal_displacement(station_ecef, epoch) + step2_long_period_displacement(
-        station_ecef, epoch
-    )
+    return _frequency_terms(station_ecef, *_tidal_time_arguments(epoch))
 
 
 def pole_tide_displacement(

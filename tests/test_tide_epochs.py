@@ -38,3 +38,22 @@ def test_tidal_terms_are_continuous_near_poles(pole):
 def test_station_tides_require_physical_xyz(position):
     with pytest.raises(ValueError, match="station_ecef"):
         step2_displacement(np.array(position), np.datetime64("2018-12-12"))
+
+
+def test_vectorized_frequency_terms_over_block_boundaries():
+    from rinexpy.tides import step2_diurnal_displacement, step2_long_period_displacement
+
+    times = np.datetime64("2016-12-31T23:00:00.123") + np.arange(8400) * np.timedelta64(1, "s")
+    station = np.array([4075578.385, 931852.890, 4801570.154])
+    result = step2_displacement(station, times.reshape(100, 84))
+    assert result.shape == (100, 84, 3)
+    separate = step2_diurnal_displacement(station, times) + step2_long_period_displacement(
+        station, times
+    )
+    np.testing.assert_allclose(result.reshape(-1, 3), separate, atol=1e-15)
+    for i in (0, 3599, 3600, 4095, 4096, 8191, 8192, -1):
+        expected = step2_displacement(station, times[i].item())
+        np.testing.assert_allclose(separate[i], expected, atol=1e-15)
+    assert step2_displacement(station, times[:0]).shape == (0, 3)
+    with pytest.raises(ValueError, match="UTC times"):
+        step2_displacement(station, np.datetime64("NaT"))
