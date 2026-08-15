@@ -211,9 +211,16 @@ class SequentialRTK:
     and `sigma_pr`, `sigma_phase` are per-receiver standard deviations
     in metres. `min_lock_to_fix` counts consecutive valid epochs including
     this one. Its default of two leaves the first epoch float. A fresh fix
-    needs the specified `ratio_threshold`. A trimmed subset also needs
-    a likelihood ratio of at least 100 to limit false fixes when trying
-    multiple subsets. Neither test guarantees a correct fix.
+    needs the specified `ratio_threshold`. For weak geometry, set
+    `min_likelihood_ratio` above 1 to require additional separation of
+    the two best candidates under the supplied Gaussian noise model.
+    For example, 1000 requires a squared cost difference of 2 ln(1000).
+    A higher threshold can delay a fix and leave more epochs float.
+    The calculation assumes independent, unbiased Gaussian errors with
+    correctly calibrated standard deviations. Understated noise, multipath
+    or correlated errors can make a wrong candidate look decisive. Neither
+    test guarantees a correct fix. A trimmed subset also needs a likelihood
+    ratio of at least 100 to limit false fixes when trying multiple subsets.
 
     The slip detector tests each satellite's innovation against the
     covariance of the new and accumulated ambiguities. It requires both
@@ -235,6 +242,7 @@ class SequentialRTK:
         min_lock_to_fix: int = 2,
         slip_sigma: float = 5.0,
         partial: bool = True,
+        min_likelihood_ratio: float = 1.0,
     ) -> None:
         self.base_position_ecef = tuple(_xyz(base_position_ecef, "base_position_ecef").tolist())
         self.wavelength = positive(wavelength, "wavelength")
@@ -246,6 +254,9 @@ class SequentialRTK:
         self.min_lock_to_fix = index(min_lock_to_fix)
         if self.min_lock_to_fix < 1:
             raise ValueError("min_lock_to_fix must be positive")
+        if not math.isfinite(min_likelihood_ratio) or min_likelihood_ratio < 1:
+            raise ValueError("min_likelihood_ratio must be finite and at least 1")
+        self.min_likelihood_ratio = min_likelihood_ratio
         self.partial = partial
         self.reset()
 
@@ -333,7 +344,10 @@ class SequentialRTK:
                 log_likelihood = separation
             if not result["accepted"]:
                 continue
-            if count < len(free) and separation < math.log(100):
+            required = self.min_likelihood_ratio
+            if count < len(free):
+                required = max(required, 100)
+            if separation < math.log(required):
                 continue
             fixed[chosen] = result["a_int"]
             return result["ratio"], separation, False

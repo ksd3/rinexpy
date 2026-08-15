@@ -188,15 +188,17 @@ def test_missing_satellite_reacquires_lock_and_receiver_flags_force_reset():
     assert flagged["carry_over_count"] == flagged["n_fixed"] == 3
 
 
-def test_motion_and_code_noise_do_not_masquerade_as_cycle_slips():
+@pytest.mark.parametrize("seed", [6, 311])
+def test_motion_and_code_noise_do_not_masquerade_as_cycle_slips(seed):
     base, _ = _setup_geometry()
     tracker = SequentialRTK(
         base,
         wavelength=_LAMBDA_L1,
         sigma_pr=0.3,
         sigma_phase=0.003,
+        min_likelihood_ratio=10_000,
     )
-    rng = np.random.default_rng(311)
+    rng = np.random.default_rng(seed)
     fixed = 0
     for t in range(100):
         moved = np.array([1.5 + 0.7 * t, -1.35 + 0.1 * t, 0.3 + np.sin(t)])
@@ -233,3 +235,34 @@ def test_invalid_tracking_inputs():
     tracker = SequentialRTK(base, wavelength=_LAMBDA_L1)
     with pytest.raises(ValueError, match="unique"):
         tracker.update([0] * 6, *_paired()[1:])
+
+
+def test_likelihood_gate_depends_on_noise_calibration():
+    """A weak six-satellite sky admits a wrong but high-ratio candidate."""
+    base, _ = _setup_geometry()
+    observed = _paired(noise=np.random.default_rng(12))
+
+    def solve(scale, threshold):
+        tracker = SequentialRTK(
+            base,
+            wavelength=_LAMBDA_L1,
+            sigma_pr=0.3 * scale,
+            sigma_phase=0.003 * scale,
+            min_lock_to_fix=1,
+            min_likelihood_ratio=threshold,
+            partial=False,
+        )
+        return tracker.update(*observed)
+
+    ordinary = solve(1, 1)
+    calibrated = solve(1, 10_000)
+    optimistic = solve(0.1, 10_000)
+    assert ordinary["ratio"] > 3 and ordinary["fixed_accepted"]
+    assert not calibrated["fixed_accepted"]
+    assert calibrated["log_likelihood_ratio"] < np.log(10_000)
+    # The ratio alone is scale invariant. Dividing the assumed noise by
+    # ten inflates the log likelihood difference by one hundred.
+    assert optimistic["ratio"] == approx(calibrated["ratio"])
+    assert optimistic["log_likelihood_ratio"] == approx(100 * calibrated["log_likelihood_ratio"])
+    assert optimistic["fixed_accepted"]
+    assert np.linalg.norm(optimistic["baseline"] - np.array([1.5, -1.35, 0.3])) > 1
