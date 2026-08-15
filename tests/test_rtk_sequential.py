@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 from pytest import approx
 
 from rinexpy.geodesy import lla_to_ecef
@@ -19,14 +20,16 @@ def _obs(rover, base, sv, true_amb, wavelength):
 
 def _setup_geometry():
     base = np.array(lla_to_ecef(40, -3, 0))
-    sv = np.array([
-        base + np.array([2.0e7, 1.0e7, 1.5e7]),
-        base + np.array([-2.0e7, 1.0e7, 1.5e7]),
-        base + np.array([0, 2.0e7, 2.0e7]),
-        base + np.array([0, -2.0e7, 1.0e7]),
-        base + np.array([1.5e7, 0, 1.7e7]),
-        base + np.array([-1.0e7, -1.5e7, 1.3e7]),
-    ])
+    sv = np.array(
+        [
+            base + np.array([2.0e7, 1.0e7, 1.5e7]),
+            base + np.array([-2.0e7, 1.0e7, 1.5e7]),
+            base + np.array([0, 2.0e7, 2.0e7]),
+            base + np.array([0, -2.0e7, 1.0e7]),
+            base + np.array([1.5e7, 0, 1.7e7]),
+            base + np.array([-1.0e7, -1.5e7, 1.3e7]),
+        ]
+    )
     return base, sv
 
 
@@ -37,13 +40,13 @@ def test_sequential_rtk_carries_fix_across_clean_epochs():
     true_amb = rng.integers(-100, 100, size=sv.shape[0])
     sv_ids = [f"G{i:02d}" for i in range(sv.shape[0])]
 
-    rtk = SequentialRTK(tuple(base), wavelength=_LAMBDA_L1)
+    rtk = SequentialRTK(tuple(base), wavelength=_LAMBDA_L1, min_lock_to_fix=1)
 
     # Epoch 1: cold start, should resolve fix.
     pr_r, pr_b, ph_r, ph_b = _obs(rover, base, sv, true_amb, _LAMBDA_L1)
     r1 = rtk.update(sv_ids, pr_r, pr_b, ph_r, ph_b, sv)
     assert r1["fixed_accepted"]
-    bx, by, bz = r1["baseline"]
+    bx = r1["baseline"][0]
     assert bx == approx(2.5, abs=1e-3)
     assert r1["carry_over_count"] == 0
 
@@ -52,7 +55,7 @@ def test_sequential_rtk_carries_fix_across_clean_epochs():
     pr_r2, pr_b2, ph_r2, ph_b2 = _obs(rover2, base, sv, true_amb, _LAMBDA_L1)
     r2 = rtk.update(sv_ids, pr_r2, pr_b2, ph_r2, ph_b2, sv)
     assert r2["fixed_accepted"]
-    bx2, by2, bz2 = r2["baseline"]
+    bx2 = r2["baseline"][0]
     assert bx2 == approx(3.0, abs=1e-3)
     assert r2["carry_over_count"] > 0
 
@@ -106,3 +109,127 @@ def test_sequential_rtk_reset_clears_state():
     rtk.reset()
     assert not rtk._lock
     assert not rtk._integer_amb
+
+
+def _paired(offset=(1.5, -1.35, 0.3), *, order=None, noise=None, slip=None):
+    """Moving rover, independent integer offsets and optional one-way noise."""
+    base, sv = _setup_geometry()
+    rover = base + np.array(offset)
+    pr = np.linalg.norm(sv - rover, axis=1)
+    pb = np.linalg.norm(sv - base, axis=1)
+    nr = np.array([12, 34, 58, -27, 13, 22])
+    nb = np.array([4, -9, 13, 110, -3, 6])
+    if slip is not None:
+        nr[slip] += 5
+    lr, lb = pr / _LAMBDA_L1 + nr, pb / _LAMBDA_L1 + nb
+    if noise is not None:
+        pr += noise.normal(0, 0.3, len(pr))
+        pb += noise.normal(0, 0.3, len(pr))
+        lr += noise.normal(0, 0.003 / _LAMBDA_L1, len(pr))
+        lb += noise.normal(0, 0.003 / _LAMBDA_L1, len(pr))
+    indices = np.arange(len(sv)) if order is None else np.asarray(order)
+    return [indices.tolist()] + [values[indices] for values in (pr, pb, lr, lb, sv)]
+
+
+def test_minimum_lock_gates_new_fixes_and_carried_integers_drive_position():
+    base, _ = _setup_geometry()
+    tracker = SequentialRTK(base, wavelength=_LAMBDA_L1, min_lock_to_fix=3)
+    for _ in range(2):
+        result = tracker.update(*_paired())
+        assert not result["fixed_accepted"] and not result["n_fixed"]
+        assert not result["carry_over_count"]
+    fixed = tracker.update(*_paired())
+    assert fixed["fixed_accepted"] and not fixed["carry_over_count"]
+    np.testing.assert_array_equal(fixed["integer_ambiguities"], [-8, 27, 29, -153, 0])
+    moved = [2.1, -0.46, 0.39]
+    inputs = _paired(moved, order=[3, 2, 0, 5, 4, 1])
+    inputs[1][:] += [0.5, 0.2, -0.3, 0.1, -0.4, 0.3]
+    carried = tracker.update(*inputs)
+    assert carried["carry_over_count"] == carried["n_fixed"] == 5
+    assert carried["ratio"] == 0
+    assert not carried["slipped_svs"]
+    np.testing.assert_allclose(carried["baseline"], moved, atol=0.001)
+
+
+@pytest.mark.parametrize("slip", [2, 5])
+def test_cycle_slip_releases_only_affected_satellite_including_reference(slip):
+    base, _ = _setup_geometry()
+    tracker = SequentialRTK(base, wavelength=_LAMBDA_L1)
+    assert not tracker.update(*_paired())["n_fixed"]
+    assert tracker.update(*_paired())["n_fixed"] == 5
+    current = _paired(slip=slip)
+    result = tracker.update(*current)
+    assert result["slipped_svs"] == {slip}
+    assert result["partial_fixed"] and not result["fixed_accepted"]
+    assert result["reference_sv"] != slip
+    assert result["n_fixed"] == result["carry_over_count"] == 4
+    assert slip not in tracker._integer_amb
+    following = tracker.update(*current)
+    assert not following["slipped_svs"]
+    assert following["fixed_accepted"] and following["carry_over_count"] == 4
+    np.testing.assert_allclose(following["baseline"], [1.5, -1.35, 0.3], atol=1e-5)
+
+
+def test_missing_satellite_reacquires_lock_and_receiver_flags_force_reset():
+    base, _ = _setup_geometry()
+    tracker = SequentialRTK(base, wavelength=_LAMBDA_L1)
+    tracker.update(*_paired())
+    tracker.update(*_paired())
+    missing = _paired()
+    missing[3][5] = np.nan
+    retained = tracker.update(*missing)
+    assert retained["n_total"] == 5 and retained["carry_over_count"] == 4
+    assert 5 not in tracker._lock
+    reacquired = tracker.update(*_paired(slip=5))
+    assert reacquired["partial_fixed"] and tracker._lock[5] == 1
+    assert tracker.update(*_paired(slip=5))["fixed_accepted"]
+    flagged = tracker.update(*_paired(slip=5), cycle_slips={2, 3})
+    assert flagged["slipped_svs"] == {2, 3}
+    assert flagged["carry_over_count"] == flagged["n_fixed"] == 3
+
+
+def test_motion_and_code_noise_do_not_masquerade_as_cycle_slips():
+    base, _ = _setup_geometry()
+    tracker = SequentialRTK(
+        base,
+        wavelength=_LAMBDA_L1,
+        sigma_pr=0.3,
+        sigma_phase=0.003,
+    )
+    rng = np.random.default_rng(311)
+    fixed = 0
+    for t in range(100):
+        moved = np.array([1.5 + 0.7 * t, -1.35 + 0.1 * t, 0.3 + np.sin(t)])
+        solution = tracker.update(*_paired(moved, noise=rng))
+        assert not solution["slipped_svs"]
+        if solution["fixed_accepted"]:
+            fixed += 1
+            np.testing.assert_array_equal(solution["integer_ambiguities"], [-8, 27, 29, -153, 0])
+            assert np.linalg.norm(solution["baseline"] - moved) < 0.1
+    assert fixed >= 85
+
+
+def test_uninterrupted_float_covariance_accumulates_independent_information():
+    base, _ = _setup_geometry()
+    tracker = SequentialRTK(base, wavelength=_LAMBDA_L1, min_lock_to_fix=50)
+    first = tracker.update(*_paired())
+    for _ in range(4):
+        later = tracker.update(*_paired())
+    assert not later["n_fixed"]
+    np.testing.assert_allclose(later["ambiguity_covariance"], first["ambiguity_covariance"] / 5)
+    # The rover can move freely. Current phase noise sets a floor even
+    # with perfectly known ambiguities from earlier observations.
+    fraction = 0.005**2 / (1 + 0.005**2)
+    expected = first["position_covariance"] * (1 / 5 + 4 / 5 * fraction)
+    np.testing.assert_allclose(later["position_covariance"], expected, atol=1e-8)
+    tracker.reset()
+    assert not tracker.update(*_paired())["n_fixed"]
+
+
+def test_invalid_tracking_inputs():
+    base, _ = _setup_geometry()
+    with pytest.raises(ValueError, match="min_lock_to_fix"):
+        SequentialRTK(base, wavelength=_LAMBDA_L1, min_lock_to_fix=0)
+    tracker = SequentialRTK(base, wavelength=_LAMBDA_L1)
+    with pytest.raises(ValueError, match="unique"):
+        tracker.update([0] * 6, *_paired()[1:])

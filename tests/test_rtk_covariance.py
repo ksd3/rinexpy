@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from rinexpy.multifreq import LAMBDA_L1 as L1
-from rinexpy.rtk import double_difference_solve, rtk_fix
+from rinexpy.rtk import SequentialRTK, double_difference_solve, rtk_fix
 
 
 def _measurements(seed=0, noise=0.0):
@@ -134,3 +134,19 @@ def test_incomplete_search_leaves_solution_float():
     assert not result["fixed_accepted"]
     assert result["fixed"] is None
     np.testing.assert_allclose(result["float"]["rover_position"], rover, rtol=0, atol=1e-6)
+
+
+def test_partial_fix_changes_the_estimated_baseline():
+    args, rover, amb = _measurements(seed=483, noise=0.3)
+    options = {"wavelength": L1, "sigma_pr": 0.3, "sigma_phase": 0.005}
+    full = rtk_fix(*args, **options)
+    assert not full["fixed_accepted"]
+    assert np.linalg.norm(full["float"]["rover_position"] - rover) > 0.3
+    tracker = SequentialRTK(args[5], min_lock_to_fix=1, **options)
+    result = tracker.update(range(len(args[0])), *args[:5])
+    assert result["partial_fixed"] and not result["fixed_accepted"]
+    assert result["n_fixed"] == 7
+    selected = np.isfinite(result["integer_ambiguities"])
+    expected = amb[result["other_svs"]] - amb[result["reference_sv"]]
+    np.testing.assert_array_equal(result["integer_ambiguities"][selected], expected[selected])
+    assert np.linalg.norm(result["rover_position"] - rover) < 0.03
