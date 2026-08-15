@@ -45,7 +45,12 @@ import numpy as np
 import xarray as xr
 
 from ._signals import _frequencies, epoch_steps
+from .geodesy import azimuth_elevation
 from .glonass import _slot_assignments
+from .gpstime import _nominal_gpst
+from .interp import interpolate_sp3
+from .sp3 import _xyz_order
+from .spp import _receive_frame
 
 _DetrendAxis = Literal["sin", "elevation"]
 
@@ -476,6 +481,118 @@ def _aligned_degrees(obs: xr.Dataset, data: xr.DataArray, name: str) -> np.ndarr
     return angles
 
 
+def _gps_epochs(product: xr.Dataset, name: str) -> np.ndarray:
+    """Nominal GPS calendar times to whole seconds (RINEX 3.05 §4.1)."""
+    if product.time.dims != ("time",) or product.time.dtype.kind != "M":
+        raise ValueError(f"{name} requires a datetime64 time axis")
+    return _nominal_gpst(product.time.values, product.attrs.get("time_system"))
+
+
+def _sp3_angles(
+    obs: xr.Dataset,
+    sp3: xr.Dataset,
+    signal: str,
+    snr: np.ndarray,
+    receiver_ecef_m: tuple[float, float, float] | np.ndarray | None,
+    max_orbit_gap_s: float | None,
+) -> Iterator[tuple[int, np.ndarray, np.ndarray]]:
+    """Compute geometric angles one satellite at a time, omitting SNR gaps."""
+    if receiver_ecef_m is None:
+        receiver_ecef_m = obs.attrs.get("position", obs.attrs.get("approx_position"))
+    receiver = np.asarray(receiver_ecef_m, dtype=float)
+    if receiver.shape != (3,) or not np.isfinite(receiver).all() or not receiver.any():
+        raise ValueError("SP3 geometry requires a nonzero finite receiver_ecef_m in metres")
+    if max_orbit_gap_s is not None and (not np.isfinite(max_orbit_gap_s) or max_orbit_gap_s <= 0):
+        raise ValueError("max_orbit_gap_s must be finite and positive")
+    if (
+        not isinstance(sp3, xr.Dataset)
+        or "position" not in sp3
+        or set(sp3.position.dims) != {"time", "sv", "ECEF"}
+        or sp3.sizes["ECEF"] != 3
+        or not {"time", "sv"} <= set(sp3.coords)
+        or not sp3.get_index("sv").is_unique
+    ):
+        raise ValueError("SP3 geometry requires time, unique satellites and three ECEF positions")
+    units = sp3.position.attrs.get("units", "m")
+    if units not in ("m", "km"):
+        raise ValueError("SP3 position units must be km or m")
+    scale = 1000.0 if units == "km" else 1.0
+    reception = _gps_epochs(obs, "OBS")
+    times = _gps_epochs(sp3, "SP3")
+    if times.size < 2 or np.isnat(times).any() or (times[1:] <= times[:-1]).any():
+        raise ValueError("SP3 requires at least two strictly increasing epochs")
+    covered = (reception >= times[0]) & (reception <= times[-1])
+    labels = obs.sv.values
+    columns = sp3.get_index("sv").get_indexer(labels)
+    positions = _xyz_order(sp3[["position"]]).position.transpose("time", "sv", "ECEF")
+    systems = obs[signal].attrs.get("systems")
+    for j, k in enumerate(columns):
+        if k < 0 or (systems and str(labels[j])[0] not in systems):
+            continue
+        samples = np.flatnonzero(covered & np.isfinite(snr[:, j]) & (snr[:, j] > 0))
+        if not samples.size:
+            continue
+        xyz = np.asarray(positions.isel(sv=slice(k, k + 1)).values, dtype=float) * scale
+        missing = ~np.isfinite(xyz).all(axis=-1) | (xyz == 0).all(axis=-1)
+        if missing.all():
+            continue
+        xyz[missing] = np.nan
+        orbit = xr.Dataset(
+            {"position": (("time", "sv", "ECEF"), xyz)},
+            coords={"time": times, "sv": [labels[j]], "ECEF": ["x", "y", "z"]},
+        )
+        elevation = np.full(reception.shape, np.nan)
+        azimuth = np.full(reception.shape, np.nan)
+        for start in range(0, samples.size, 4096):
+            indices = samples[start : start + 4096]
+            t = reception[indices]
+            approximate = interpolate_sp3(
+                orbit, t, extrapolate=False, max_gap=max_orbit_gap_s
+            ).position.values[:, 0]
+            # Geometric flight time without receiver/satellite clock products.
+            # Re-evaluate the orbit at transmission, then rotate to reception ECEF.
+            distance = np.linalg.norm(approximate - receiver, axis=1)
+            valid = (distance > 0) & (distance < 299_792_458.0)
+            if not valid.any():
+                continue
+            delay = np.rint(distance[valid] * (1e9 / 299_792_458.0)).astype("timedelta64[ns]")
+            position = interpolate_sp3(
+                orbit, t[valid] - delay, extrapolate=False, max_gap=max_orbit_gap_s
+            ).position.values[:, 0]
+            rotated = _receive_frame(position, receiver)
+            az, el = azimuth_elevation(receiver, rotated)
+            azimuth[indices[valid]] = az
+            elevation[indices[valid]] = el
+        yield j, elevation, azimuth
+
+
+def _angle_columns(
+    obs: xr.Dataset,
+    sp3: xr.Dataset | None,
+    signal: str,
+    snr: np.ndarray,
+    elevation_deg: xr.DataArray | None,
+    azimuth_deg: xr.DataArray | None,
+    receiver_ecef_m: tuple[float, float, float] | np.ndarray | None,
+    max_orbit_gap_s: float | None,
+) -> Iterator[tuple[int, np.ndarray, np.ndarray | None]]:
+    if sp3 is not None:
+        if elevation_deg is not None or azimuth_deg is not None:
+            raise ValueError("choose either SP3 or labelled angles")
+        yield from _sp3_angles(obs, sp3, signal, snr, receiver_ecef_m, max_orbit_gap_s)
+        return
+    if elevation_deg is None:
+        raise ValueError("supply an SP3 dataset or elevation_deg")
+    if receiver_ecef_m is not None or max_orbit_gap_s is not None:
+        raise ValueError("receiver_ecef_m and max_orbit_gap_s require an SP3 dataset")
+    elevations = _aligned_degrees(obs, elevation_deg, "elevation_deg")
+    azimuths = (
+        _aligned_degrees(obs, azimuth_deg, "azimuth_deg") if azimuth_deg is not None else None
+    )
+    for j in range(obs.sizes["sv"]):
+        yield j, elevations[:, j], None if azimuths is None else azimuths[:, j]
+
+
 def _passes(
     elapsed: np.ndarray,
     signal: np.ndarray,
@@ -537,10 +654,13 @@ def _arc_dataset(obs: xr.Dataset, rows: list[dict[str, Any]]) -> xr.Dataset:
 
 def reflector_heights(
     obs: xr.Dataset,
+    sp3: xr.Dataset | None = None,
     *,
     signal: str = "S1C",
-    elevation_deg: xr.DataArray,
+    elevation_deg: xr.DataArray | None = None,
     azimuth_deg: xr.DataArray | None = None,
+    receiver_ecef_m: tuple[float, float, float] | np.ndarray | None = None,
+    max_orbit_gap_s: float | None = None,
     nav: xr.Dataset | None = None,
     fit_elevation_deg: tuple[float, float] = (5.0, 30.0),
     spectrum_elevation_deg: tuple[float, float] | None = None,
@@ -560,6 +680,18 @@ def reflector_heights(
         RINEX observations and one SNR code in dB-Hz. Nonpositive or
         nonfinite strengths are treated as missing. Satellite wavelengths
         follow the constellation, signal band and RINEX version.
+    sp3, receiver_ecef_m:
+        Optional orbit product and fixed receiver ECEF position in metres.
+        By default use the OBS header position. Positions loaded by
+        :func:`load_sp3` are in km. Untagged custom positions assume metres.
+        Provide this orbit product or labelled angles. Orbit geometry
+        includes geometric flight time and Earth rotation. No receiver or
+        satellite clock solution is required. Interpolation uses nanosecond
+        epochs, with any sub-nanosecond OBS residuals kept for arc timing.
+    max_orbit_gap_s:
+        Reject orbit interpolation windows containing a longer epoch gap
+        in seconds. Defaults to unlimited. Both reception and estimated
+        transmission must be covered by the SP3 product.
     elevation_deg, azimuth_deg:
         Elevations and optional azimuths in degrees, labelled by observation
         time and satellite. Angle rows must cover the same epochs, including
@@ -598,8 +730,19 @@ def reflector_heights(
         level or snow depth. Supplied angles are used without refraction
         correction.
 
+    Notes
+    -----
+    For SP3 geometry, RINEX GLO and UTC epochs are converted to GPS time
+    with leap seconds. BDT is shifted by 14 s. GAL, QZS and IRN are
+    treated as GPS time at whole-second accuracy (RINEX 3.05 section 4.1).
+    Untagged epochs are assumed to use GPS time.
+
     Examples
     --------
+    To process an entire session against a precise orbit::
+
+        tracks = reflector_heights(obs, sp3, signal="S1C")
+
     To review the accepted tracks in a labelled elevation series::
 
         tracks = reflector_heights(
@@ -642,40 +785,42 @@ def reflector_heights(
         raise ValueError("min_peak_to_noise must be finite and nonnegative")
 
     steps = epoch_steps(obs)
+    scale = str(obs.attrs.get("time_system", "")).strip().upper()
+    if obs.time.dtype.kind == "M" and scale in ("GLO", "UTC"):
+        # A sequence of UTC labels can omit a positive leap second.
+        # Arc durations and outage decisions need the physical interval.
+        offset = _nominal_gpst(obs.time.values, scale) - obs.time.values
+        steps = steps + np.diff(offset) / np.timedelta64(1, "s")
     elapsed = np.r_[0.0, np.cumsum(steps)]
     if max_gap_s is None:
         max_gap_s = 4 * float(np.median(steps)) if steps.size else 1.0
     if not np.isfinite(max_gap_s) or max_gap_s <= 0:
         raise ValueError("max_gap_s must be finite and positive")
 
-    elevations = _aligned_degrees(obs, elevation_deg, "elevation_deg")
-    azimuths = (
-        _aligned_degrees(obs, azimuth_deg, "azimuth_deg") if azimuth_deg is not None else None
-    )
     snr = obs[signal].transpose("time", "sv").values
+    columns = _angle_columns(
+        obs, sp3, signal, snr, elevation_deg, azimuth_deg, receiver_ecef_m, max_orbit_gap_s
+    )
     systems = obs[signal].attrs.get("systems")
     version = float(obs.attrs.get("version", 3.05))
     band = signal[1]
     fdma = [
         sv
         for j, sv in enumerate(labels)
-        if sv.startswith("R")
-        and band in "12"
-        and (not systems or "R" in systems)
-        and np.any(
-            np.isfinite(snr[:, j])
-            & (snr[:, j] > 0)
-            & (elevations[:, j] >= fit[0])
-            & (elevations[:, j] <= fit[1])
-        )
+        if sv.startswith("R") and band in "12" and np.any(np.isfinite(snr[:, j]) & (snr[:, j] > 0))
     ]
-    channels = _slot_assignments(obs, fdma, nav) if fdma else {}
+    channels = None
     rows: list[dict[str, Any]] = []
-    for j, sv in enumerate(labels):
+    for j, angles, azimuth in columns:
+        sv = labels[j]
         if systems and sv[0] not in systems:
             continue
-        values, angles = snr[:, j], elevations[:, j]
-        frequency = _frequencies(sv[0], version, channels.get(sv)).get(band)
+        values = snr[:, j]
+        if sv in fdma and channels is None:
+            if not np.any((angles >= fit[0]) & (angles <= fit[1])):
+                continue
+            channels = _slot_assignments(obs, fdma, nav)
+        frequency = _frequencies(sv[0], version, channels.get(sv) if channels else None).get(band)
         wavelength = np.nan if frequency is None else 299_792_458.0 / frequency
         for pass_indices in _passes(elapsed, values, angles, fit, max_gap_s):
             start, stop = pass_indices[0], pass_indices[-1]
@@ -697,8 +842,8 @@ def reflector_heights(
                 row["duration_s"] = elapsed[keep[-1]] - elapsed[keep[0]]
                 row["elevation_min_deg"] = angles[keep].min()
                 row["elevation_max_deg"] = angles[keep].max()
-                if azimuths is not None:
-                    row["azimuth_deg"] = azimuths[keep[np.argmin(angles[keep])], j]
+                if azimuth is not None:
+                    row["azimuth_deg"] = azimuth[keep[np.argmin(angles[keep])]]
             reason = ""
             if frequency is None:
                 reason = (
@@ -741,6 +886,7 @@ def reflector_heights(
     dataset = _arc_dataset(obs, rows)
     dataset.attrs.update(
         signal=signal,
+        geometry="SP3" if sp3 is not None else "angles",
         time_system=obs.attrs.get("time_system", ""),
         max_gap_s=max_gap_s,
         fit_elevation_min_deg=fit[0],
