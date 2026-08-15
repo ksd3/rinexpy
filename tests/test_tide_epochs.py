@@ -57,3 +57,26 @@ def test_vectorized_frequency_terms_over_block_boundaries():
     assert step2_displacement(station, times[:0]).shape == (0, 3)
     with pytest.raises(ValueError, match="UTC times"):
         step2_displacement(station, np.datetime64("NaT"))
+
+
+@pytest.mark.parametrize("body", ["sun_position_ecef", "moon_position_ecef"])
+def test_astronomical_arrays_and_timezones(body):
+    from rinexpy import tides
+
+    calculate = getattr(tides, body)
+    utc = datetime(2018, 7, 19, 6, 0, 0, tzinfo=UTC)
+    eastern = timezone(timedelta(hours=-4))
+    times = np.array(
+        [
+            [utc + timedelta(minutes=i), utc.astimezone(eastern) + timedelta(minutes=i)]
+            for i in range(0, 60, 3)
+        ]
+    )
+    result = calculate(times)
+    assert result.shape == (*times.shape, 3)
+    np.testing.assert_allclose(result[:, 0], result[:, 1], atol=0, rtol=0)
+    expected = np.array([calculate(t) for t in times[:, 0]])
+    np.testing.assert_allclose(result[:, 0], expected, atol=1e-4, rtol=1e-14)
+    assert calculate(np.array([], dtype="datetime64[s]")).shape == (0, 3)
+    with pytest.raises(ValueError, match="UTC times"):
+        calculate(np.array([np.datetime64("NaT")]))

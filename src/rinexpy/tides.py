@@ -25,7 +25,7 @@ Callers that want higher accuracy should pass their own
 from __future__ import annotations
 
 import math
-from datetime import UTC, datetime, timezone
+from datetime import UTC, datetime
 
 import numpy as np
 from numpy.typing import ArrayLike
@@ -62,7 +62,19 @@ def _julian_date(epoch) -> float:
     return math.floor(365.25 * (y + 4716)) + math.floor(30.6001 * (m + 1)) + d + B - 1524.5
 
 
-def _gmst_rad(jd: float) -> float:
+def _body_days(epoch: datetime | ArrayLike) -> float | np.ndarray:
+    """UTC Julian days for approximate body ephemerides."""
+    if isinstance(epoch, (datetime, np.datetime64)):
+        if isinstance(epoch, np.datetime64) and np.isnat(epoch):
+            raise ValueError("body epochs must be valid UTC times")
+        return _julian_date(epoch)
+    ns = _datetime_ns(epoch, utc=True)
+    if np.isnat(ns.view("datetime64[ns]")).any():
+        raise ValueError("body epochs must be valid UTC times")
+    return 2440587.5 + ns / 86_400_000_000_000.0
+
+
+def _gmst_rad(jd: float | np.ndarray) -> float | np.ndarray:
     """Greenwich Mean Sidereal Time (radians) at the given Julian date."""
     T = (jd - 2451545.0) / 36525.0
     gmst_sec = (
@@ -74,43 +86,44 @@ def _gmst_rad(jd: float) -> float:
     return (gmst_sec / 86400.0 * 2.0 * math.pi) % (2.0 * math.pi)
 
 
-def _eci_to_ecef(pos_eci: np.ndarray, jd: float) -> np.ndarray:
+def _eci_to_ecef(pos_eci: np.ndarray, jd: float | np.ndarray) -> np.ndarray:
     """Rotate a position from ECI to ECEF by GMST around z."""
     gmst = _gmst_rad(jd)
-    c = math.cos(gmst)
-    s = math.sin(gmst)
-    return np.array(
-        [
-            c * pos_eci[0] + s * pos_eci[1],
-            -s * pos_eci[0] + c * pos_eci[1],
-            pos_eci[2],
-        ]
-    )
+    if isinstance(gmst, np.ndarray):
+        c, s = np.cos(gmst), np.sin(gmst)
+    else:
+        c, s = math.cos(gmst), math.sin(gmst)
+    x, y, z = pos_eci
+    if pos_eci.ndim == 1:
+        return np.array([c * x + s * y, c * y - s * x, z])
+    return np.stack((c * x + s * y, c * y - s * x, z), axis=-1)
 
 
 def sun_position_ecef(epoch) -> np.ndarray:
     """Approximate sun ECEF position in meters (~ 1 arcmin accurate).
 
     Uses the Vallado low-precision formula, accurate to within a few
-    arcminutes through 2050.
+    arcminutes through 2050. Input is a UTC datetime or array of UTC
+    instants. The result has the same leading shape and a final XYZ axis.
     """
-    jd = _julian_date(epoch)
+    jd = _body_days(epoch)
+    trig = np if isinstance(jd, np.ndarray) else math
     T = (jd - 2451545.0) / 36525.0
-    lambda_M = math.radians(280.460 + 36000.771 * T)
-    M = math.radians(357.5291092 + 35999.05034 * T)
-    lambda_ec = lambda_M + math.radians(
-        1.914666471 * math.sin(M) + 0.019994643 * math.sin(2.0 * M)
+    lambda_M = trig.radians(280.460 + 36000.771 * T)
+    M = trig.radians(357.5291092 + 35999.05034 * T)
+    lambda_ec = lambda_M + trig.radians(
+        1.914666471 * trig.sin(M) + 0.019994643 * trig.sin(2.0 * M)
     )
     r_au = (
         1.000140612
-        - 0.016708617 * math.cos(M)
-        - 0.000139589 * math.cos(2.0 * M)
+        - 0.016708617 * trig.cos(M)
+        - 0.000139589 * trig.cos(2.0 * M)
     )
     r_m = r_au * 1.495978707e11
-    eps = math.radians(23.439291 - 0.0130042 * T)
-    x = r_m * math.cos(lambda_ec)
-    y = r_m * math.cos(eps) * math.sin(lambda_ec)
-    z = r_m * math.sin(eps) * math.sin(lambda_ec)
+    eps = trig.radians(23.439291 - 0.0130042 * T)
+    x = r_m * trig.cos(lambda_ec)
+    y = r_m * trig.cos(eps) * trig.sin(lambda_ec)
+    z = r_m * trig.sin(eps) * trig.sin(lambda_ec)
     return _eci_to_ecef(np.array([x, y, z]), jd)
 
 
@@ -118,42 +131,44 @@ def moon_position_ecef(epoch) -> np.ndarray:
     """Approximate moon ECEF position in meters (~ few hundred km accurate).
 
     Six-term harmonic series for ecliptic longitude / latitude / parallax,
-    from Vallado. Good enough for solid earth tide modelling.
+    from Vallado. Input is a UTC datetime or array of UTC instants. The
+    result has the same leading shape and a final XYZ axis.
     """
-    jd = _julian_date(epoch)
+    jd = _body_days(epoch)
+    trig = np if isinstance(jd, np.ndarray) else math
     T = (jd - 2451545.0) / 36525.0
-    lambda_ec = math.radians(
+    lambda_ec = trig.radians(
         218.32 + 481267.8813 * T
-        + 6.29 * math.sin(math.radians(134.9 + 477198.85 * T))
-        - 1.27 * math.sin(math.radians(259.2 - 413335.38 * T))
-        + 0.66 * math.sin(math.radians(235.7 + 890534.23 * T))
-        + 0.21 * math.sin(math.radians(269.9 + 954397.70 * T))
-        - 0.19 * math.sin(math.radians(357.5 + 35999.05 * T))
-        - 0.11 * math.sin(math.radians(186.6 + 966404.05 * T))
+        + 6.29 * trig.sin(trig.radians(134.9 + 477198.85 * T))
+        - 1.27 * trig.sin(trig.radians(259.2 - 413335.38 * T))
+        + 0.66 * trig.sin(trig.radians(235.7 + 890534.23 * T))
+        + 0.21 * trig.sin(trig.radians(269.9 + 954397.70 * T))
+        - 0.19 * trig.sin(trig.radians(357.5 + 35999.05 * T))
+        - 0.11 * trig.sin(trig.radians(186.6 + 966404.05 * T))
     )
-    beta = math.radians(
-        5.13 * math.sin(math.radians(93.3 + 483202.03 * T))
-        + 0.28 * math.sin(math.radians(228.2 + 960400.87 * T))
-        - 0.28 * math.sin(math.radians(318.3 + 6003.18 * T))
-        - 0.17 * math.sin(math.radians(217.6 - 407332.20 * T))
+    beta = trig.radians(
+        5.13 * trig.sin(trig.radians(93.3 + 483202.03 * T))
+        + 0.28 * trig.sin(trig.radians(228.2 + 960400.87 * T))
+        - 0.28 * trig.sin(trig.radians(318.3 + 6003.18 * T))
+        - 0.17 * trig.sin(trig.radians(217.6 - 407332.20 * T))
     )
-    parallax = math.radians(
+    parallax = trig.radians(
         0.9508
-        + 0.0518 * math.cos(math.radians(134.9 + 477198.85 * T))
-        + 0.0095 * math.cos(math.radians(259.2 - 413335.38 * T))
-        + 0.0078 * math.cos(math.radians(235.7 + 890534.23 * T))
-        + 0.0028 * math.cos(math.radians(269.9 + 954397.70 * T))
+        + 0.0518 * trig.cos(trig.radians(134.9 + 477198.85 * T))
+        + 0.0095 * trig.cos(trig.radians(259.2 - 413335.38 * T))
+        + 0.0078 * trig.cos(trig.radians(235.7 + 890534.23 * T))
+        + 0.0028 * trig.cos(trig.radians(269.9 + 954397.70 * T))
     )
-    r_m = R_EARTH / math.sin(parallax)
-    eps = math.radians(23.439291 - 0.0130042 * T)
-    x = r_m * math.cos(beta) * math.cos(lambda_ec)
+    r_m = R_EARTH / trig.sin(parallax)
+    eps = trig.radians(23.439291 - 0.0130042 * T)
+    x = r_m * trig.cos(beta) * trig.cos(lambda_ec)
     y = r_m * (
-        math.cos(eps) * math.cos(beta) * math.sin(lambda_ec)
-        - math.sin(eps) * math.sin(beta)
+        trig.cos(eps) * trig.cos(beta) * trig.sin(lambda_ec)
+        - trig.sin(eps) * trig.sin(beta)
     )
     z = r_m * (
-        math.sin(eps) * math.cos(beta) * math.sin(lambda_ec)
-        + math.cos(eps) * math.sin(beta)
+        trig.sin(eps) * trig.cos(beta) * trig.sin(lambda_ec)
+        + trig.cos(eps) * trig.sin(beta)
     )
     return _eci_to_ecef(np.array([x, y, z]), jd)
 
@@ -634,8 +649,8 @@ __all__ = [
     "ocean_pole_tide_displacement",
     "pole_tide_displacement",
     "solid_earth_tide_displacement",
-    "step2_diurnal_displacement",
     "step2_displacement",
+    "step2_diurnal_displacement",
     "step2_long_period_displacement",
     "sun_position_ecef",
 ]
