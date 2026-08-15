@@ -16,9 +16,11 @@ from collections.abc import Callable
 from pathlib import Path
 from statistics import median
 from timeit import repeat
+from unittest.mock import patch
 
 import numpy as np
 
+from rinexpy import _native
 from rinexpy.ionex import interp_tec, load_ionex
 
 
@@ -81,14 +83,26 @@ def main() -> None:
     slow = measure(f"{n:,} scalar queries", scalar, args.repeat)
     fast = measure(f"{n:,} paired queries", batch, args.repeat)
     print(f"{slow / fast:.1f}x versus the scalar loop")
-    elapsed = measure(
-        f"{args.queries:,} paired queries", lambda: interp_tec(ds, y, x, t), args.repeat
-    )
-    measure(
-        f"{args.queries:,} rotated queries",
-        lambda: interp_tec(ds, y, x, t, rotate=True),
-        args.repeat,
-    )
+
+    def paired():
+        return interp_tec(ds, y, x, t)
+
+    def rotated():
+        return interp_tec(ds, y, x, t, rotate=True)
+
+    elapsed = measure(f"{args.queries:,} paired queries", paired, args.repeat)
+    solar = measure(f"{args.queries:,} rotated queries", rotated, args.repeat)
+    if _native.have_interpolate_ionex():
+        fixed, moving = paired(), rotated()
+        with patch.object(_native, "have_interpolate_ionex", new=lambda: False):
+            np.testing.assert_allclose(paired(), fixed, rtol=1e-13, atol=1e-13)
+            np.testing.assert_allclose(rotated(), moving, rtol=1e-13, atol=1e-13)
+            numpy_fixed = measure("NumPy paired", paired, args.repeat)
+            numpy_solar = measure("NumPy rotated", rotated, args.repeat)
+        print(
+            f"Native speedups vs NumPy, fixed {numpy_fixed / elapsed:.2f}x, "
+            f"rotated {numpy_solar / solar:.2f}x"
+        )
     if args.compare_scipy:
         from scipy import __version__
         from scipy.interpolate import RegularGridInterpolator

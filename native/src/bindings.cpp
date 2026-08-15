@@ -9,6 +9,7 @@
 #include "decode_obs_batch.hpp"
 #include "gpt2w_eval.hpp"
 #include "hatch_filter.hpp"
+#include "ionex_interpolation.hpp"
 #include "kalman_update.hpp"
 #include "lagrange_sp3.hpp"
 #include "lambda_ils.hpp"
@@ -445,6 +446,70 @@ hatch_filter_py(
         out, 1, shape, owner);
 }
 
+// Read-only IONEX views preserve transposed maps and broadcast dimensions.
+template <typename T>
+using IonexVector = nb::ndarray<const T, nb::ndim<1>, nb::device::cpu>;
+
+template <typename Array>
+void check_ionex_view(const Array& array) {
+    constexpr auto max_offset = std::numeric_limits<std::ptrdiff_t>::max() / 8;
+    if (reinterpret_cast<std::uintptr_t>(array.data()) % 8) {
+        throw std::invalid_argument("IONEX arrays must be aligned");
+    }
+    auto remaining = max_offset;
+    for (std::size_t i = 0; i < array.ndim(); ++i) {
+        const auto size = array.shape(i);
+        if (size > max_offset) throw std::invalid_argument("IONEX array too large");
+        if (size < 2) continue;
+        const auto count = static_cast<std::ptrdiff_t>(size - 1);
+        const auto stride = array.stride(i);
+        if (stride > remaining / count || stride < -(remaining / count)) {
+            throw std::invalid_argument("IONEX array stride too large");
+        }
+        remaining -= std::abs(stride) * count;
+    }
+}
+
+template <typename T>
+rinexpy_native::IonexSeries<T> ionex_view(const IonexVector<T>& a) {
+    check_ionex_view(a);
+    return {a.data(), static_cast<std::ptrdiff_t>(a.stride(0)),
+            static_cast<std::ptrdiff_t>(a.size())};
+}
+
+nb::ndarray<nb::numpy, double, nb::ndim<1>, nb::device::cpu>
+interpolate_ionex_py(
+    IonexVector<std::int64_t> times, IonexVector<double> lat, IonexVector<double> lon,
+    nb::ndarray<const double, nb::ndim<3>, nb::device::cpu> values,
+    IonexVector<std::int64_t> stamps, IonexVector<double> latitude,
+    IonexVector<double> longitude, double max_gap_ns, bool seam, bool rotate) {
+    if (values.shape(0) != times.size() || values.shape(1) != lat.size() ||
+        values.shape(2) != lon.size()) {
+        throw std::invalid_argument("IONEX grid shape must match time, latitude and longitude");
+    }
+    const std::size_t n = stamps.size();
+    if (latitude.size() != n || longitude.size() != n) {
+        throw std::invalid_argument("IONEX query vectors must have matching lengths");
+    }
+    check_ionex_view(values);
+    const rinexpy_native::IonexGrid grid{
+        values.data(), static_cast<std::ptrdiff_t>(values.stride(0)),
+        static_cast<std::ptrdiff_t>(values.stride(1)),
+        static_cast<std::ptrdiff_t>(values.stride(2))};
+    const auto epochs = ionex_view(times), query = ionex_view(stamps);
+    const auto rows = ionex_view(lat), cols = ionex_view(lon);
+    const auto y = ionex_view(latitude), x = ionex_view(longitude);
+    double* out = new double[n ? n : 1];
+    nb::capsule owner(out, [](void* p) noexcept { delete[] static_cast<double*>(p); });
+    {
+        nb::gil_scoped_release release;
+        rinexpy_native::interpolate_ionex_kernel(
+            epochs, rows, cols, grid, query, y, x, max_gap_ns, seam, rotate, out);
+    }
+    return nb::ndarray<nb::numpy, double, nb::ndim<1>, nb::device::cpu>(
+        out, 1, &n, owner);
+}
+
 // Iterative SPP LSQ solver. Returns (position3, clock_bias, n_iter,
 // converged, residuals_ndarray).
 nb::tuple spp_solve_py(
@@ -774,6 +839,15 @@ NB_MODULE(_ext, m) {
         nb::arg("slips"), nb::arg("window"),
         "Carrier-smoothed code (Hatch filter) over one per-SV time\n"
         "series. `slips` can be None or a uint8 (n,) array.");
+
+    m.def(
+        "interpolate_ionex",
+        &interpolate_ionex_py,
+        nb::arg("times").noconvert(), nb::arg("lat").noconvert(), nb::arg("lon").noconvert(),
+        nb::arg("values").noconvert(), nb::arg("stamps").noconvert(),
+        nb::arg("latitude").noconvert(), nb::arg("longitude").noconvert(),
+        nb::arg("max_gap_ns"), nb::arg("seam"), nb::arg("rotate"),
+        "Interpolate one block of IONEX queries on increasing axes. Times are UTC ns.");
 
     nb::class_<rinexpy_native::CrinexSVDecoder>(m, "CrinexSVDecoder",
         "Fused per-SV CRINEX data-line decoder. Construct with a 3-char\n"

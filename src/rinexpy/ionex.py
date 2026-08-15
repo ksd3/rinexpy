@@ -20,6 +20,7 @@ import numpy as np
 import xarray as xr
 from numpy.typing import ArrayLike
 
+from . import _native
 from ._io import opener
 from ._types import FileLike
 
@@ -576,6 +577,11 @@ def _interp_batch(
         return np.full(shape, np.nan) if shape else math.nan
     output = np.empty(shape)
     seam = _global_seam(lon)
+    native = (
+        _native.have_interpolate_ionex()
+        and values.dtype == np.float64
+        and all(a.flags.aligned for a in (times, lat, lon, values, y, x, t))
+    )
     with np.nditer(
         [y, x, t, output],
         flags=["external_loop", "zerosize_ok", "buffered"],
@@ -583,6 +589,11 @@ def _interp_batch(
         buffersize=16_384,
     ) as iterator:
         for latitude, longitude, stamps, out in iterator:
+            if native:
+                out[:] = _native.interpolate_ionex(
+                    times, lat, lon, values, stamps, latitude, longitude, limit, seam, rotate
+                )
+                continue
             before, after, wt = _brackets(times, stamps)
             rows = _brackets(lat, latitude)
             if rotate and wt.any():

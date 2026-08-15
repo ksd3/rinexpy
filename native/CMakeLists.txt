@@ -39,6 +39,7 @@ nanobind_add_module(
     src/crinex_sv_decoder.cpp
     src/gpt2w_eval.cpp
     src/hatch_filter.cpp
+    src/ionex_interpolation.cpp
     src/lagrange_sp3.cpp
     src/kalman_update.cpp
     src/lambda_ils.cpp

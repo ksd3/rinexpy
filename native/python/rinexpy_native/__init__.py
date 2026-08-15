@@ -83,6 +83,13 @@ else:
     __all__.append("decode_obs_values")
 
 try:
+    from ._ext import interpolate_ionex as interpolate_ionex
+except ImportError:
+    pass
+else:
+    __all__.append("interpolate_ionex")
+
+try:
     from ._ext import lambda_ils_reduced as lambda_ils_reduced
 except ImportError:
     pass

@@ -81,6 +81,11 @@ try:
 except ImportError:  # pragma: no cover
     _interpolate_sp3_lagrange = None  # type: ignore[assignment]
 
+try:
+    from rinexpy_native import interpolate_ionex as _interpolate_ionex
+except ImportError:  # Older wheels retain the NumPy interpolation path.
+    _interpolate_ionex = None
+
 # GPS LNAV + BeiDou subframe decoders.
 try:
     from rinexpy_native import (  # type: ignore[attr-defined]
@@ -246,6 +251,18 @@ def interpolate_sp3_lagrange(src_t, pos, query, span: int):
             "rebuild rinexpy-native >= 0.2.0 via `uv sync --extra native`."
         )
     return _interpolate_sp3_lagrange(src_t, pos, query, int(span))
+
+
+def have_interpolate_ionex() -> bool:
+    """Return whether the installed wheel can interpolate IONEX queries."""
+    return _interpolate_ionex is not None
+
+
+def interpolate_ionex(times, lat, lon, grid, t, y, x, limit: float, seam: bool, rotate: bool):
+    """Interpolate one bounded block on a time by latitude by longitude grid."""
+    if _interpolate_ionex is None:
+        raise ImportError("this rinexpy-native wheel lacks IONEX interpolation")
+    return _interpolate_ionex(times, lat, lon, grid, t, y, x, limit, bool(seam), bool(rotate))
 
 
 def have_decode_lnav_subframe() -> bool:
@@ -454,9 +471,11 @@ __all__ = [
     "decode_obs_values",
     "have_crc24q",
     "have_decode_msm",
+    "have_interpolate_ionex",
     "have_interpolate_sp3",
     "have_lambda_ils",
     "have_read_bits",
+    "interpolate_ionex",
     "interpolate_sp3_lagrange",
     "is_available",
     "is_enabled",
