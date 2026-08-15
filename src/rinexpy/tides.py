@@ -25,9 +25,11 @@ Callers that want higher accuracy should pass their own
 from __future__ import annotations
 
 import math
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 
 import numpy as np
+
+from .gpstime import leap_seconds_at
 
 #: Gravitational parameters (m^3 / s^2) and Earth radius (m), WGS-84-ish.
 GM_SUN = 1.32712442099e20
@@ -45,14 +47,12 @@ def _julian_date(epoch) -> float:
     if isinstance(epoch, np.datetime64):
         epoch = epoch.astype("datetime64[us]").tolist()
     if epoch.tzinfo is None:
-        epoch = epoch.replace(tzinfo=timezone.utc)
-    epoch_utc = epoch.astimezone(timezone.utc)
+        epoch = epoch.replace(tzinfo=UTC)
+    epoch_utc = epoch.astimezone(UTC)
     y = epoch_utc.year
     m = epoch_utc.month
-    d = (
-        epoch_utc.day
-        + (epoch_utc.hour + (epoch_utc.minute + epoch_utc.second / 60.0) / 60.0) / 24.0
-    )
+    seconds = epoch_utc.second + 1e-6 * epoch_utc.microsecond
+    d = epoch_utc.day + (epoch_utc.hour + (epoch_utc.minute + seconds / 60.0) / 60.0) / 24.0
     if m <= 2:
         y -= 1
         m += 12
@@ -288,10 +288,11 @@ _STEP2_LONG_PERIOD = np.array([
 
 
 def _t_centuries_tt(epoch) -> float:
-    """TT centuries since J2000. Approximates TT - UTC = 0 (the resulting
-    error in the slow fundamental arguments is ~ 1e-3 arcsec, well below
-    the sub-mm amplitudes in the step-2 tables)."""
-    return (_julian_date(epoch) - 2451545.0) / 36525.0
+    """TT centuries since J2000 for a UTC epoch in the GPS era."""
+    if isinstance(epoch, np.datetime64):
+        epoch = epoch.astype("datetime64[us]").item()
+    tt_minus_utc = 32.184 + leap_seconds_at(epoch)
+    return (_julian_date(epoch) - 2451545.0 + tt_minus_utc / 86400.0) / 36525.0
 
 
 def _fractional_hours_ut(epoch) -> float:
@@ -299,8 +300,8 @@ def _fractional_hours_ut(epoch) -> float:
     if isinstance(epoch, np.datetime64):
         epoch = epoch.astype("datetime64[us]").tolist()
     if epoch.tzinfo is None:
-        epoch = epoch.replace(tzinfo=timezone.utc)
-    epoch = epoch.astimezone(timezone.utc)
+        epoch = epoch.replace(tzinfo=UTC)
+    epoch = epoch.astimezone(UTC)
     return epoch.hour + epoch.minute / 60.0 + (
         epoch.second + epoch.microsecond * 1e-6
     ) / 3600.0
@@ -342,6 +343,18 @@ def _step2_fundamental_arguments(t: float, fhr: float):
     return S % 360.0, H % 360.0, P % 360.0, ZNS % 360.0, PS % 360.0, TAU % 360.0
 
 
+def _station_angles(station: np.ndarray) -> tuple[float, float, float]:
+    """Sine and cosine of geocentric latitude and longitude in radians."""
+    if station.shape != (3,) or not np.all(np.isfinite(station)):
+        raise ValueError("station_ecef must be a finite XYZ vector")
+    x, y, z = station
+    horizontal = math.hypot(x, y)
+    radius = math.hypot(horizontal, z)
+    if radius == 0:
+        raise ValueError("station_ecef must be nonzero")
+    return z / radius, horizontal / radius, math.atan2(y, x)
+
+
 def _step2_diurnal_core(station_ecef: np.ndarray, t: float, fhr: float) -> np.ndarray:
     """Diurnal-band step-2 displacement, low-level (T, FHR) interface.
 
@@ -352,12 +365,8 @@ def _step2_diurnal_core(station_ecef: np.ndarray, t: float, fhr: float) -> np.nd
     """
     station = np.asarray(station_ecef, dtype=float)
     S, H, P, ZNS, PS, TAU = _step2_fundamental_arguments(t, fhr)
-    rsta = float(np.linalg.norm(station))
-    sinphi = station[2] / rsta
-    cosphi = math.sqrt(station[0] ** 2 + station[1] ** 2) / rsta
-    cosla = station[0] / (cosphi * rsta)
-    sinla = station[1] / (cosphi * rsta)
-    zla = math.atan2(station[1], station[0])
+    sinphi, cosphi, zla = _station_angles(station)
+    cosla, sinla = math.cos(zla), math.sin(zla)
 
     xc = np.zeros(3)
     deg = math.pi / 180.0
@@ -388,11 +397,8 @@ def _step2_long_period_core(station_ecef: np.ndarray, t: float) -> np.ndarray:
     station = np.asarray(station_ecef, dtype=float)
     # TAU drops out of the long-period band; pass a dummy fhr.
     S, H, P, ZNS, PS, _ = _step2_fundamental_arguments(t, 0.0)
-    rsta = float(np.linalg.norm(station))
-    sinphi = station[2] / rsta
-    cosphi = math.sqrt(station[0] ** 2 + station[1] ** 2) / rsta
-    cosla = station[0] / (cosphi * rsta)
-    sinla = station[1] / (cosphi * rsta)
+    sinphi, cosphi, zla = _station_angles(station)
+    cosla, sinla = math.cos(zla), math.sin(zla)
 
     xc = np.zeros(3)
     deg = math.pi / 180.0
