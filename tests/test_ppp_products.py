@@ -546,3 +546,31 @@ def test_travel_time_disregards_one_bad_code():
         rx, xyz, velocity, np.zeros_like(xyz), measured_delay_s=delay
     )
     np.testing.assert_allclose(corrected[:, 2], rx[2] + c * exact_travel, rtol=0, atol=1e-6)
+
+
+@pytest.mark.parametrize("wet", [True, False])
+def test_solid_tide_model_recovers_station_and_uses_utc(wet):
+    import rinexpy as rp
+    from rinexpy.multifreq import LAMBDA_L1, LAMBDA_L2
+
+    obs, sp3, clk, truth = _synth_session(n_epochs=100)
+    pristine = ppp_solve(obs, sp3, clk, estimate_zwd=wet)
+    assert "solid_tide_ecef_m" not in pristine["trace"][0]
+    times = obs.time.values
+    # January 2024 GPST is 18 s ahead of UTC. Calculate the forward
+    # displacement of the receiver, with unchanged satellite coordinates.
+    shifts = rp.solid_earth_tides(truth, times - np.timedelta64(18, "s"))
+    xyz = rp.interpolate_sp3(sp3, times).position.values
+    correction = np.linalg.norm(xyz - (truth + shifts[:, None]), axis=-1)
+    correction -= np.linalg.norm(xyz - truth, axis=-1)
+    for variable, wavelength in (("C1C", 1), ("C2W", 1), ("L1C", LAMBDA_L1), ("L2W", LAMBDA_L2)):
+        obs[variable].values[:] += correction / wavelength
+    original = obs.copy(deep=True)
+    adjusted = ppp_solve(obs, sp3, clk, estimate_zwd=wet, apply_solid_tides=True)
+    uncorrected = ppp_solve(obs, sp3, clk, estimate_zwd=wet)
+    np.testing.assert_allclose(
+        [sample["solid_tide_ecef_m"] for sample in adjusted["trace"]], shifts, atol=1e-11, rtol=0
+    )
+    np.testing.assert_allclose(adjusted["position"], pristine["position"], atol=1e-5, rtol=0)
+    assert np.linalg.norm(np.subtract(uncorrected["position"], pristine["position"])) > 0.03
+    assert obs.identical(original)

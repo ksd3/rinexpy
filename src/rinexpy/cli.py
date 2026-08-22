@@ -138,6 +138,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     p_ppp.add_argument("--no-prior", action="store_true", help="Initialize from measured code")
+    p_ppp.add_argument("--solid-tides", action="store_true", help="Model solid-Earth displacements")
     p_ppp.add_argument("--wind-up", action="store_true", help="Correct carrier phase wind-up")
     p_ppp.add_argument("--estimate-zwd", action="store_true", help="Estimate zenith wet delay")
     p_ppp.add_argument("--antex", help="ANTEX calibrations for the receiver antenna")
@@ -360,6 +361,7 @@ def _cmd_ppp(ns: argparse.Namespace) -> int:
             antenna=antenna,
             apply_marker_offset=ns.marker,
             apply_wind_up=ns.wind_up,
+            apply_solid_tides=ns.solid_tides,
             slip_masks=masks,
         )
     print(f"static GPS estimate from {fix['n_epochs']} epochs")

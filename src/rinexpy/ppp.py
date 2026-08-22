@@ -53,7 +53,7 @@ from .geodesy import (
     standard_atmosphere,
     vmf1,
 )
-from .gpstime import GPS_EPOCH, _require_gps_time, gps_seconds_to_datetime
+from .gpstime import GPS_EPOCH, _require_gps_time, gps_seconds_to_datetime, gpst_to_utc
 from .gpt2w import gpt2w
 from .interp import interpolate_sp3
 from .kalman import StaticPPPFilter
@@ -61,7 +61,7 @@ from .kalman_ztd import StaticPPPFilterZTD
 from .multifreq import F1, F2, LAMBDA_L1, LAMBDA_L2
 from .positioning import _OMEGA_EARTH, spp_solve
 from .sp3 import _xyz_order
-from .tides import sun_position_ecef
+from .tides import solid_earth_tides, sun_position_ecef
 
 log = logging.getLogger(__name__)
 
@@ -334,6 +334,7 @@ def ppp_solve(
     dcb_records: list[dict[str, Any]] | BiasIndex | None = None,
     station_id: str = "",
     apply_wind_up: bool = False,
+    apply_solid_tides: bool = False,
     ssr: Any | None = None,
 ) -> dict[str, Any]:
     """Static-receiver PPP driver.
@@ -449,6 +450,13 @@ def ppp_solve(
         level north-aligned receiver and nominal satellite yaw.
         Defaults to False. Eclipse and turn manoeuvres require a more
         detailed attitude model.
+    apply_solid_tides:
+        Estimate the tide-free position by modelling the solid-Earth
+        motion of a fixed station. UTC instants are derived from the
+        observed GPS labels. The shift uses the initial station estimate
+        and :func:`rinexpy.solid_earth_tides`. It excludes ocean loading
+        and pole tides. Each trace row records the modelled displacement
+        in ``solid_tide_ecef_m``. Default False.
     ssr:
         Optional :class:`rinexpy.ssr.SSRCorrections` (or any object with
         the same ``orbit_correction_ecef``, ``clock_correction_s``,
@@ -620,6 +628,9 @@ def ppp_solve(
                 receiver_offset_enu(obs, antenna, "G01"),
                 receiver_offset_enu(obs, antenna, "G02"),
             )
+    tides = None
+    if apply_solid_tides:
+        tides = solid_earth_tides(flt.position, gpst_to_utc(times))
     tracking = np.zeros(n_sv, dtype=bool)
     last_index = -1
     trace: list[dict[str, Any]] = []
@@ -647,13 +658,15 @@ def ppp_solve(
 
         ph1_m[~arcs.valid[k]] = np.nan
 
-        # Geometry at the current iterate.
+        # Keep a stationary state. The same range is obtained by moving
+        # every satellite by minus the tidal offset of the receiver.
         rx_guess = np.array(flt.position)
+        range_targets = sv_ecef if tides is None else sv_ecef - tides[k]
         try:
             lat, lon, alt = ecef_to_lla(*flt.position)
         except (ValueError, ZeroDivisionError):
             lat = lon = alt = 0.0
-        azi_deg, elev_deg = azimuth_elevation(rx_guess, sv_ecef)
+        azi_deg, elev_deg = azimuth_elevation(rx_guess, range_targets)
 
         # SSR code bias: subtracts a per-(sv, obs_code) bias from each
         # band's pseudorange (RTCM 1059-style; sign convention is
@@ -681,7 +694,7 @@ def ppp_solve(
                     sat_y,
                     rx_x,
                     rx_y,
-                    sv_ecef[active] - rx_guess,
+                    range_targets[active] - rx_guess,
                     previous_cycles=wind_up_cycles[active],
                 )
                 ph_if += _WIND_UP_M_PER_CYCLE * wind_up_cycles
@@ -752,7 +765,7 @@ def ppp_solve(
             # prior. A single bad code should not set the clock for all SVs.
             valid_code = np.isfinite(pr_if)
             if valid_code.any():
-                rho = np.linalg.norm(sv_ecef[valid_code] - rx_guess, axis=1)
+                rho = np.linalg.norm(range_targets[valid_code] - rx_guess, axis=1)
                 clock_m = (
                     pr_if[valid_code] + _C * sat_clock_s[valid_code] - rho - tropo_m[valid_code]
                 )
@@ -777,7 +790,9 @@ def ppp_solve(
         delays: dict[str, float] = {}
         if isinstance(flt, StaticPPPFilterZTD):
             assert wet_mapping is not None
-            flt.update(sv_ecef, sat_clock_s, pr_if, ph_if, wet_mapping, tropo_apriori_m=tropo_m)
+            flt.update(
+                range_targets, sat_clock_s, pr_if, ph_if, wet_mapping, tropo_apriori_m=tropo_m
+            )
             delays = {
                 "zhd_m": zhd,
                 "zwd_m": flt.zwd_m,
@@ -785,7 +800,7 @@ def ppp_solve(
                 "zwd_sigma_m": flt.zwd_sigma_m,
             }
         else:
-            flt.update(sv_ecef, sat_clock_s, pr_if, ph_if, tropo_m=tropo_m)
+            flt.update(range_targets, sat_clock_s, pr_if, ph_if, tropo_m=tropo_m)
 
         last_time = times[k]
         trace.append(
@@ -798,6 +813,9 @@ def ppp_solve(
                 "clock_bias_s": flt.clock_bias_s,
             }
         )
+
+        if tides is not None:
+            trace[-1]["solid_tide_ecef_m"] = tuple(tides[k])
 
     if not trace:
         raise ValueError("no usable observations with overlapping SP3 orbit and CLK or SSR clock")

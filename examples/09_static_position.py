@@ -9,8 +9,8 @@ Example using 19 July 2018 and overlapping IGS products for GPS week 2010
 
 Use several station files from the same day and add --tro cod20104.tro.Z
 for the zenith comparison. Try --adaptive-slips --max-gf-step-m 0.5
---wind-up to compare with guarded cycle slip detection and carrier
-phase wind-up. The step threshold depends on cadence and ionospheric
+--wind-up --solid-tides to include slip detection, carrier phase wind-up
+and solid-Earth motion. The step threshold depends on cadence and ionospheric
 conditions. It is a sensitivity test, not a universal cutoff.
 
 The CODE legacy product lacks a time-system
@@ -48,6 +48,9 @@ def main() -> None:
     )
     parser.add_argument("--no-prior", action="store_true", help="Initialize with code measurements")
     parser.add_argument("--wind-up", action="store_true", help="Correct carrier phase wind-up")
+    parser.add_argument(
+        "--solid-tides", action="store_true", help="Model solid-Earth displacements"
+    )
     parser.add_argument("--adaptive-slips", action="store_true", help="Check for unreported slips")
     parser.add_argument("--max-gf-step-m", type=float, help="Optional geometry-free step limit")
     args = parser.parse_args()
@@ -122,6 +125,7 @@ def main() -> None:
                     apply_marker_offset=mode != "basic",
                     estimate_zwd=mode == "wet",
                     apply_wind_up=args.wind_up,
+                    apply_solid_tides=args.solid_tides,
                     slip_masks=masks,
                 )
                 enu = ecef_to_enu(fix["position"], reference)
