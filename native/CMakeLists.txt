@@ -32,6 +32,7 @@ find_package(nanobind CONFIG REQUIRED)
 
 nanobind_add_module(
     _ext
+    NOMINSIZE                         # Keep the release optimizer for the numerical kernels
     STABLE_ABI                        # build against Python 3.12 stable ABI
     src/decode_obs_batch.cpp
     src/crc24q.cpp
