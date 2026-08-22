@@ -208,6 +208,13 @@ def test_ephemeris_dense_and_record_views():
     assert compact.sizes == {"record": len(examples)}
     assert compact.sv.values.tolist() == [sv for sv, _, _ in examples]
     assert compact.message_type.values.tolist() == [msg for _, msg, _ in examples]
+    scales = ["GPS", "GAL", "GAL", "GPS", "GLO", "IRN", "BDT", "BDT", "QZS"]
+    assert compact.time_system.values.tolist() == scales
+    assert dense.time_system.sel(sv="E12_1").item() == "GAL"
+    assert "time_system" not in compact.attrs and "time_system" not in dense.attrs
+    gps = rinexnav4(text, use={"G", "S"}, records=True)
+    assert gps.attrs["time_system"] == "GPS"
+    assert gps.time_system.values.tolist() == ["GPS", "GPS"]
     xr.testing.assert_identical(rinexnav3(text), dense)
 
 

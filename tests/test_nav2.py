@@ -112,6 +112,8 @@ def test_nav2_vs_reference_nc():
     pytest.importorskip("netCDF4")
     truth = xr.open_dataset(fixture("r2all.nc"), group="NAV")
     nav = rp.load(fixture("demo.10n"))
+    # The legacy archive predates explicit native time labels.
+    truth = truth.assign_coords(time_system=("sv", ["GPS"] * truth.sizes["sv"]))
     assert nav.equals(truth)
 
 

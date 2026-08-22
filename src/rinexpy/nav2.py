@@ -140,6 +140,11 @@ def rinexnav2(
         In the default layout, duplicate broadcasts for one satellite and epoch are assigned
         suffixes (e.g. ``G06_1``, ``G06_2``) in file order, as in NAV 3.
 
+        Clock epochs retain their native time scales. The ``time_system``
+        coordinate follows ``sv`` or ``record`` (e.g. ``GPS`` for GPS and
+        ``GLO`` for GLONASS in UTC hours). A global ``time_system`` attribute
+        is present when one scale applies to the entire dataset.
+
     Raises
     ------
     NotImplementedError

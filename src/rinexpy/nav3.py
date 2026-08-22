@@ -286,6 +286,11 @@ def rinexnav3(
         same epoch are split into ``Sxx``, ``Sxx_1``, ``Sxx_2`` etc. (matching
         georinex's behavior).
 
+        Clock epochs retain their native time scales. The ``time_system``
+        coordinate follows ``sv`` or ``record`` (e.g. ``GPS`` for GPS and
+        ``GLO`` for GLONASS in UTC hours). A global ``time_system`` attribute
+        is present when one scale applies to the entire dataset.
+
     Notes
     -----
     Missing trailing fields (e.g. a missing GPS ``FitIntvl``) are interpreted

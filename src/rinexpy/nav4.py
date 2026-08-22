@@ -550,6 +550,11 @@ def rinexnav4(
         are logged and skipped. Use :func:`load_nav4` for their raw data
         and for STO, EOP and ION system messages.
 
+        Clock epochs retain their native time scales. The ``time_system``
+        coordinate follows ``sv`` or ``record`` (e.g. ``GPS`` for GPS and
+        ``GLO`` for GLONASS in UTC hours). A global ``time_system`` attribute
+        is present when one scale applies to the entire dataset.
+
     Raises
     ------
     ValueError

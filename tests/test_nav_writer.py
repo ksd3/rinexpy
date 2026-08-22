@@ -47,6 +47,7 @@ def test_extended_glonass_navic_and_numeric_units(tmp_path):
         },
         coords={
             "sv": ("record", ["R01", "I02"]),
+            "time_system": ("record", ["GLO", "IRN"]),
             "time": ("record", np.array(["2024-01-01", "2024-01-02"], "datetime64[ns]")),
         },
     )

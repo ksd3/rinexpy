@@ -125,6 +125,9 @@ def test_nav3_vs_reference_nc(rfn, ncfn):
     """
     pytest.importorskip("netCDF4")
     truth = rp.load(fixture(ncfn))
+    # The legacy archives predate explicit native time labels. SBAS uses GPS.
+    tag = "QZS" if rfn == "qzss_nav3.14n" else "GPS"
+    truth = truth.assign_coords(time_system=("sv", [tag] * truth.sizes["sv"]))
     nav = rp.load(fixture(rfn))
     skip = {"FitIntvl"}
     for v in nav.data_vars:

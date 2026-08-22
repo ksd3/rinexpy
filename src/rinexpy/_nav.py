@@ -11,6 +11,7 @@ from typing import Any
 import numpy as np
 import xarray as xr
 
+from ._common import _TIME_SYSTEMS
 from ._time import datetime_to_ns, parse_nav2_epoch, parse_nav3_epoch
 
 log = logging.getLogger(__name__)
@@ -210,6 +211,11 @@ def nav_dataset(
         # the output grid. Duplicate counters are no longer needed.
         batch.counts.clear()
         decoded[system] = _columns(system, batch)
+    # RINEX 4.02 §4.1.7. The same calendar label may denote different
+    # instants in a mixed NAV file. Preserve the original labels and carry
+    # the time system along the satellite axis, even after slicing.
+    scales = {_TIME_SYSTEMS[key[0]] for key in batches}
+    attrs = {"time_system": next(iter(scales))} if len(scales) == 1 else {}
     if records and len(batches) == 1:
         # With a single layout, file order is already the result order.
         # Every column can share the one decoded allocation.
@@ -217,11 +223,12 @@ def nav_dataset(
         coords = {
             "time": ("record", _datetime64(batch.times, repeated=True)),
             "sv": ("record", np.asarray(batch.svs, dtype="U3")),
+            "time_system": ("record", np.full(len(batch.times), attrs["time_system"], dtype="U3")),
         }
         if message_types:
             coords["message_type"] = ("record", np.full(len(batch.times), system[1:], dtype=object))
         return xr.Dataset(
-            {name: ("record", v) for name, v in decoded[system].items()}, coords=coords
+            {name: ("record", v) for name, v in decoded[system].items()}, coords=coords, attrs=attrs
         )
 
     if records:
@@ -230,12 +237,18 @@ def nav_dataset(
         shape = (n,)
         epoch_coord = np.empty(n, dtype="datetime64[ns]")
         sv_coord = np.empty(n, dtype="U3")
+        scale_coord = np.empty(n, dtype="U3")
         for system, batch in batches.items():
             idx = np.asarray(batch.positions, dtype=np.intp)
             indices[system] = (idx,)
             epoch_coord[idx] = _datetime64(batch.times, repeated=True)
             sv_coord[idx] = batch.svs
-        coords = {"time": ("record", epoch_coord), "sv": ("record", sv_coord)}
+            scale_coord[idx] = _TIME_SYSTEMS[system[0]]
+        coords = {
+            "time": ("record", epoch_coord),
+            "sv": ("record", sv_coord),
+            "time_system": ("record", scale_coord),
+        }
     else:
         epochs = sorted({t for batch in batches.values() for t in batch.times})
         labels = sorted({sv for batch in batches.values() for sv in batch.svs})
@@ -247,7 +260,11 @@ def nav_dataset(
             it = np.fromiter(map(time_index.__getitem__, batch.times), np.intp)
             js = np.fromiter(map(sv_index.__getitem__, batch.svs), np.intp)
             indices[system] = it, js
-        coords = {"time": _datetime64(epochs), "sv": labels}
+        coords = {
+            "time": _datetime64(epochs),
+            "sv": labels,
+            "time_system": ("sv", np.asarray([_TIME_SYSTEMS[sv[0]] for sv in labels], dtype="U3")),
+        }
 
     # Unnamed padding slots preserve the physical layout without
     # allocating entire grid variables for reserved columns.
@@ -265,4 +282,6 @@ def nav_dataset(
         for name, values in decoded.pop(key).items():
             data[name][indices[key]] = values
 
-    return xr.Dataset({name: (dims, values) for name, values in data.items()}, coords=coords)
+    return xr.Dataset(
+        {name: (dims, values) for name, values in data.items()}, coords=coords, attrs=attrs
+    )
