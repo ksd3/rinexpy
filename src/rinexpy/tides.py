@@ -1,4 +1,8 @@
-"""Solid-earth tide station displacement (IERS Conventions 2010, simplified).
+"""Solid-earth tide station displacement (IERS Conventions 2010).
+
+Use :func:`solid_earth_tides` for a full station time series including
+frequency-dependent terms. The original :func:`solid_earth_tide_displacement`
+provides the simpler nominal degree-2 model described below.
 
 For sub-cm Precise Point Positioning the station coordinates need to be
 corrected for the tidal deformation of the Earth's crust under the
@@ -493,6 +497,114 @@ def step2_displacement(station_ecef: np.ndarray, epoch: datetime | ArrayLike) ->
     return _frequency_terms(station_ecef, *_tidal_time_arguments(epoch))
 
 
+def _body_tide(
+    station: np.ndarray, body: np.ndarray, mass_ratio: float
+) -> np.ndarray:
+    """IERS Conventions 2010, chapter 7, time-domain terms (5) to (11)."""
+    sp, cp, lon = _station_angles(station)
+    cl, sl = math.cos(lon), math.sin(lon)
+    up = np.array([cp * cl, cp * sl, sp])
+    north = np.array([-sp * cl, -sp * sl, cp])
+    east = np.array([-sl, cl, 0.0])
+    distance = np.linalg.norm(body, axis=-1)
+    if not np.all(np.isfinite(distance) & (distance > 0)):
+        raise ValueError("body coordinates must be finite and nonzero")
+    direction = body / distance[..., None]
+    cosine = direction @ up
+    tangent = direction - cosine[..., None] * up
+    # Use the reference equatorial radius even for stations near a pole.
+    ratio = 6378136.6 / distance
+    factor = mass_ratio * 6378136.6 * ratio**3
+    p2 = 1.5 * sp**2 - 0.5
+    h2 = H2_LOVE - 0.0006 * p2
+    l2 = L2_SHIDA + 0.0002 * p2
+    # Legendre polynomials of degrees two and three and their derivatives.
+    radial = h2 * (1.5 * cosine**2 - 0.5)
+    radial += ratio * 0.292 * cosine * (2.5 * cosine**2 - 1.5)
+    transverse = 3 * l2 * cosine + ratio * 0.015 * (7.5 * cosine**2 - 1.5)
+
+    # a and b are cos(body latitude) times the cosine and sine of
+    # station longitude minus body longitude. They remain well defined
+    # even when the body lies on the rotation axis.
+    x, y, z = np.moveaxis(direction, -1, 0)
+    a, b = cl * x + sl * y, sl * x - cl * y
+    cos_two = cp**2 - sp**2
+    double = a**2 - b**2
+    # Latitude-dependent transverse terms, diurnal and semidiurnal.
+    l_day, l_half = 0.0012, 0.0024
+    dn = -3 * l_day * sp**2 * z * a - 1.5 * l_half * sp * cp * double
+    de = 3 * l_day * sp * cos_two * z * b - 3 * l_half * sp**2 * cp * a * b
+    # Out-of-phase terms, with imaginary parts of the response factors.
+    h_day, h_half, l_imag = -0.0025, -0.0022, -0.0007
+    radial -= 3 * h_day * sp * cp * z * b + 1.5 * h_half * cp**2 * a * b
+    dn += 3 * l_imag * (sp * cp * a * b - cos_two * z * b)
+    de -= 3 * l_imag * (sp * z * a + 0.5 * cp * double)
+    return factor[..., None] * (
+        radial[..., None] * up
+        + transverse[..., None] * tangent
+        + dn[..., None] * north
+        + de[..., None] * east
+    )
+
+
+def solid_earth_tides(
+    station_ecef_m: ArrayLike,
+    times_utc: datetime | ArrayLike,
+    *,
+    sun_ecef_m: ArrayLike | None = None,
+    moon_ecef_m: ArrayLike | None = None,
+) -> np.ndarray:
+    """Compute solid-Earth tidal offsets at one fixed GNSS site.
+
+    Implements the degree-2 and degree-3 terms of IERS Conventions 2010,
+    chapter 7, including latitude dependence, out-of-phase terms and
+    frequency-dependent corrections. See
+    https://iers-conventions.obspm.fr/content/chapter7/icc7.pdf .
+
+    Parameters
+    ----------
+    station_ecef_m : array_like
+        Tide-free station XYZ in metres, shape (3,).
+    times_utc : datetime or array_like
+        UTC instants in the GPS era. For GPS observation times use
+        ``gpst_to_utc(obs.time.values)``.
+    sun_ecef_m, moon_ecef_m : array_like, optional
+        Geocentric body positions in the same Earth-fixed frame, in
+        metres. Each must have a final XYZ axis and broadcast to the
+        epoch shape. Defaults use the built-in approximate Sun and Moon
+        ephemerides, with UTC as an approximation to UT1.
+
+    Returns
+    -------
+    ndarray
+        XYZ displacements in metres, shape ``times_utc.shape + (3,)``.
+        Add to tide-free marker coordinates for instantaneous position.
+        This convention retains the permanent component of displacement.
+        Ocean loading, atmospheric loading and pole tides are separate.
+
+    Notes
+    -----
+    The simpler :func:`solid_earth_tide_displacement` computes only
+    the nominal degree-2 response and supports custom Love numbers.
+    """
+    station = np.asarray(station_ecef_m, dtype=float)
+    t, fhr = _tidal_time_arguments(times_utc)
+    result = _frequency_terms(station, t, fhr)
+    for supplied, approximate, mass_ratio in (
+        (sun_ecef_m, sun_position_ecef, 332946.0482),
+        (moon_ecef_m, moon_position_ecef, 0.0123000371),
+    ):
+        if supplied is None:
+            body = approximate(times_utc)
+        else:
+            body = np.asarray(supplied, dtype=float)
+            if body.shape[-1:] != (3,):
+                raise ValueError("body coordinates must have a final XYZ axis")
+            body = np.broadcast_to(body, result.shape)
+        result += _body_tide(station, body, mass_ratio)
+    return result
+
+
 def pole_tide_displacement(
     station_ecef: np.ndarray,
     eop,
@@ -649,6 +761,7 @@ __all__ = [
     "ocean_pole_tide_displacement",
     "pole_tide_displacement",
     "solid_earth_tide_displacement",
+    "solid_earth_tides",
     "step2_displacement",
     "step2_diurnal_displacement",
     "step2_long_period_displacement",
