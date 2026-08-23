@@ -6,13 +6,14 @@ Example products for 9 April 2024 (save both files locally):
 - https://www.aiub.unibe.ch/download/CODE_MGEX/CODE/2024/COD0MGXFIN_20241000000_01D_05M_ORB.SP3.gz
 
 Run with ``uv run python benchmarks/check_broadcast_sp3.py BRD400...gz COD0...gz``.
-The first input is a RINEX 4 NAV file. The second is a GPS-time SP3 orbit.
+The first input is a RINEX 2, 3 or 4 NAV file. The second is a GPS-time SP3 orbit.
 The script does no downloads. It retains every clock-epoch broadcast for
 shared satellites, including repeated messages and unhealthy rows. At
 arbitrary epochs it uses the state selector's default health policy.
-GLONASS queries convert the precise product's GPST grid to UTC using the
-NAV leap-second count (or --gps-utc). Use products from a single UTC
-offset interval.
+Clock labels use the NAV record's own time system. GLONASS queries
+convert the precise product's GPST grid to UTC using the leap history.
+A sample inside 23:59:60 has no datetime64 UTC label and is skipped.
+For a day spanning two offsets, omit the optional --gps-utc check.
 
 The rates use centered differences of nine precise orbit positions. Range
 rate is geometric at a fixed ECEF site, before satellite clock and signal
@@ -31,9 +32,9 @@ from typing import Literal
 import numpy as np
 import xarray as xr
 
-from rinexpy import BroadcastEphemeris, interpolate_sp3, keplerian2ecef, load_sp3, rinexheader
+from rinexpy import BroadcastEphemeris, interpolate_sp3, keplerian2ecef, load_sp3, rinexnav
 from rinexpy.broadcast import GlonassEphemeris
-from rinexpy.nav4 import rinexnav4
+from rinexpy.gpstime import _nominal_gpst, gpst_to_utc
 
 _SITE_M = np.array([-1268265.0, -4725384.0, 4075610.0])
 
@@ -55,17 +56,27 @@ def _summary(label: str, errors: np.ndarray) -> None:
         print(f"{label:36} {finite.size:7,d} {p50:10.4f} {p95:10.4f} {maximum:11.4f}")
 
 
-def _clock_epochs(nav: xr.Dataset, sp3: xr.Dataset, step_s: float, gps_utc: int) -> None:
-    """Check positions at Toc, using GPS/GAL/QZS labels as GPST to integer seconds."""
+def _gps_clock_epochs(nav: xr.Dataset) -> np.ndarray:
+    """Convert native clock epochs to a nominal GPST orbit interpolation grid."""
+    scales = nav.time_system.values
+    times = np.empty_like(nav.time.values, dtype="datetime64[ns]")
+    for scale in np.unique(scales):
+        rows = scales == scale
+        times[rows] = _nominal_gpst(nav.time.values[rows], str(scale))
+    return times
+
+
+def _clock_epochs(nav: xr.Dataset, sp3: xr.Dataset, step_s: float, times: np.ndarray) -> None:
+    """Evaluate broadcast orbits at native Toc and sample SP3 at matching GPST."""
     labels = nav.sv.values
+    systems = labels.astype("U1")
+    common = np.isin(labels, sp3.sv.values)
     xyz = np.stack(keplerian2ecef(nav), axis=1)
-    # RINEX 3.05 sections 4.1.2-4.1.5 specify the respective time systems.
-    for system, offset in (("G", 0), ("R", gps_utc), ("E", 0), ("C", 14), ("J", 0)):
-        mask = (labels.astype("U1") == system) & np.isin(labels, sp3.sv.values)
+    for system in "GRECJIS":
+        mask = (systems == system) & common
         if not mask.any():
             continue
-        gps_times = nav.time.values[mask] + np.timedelta64(offset, "s")
-        dates, i = np.unique(gps_times, return_inverse=True)
+        dates, i = np.unique(times[mask], return_inverse=True)
         satellites, j = np.unique(labels[mask], return_inverse=True)
         precise = interpolate_sp3(sp3.sel(sv=satellites), dates, extrapolate=False, max_gap=step_s)
         matched = precise.position.values[i, j] * 1000
@@ -99,7 +110,7 @@ def _compare_states(
     print(f"  Full-span maximum {errors[i, j]:.3f} m at {labels[j]} {times[i]} GPST")
 
 
-def _states(nav: xr.Dataset, sp3: xr.Dataset, step_s: float, gps_utc: int) -> None:
+def _states(nav: xr.Dataset, sp3: xr.Dataset, step_s: float) -> None:
     """Check GPS and GLONASS at the SP3 product's regularly sampled epochs."""
     policies: tuple[Literal["nearest", "available"], ...] = ("nearest", "available")
     for system in ("G", "R"):
@@ -111,7 +122,10 @@ def _states(nav: xr.Dataset, sp3: xr.Dataset, step_s: float, gps_utc: int) -> No
 
         if system == "R":
             fdma = GlonassEphemeris(nav)
-            utc = times[:, None] - np.timedelta64(gps_utc, "s")
+            utc = gpst_to_utc(times[:, None], leap_second="nat")
+            skipped = np.count_nonzero(np.isnat(utc))
+            if skipped:
+                print(f"  Skipping {skipped} GLONASS epochs inside UTC leap seconds")
             for policy in policies:
                 state = fdma.state(labels, utc, selection=policy)
                 _compare_states(f"FDMA {policy}", state, positions, step_s, labels, times)
@@ -129,7 +143,9 @@ def _conflicting_uploads(nav: xr.Dataset) -> None:
     if "IODE" not in nav:
         return
     seen: dict[tuple[str, np.datetime64, float], int] = {}
-    gps = (nav.sv.values.astype("U1") == "G") & (nav.message_type.values == "LNAV")
+    gps = nav.sv.values.astype("U1") == "G"
+    if "message_type" in nav.coords:
+        gps &= nav.message_type.values == "LNAV"
     fields = {key: nav[key].values for key in nav.data_vars if key != "TransTime"}
     for row in np.flatnonzero(gps):
         key = nav.sv.values[row], nav.time.values[row], fields["IODE"][row]
@@ -151,31 +167,29 @@ def main() -> None:
     parser.add_argument("nav", type=Path)
     parser.add_argument("sp3", type=Path)
     parser.add_argument(
-        "--gps-utc", type=int, help="GPS minus UTC seconds, overriding the NAV header"
+        "--gps-utc", type=int, help="Verify a constant GPS minus UTC offset in seconds"
     )
     args = parser.parse_args()
-    nav = rinexnav4(args.nav, records=True)
+    nav = rinexnav(args.nav, records=True)
     sp3 = load_sp3(args.sp3, mask_missing=True)
     if sp3.attrs.get("time_system") != "GPS":
         parser.error("SP3 must explicitly use GPS time")
     steps = np.diff(sp3.time.values) / np.timedelta64(1, "s")
     if len(steps) < 8 or steps[0] <= 0 or not np.all(steps == steps[0]):
         parser.error("SP3 must have at least nine equally spaced, increasing epochs")
-    if not np.intersect1d(nav.sv.values, sp3.sv.values).size:
+    common = np.isin(nav.sv.values, sp3.sv.values)
+    if not common.any():
         parser.error("input products have no satellite in common")
-    offset = args.gps_utc
-    if offset is None:
-        leap = str(rinexheader(args.nav).get("LEAP SECONDS", ""))[:6].strip()
-        if not leap and "R" in nav.attrs["svtype"]:
-            parser.error("supply --gps-utc for GLONASS when the header lacks LEAP SECONDS")
-        offset = int(leap or 0)
-    if nav.time.values.min() > sp3.time.values[-1] or (
-        nav.time.values.max() + np.timedelta64(max(14, offset), "s") < sp3.time.values[0]
-    ):
+    if args.gps_utc is not None:
+        utc = gpst_to_utc(sp3.time.values, leap_second="nat")
+        if not np.all(sp3.time.values - utc == np.timedelta64(args.gps_utc, "s")):
+            parser.error("GPS minus UTC does not match --gps-utc at every SP3 epoch")
+    times = _gps_clock_epochs(nav)
+    if times[common].min() > sp3.time.values[-1] or times[common].max() < sp3.time.values[0]:
         parser.error("input products do not overlap in time")
     print(f"{'Comparison':36} {'Rows':>7} {'Median':>10} {'p95':>10} {'Max':>11}")
-    _clock_epochs(nav, sp3, steps[0], offset)
-    _states(nav, sp3, steps[0], offset)
+    _clock_epochs(nav, sp3, steps[0], times)
+    _states(nav, sp3, steps[0])
     _conflicting_uploads(nav)
 
 
