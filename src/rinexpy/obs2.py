@@ -76,6 +76,9 @@ def rinexobs2(
         per observation type (plus optional ``L1lli`` / ``C1ssi`` columns
         when ``useindicators`` is set). Populated code indicators such as
         ``P2lli`` preserve the RINEX 2 anti-spoofing flag (bit 2).
+        Measurements with a RINEX 2.20 ``OBS SCALE FACTOR`` are divided by
+        that factor. The variable's ``scale_factors`` attribute preserves
+        the original storage precision, e.g. ``*=10``.
         The optional ``receiver_clock_offset``
         coordinate gives seconds per epoch, with NaN for missing entries.
         The legacy ``attrs["time_offset"]`` list describes the original load.
@@ -164,6 +167,7 @@ def _iter_obs2_chunks(
                 use_jit=jit,
                 numeric=compact is not None,
                 optional=optional,
+                scales=hdr.get("scale_factors", {}).get("*"),
             )
             times: list[int] = []
             offsets: list[float | None] = []
@@ -421,6 +425,8 @@ def _epoch_headers(
                 label = f.readline()[60:80]
                 if "# / TYPES OF OBSERV" in label:
                     raise ValueError("mid-file changes to # / TYPES OF OBSERV are unsupported")
+                if "OBS SCALE FACTOR" in label:
+                    raise ValueError("mid-file changes to OBS SCALE FACTOR are unsupported")
                 if "GLONASS SLOT / FRQ #" in label:
                     raise ValueError("mid-file changes to GLONASS SLOT / FRQ # are unsupported")
             continue

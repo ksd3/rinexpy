@@ -30,7 +30,7 @@ _STATION_FIELDS = {
 
 
 def attach_station_attrs(data: xr.Dataset, header: Mapping[Hashable, Any]) -> None:
-    """Keep fixed-width station metadata, including significant leading blanks."""
+    """Keep station metadata and the storage precision of selected signals."""
     for label, key in _STATION_FIELDS.items():
         value = header.get(label, "")[:60].rstrip()
         if value:
@@ -41,6 +41,14 @@ def attach_station_attrs(data: xr.Dataset, header: Mapping[Hashable, Any]) -> No
         data.attrs["glonass_slot_freq"] = f"{len(slots):3d}" + "".join(
             f" {sv} {k:2d}" for sv, k in slots.items()
         )
+    if scales := header.get("scale_factors"):
+        # Avoid the singular CF attribute scale_factor, which would cause
+        # NetCDF readers to rescale already normalized observations.
+        for name, var in data.variables.items():
+            declared = var.attrs.get("systems", "*")
+            factors = [f"{s}={scales[s][name]}" for s in declared if name in scales.get(s, {})]
+            if factors:
+                var.attrs["scale_factors"] = " ".join(factors)
 
 
 def receiver_offset(field: str) -> float | None:
@@ -109,6 +117,7 @@ class ObservationRows:
         use_jit: bool,
         numeric: bool = False,
         optional: set[str] | None = None,
+        scales: Mapping[str, int] | None = None,
     ) -> None:
         self.names = [*names, *indicators]
         self.satellites: dict[str, int] = {}
@@ -117,6 +126,7 @@ class ObservationRows:
         self._use_native = use_native
         self._use_jit = use_jit
         self._numeric = numeric
+        self._scales = scales
         # OBS2 and phase-only selections can request both indicator digits
         # for every signal. Keep complete (value, LLI, SSI) triples so
         # dropping empty flags needs only one copy.
@@ -250,6 +260,11 @@ class ObservationRows:
         for times, svs, values, names in self._batches:
             positions = times * len(indices) + to_global[svs]
             for name, column in zip(names, values.T):
+                # Apply scaling to measurements only, after column selection
+                # and before mixing systems that can have different factors.
+                # Numeric CRINEX columns may be backed by immutable bytes.
+                if self._scales and name in self._scales:
+                    column = column / self._scales[name]
                 variables[name].ravel()[positions] = column
         self._batches.clear()
 

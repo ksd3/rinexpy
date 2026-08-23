@@ -127,6 +127,59 @@ def _glonass_slots(hdr: dict[Hashable, Any]) -> None:
             log.warning("ignoring invalid %s header: %s", label, exc)
 
 
+def _observation_scales(
+    records: list[str], fields: dict[str, list[str]], *, legacy: bool = False
+) -> dict[str, dict[str, int]]:
+    """Resolve stored-value divisors against the complete signal declaration.
+
+    RINEX 3.05 and 4.02 Table A2 assign up to twelve signals per record.
+    The RINEX 2.20 LEO extension uses one list for all constellations.
+    https://lists.igs.org/pipermail/igsmail/2001/004654.html
+    """
+    label = "OBS SCALE FACTOR" if legacy else "SYS / SCALE FACTOR"
+    prefix = 12 if legacy else 10
+    factors: dict[str, dict[str, int]] = {}
+    lines = iter(records)
+    for line in lines:
+        system = "*" if legacy else line[0]
+        if legacy:
+            value, count = line[:6].strip(), line[6:12].strip()
+        else:
+            if line[1].strip() or line[6:8].strip():
+                raise ValueError(f"invalid {label} record {line!r}")
+            value, count = line[2:6].strip(), line[8:10].strip() or "0"
+        if not value.isdecimal() or not count.isdecimal() or not system.strip():
+            raise ValueError(f"invalid {label} record {line!r}")
+        divisor = int(value)
+        total = int(count)
+        if divisor == 0 or (not legacy and divisor not in (1, 10, 100, 1000)):
+            raise ValueError(f"invalid {label} divisor {divisor}")
+        codes = line[prefix:].split()
+        while len(codes) < total:
+            continuation = next(lines, "")
+            if not continuation or continuation[:prefix].strip():
+                raise ValueError(f"incomplete {label} for {system}")
+            codes.extend(continuation[prefix:].split())
+        # Some published examples include extra SBAS codes or obsolete
+        # labels with factor one. Those records cannot change a value.
+        if len(codes) != total and divisor != 1:
+            raise ValueError(f"incorrect {label} signal count for {system}")
+        declared = fields.get(system, [])
+        if not total and not legacy:
+            codes = declared
+        if divisor != 1 and (not codes or not set(codes).issubset(declared)):
+            raise ValueError(f"missing or undeclared {label} signal for {system}")
+        assigned = factors.setdefault(system, {})
+        for code in codes:
+            if assigned.setdefault(code, divisor) != divisor:
+                raise ValueError(f"conflicting {label} for {system} {code}")
+    return {
+        system: {code: factor for code, factor in mapping.items() if factor != 1}
+        for system, mapping in factors.items()
+        if any(factor != 1 for factor in mapping.values())
+    }
+
+
 def obsheader2(
     f: FileLike,
     *,
@@ -153,7 +206,8 @@ def obsheader2(
         Header dict with the original RINEX label keys plus the derived
         keys ``systems``, ``Nobs``, ``Nl_sv``, ``Nobsused``, ``fields``,
         ``fields_ind``, optionally ``t0``, ``t1``, ``interval``, ``rxmodel``,
-        ``position``, ``position_geodetic``, ``glonass_channels``.
+        ``position``, ``position_geodetic``, ``glonass_channels``. For RINEX 2.20,
+        ``scale_factors["*"]`` maps signals to non-unit divisors when present.
     """
     if isinstance(f, (str, Path)):
         with opener(f, header=True) as h:
@@ -168,11 +222,14 @@ def obsheader2(
 
     hdr = rinexinfo(f)
     n_obs = 0
+    scale_records: list[str] = []
 
     for line in _iter_header_lines(f):
         label = line[60:80].strip()
         content = line[:60]
 
+        if label == "OBS SCALE FACTOR":
+            scale_records.append(content)
         if label == "# / TYPES OF OBSERV":
             if n_obs == 0:
                 n_obs = int(content[:6])
@@ -193,6 +250,12 @@ def obsheader2(
         hdr["systems"] = "G"
 
     _glonass_slots(hdr)
+    if scale_records:
+        scales = _observation_scales(
+            scale_records, {"*": hdr.get("# / TYPES OF OBSERV", [])}, legacy=True
+        )
+        if scales:
+            hdr["scale_factors"] = scales
     hdr["Nobs"] = n_obs
     hdr["Nl_sv"] = ceil(n_obs / 5)
 
@@ -285,6 +348,8 @@ def obsheader3(
         types across all systems, used to size the per-epoch buffer),
         optionally ``t0``, ``t1``, ``interval``, ``position``, ``position_geodetic``
         and ``glonass_channels`` mapping satellite labels to FDMA channels.
+        When present, ``scale_factors[system]`` maps signal codes to
+        non-unit divisors before any measurement selection.
     """
     if isinstance(f, (str, Path)):
         with opener(f, header=True) as h:
@@ -296,6 +361,7 @@ def obsheader3(
         meas = None
 
     fields: dict[str, list[str]] = {}
+    scale_records: list[str] = []
     f_max = 0
 
     hdr = rinexinfo(f)
@@ -328,12 +394,18 @@ def obsheader3(
             continue
 
         key = label.strip()
+        if key == "SYS / SCALE FACTOR":
+            scale_records.append(content)
         if key not in hdr:
             hdr[key] = content
         else:
             hdr[key] += " " + content
 
     _glonass_slots(hdr)
+    if scale_records:
+        scales = _observation_scales(scale_records, fields)
+        if scales:
+            hdr["scale_factors"] = scales
     try:
         hdr["position"] = [float(x) for x in hdr["APPROX POSITION XYZ"].split()][:3]
         _maybe_compute_geodetic(hdr)

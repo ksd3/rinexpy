@@ -110,6 +110,9 @@ def rinexobs3(
         declaring that signal, including signals missing in the selected
         time range. When a power failure was reported, ``epoch_flag`` is 1 at the
         first affected epoch and 0 at the other epochs.
+        Measurements are divided by declared ``SYS / SCALE FACTOR``
+        divisors. A variable's optional ``scale_factors`` attribute records
+        non-unit storage factors by constellation, e.g. ``G=10 R=100``.
 
     Raises
     ------
@@ -228,6 +231,8 @@ def _iter_obs3_epochs(
                         break
                     if "SYS / # / OBS TYPES" in record[60:80]:
                         raise ValueError("mid-file changes to SYS / # / OBS TYPES are unsupported")
+                    if "SYS / SCALE FACTOR" in record[60:80]:
+                        raise ValueError("mid-file changes to SYS / SCALE FACTOR are unsupported")
                     if "GLONASS SLOT / FRQ #" in record[60:80]:
                         raise ValueError("mid-file changes to GLONASS SLOT / FRQ # are unsupported")
             continue
@@ -312,7 +317,13 @@ def _assemble_obs3(
                 ssi.append(f"{label}ssi")
                 indicators[f"{label}ssi"] = i * 3 + 2
         systems[system] = ObservationRows(
-            labels, indices, indicators, use_native=use_native, use_jit=use_jit, numeric=numeric
+            labels,
+            indices,
+            indicators,
+            use_native=use_native,
+            use_jit=use_jit,
+            numeric=numeric,
+            scales=hdr.get("scale_factors", {}).get(system),
         )
         # A variable can be shared by several constellations. Inferring
         # this from finite values loses signals in short or sparse slices.
