@@ -17,9 +17,16 @@ else()
     add_compile_options(-O3 -DNDEBUG -Wall -Wextra -Wpedantic)
 endif()
 
-# Locate Python and nanobind via the build-time helpers scikit-build-core
-# wires up for us.
-find_package(Python 3.11 COMPONENTS Interpreter Development.Module REQUIRED)
+# scikit-build-core supplies Development.SABIModule only when the wheel
+# targets the stable ABI. Without that target nanobind silently builds a
+# version-specific extension even inside a cp312-abi3 wheel.
+find_package(Python 3.11 REQUIRED COMPONENTS
+    Interpreter Development.Module ${SKBUILD_SABI_COMPONENT})
+if(SKBUILD_SABI_VERSION AND SKBUILD_SOABI AND Python_SOSABI)
+    # Newer interpreters can report a platform-specific suffix that older
+    # CPython versions do not recognize. Use the wheel's ABI suffix.
+    set(Python_SOSABI "${SKBUILD_SOABI}")
+endif()
 
 # nanobind ships its own CMake config; ask Python where it is.
 execute_process(
