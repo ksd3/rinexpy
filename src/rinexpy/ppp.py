@@ -60,6 +60,7 @@ from .kalman import StaticPPPFilter
 from .kalman_ztd import StaticPPPFilterZTD
 from .multifreq import F1, F2, LAMBDA_L1, LAMBDA_L2
 from .positioning import _OMEGA_EARTH, spp_solve
+from .satellite_antenna import _nominal_sat_body_axes
 from .sp3 import _xyz_order
 from .tides import solid_earth_tides, sun_position_ecef
 
@@ -867,22 +868,6 @@ def _sun_ecef_unit(epoch: datetime) -> np.ndarray:
     utc = gps_seconds_to_datetime((epoch - GPS_EPOCH).total_seconds())
     sun = sun_position_ecef(utc)
     return sun / np.linalg.norm(sun)
-
-
-def _nominal_sat_body_axes(
-    sat_pos: np.ndarray, sun_unit: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
-    """Nominal Earth-pointing, Sun-aligned satellite x and y axes.
-
-    At a collinear Sun and Earth direction, yaw is undefined. Report
-    unavailable axes rather than assuming an arbitrary turn.
-    """
-    norm = np.linalg.norm(sat_pos, axis=-1, keepdims=True)
-    z = -sat_pos / np.where(norm > 0, norm, np.nan)
-    y = np.cross(z, sun_unit)
-    mag = np.linalg.norm(y, axis=-1, keepdims=True)
-    y /= np.where(mag > 1e-14, mag, np.nan)
-    return np.cross(y, z), y
 
 
 def _rx_antenna_axes(rx_ecef: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
