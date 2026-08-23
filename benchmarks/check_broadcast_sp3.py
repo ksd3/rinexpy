@@ -15,6 +15,12 @@ convert the precise product's GPST grid to UTC using the leap history.
 A sample inside 23:59:60 has no datetime64 UTC label and is skipped.
 For a day spanning two offsets, omit the optional --gps-utc check.
 
+For a mixed archive containing legacy GLONASS seconds of day, compare
+the default results with --legacy-day-frames. Example for 31 December 2016:
+
+- https://igs.bkg.bund.de/root_ftp/IGS/BRDC/2016/366/BRDC00WRD_R_20163660000_01D_MN.rnx.gz
+- https://www.aiub.unibe.ch/download/CODE/2016/COD19296.EPH.Z
+
 The rates use centered differences of nine precise orbit positions. Range
 rate is geometric at a fixed ECEF site, before satellite clock and signal
 light-time corrections. Broadcast positions can refer to antenna phase
@@ -110,7 +116,7 @@ def _compare_states(
     print(f"  Full-span maximum {errors[i, j]:.3f} m at {labels[j]} {times[i]} GPST")
 
 
-def _states(nav: xr.Dataset, sp3: xr.Dataset, step_s: float) -> None:
+def _states(nav: xr.Dataset, sp3: xr.Dataset, step_s: float, *, legacy_day_frames: bool) -> None:
     """Check GPS and GLONASS at the SP3 product's regularly sampled epochs."""
     policies: tuple[Literal["nearest", "available"], ...] = ("nearest", "available")
     for system in ("G", "R"):
@@ -121,7 +127,7 @@ def _states(nav: xr.Dataset, sp3: xr.Dataset, step_s: float) -> None:
         positions = subset.position.values * 1000
 
         if system == "R":
-            fdma = GlonassEphemeris(nav)
+            fdma = GlonassEphemeris(nav, legacy_day_frames=legacy_day_frames)
             if fdma.diagnostics["records"]:
                 print("  FDMA rows", fdma.diagnostics)
             utc = gpst_to_utc(times[:, None], leap_second="nat")
@@ -171,6 +177,11 @@ def main() -> None:
     parser.add_argument(
         "--gps-utc", type=int, help="Verify a constant GPS minus UTC offset in seconds"
     )
+    parser.add_argument(
+        "--legacy-day-frames",
+        action="store_true",
+        help="Try UTC seconds of day for impossible GLONASS weekly frame times",
+    )
     args = parser.parse_args()
     nav = rinexnav(args.nav, records=True)
     sp3 = load_sp3(args.sp3, mask_missing=True)
@@ -191,7 +202,7 @@ def main() -> None:
         parser.error("input products do not overlap in time")
     print(f"{'Comparison':36} {'Rows':>7} {'Median':>10} {'p95':>10} {'Max':>11}")
     _clock_epochs(nav, sp3, steps[0], times)
-    _states(nav, sp3, steps[0])
+    _states(nav, sp3, steps[0], legacy_day_frames=args.legacy_day_frames)
     _conflicting_uploads(nav)
 
 

@@ -445,6 +445,13 @@ class GlonassEphemeris(_Ephemeris):
         attribute distinguishes RINEX 2 frame times (seconds of UTC day)
         from RINEX 3 and 4 (seconds of UTC week). If present, ``time_system``
         metadata for GLONASS rows and query epochs must indicate GLO or UTC.
+    legacy_day_frames:
+        Some merged archives contain RINEX 2 seconds-of-day frame times
+        among standard RINEX 3 or 4 seconds-of-week tags. Set True only
+        for such files. If the week reading lies outside the longest
+        GLONASS update interval, try seconds of day instead. The frame
+        must fall within 30 minutes of tb. This affects only
+        ``selection="available"`` and does not alter the source array.
 
     Notes
     -----
@@ -456,9 +463,20 @@ class GlonassEphemeris(_Ephemeris):
     for a single call.
     """
 
-    def __init__(self, nav: xr.Dataset) -> None:
+    def __init__(self, nav: xr.Dataset, *, legacy_day_frames: bool = False) -> None:
         super().__init__("GLO")
-        self._diagnostics = dict.fromkeys(("records", "off_grid_epochs", "usable", "healthy"), 0)
+        self._diagnostics = dict.fromkeys(
+            (
+                "records",
+                "off_grid_epochs",
+                "usable",
+                "healthy",
+                "unavailable_frames",
+                "day_frame_candidates",
+                "recovered_day_frames",
+            ),
+            0,
+        )
         if "X" not in nav:
             return
         template = nav.variables["X"]
@@ -500,16 +518,30 @@ class GlonassEphemeris(_Ephemeris):
         aligned = rows.toc.view(np.int64) % 900_000_000_000 == 0
         allowed &= fdma & aligned
         healthy = _glonass_healthy(rows)
+
+        version = float(nav.attrs.get("version", 3))
+        tow = utc_week_seconds(rows.toc)
+        frames = rows.get("MessageFrameTime", np.nan)
+        offset = glonass_frame_offset(tow, frames, version=version)
+        # tb is the midpoint of an interval of at most 60 minutes (ICD
+        # 5.1 Table 4.3). Never use an impossible tag for causal lookup.
+        outside = np.abs(offset) > 1800
+        offset[outside] = np.nan
+        candidates = 0
+        if version >= 3 and outside.any():
+            day = glonass_frame_offset(tow, frames, version=2)
+            recoverable = allowed & outside & (np.abs(day) <= 1800)
+            candidates = int(recoverable.sum())
+            if legacy_day_frames:
+                offset[recoverable] = day[recoverable]
         self._diagnostics.update(
             records=int(fdma.sum()),
             off_grid_epochs=int((fdma & ~aligned).sum()),
             usable=int(allowed.sum()),
             healthy=int((allowed & healthy).sum()),
-        )
-
-        version = float(nav.attrs.get("version", 3))
-        offset = glonass_frame_offset(
-            utc_week_seconds(rows.toc), rows.get("MessageFrameTime", np.nan), version=version
+            unavailable_frames=int((allowed & ~np.isfinite(offset)).sum()),
+            day_frame_candidates=candidates,
+            recovered_day_frames=candidates if legacy_day_frames else 0,
         )
         self._prepare(rows.sv, rows.toc, offset, allowed, healthy)
         self._orbit = FdmaOrbit(initial, external)
@@ -522,6 +554,11 @@ class GlonassEphemeris(_Ephemeris):
         counts those without a valid quarter-hour UTC label. ``usable`` counts
         rows passing epoch, orbit and clock checks. ``healthy`` counts the
         subset passing the health checks as well.
+
+        Among usable rows, ``unavailable_frames`` counts missing or implausible
+        frame times after any recovery. ``day_frame_candidates`` counts rows
+        with a plausible seconds-of-day interpretation only. The number
+        actually reinterpreted is ``recovered_day_frames``.
         """
         return self._diagnostics.copy()
 
@@ -558,8 +595,9 @@ class GlonassEphemeris(_Ephemeris):
         selection:
             ``"nearest"`` selects the closest broadcast epoch, preferring
             the earlier one on a tie. ``"available"`` selects the latest
-            reported frame time at or before the query. Unknown frame
-            times are excluded in this mode. Both policies keep the
+            reported frame time at or before the query. Unknown times
+            and frames outside the maximum update interval (tb ± 30 min)
+            are excluded in this mode. Both policies keep the
             first eligible record on identical keys, then check its age.
 
         Returns
@@ -610,13 +648,15 @@ def glonass_state(
     max_age_s: float = MAX_AGE_S,
     healthy_only: bool = True,
     selection: _Selection = "nearest",
+    legacy_day_frames: bool = False,
 ) -> dict[str, np.ndarray]:
     """Return FDMA positions, velocities, clocks and channels at UTC epochs.
 
     See :meth:`GlonassEphemeris.state` for time scale, units and selection
-    rules. Reuse :class:`GlonassEphemeris` when evaluating multiple epochs.
+    rules. See :class:`GlonassEphemeris` for ``legacy_day_frames`` and
+    reuse the index when evaluating multiple epochs.
     """
-    return GlonassEphemeris(nav).state(
+    return GlonassEphemeris(nav, legacy_day_frames=legacy_day_frames).state(
         sv, time, max_age_s=max_age_s, healthy_only=healthy_only, selection=selection
     )
 

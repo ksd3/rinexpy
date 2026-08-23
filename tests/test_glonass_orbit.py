@@ -308,3 +308,63 @@ def test_all_fdma_update_intervals_and_cdma_exclusion():
     assert index.diagnostics["off_grid_epochs"] == 0
     assert index.state("R22", times, max_age_s=0)["valid"].all()
     assert not any(GlonassEphemeris(nav.isel(record=-1)).diagnostics.values())
+
+
+@pytest.mark.parametrize("version", [3.03, 3.05, 4.02])
+def test_day_frame_recovery_is_explicit_per_broadcast(version):
+    # On Tuesday a zero week tag denotes Sunday, two days too early.
+    midnight = np.datetime64("2018-07-31T00:00:00", "ns")
+    epoch = midnight + np.timedelta64(900, "s")
+    nav = _nav().isel(record=[0, 1, 2, 5]).assign_coords(time=("record", [epoch] * 4))
+    nav.attrs["version"] = version
+    nav.MessageFrameTime.values[:] = [0, 2 * 86400 + 30, 9000, np.nan]
+    original = nav.copy(deep=True)
+    strict = GlonassEphemeris(nav)
+    recovered = GlonassEphemeris(nav, legacy_day_frames=True)
+    assert strict.diagnostics["day_frame_candidates"] == 1
+    assert strict.diagnostics["unavailable_frames"] == 3
+    assert strict.diagnostics["recovered_day_frames"] == 0
+    assert recovered.diagnostics["day_frame_candidates"] == 1
+    assert recovered.diagnostics["unavailable_frames"] == 2
+    assert recovered.diagnostics["recovered_day_frames"] == 1
+    assert strict.state(nav.sv, epoch, healthy_only=False)["valid"].all()
+    strict_state = strict.state(nav.sv, epoch, selection="available", healthy_only=False)
+    np.testing.assert_array_equal(strict_state["valid"], [False, True, False, False])
+    times = midnight + np.array([0, 30], "timedelta64[s]")[:, None]
+    state = glonass_state(
+        nav, nav.sv, times, selection="available", healthy_only=False, legacy_day_frames=True
+    )
+    np.testing.assert_array_equal(
+        state["valid"], [[True, False, False, False], [True, True, False, False]]
+    )
+    xr.testing.assert_identical(nav, original)
+
+
+def test_recovered_day_frame_respects_causal_cutoff_at_week_boundary():
+    nav = _nav().isel(record=[0])
+    nav.attrs["version"] = 3.03
+    nav.MessageFrameTime.values[:] = 86370
+    times = _SUNDAY + np.array([-30_000_000_001, -30_000_000_000, 0], "timedelta64[ns]")
+    strict = GlonassEphemeris(nav)
+    assert not strict.state("R22", times, selection="available")["valid"].any()
+    model = GlonassEphemeris(nav, legacy_day_frames=True)
+    np.testing.assert_array_equal(
+        model.state("R22", times, selection="available")["valid"], [False, True, True]
+    )
+    for key, value in strict.state("R22", times).items():
+        np.testing.assert_array_equal(model.state("R22", times)[key], value)
+
+
+@pytest.mark.parametrize("version", [2.11, 3.05, 4.02])
+def test_half_hour_frame_window_preserves_longest_update_interval(version):
+    epoch = _SUNDAY + np.timedelta64(2, "h")
+    nav = _nav().isel(record=[0, 1, 2, 5]).assign_coords(time=("record", [epoch] * 4))
+    nav.attrs["version"] = version
+    nav.MessageFrameTime.values[:] = [5400, 5399, 9000, 9001]
+    for legacy in (False, True):
+        model = GlonassEphemeris(nav, legacy_day_frames=legacy)
+        assert model.diagnostics["unavailable_frames"] == 2
+        assert model.diagnostics["day_frame_candidates"] == 0
+        actual = model.state(nav.sv.values, epoch, selection="available", healthy_only=False)
+        # The +1800 s frame is valid metadata but still in the future.
+        np.testing.assert_array_equal(actual["valid"], [True, False, False, False])
