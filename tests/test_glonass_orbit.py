@@ -272,3 +272,39 @@ def test_leap_between_frame_and_toc_preserves_utc_availability_and_elapsed_secon
     expected = glonass_state(ordinary, "R22", stamps)
     for field in ("position_m", "velocity_m_per_s", "clock_bias_s"):
         np.testing.assert_array_equal(result[field][1:], expected[field])
+
+
+@pytest.mark.parametrize("offset_ns", [1, -1, 1_000_000_000, 2_000_000_000, 3_000_000_000])
+def test_off_grid_fdma_duplicates_cannot_displace_real_ephemeris(offset_ns):
+    # BKG BRDC00WRD_R_2016366 and 2017001 contain repeated GLONASS states
+    # tagged 2 or 3 seconds after the true reference epoch.
+    shifted = _EPOCH + np.timedelta64(offset_ns, "ns")
+    nav = _nav().isel(record=[0, 0]).assign_coords(time=("record", [shifted, _EPOCH]))
+    before = nav.copy(deep=True)
+    model = GlonassEphemeris(nav)
+    assert model.diagnostics["records"] == 2
+    assert model.diagnostics["off_grid_epochs"] == 1
+    assert model.diagnostics["usable"] == model.diagnostics["healthy"] == 1
+    model.diagnostics["records"] = 0
+    assert model.diagnostics["records"] == 2
+    expected = glonass_state(nav.isel(record=1), "R22", shifted)
+    actual = model.state("R22", shifted)
+    for key in actual:
+        np.testing.assert_array_equal(actual[key], expected[key])
+    assert not glonass_state(nav.isel(record=0), "R22", shifted, healthy_only=False)["valid"]
+    xr.testing.assert_identical(nav, before)
+
+
+def test_all_fdma_update_intervals_and_cdma_exclusion():
+    # ICD 5.1 Table 4.3 permits unchanged tb and 30, 45 and 60 minute updates.
+    times = _EPOCH + np.array([0, 0, 30, 75, 135, 135], "timedelta64[m]")
+    nav = (
+        _nav()
+        .isel(record=[0] * len(times))
+        .assign_coords(time=("record", times), message_type=("record", ["FDMA"] * 5 + ["L1OC"]))
+    )
+    index = GlonassEphemeris(nav)
+    assert index.diagnostics["records"] == index.diagnostics["healthy"] == 5
+    assert index.diagnostics["off_grid_epochs"] == 0
+    assert index.state("R22", times, max_age_s=0)["valid"].all()
+    assert not any(GlonassEphemeris(nav.isel(record=-1)).diagnostics.values())

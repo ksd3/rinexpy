@@ -449,12 +449,16 @@ class GlonassEphemeris(_Ephemeris):
     Notes
     -----
     The index is a snapshot. Rebuild it after editing the dataset.
-    RINEX 4 CDMA messages (L1OC and L3OC) are excluded. Use
-    :func:`glonass_state` for a single call.
+    RINEX 4 CDMA messages (L1OC and L3OC) are excluded. FDMA reference
+    epochs must be multiples of 15 minutes, the resolution of the
+    broadcast tb field. Inspect :attr:`diagnostics` for rejected epochs.
+    The raw navigation dataset is unchanged. Use :func:`glonass_state`
+    for a single call.
     """
 
     def __init__(self, nav: xr.Dataset) -> None:
         super().__init__("GLO")
+        self._diagnostics = dict.fromkeys(("records", "off_grid_epochs", "usable", "healthy"), 0)
         if "X" not in nav:
             return
         template = nav.variables["X"]
@@ -488,15 +492,38 @@ class GlonassEphemeris(_Ephemeris):
             & (np.abs(self._drift) < 2**-30)
             & (np.hypot.reduce(initial[:3], axis=0) > EARTH_RADIUS_M)
         )
-        if rows.message is not None:
-            allowed &= rows.message == "FDMA"
+        # ICD 5.1 Tables 4.3 and 4.5. The interval between updates may be
+        # 30, 45 or 60 minutes, but tb itself has a 15-minute resolution.
+        # Some merged archives repeat the same orbit at a shifted epoch,
+        # which can move the selected satellite by kilometres.
+        fdma = rows.message == "FDMA" if rows.message is not None else np.ones(rows.size, bool)
+        aligned = rows.toc.view(np.int64) % 900_000_000_000 == 0
+        allowed &= fdma & aligned
+        healthy = _glonass_healthy(rows)
+        self._diagnostics.update(
+            records=int(fdma.sum()),
+            off_grid_epochs=int((fdma & ~aligned).sum()),
+            usable=int(allowed.sum()),
+            healthy=int((allowed & healthy).sum()),
+        )
 
         version = float(nav.attrs.get("version", 3))
         offset = glonass_frame_offset(
             utc_week_seconds(rows.toc), rows.get("MessageFrameTime", np.nan), version=version
         )
-        self._prepare(rows.sv, rows.toc, offset, allowed, _glonass_healthy(rows))
+        self._prepare(rows.sv, rows.toc, offset, allowed, healthy)
         self._orbit = FdmaOrbit(initial, external)
+
+    @property
+    def diagnostics(self) -> dict[str, int]:
+        """Return counts of FDMA rows before duplicate or query-time filtering.
+
+        ``records`` counts populated FDMA rows (finite X). ``off_grid_epochs``
+        counts those without a valid quarter-hour UTC label. ``usable`` counts
+        rows passing epoch, orbit and clock checks. ``healthy`` counts the
+        subset passing the health checks as well.
+        """
+        return self._diagnostics.copy()
 
     def state(
         self,

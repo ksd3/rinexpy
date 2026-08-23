@@ -122,6 +122,8 @@ def _states(nav: xr.Dataset, sp3: xr.Dataset, step_s: float) -> None:
 
         if system == "R":
             fdma = GlonassEphemeris(nav)
+            if fdma.diagnostics["records"]:
+                print("  FDMA rows", fdma.diagnostics)
             utc = gpst_to_utc(times[:, None], leap_second="nat")
             skipped = np.count_nonzero(np.isnat(utc))
             if skipped:
