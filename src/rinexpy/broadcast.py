@@ -25,6 +25,34 @@ _Selection = Literal["nearest", "available"]
 _GPSMessage = Literal["LNAV", "CNAV", "CNV2"]
 
 
+def _check_time_system(expected: str, tags: object) -> None:
+    """Reject explicit epoch tags inconsistent with the requested model."""
+    if tags is None:
+        return
+    values = np.asarray(tags)
+    if values.dtype.kind == "S":
+        values = values.astype(str)
+    if values.dtype.kind == "U" and (values == expected).all():
+        return
+    accepted = ("", "GPS", "G", "GPST") if expected == "GPS" else ("", "GLO", "UTC", "UTC(SU)")
+    for tag in values.flat:
+        if tag is not None and str(tag).strip().upper() not in accepted:
+            system = "GPS" if expected == "GPS" else "GLONASS (UTC)"
+            raise ValueError(f"broadcast epochs require {system} time, got {str(tag)!r}")
+
+
+def _check_nav_time(nav: xr.Dataset, rows: _NavRows, expected: str) -> None:
+    """Check only the populated rows of the selected constellation."""
+    _check_time_system(expected, nav.attrs.get("time_system"))
+    _check_time_system(expected, nav.variables["time"].attrs.get("time_system"))
+    if "time_system" in nav.variables:
+        try:
+            tags = rows.get("time_system")
+        except KeyError as exc:
+            raise ValueError("NAV time_system must use the broadcast dimensions") from exc
+        _check_time_system(expected, tags)
+
+
 def _wide_keys(sv: np.ndarray, times: np.ndarray) -> np.ndarray:
     keys = np.empty(times.size, dtype=[("sv", "U3"), ("time", "datetime64[ns]")])
     keys["sv"] = sv
@@ -127,7 +155,8 @@ class _Query(NamedTuple):
 class _Ephemeris:
     """Shared selection policy and indexing for each constellation's own time scale."""
 
-    def __init__(self) -> None:
+    def __init__(self, system: Literal["GPS", "GLO"]) -> None:
+        self._system = system
         self._indices: dict[tuple[_Selection, bool], _Index] = {}
         self._empty = True
 
@@ -170,6 +199,10 @@ class _Ephemeris:
             raise ValueError("selection must be 'nearest' or 'available'")
         if not np.isfinite(max_age_s) or max_age_s < 0:
             raise ValueError("max_age_s must be finite and nonnegative")
+        if isinstance(time, (xr.DataArray, xr.Variable)):
+            _check_time_system(self._system, time.attrs.get("time_system"))
+            if isinstance(time, xr.DataArray) and "time_system" in time.coords:
+                _check_time_system(self._system, time.coords["time_system"].values)
         times = np.asarray(time)
         if times.size and times.dtype.kind not in "MUSO":
             raise TypeError("time must contain datetimes, datetime64 values or ISO strings")
@@ -198,7 +231,8 @@ class BroadcastEphemeris(_Ephemeris):
     nav:
         Dense or compact NAV dataset from any RINEX version. Duplicate
         satellite suffixes identify different broadcasts of one physical
-        PRN. Mixed inputs are accepted.
+        PRN. Mixed inputs are accepted. If present, ``time_system``
+        metadata for GPS rows and query epochs must indicate GPS time.
     message_type:
         GPS navigation message family. Defaults to ``"LNAV"``.
         Select ``"CNAV"`` or ``"CNV2"`` for RINEX 4 civil navigation data
@@ -216,12 +250,13 @@ class BroadcastEphemeris(_Ephemeris):
         if message_type not in ("LNAV", "CNAV", "CNV2"):
             raise ValueError("GPS message_type must be 'LNAV', 'CNAV' or 'CNV2'")
         self._message_type = message_type
-        super().__init__()
+        super().__init__("GPS")
         if "sqrtA" not in nav:
             return
         rows = _OrbitRows(nav, gps_only=True)
         if not rows.size:
             return
+        _check_nav_time(nav, rows, self._system)
         allowed = np.ones(rows.size, dtype=bool)
         if rows.message is not None:
             allowed &= rows.message == message_type
@@ -401,7 +436,8 @@ class GlonassEphemeris(_Ephemeris):
         GLONASS positions, velocities and accelerations must be in SI
         units, as returned by the RINEX readers. The dataset's version
         attribute distinguishes RINEX 2 frame times (seconds of UTC day)
-        from RINEX 3 and 4 (seconds of UTC week).
+        from RINEX 3 and 4 (seconds of UTC week). If present, ``time_system``
+        metadata for GLONASS rows and query epochs must indicate GLO or UTC.
 
     Notes
     -----
@@ -411,7 +447,7 @@ class GlonassEphemeris(_Ephemeris):
     """
 
     def __init__(self, nav: xr.Dataset) -> None:
-        super().__init__()
+        super().__init__("GLO")
         if "X" not in nav:
             return
         template = nav.variables["X"]
@@ -425,6 +461,7 @@ class GlonassEphemeris(_Ephemeris):
         rows = _NavRows(nav, template, np.isfinite(template.values), "R")
         if not rows.size:
             return
+        _check_nav_time(nav, rows, self._system)
         initial = np.array(
             [rows.get(name, np.nan) for name in ("X", "Y", "Z", "dX", "dY", "dZ")], dtype=float
         )

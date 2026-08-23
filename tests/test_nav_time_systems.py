@@ -72,3 +72,43 @@ def test_clock_metadata_netcdf(tmp_path, records, name):
     with rp.rinexnav(path) as restored:
         assert restored.attrs.get("time_system") == nav.attrs.get("time_system")
         xr.testing.assert_identical(restored.time_system, nav.time_system)
+
+
+@pytest.mark.parametrize("records", [True, False])
+@pytest.mark.parametrize(
+    ("index", "satellite", "epoch", "scale", "alias", "conflict"),
+    [
+        (rp.BroadcastEphemeris, "G02", "2018-07-29T00:00:30", "GPS", " gpst ", "UTC"),
+        (rp.GlonassEphemeris, "R01", "2018-07-28T23:45:00", "GLO", "utc", "GPS"),
+    ],
+)
+def test_explicit_broadcast_clock_conflicts(
+    index, satellite, epoch, scale, alias, conflict, records
+):
+    nav = rp.rinexnav(fixture(_MIXED), records=records)
+    with pytest.raises(ValueError, match="broadcast epochs"):
+        index(nav.assign_attrs(time_system=conflict))
+    with pytest.raises(ValueError, match="broadcast epochs"):
+        index(nav.assign_coords(time=nav.time.assign_attrs(time_system=conflict)))
+    wrong = nav.time_system.where(nav.time_system != scale, conflict)
+    with pytest.raises(ValueError, match="broadcast epochs"):
+        index(nav.assign_coords(time_system=wrong))
+
+    # Preserve support for untagged custom arrays and common scale aliases.
+    legacy = nav.drop_vars("time_system")
+    tagged = legacy.assign_attrs(time_system=alias)
+    stamp = xr.DataArray(np.datetime64(epoch, "ns"))
+    expected = index(legacy).state(satellite, stamp)
+    assert expected["valid"].item()
+    actual = index(tagged).state(satellite, stamp.assign_attrs(time_system=alias))
+    np.testing.assert_array_equal(actual["position_m"], expected["position_m"])
+    with pytest.raises(ValueError, match="broadcast epochs"):
+        index(nav).state(satellite, stamp.assign_attrs(time_system=conflict))
+    with pytest.raises(ValueError, match="broadcast epochs"):
+        index(nav).state(satellite, stamp.assign_coords(time_system=conflict))
+
+
+def test_nav_clock_coordinate_must_identify_broadcasts():
+    nav = rp.rinexnav(fixture("demo.10n")).drop_vars("time_system")
+    with pytest.raises(ValueError, match="dimensions"):
+        rp.BroadcastEphemeris(nav.assign_coords(time_system=("other", ["GPS"])))
