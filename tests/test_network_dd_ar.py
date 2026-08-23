@@ -7,7 +7,6 @@ import pytest
 
 from rinexpy.network_dd import network_dd_solve_ar
 
-
 C = 299_792_458.0
 F_L1 = 1575.42e6
 LAMBDA_L1 = C / F_L1
@@ -72,14 +71,26 @@ def test_noise_free_fixes_with_unit_ratio_inf():
     np.testing.assert_allclose(sol["fixed_rover_position"], rover, atol=1e-6)
 
 
-# A "realistic-noise fixes" test would belong here, but the depth-first
-# integer search in lambda_ar's integer_least_squares has no candidate-
-# count cap and can explore a near-singular Q_a indefinitely. The noise-
-# free and high-noise tests above already exercise both the fix path
-# (-> integer recovered, ratio = inf) and the reject path (-> ratio < 3,
-# fixed_rover_position is None). A bounded mid-noise test would need
-# either a search-depth cap inside lambda_ar or a larger sigma floor on
-# the joint LSQ; both are reasonable future improvements.
+def test_noise_and_limited_search_budget():
+    rover = np.array([6_378_137.0, 0.0, 0.0])
+    base = rover + np.array([100.0, 50.0, -25.0])
+    sv = _make_sky()
+    truth = np.array([10, -5, 22, 8, -3, 7, 15, -12])
+    block = _make_baseline(
+        base, rover, sv, truth, phase_noise_cycles=0.005, pr_noise_m=0.1, seed=31
+    )
+    options = {"wavelength": LAMBDA_L1, "sigma_pr_m": 0.1, "initial_rover": tuple(base)}
+    incomplete = network_dd_solve_ar([block], max_nodes=1, **options)
+    assert incomplete["aborted"] == [True]
+    assert not incomplete["all_fixed"] and incomplete["fixed_rover_position"] is None
+    result = network_dd_solve_ar([block], **options)
+    assert result["all_fixed"]
+    ref = result["reference_sv"][0]
+    np.testing.assert_array_equal(
+        result["integer_ambiguities"][0], np.delete(truth - truth[ref], ref)
+    )
+    error = np.linalg.norm(np.array(result["fixed_rover_position"]) - rover)
+    assert error < 0.01
 
 
 def test_two_baselines_share_rover_and_both_fix():

@@ -1,44 +1,164 @@
-"""Network double-difference solver.
+"""Network double differences for one rover and several surveyed bases.
 
-Single-baseline RTK (``rinexpy.rtk.double_difference_solve``) cancels
-the receiver / satellite clocks and most of the atmosphere in the two-
-station double-difference. A network solution generalizes this to
-multiple base stations: every base contributes its own DD observations
-and its own ambiguities, but they all share one rover position. This
-is the textbook approach used by NRTK / VRS systems and by GAMIT-class
-network adjustment software.
-
-Implementation:
-
-1. For each (rover, base_i) baseline, pick a reference satellite (the
-   highest-elevation common SV at the base) and form DD pseudorange
-   and DD carrier phase residuals.
-2. Build a block design matrix:
-
-       residuals = [DD_phase_1; DD_phase_2; ...; DD_phase_N]
-       A = [G_1  L_1  0    ...
-            G_2  0    L_2  ...
-            ...
-            G_N  0    0    ... L_N]
-
-   where ``G_i`` is the (n_i-1, 3) geometry matrix for baseline ``i``
-   and ``L_i = wavelength * I`` is the ambiguity coefficient block for
-   that baseline.
-3. Solve the stacked LSQ for the rover position update and the float
-   ambiguities of every baseline simultaneously.
-4. Iterate the linearization around the current rover position estimate.
-
-This solver returns a float-ambiguity solution. Integer ambiguity
-resolution can be applied on top per baseline via :mod:`rinexpy.lambda_ar`
-on the corresponding block of the float ambiguity vector and its
-covariance.
+Each baseline has its own unknown receiver-clock difference. Each free
+double-difference ambiguity absorbs one phase row. Eliminate both sets of
+nuisance parameters analytically and fit three rover coordinates. Repeated
+measurements of a satellite at the rover induce covariance across baselines.
 """
 
 from __future__ import annotations
 
-from typing import Any
+import math
+from dataclasses import dataclass
+from typing import Any, Literal
 
 import numpy as np
+
+from ._rtk import Epoch, Fit, _geometry, _Group, fit, groups, positive, prepare_epoch, solution
+from .lambda_ar import lambda_resolve
+
+
+@dataclass(slots=True)
+class _Shared:
+    """Whiten common rover errors and remove the clock column of each baseline."""
+
+    channel: np.ndarray
+    factor: np.ndarray
+    clocks: np.ndarray
+
+    def whiten(self, matrix: np.ndarray) -> np.ndarray:
+        # A satellite tracked on k baselines has single-difference
+        # covariance sigma^2 (I + 11^T). Its constant direction scales
+        # by 1/sqrt(k+1) while all orthogonal directions stay unchanged.
+        sums = np.column_stack([np.bincount(self.channel, weights=column) for column in matrix.T])
+        return matrix - (self.factor * sums)[self.channel]
+
+
+@dataclass(slots=True)
+class _JointGroup(_Group):
+    shared: _Shared
+
+    def rows(self, position: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        design, rho_r = _geometry(self.sv, position)
+        residual = self.observed - (rho_r - self.rho_b)
+        matrix = self.shared.whiten(np.column_stack((design, residual)))
+        clocks = self.shared.clocks
+        matrix -= clocks @ (clocks.T @ matrix)
+        matrix *= self.scale
+        return matrix[:, :3], matrix[:, 3]
+
+
+_Sharing = _Shared | Literal["aligned"] | None
+
+
+def _sharing(baselines: list[dict[str, Any]], epochs: list[Epoch]) -> _Sharing:
+    """Identify common rover observations by label or identical satellite XYZ."""
+    supplied = ["sv_ids" in block for block in baselines]
+    if any(supplied) and not all(supplied):
+        raise ValueError("supply sv_ids on every baseline or omit them all")
+    if not any(supplied):
+        if len(epochs) == 1:
+            return None
+        if all(np.array_equal(e.sv, epochs[0].sv) for e in epochs[1:]):
+            return "aligned"
+    lookup: dict[Any, int] = {}
+    channel: list[int] = []
+    for baseline, epoch in zip(baselines, epochs, strict=True):
+        if "sv_ids" in baseline:
+            labels = list(baseline["sv_ids"])
+            if len(labels) != len(baseline["sv_positions"]) or len(labels) != len(set(labels)):
+                raise ValueError("sv_ids must contain one unique identifier per satellite")
+            keys = [labels[i] for i in epoch.source]
+        else:
+            keys = list(map(tuple, epoch.sv))
+        channel.extend(lookup.setdefault(key, len(lookup)) for key in keys)
+    if len(lookup) == len(channel) or len(epochs) == 1:
+        return None
+
+    indices = np.asarray(channel)
+    counts = np.bincount(indices)
+    factor = ((1 - 1 / np.sqrt(counts + 1)) / counts)[:, None]
+    clocks = np.zeros((len(indices), len(epochs)))
+    block_ids = np.repeat(np.arange(len(epochs)), [len(e.sv) for e in epochs])
+    clocks[np.arange(len(indices)), block_ids] = 1
+    shared = _Shared(indices, factor, clocks)
+    shared.clocks = np.linalg.qr(shared.whiten(clocks), mode="reduced")[0]
+    return shared
+
+
+def _fit_network(
+    epochs: list[Epoch],
+    shared: _Sharing,
+    initial_rover,
+    sigma_pr: float,
+    sigma_phase: float,
+    max_iter: int,
+    tol: float,
+    fixed: list[np.ndarray] | None = None,
+) -> Fit:
+    blocks = []
+    for i, epoch in enumerate(epochs):
+        integers = None
+        if fixed is not None:
+            integers = np.zeros(len(epoch.sv), dtype=np.int64)
+            integers[epoch.others] = fixed[i]
+        blocks.extend(groups(epoch, sigma_pr, sigma_phase, integers))
+    if shared == "aligned":
+        # Identical rover geometry on all baselines. Averaging after
+        # correcting for base ranges leaves one rover error plus the
+        # mean base error, with variance sigma^2 (1 + 1 / n_bases).
+        first = blocks[0]
+        target = first.observed.copy()
+        for block in blocks[1:]:
+            target += block.observed + (block.rho_b - first.rho_b)
+        target /= len(blocks)
+        scale = first.scale * math.sqrt(2.0 / (1 + 1 / len(blocks)))
+        blocks = [_Group(first.sv, first.rho_b, target, scale)]
+    elif shared is not None:
+        # Each block has the same one-way sigma. The shared transformation
+        # already includes the factor of sqrt(2) from differencing.
+        blocks = [
+            _JointGroup(
+                np.vstack([block.sv for block in blocks]),
+                np.concatenate([block.rho_b for block in blocks]),
+                np.concatenate([block.observed for block in blocks]),
+                blocks[0].scale * math.sqrt(2.0),
+                shared,
+            )
+        ]
+    return fit(blocks, initial_rover, max_iter, tol)
+
+
+def _float(
+    baselines: list[dict[str, Any]],
+    wavelength: float,
+    initial_rover,
+    sigma_pr_m: float,
+    sigma_phase_cycles: float,
+    max_iter: int,
+    tol: float,
+    shared_rover: bool,
+) -> tuple[list[Epoch], _Sharing, Fit, list[dict]]:
+    if not baselines:
+        raise ValueError("network DD needs >= 1 baseline")
+    epochs = [
+        prepare_epoch(
+            block["rover_pr"],
+            block["base_pr"],
+            block["rover_phase"],
+            block["base_phase"],
+            block["sv_positions"],
+            block["base_position"],
+            wavelength,
+            block.get("reference_sv_index"),
+        )
+        for block in baselines
+    ]
+    shared = _sharing(baselines, epochs) if shared_rover else None
+    sigma_phase = positive(sigma_phase_cycles, "sigma_phase_cycles") * wavelength
+    result = _fit_network(epochs, shared, initial_rover, sigma_pr_m, sigma_phase, max_iter, tol)
+    solutions = [solution(epoch, result, sigma_phase) for epoch in epochs]
+    return epochs, shared, result, solutions
 
 
 def network_dd_solve(
@@ -48,121 +168,54 @@ def network_dd_solve(
     initial_rover: tuple[float, float, float] = (0.0, 0.0, 0.0),
     max_iter: int = 12,
     tol: float = 1e-3,
+    sigma_pr_m: float = 1.0,
+    sigma_phase_cycles: float = 0.005,
+    shared_rover: bool = True,
 ) -> dict[str, Any]:
-    """Joint-baseline float-ambiguity network RTK solution.
+    """Fit one rover position and a set of float ambiguities per base.
 
-    Parameters
-    ----------
-    baselines:
-        List of per-baseline dicts. Each dict must contain:
+    Each baseline dictionary supplies `base_position`, `sv_positions`,
+    `rover_pr`, `base_pr`, `rover_phase` and `base_phase`. Use ECEF
+    coordinates and pseudoranges in metres, phase in cycles and a common
+    `wavelength` in metres. Rows are in the same satellite order within
+    each baseline. At least five rows per baseline must be finite.
+    An optional `reference_sv_index` identifies an input row.
 
-        - ``base_position``: ``(3,)`` ECEF position of the base station.
-        - ``sv_positions``: ``(n_sv_i, 3)`` satellite ECEF positions for
-          the SVs common to rover and base on this baseline.
-        - ``rover_pr``: ``(n_sv_i,)`` rover pseudorange in meters.
-        - ``base_pr``: ``(n_sv_i,)`` base pseudorange in meters.
-        - ``rover_phase``: ``(n_sv_i,)`` rover carrier phase in cycles.
-        - ``base_phase``: ``(n_sv_i,)`` base carrier phase in cycles.
-    wavelength:
-        Carrier wavelength in meters (e.g. 0.1903 for GPS L1).
-    initial_rover:
-        ECEF starting guess for the rover position. Default is Earth's
-        center, which converges from anywhere on the surface within
-        a handful of iterations once at least one baseline has been
-        provided.
-    max_iter:
-        Iteration cap. Raises ``RuntimeError`` if not converged in time.
-    tol:
-        Convergence tolerance on rover-position update norm, in meters.
+    By default the same satellite at multiple bases shares its rover
+    observation. Supply `sv_ids` on every baseline to identify these
+    repeated observations, especially if the coordinates differ. Without
+    labels, exactly matching satellite coordinates identify shared rows.
+    Use `shared_rover=False` for independently measured baseline errors.
 
-    Returns
-    -------
-    dict
-        ``{"rover_position": (x, y, z), "ambiguities": [array_i, ...],
-        "n_iter": int, "residuals": (n_total,), "reference_sv":
-        [int, ...]}``.
+    `sigma_pr_m` and `sigma_phase_cycles` describe one-way independent
+    receiver noise. `initial_rover`, `max_iter` and `tol` specify a rover
+    starting position, iteration limit and update tolerance in metres.
+    Failure to converge or rank-deficient geometry raises `RuntimeError`.
 
-    Raises
-    ------
-    ValueError
-        If fewer than 1 baseline is supplied, or any baseline has fewer
-        than 5 common satellites (5 are needed: 4 DDs + 1 reference SV
-        with 3 baseline unknowns + (n-1) ambiguities for that baseline).
-    RuntimeError
-        If the iteration does not converge within ``max_iter``.
+    Returns the ECEF rover position and covariance, iteration count, stacked
+    post-fit code residuals in metres, and per-baseline lists of ambiguities,
+    marginal covariances in cycles squared, reference and other row indices.
     """
-    if len(baselines) < 1:
-        raise ValueError("network_dd_solve needs >= 1 baseline")
-    # Validate and snapshot each baseline; pick reference satellite once.
-    blocks: list[dict[str, Any]] = []
-    n_dd_total = 0
-    for k, b in enumerate(baselines):
-        sv = np.asarray(b["sv_positions"], dtype=float)
-        n_sv = sv.shape[0]
-        if n_sv < 5:
-            raise ValueError(
-                f"baseline {k} has only {n_sv} common SVs; need >= 5"
-            )
-        base = np.asarray(b["base_position"], dtype=float)
-        base_ranges = np.linalg.norm(sv - base, axis=1)
-        ref = int(np.argmin(base_ranges))
-        others = [i for i in range(n_sv) if i != ref]
-        rover_phase_m = np.asarray(b["rover_phase"], dtype=float) * wavelength
-        base_phase_m = np.asarray(b["base_phase"], dtype=float) * wavelength
-        sd_phase = rover_phase_m - base_phase_m
-        dd_phase = sd_phase[others] - sd_phase[ref]
-        sd_pr = np.asarray(b["rover_pr"], dtype=float) - np.asarray(b["base_pr"], dtype=float)
-        dd_pr = sd_pr[others] - sd_pr[ref]
-        float_amb = (dd_phase - dd_pr) / wavelength
-        n_dd = n_sv - 1
-        blocks.append({
-            "sv": sv,
-            "base": base,
-            "ref": ref,
-            "others": np.array(others, dtype=int),
-            "dd_phase": dd_phase,
-            "dd_pr": dd_pr,
-            "n_dd": n_dd,
-            "float_amb": float_amb.copy(),
-        })
-        n_dd_total += n_dd
-
-    # Float ambiguities are fixed at the pre-iteration estimate
-    # ``(dd_phase - dd_pr) / wavelength``, which already cancels the
-    # geometric range in the noiseless case. The Gauss-Newton iteration
-    # then only updates the rover position (3 unknowns) against the
-    # stacked DD-phase residuals across every baseline.
-    rover_pos = np.array(initial_rover, dtype=float)
-    for it in range(max_iter):
-        rows: list[np.ndarray] = []
-        rhs: list[np.ndarray] = []
-        for b in blocks:
-            sv = b["sv"]
-            ref = b["ref"]
-            others = b["others"]
-            rho_b = np.linalg.norm(sv - b["base"], axis=1)
-            rho_r = np.linalg.norm(sv - rover_pos, axis=1)
-            dd_rho = (rho_r[others] - rho_b[others]) - (rho_r[ref] - rho_b[ref])
-            u = (sv - rover_pos) / rho_r[:, None]
-            g_block = u[ref] - u[others]
-            rows.append(g_block)
-            rhs.append(b["dd_phase"] - wavelength * b["float_amb"] - dd_rho)
-        a = np.vstack(rows)
-        b_rhs = np.concatenate(rhs)
-        try:
-            update, *_ = np.linalg.lstsq(a, b_rhs, rcond=None)
-        except np.linalg.LinAlgError as e:
-            raise RuntimeError(f"network DD normal equations singular: {e}") from e
-        rover_pos += update
-        if np.linalg.norm(update) < tol:
-            return {
-                "rover_position": tuple(float(x) for x in rover_pos),
-                "ambiguities": [bk["float_amb"].copy() for bk in blocks],
-                "n_iter": it + 1,
-                "residuals": b_rhs,
-                "reference_sv": [bk["ref"] for bk in blocks],
-            }
-    raise RuntimeError(f"network DD did not converge in {max_iter} iterations")
+    _, _, fitted, solutions = _float(
+        baselines,
+        wavelength,
+        initial_rover,
+        sigma_pr_m,
+        sigma_phase_cycles,
+        max_iter,
+        tol,
+        shared_rover,
+    )
+    return {
+        "rover_position": tuple(fitted.position.tolist()),
+        "position_covariance": fitted.covariance,
+        "n_iter": fitted.n_iter,
+        "residuals": np.concatenate([s["residuals"] for s in solutions]),
+        "ambiguities": [s["ambiguities"] for s in solutions],
+        "ambiguity_covariances": [s["ambiguity_covariance"] for s in solutions],
+        "reference_sv": [s["reference_sv_index"] for s in solutions],
+        "other_sv_indices": [s["other_sv_indices"] for s in solutions],
+    }
 
 
 def network_dd_solve_ar(
@@ -175,214 +228,73 @@ def network_dd_solve_ar(
     initial_rover: tuple[float, float, float] = (0.0, 0.0, 0.0),
     max_iter: int = 12,
     tol: float = 1e-3,
+    shared_rover: bool = True,
+    max_nodes: int = 100_000,
+    max_seconds: float | None = None,
 ) -> dict[str, Any]:
-    """Network DD with per-baseline LAMBDA integer ambiguity resolution.
+    """Resolve network ambiguities per baseline, then jointly refit the rover.
 
-    Two-phase solution:
+    Inputs follow :func:`network_dd_solve`. The phase standard deviation is
+    in cycles. Each LAMBDA search uses a baseline's marginal ambiguity
+    covariance, `ratio_threshold` and its own `max_nodes` and `max_seconds`
+    budget. Baseline tests can be correlated. Their acceptance does not
+    guarantee a correct network fix.
 
-    1. **Float**: jointly solve the weighted-LSQ system that stacks every
-       baseline's phase DDs and pseudorange DDs, with phase weighted by
-       ``1/sigma_phase_m**2`` and pseudoranges by ``1/sigma_pr_m**2``.
-       Returns float ambiguities for every baseline plus the joint
-       covariance matrix; per-baseline ambiguity covariance blocks are
-       extracted from the diagonal blocks of the inverse normal matrix.
-    2. **Fix**: for each baseline, run :func:`rinexpy.lambda_ar.lambda_resolve`
-       on ``(float_amb_i, Q_a_i)``. Pass-the-ratio-test baselines lock
-       their integer ambiguities; if **all** baselines pass, the rover
-       position is refined by substituting the integer ambiguities and
-       re-solving the phase DDs for position alone.
-
-    Parameters
-    ----------
-    baselines:
-        Same per-baseline dict format as :func:`network_dd_solve`.
-    wavelength:
-        Carrier wavelength in meters.
-    sigma_pr_m:
-        Pseudorange noise (1-sigma, meters). Default 1 m, a typical
-        geodetic-receiver code residual.
-    sigma_phase_cycles:
-        Carrier-phase noise (1-sigma, cycles). Default 0.005 cycles
-        (~1 mm on L1).
-    ratio_threshold:
-        LAMBDA ratio-test threshold (best vs second-best squared error).
-        Default 3.0 (standard tight setting).
-    initial_rover, max_iter, tol:
-        Same role as in :func:`network_dd_solve`.
-
-    Returns
-    -------
-    dict
-        ``{"float_rover_position": (x, y, z),
-        "fixed_rover_position": (x, y, z) | None,
-        "float_ambiguities": [array, ...],
-        "integer_ambiguities": [array, ...],
-        "ratios": [float, ...],
-        "accepted": [bool, ...],
-        "all_fixed": bool,
-        "reference_sv": [int, ...],
-        "n_iter": int}``.
-
-        ``fixed_rover_position`` is ``None`` when at least one baseline
-        failed the ratio test (the float position is then the operational
-        answer).
-
-    Raises
-    ------
-    ValueError
-        Same as :func:`network_dd_solve`.
-    RuntimeError
-        If the joint LSQ does not converge in ``max_iter`` iterations or
-        the normal-equation matrix becomes singular.
+    `float_rover_position` is always returned on convergence. A joint
+    `fixed_rover_position` and its conditional covariance are returned
+    only if `all_fixed` is true. `integer_ambiguities` contains candidate
+    integers even for rejected baselines. Check `accepted` and `aborted`.
+    `n_iter` and `n_iter_fixed` count float and fixed iterations separately.
     """
-    from .lambda_ar import lambda_resolve
-
-    if len(baselines) < 1:
-        raise ValueError("network_dd_solve_ar needs >= 1 baseline")
-
-    blocks: list[dict[str, Any]] = []
-    for k, b in enumerate(baselines):
-        sv = np.asarray(b["sv_positions"], dtype=float)
-        n_sv = sv.shape[0]
-        if n_sv < 5:
-            raise ValueError(f"baseline {k} has only {n_sv} common SVs; need >= 5")
-        base = np.asarray(b["base_position"], dtype=float)
-        base_ranges = np.linalg.norm(sv - base, axis=1)
-        ref = int(np.argmin(base_ranges))
-        others = [i for i in range(n_sv) if i != ref]
-        rover_phase_m = np.asarray(b["rover_phase"], dtype=float) * wavelength
-        base_phase_m = np.asarray(b["base_phase"], dtype=float) * wavelength
-        sd_phase = rover_phase_m - base_phase_m
-        dd_phase = sd_phase[others] - sd_phase[ref]
-        sd_pr = (
-            np.asarray(b["rover_pr"], dtype=float)
-            - np.asarray(b["base_pr"], dtype=float)
+    epochs, shared, floating, solutions = _float(
+        baselines,
+        wavelength,
+        initial_rover,
+        sigma_pr_m,
+        sigma_phase_cycles,
+        max_iter,
+        tol,
+        shared_rover,
+    )
+    searches = [
+        lambda_resolve(
+            item["ambiguities"],
+            item["ambiguity_covariance"],
+            ratio_threshold=ratio_threshold,
+            max_nodes=max_nodes,
+            max_seconds=max_seconds,
         )
-        dd_pr = sd_pr[others] - sd_pr[ref]
-        blocks.append({
-            "sv": sv,
-            "base": base,
-            "ref": ref,
-            "others": np.array(others, dtype=int),
-            "dd_phase": dd_phase,
-            "dd_pr": dd_pr,
-            "n_dd": n_sv - 1,
-        })
-
-    n_amb = sum(b["n_dd"] for b in blocks)
-    rover_pos = np.array(initial_rover, dtype=float)
-    float_amb = np.zeros(n_amb)
-    # Floor the phase sigma at 0.0005 cycles (~ 0.1 mm) to keep the
-    # ratio of phase / pseudorange weights manageable. A smaller-than-
-    # floor noise level is physically implausible and just makes the
-    # normal-equations matrix singular without buying any precision.
-    sigma_phase_eff = max(sigma_phase_cycles, 5e-4)
-    sigma_phase_m = sigma_phase_eff * wavelength
-    w_phase = 1.0 / sigma_phase_m ** 2
-    w_pr = 1.0 / sigma_pr_m ** 2
-
-    cov_full = None
-    for it in range(max_iter):
-        rows: list[np.ndarray] = []
-        rhs: list[np.ndarray] = []
-        weights: list[float] = []
-        amb_off = 0
-        for b in blocks:
-            sv = b["sv"]
-            ref = b["ref"]
-            others = b["others"]
-            rho_b = np.linalg.norm(sv - b["base"], axis=1)
-            rho_r = np.linalg.norm(sv - rover_pos, axis=1)
-            dd_rho = (rho_r[others] - rho_b[others]) - (rho_r[ref] - rho_b[ref])
-            u = (sv - rover_pos) / rho_r[:, None]
-            g_block = u[ref] - u[others]
-            n = b["n_dd"]
-            # Phase DD rows
-            row_p = np.zeros((n, 3 + n_amb))
-            row_p[:, :3] = g_block
-            row_p[:, 3 + amb_off : 3 + amb_off + n] = wavelength * np.eye(n)
-            rows.append(row_p)
-            rhs.append(b["dd_phase"] - dd_rho - wavelength * float_amb[amb_off : amb_off + n])
-            weights.extend([w_phase] * n)
-            # Pseudo DD rows
-            row_r = np.zeros((n, 3 + n_amb))
-            row_r[:, :3] = g_block
-            rows.append(row_r)
-            rhs.append(b["dd_pr"] - dd_rho)
-            weights.extend([w_pr] * n)
-            amb_off += n
-        a = np.vstack(rows)
-        b_rhs = np.concatenate(rhs)
-        w_diag = np.array(weights)
-        n_normal = a.T @ (a * w_diag[:, None])
-        y_normal = a.T @ (w_diag * b_rhs)
-        try:
-            cov_full = np.linalg.inv(n_normal)
-            update = cov_full @ y_normal
-        except np.linalg.LinAlgError as e:
-            raise RuntimeError(f"network DD AR normal matrix singular: {e}") from e
-        rover_pos += update[:3]
-        float_amb += update[3:]
-        if np.linalg.norm(update[:3]) < tol:
-            break
-    else:
-        raise RuntimeError(f"network DD AR did not converge in {max_iter} iterations")
-
-    # Per-baseline ambiguity blocks + LAMBDA per baseline.
-    ar_results: list[dict[str, Any]] = []
-    integer_amb: list[np.ndarray] = []
-    float_amb_blocks: list[np.ndarray] = []
-    amb_off = 0
-    for b in blocks:
-        n = b["n_dd"]
-        fa = float_amb[amb_off : amb_off + n]
-        qa = cov_full[3 + amb_off : 3 + amb_off + n, 3 + amb_off : 3 + amb_off + n]
-        res = lambda_resolve(fa, qa, ratio_threshold=ratio_threshold)
-        ar_results.append(res)
-        integer_amb.append(res["a_int"])
-        float_amb_blocks.append(fa.copy())
-        amb_off += n
-
-    all_fixed = all(r["accepted"] for r in ar_results)
-    fixed_rover_position: tuple[float, float, float] | None = None
-    if all_fixed:
-        # Refine position with fixed ambiguities: re-solve phase DDs alone
-        # for delta_pos.
-        rover_fixed = rover_pos.copy()
-        for it in range(max_iter):
-            rows: list[np.ndarray] = []
-            rhs: list[np.ndarray] = []
-            amb_off = 0
-            for i, b in enumerate(blocks):
-                sv = b["sv"]
-                ref = b["ref"]
-                others = b["others"]
-                rho_b = np.linalg.norm(sv - b["base"], axis=1)
-                rho_r = np.linalg.norm(sv - rover_fixed, axis=1)
-                dd_rho = (rho_r[others] - rho_b[others]) - (rho_r[ref] - rho_b[ref])
-                u = (sv - rover_fixed) / rho_r[:, None]
-                g_block = u[ref] - u[others]
-                rows.append(g_block)
-                rhs.append(b["dd_phase"] - wavelength * integer_amb[i] - dd_rho)
-                amb_off += b["n_dd"]
-            a = np.vstack(rows)
-            b_rhs = np.concatenate(rhs)
-            upd, *_ = np.linalg.lstsq(a, b_rhs, rcond=None)
-            rover_fixed += upd
-            if np.linalg.norm(upd) < tol:
-                break
-        fixed_rover_position = tuple(float(x) for x in rover_fixed)
-
+        for item in solutions
+    ]
+    integers = [item["a_int"] for item in searches]
+    fixed = None
+    if all(item["accepted"] for item in searches):
+        fixed = _fit_network(
+            epochs,
+            shared,
+            floating.position,
+            sigma_pr_m,
+            sigma_phase_cycles * wavelength,
+            max_iter,
+            tol,
+            integers,
+        )
     return {
-        "float_rover_position": tuple(float(x) for x in rover_pos),
-        "fixed_rover_position": fixed_rover_position,
-        "float_ambiguities": float_amb_blocks,
-        "integer_ambiguities": integer_amb,
-        "ratios": [r["ratio"] for r in ar_results],
-        "accepted": [r["accepted"] for r in ar_results],
-        "all_fixed": all_fixed,
-        "reference_sv": [b["ref"] for b in blocks],
-        "n_iter": it + 1,
+        "float_rover_position": tuple(floating.position.tolist()),
+        "fixed_rover_position": None if fixed is None else tuple(fixed.position.tolist()),
+        "float_position_covariance": floating.covariance,
+        "fixed_position_covariance": None if fixed is None else fixed.covariance,
+        "float_ambiguities": [s["ambiguities"] for s in solutions],
+        "ambiguity_covariances": [s["ambiguity_covariance"] for s in solutions],
+        "integer_ambiguities": integers,
+        "ratios": [item["ratio"] for item in searches],
+        "accepted": [item["accepted"] for item in searches],
+        "aborted": [item["aborted"] for item in searches],
+        "all_fixed": fixed is not None,
+        "reference_sv": [s["reference_sv_index"] for s in solutions],
+        "other_sv_indices": [s["other_sv_indices"] for s in solutions],
+        "n_iter": floating.n_iter,
+        "n_iter_fixed": 0 if fixed is None else fixed.n_iter,
     }
 
 

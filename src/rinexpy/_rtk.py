@@ -179,6 +179,9 @@ def fit(
     positive(tol, "tol")
     if max_iter < 1:
         raise ValueError("max_iter must be positive")
+    # Removing receiver clocks can annihilate the entire Jacobian. QR
+    # roundoff may then look well conditioned relative to its own scale.
+    original_scale = max(group.scale for group in equations)
     for iteration in range(1, max_iter + 1):
         if len(equations) == 1:
             design, residual = equations[0].rows(position)
@@ -189,7 +192,7 @@ def fit(
             u, singular, vt = np.linalg.svd(design, full_matrices=False)
         except np.linalg.LinAlgError as exc:
             raise RuntimeError("RTK geometry decomposition failed") from exc
-        if singular[-1] <= 1e-10 * singular[0]:
+        if singular[-1] <= 1e-10 * max(singular[0], original_scale):
             raise RuntimeError("RTK geometry is rank deficient")
         update = vt.T @ ((u.T @ residual) / singular)
         position += update
