@@ -60,7 +60,7 @@ from .kalman import StaticPPPFilter
 from .kalman_ztd import StaticPPPFilterZTD
 from .multifreq import F1, F2, LAMBDA_L1, LAMBDA_L2
 from .positioning import _OMEGA_EARTH, spp_solve
-from .satellite_antenna import _nominal_sat_body_axes, _satellite_grid
+from .satellite_antenna import _nominal_sat_body_axes, _satellite_grid, _SatelliteGrid
 from .sp3 import _xyz_order
 from .tides import solid_earth_tides, sun_position_ecef
 
@@ -122,6 +122,48 @@ def _iono_free_phase(phi1_m: np.ndarray, phi2_m: np.ndarray) -> np.ndarray:
 
 _PRODUCT_BLOCK = 1024
 _EMPTY_DELAY = np.empty(0)
+_EMPTY_INDEX = np.empty(0, dtype=np.int32)
+_EMPTY_TABLE = np.empty((0, 0))
+
+
+def _antenna_effects(
+    position: np.ndarray,
+    station: np.ndarray,
+    sun: np.ndarray,
+    grid: _SatelliteGrid | None,
+    k: int,
+    axes: tuple[np.ndarray, np.ndarray] | None,
+    previous: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return phase centres, nadir variations and additive wind-up cycles.
+
+    Omitted corrections return empty vectors. The same body frame is used
+    for the antenna eccentricity and circular polarization.
+    """
+    if _native.ppp_antenna_effects is not None:
+        return _native.ppp_antenna_effects(
+            position,
+            station,
+            sun,
+            axes[0] if axes else _EMPTY_DELAY,
+            axes[1] if axes else _EMPTY_DELAY,
+            previous if axes else _EMPTY_DELAY,
+            grid.indices[k] if grid else _EMPTY_INDEX,
+            grid.pco if grid else _EMPTY_TABLE,
+            grid.nadir if grid else _EMPTY_DELAY,
+            grid.pcv if grid else _EMPTY_TABLE,
+        )
+    sx, sy = _nominal_sat_body_axes(position, sun)
+    target = position
+    pcv = cycles = _EMPTY_DELAY
+    if grid is not None:
+        offset, pcv, _ = grid.evaluate(grid.indices[k], position, station, sx, sy)
+        target = target + offset
+    if axes is not None:
+        cycles = np.asarray(
+            phase_wind_up_correction(sx, sy, *axes, target - station, previous_cycles=previous)
+        )
+    return target, pcv, cycles
 
 
 def _transmit_positions(
@@ -710,17 +752,18 @@ def ppp_solve(
         # Keep a stationary state. The same range is obtained by moving
         # every satellite by minus the tidal offset of the receiver.
         rx_guess = np.array(flt.position)
-        range_targets = sv_ecef if tides is None else sv_ecef - tides[k]
-        body_axes = None
-        sat_pcv = None
-        if satellites is not None:
-            assert solar is not None
-            body_axes = _nominal_sat_body_axes(sv_ecef, solar[k])
+        target = sv_ecef
+        sat_pcv = _EMPTY_DELAY
+        if solar is not None:
             station = rx_guess if tides is None else rx_guess + tides[k]
-            sat_offset, sat_pcv, _ = satellites.evaluate(
-                satellites.indices[k], sv_ecef, station, *body_axes
+            axes = None
+            if apply_wind_up:
+                wind_up_cycles[arcs.start[k]] = 0.0
+                axes = _rx_antenna_axes(rx_guess)
+            target, sat_pcv, wind_up_cycles = _antenna_effects(
+                sv_ecef, station, solar[k], satellites, k, axes, wind_up_cycles
             )
-            range_targets = range_targets + sat_offset
+        range_targets = target if tides is None else target - tides[k]
         try:
             lat, lon, alt = ecef_to_lla(*flt.position)
         except (ValueError, ZeroDivisionError):
@@ -739,31 +782,15 @@ def ppp_solve(
         pr_if = _iono_free_code(pr1, pr2)
         ph_if = _iono_free_phase(ph1_m, ph2_m)
 
-        if sat_pcv is not None:
+        if sat_pcv.size:
             pr_if -= sat_pcv
             ph_if -= sat_pcv
 
         if apply_wind_up:
-            # Compute all nominal yaw axes at once. The antenna helper
-            # returns cycles to add to the observed phase, not a range.
-            active = arcs.valid[k] & (elev_deg > 0)
-            wind_up_cycles[~active | arcs.start[k]] = 0.0
-            if active.any():
-                assert solar is not None
-                if body_axes is None:
-                    sat_x, sat_y = _nominal_sat_body_axes(sv_ecef[active], solar[k])
-                else:
-                    sat_x, sat_y = body_axes[0][active], body_axes[1][active]
-                rx_x, rx_y = _rx_antenna_axes(rx_guess)
-                wind_up_cycles[active] = phase_wind_up_correction(
-                    sat_x,
-                    sat_y,
-                    rx_x,
-                    rx_y,
-                    range_targets[active] - rx_guess,
-                    previous_cycles=wind_up_cycles[active],
-                )
-                ph_if += _WIND_UP_M_PER_CYCLE * wind_up_cycles
+            # No continuation across a visibility gap, even when a
+            # prediction was available at an unobserved satellite.
+            wind_up_cycles[~arcs.valid[k] | ~(elev_deg > 0)] = 0.0
+            ph_if += _WIND_UP_M_PER_CYCLE * wind_up_cycles
 
         # The antenna is closer to the satellite by the projection
         # of its ENU displacement. Undo that shortening and subtract the

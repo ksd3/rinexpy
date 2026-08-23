@@ -15,6 +15,7 @@
 #include "lambda_ils.hpp"
 #include "msm_decode.hpp"
 #include "nav_subframes.hpp"
+#include "ppp_antenna.hpp"
 #include "ppp_geometry.hpp"
 #include "spp_solve.hpp"
 #include "ssr_apply.hpp"
@@ -303,6 +304,49 @@ void kalman_scalar_update_py(
         x.data(), P.data(), n,
         h_indices.data(), h_values.data(), hn,
         innovation, r);
+}
+
+nb::tuple ppp_antenna_effects_py(
+        nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu> position,
+        nb::ndarray<const double, nb::ndim<1>, nb::c_contig, nb::device::cpu> receiver,
+        nb::ndarray<const double, nb::ndim<1>, nb::c_contig, nb::device::cpu> sun,
+        nb::ndarray<const double, nb::ndim<1>, nb::c_contig, nb::device::cpu> rx_x,
+        nb::ndarray<const double, nb::ndim<1>, nb::c_contig, nb::device::cpu> rx_y,
+        nb::ndarray<const double, nb::ndim<1>, nb::c_contig, nb::device::cpu> previous,
+        nb::ndarray<const std::int32_t, nb::ndim<1>, nb::c_contig, nb::device::cpu> index,
+        nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu> offsets,
+        nb::ndarray<const double, nb::ndim<1>, nb::c_contig, nb::device::cpu> angle,
+        nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu> variations) {
+    const auto n = position.shape(0);
+    if (position.shape(1) != 3 || receiver.size() != 3 || sun.size() != 3 ||
+        (previous.size() && (previous.size() != n || rx_x.size() != 3 || rx_y.size() != 3))) {
+        throw std::invalid_argument("antenna geometry needs aligned XYZ and previous cycles");
+    }
+    if (index.size()) {
+        if (index.size() != n || !angle.size() || offsets.shape(1) != 3 ||
+            offsets.shape(0) != variations.shape(0) || variations.shape(1) != angle.size()) {
+            throw std::invalid_argument("antenna calibration dimensions do not match");
+        }
+        for (std::size_t j = 0; j < angle.size(); ++j) {
+            if (!std::isfinite(angle(j)) || (j && angle(j) <= angle(j - 1))) {
+                throw std::invalid_argument("nadir angles must be finite and increasing");
+            }
+        }
+        for (std::size_t j = 0; j < n; ++j) {
+            if (index(j) < 0 || static_cast<std::size_t>(index(j)) >= offsets.shape(0)) {
+                throw std::invalid_argument("antenna calibration index out of range");
+            }
+        }
+    }
+    std::vector<double> target(position.size()), pcv(index.size()), cycles(previous.size());
+    // Keep the GIL for this small epoch to keep the checked lookup indices
+    // unchanged until use, and avoid a thread transition on each sample.
+    rinexpy_native::ppp_antenna_effects(
+        position.data(), receiver.data(), sun.data(), rx_x.data(), rx_y.data(),
+        previous.size() ? previous.data() : nullptr, index.size() ? index.data() : nullptr,
+        offsets.data(), angle.data(), variations.data(), n, angle.size(),
+        target.data(), pcv.data(), cycles.data());
+    return nb::make_tuple(make_owned_2d(target, n, 3), make_owned_1d(pcv), make_owned_1d(cycles));
 }
 
 nb::tuple ppp_transmit_positions_py(
@@ -805,6 +849,13 @@ NB_MODULE(_ext, m) {
         &decode_beidou_d2_page1_py,
         nb::arg("words"),
         "Decode a BeiDou D2 page 1 (clock parameters, GEO 500 bps).");
+
+    m.def(
+        "ppp_antenna_effects", &ppp_antenna_effects_py,
+        nb::arg("position"), nb::arg("receiver"), nb::arg("sun"),
+        nb::arg("rx_x"), nb::arg("rx_y"), nb::arg("previous"), nb::arg("index"),
+        nb::arg("offsets"), nb::arg("angle"), nb::arg("variations"),
+        "Correct satellite phase centres and compute wind-up, sharing nominal yaw axes.");
 
     m.def(
         "ppp_transmit_positions", &ppp_transmit_positions_py,

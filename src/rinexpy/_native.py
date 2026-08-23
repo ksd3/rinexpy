@@ -113,6 +113,11 @@ except ImportError:  # pragma: no cover
     _kalman_epoch_update = None
 
 try:
+    from rinexpy_native import ppp_antenna_effects as ppp_antenna_effects
+except ImportError:  # pragma: no cover
+    ppp_antenna_effects = None
+
+try:
     from rinexpy_native import ppp_transmit_positions as ppp_transmit_positions
 except ImportError:  # pragma: no cover
     ppp_transmit_positions = None

@@ -170,3 +170,76 @@ def test_ppp_rejects_broadcast_or_missing_satellite_calibration():
         rp.ppp_solve(obs, sp3.assign_attrs(orbit_type="BCT"), clk, satellite_antennas=[])
     with pytest.raises(ValueError, match="centre-of-mass"):
         rp.ppp_solve(obs, sp3, clk, ssr=object(), satellite_antennas=[])
+
+
+@pytest.mark.parametrize("wind", [False, True])
+@pytest.mark.parametrize("calibrate", [False, True])
+def test_native_and_numpy_antenna_geometry_match(wind, calibrate, monkeypatch):
+    from rinexpy import _native
+    from rinexpy.ppp import _antenna_effects, _rx_antenna_axes
+    from rinexpy.satellite_antenna import _satellite_grid
+
+    if _native.ppp_antenna_effects is None:
+        pytest.skip("requires native satellite antenna kernel")
+    rng = np.random.default_rng(713)
+    svs = [f"G{k:02d}" for k in range(1, 33)]
+    pos = rng.normal(size=(len(svs), 3)) * 1.5e7
+    pos[0:4] = [[2.3e7, 0, 0], [-2.3e7, 0, 0], [0, 0, 0], [np.nan, 1, 2]]
+    receiver = np.array([2.3e6, 3.7e6, 4.3e6])
+    sun = np.array([1.0, 0, 0])
+    entries = [_entry(svs[0], x=0, y=0)] + [
+        _entry(s, x=20 * i, up=200 * i, pattern=(2, i, 1.5, i + 2)) for i, s in enumerate(svs[1:-1])
+    ]
+    grid = _satellite_grid(entries, np.array([np.datetime64("2024-01-01")]), svs)
+    args = (
+        pos,
+        receiver,
+        sun,
+        grid if calibrate else None,
+        0,
+        _rx_antenna_axes(receiver) if wind else None,
+        rng.normal(size=len(svs)),
+    )
+    actual = _antenna_effects(*args)
+    monkeypatch.setattr(_native, "ppp_antenna_effects", None)
+    expected = _antenna_effects(*args)
+    for a, b in zip(actual, expected, strict=True):
+        np.testing.assert_allclose(a, b, rtol=0, atol=1e-13)
+
+
+def test_native_antenna_lookup_guards():
+    from rinexpy import _native
+
+    kernel = _native.ppp_antenna_effects
+    if kernel is None:
+        pytest.skip("requires native satellite antenna kernel")
+    pos = np.ones((4, 3))
+    vec = np.ones(3)
+    args = [
+        pos,
+        vec,
+        vec,
+        vec,
+        vec,
+        np.ones(4),
+        np.arange(4, dtype=np.int32),
+        pos,
+        np.array([0.0, 45.0]),
+        np.ones((4, 2)),
+    ]
+    for i, bad in [
+        (0, pos.T),
+        (1, vec[:2]),
+        (2, vec[:1]),
+        (3, vec[:1]),
+        (4, vec[:2]),
+        (5, vec),
+        (6, np.array([-1, 0, 2, 3], dtype=np.int32)),
+        (6, np.array([0, 1, 2, 4], dtype=np.int32)),
+        (7, pos[:2]),
+        (8, np.zeros(2)),
+        (8, np.array([np.nan, 45])),
+        (9, pos),
+    ]:
+        with pytest.raises(ValueError):
+            kernel(*args[:i], bad, *args[i + 1 :])
