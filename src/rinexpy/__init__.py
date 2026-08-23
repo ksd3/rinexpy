@@ -91,6 +91,7 @@ from .obs3 import obstime3, rinexobs3
 from .positioning import spp_solve
 from .ppp import ppp_solve
 from .qc import code_multipath, detect_slips, hatch_filter, hatch_filter_divergence_free
+from .rtk_rinex import rtk_from_rinex
 from .satellite_antenna import gps_antenna_corrections
 from .sinex import load_sinex, sinex_position
 from .sp3 import load_sp3, stitch_sp3, write_sp3
@@ -174,6 +175,7 @@ __all__ = [
     "rinexobs2",
     "rinexobs3",
     "roti",
+    "rtk_from_rinex",
     "sinex_position",
     "slant_tec",
     "snr_to_sea_height",

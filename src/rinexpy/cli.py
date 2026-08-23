@@ -7,6 +7,7 @@ Subcommands:
 - ``info``    — print the parsed header.
 - ``convert`` — batch-convert a directory to NetCDF.
 - ``ppp``     — estimate a static GPS position from SP3 and CLK products.
+- ``rtk``     — solve a short GPS L1 baseline from a pair of stations.
 - ``spp``     — solve a GPS fix from observations and broadcast navigation.
 - ``splice`` and ``decimate`` — join or downsample observations.
 
@@ -123,7 +124,19 @@ def build_parser() -> argparse.ArgumentParser:
         metavar=("X", "Y", "Z"),
         help="known base ECEF coordinates in metres",
     )
-    p_rtk.add_argument("-t", "--epoch", type=int, default=0)
+    p_rtk.add_argument(
+        "-t", "--epoch", type=int, default=0,
+        help="Rover index after processing earlier pairs for lock (-1 for last, default 0)",
+    )
+    p_rtk.add_argument("--antex", help="Receiver antenna and radome calibrations for both sites")
+    p_rtk.add_argument("--code", help="Common GPS L1 tracking code, e.g. C1C")
+    p_rtk.add_argument("--selection", choices=["nearest", "available"], default="nearest")
+    p_rtk.add_argument("--elevation-mask", type=float, default=10.0, help="Minimum degrees")
+    p_rtk.add_argument("--sigma-pr", type=float, default=0.5, help="Code noise per receiver (m)")
+    p_rtk.add_argument("--sigma-phase", type=float, default=0.005, help="Phase noise (m)")
+    p_rtk.add_argument("--ratio-threshold", type=float, default=3.0, help="Integer ratio test")
+    p_rtk.add_argument("--min-likelihood-ratio", type=float, default=10_000.0)
+    p_rtk.add_argument("--max-gap", type=float, help="Break lock after this gap (s)")
 
     # PPP: solve precise point position with IGS SP3 + CLK.
     p_ppp = sub.add_parser("ppp", help="PPP solve using SP3 + CLK precise products")
@@ -267,11 +280,12 @@ def _cmd_convert(ns: argparse.Namespace) -> int:
     return 0
 
 
-def _print_position(xyz, lla, clock_s: float) -> None:
+def _print_position(xyz, lla, clock_s: float | None = None) -> None:
     """Print the frame, coordinate order and units alongside a receiver fix."""
     print(f"position ECEF (m)  {xyz[0]:.4f}  {xyz[1]:.4f}  {xyz[2]:.4f}")
     print(f"lat / lon / height  {lla[0]:.8f} deg / {lla[1]:.8f} deg / {lla[2]:.3f} m")
-    print(f"receiver clock bias  {clock_s * 1e9:.2f} ns")
+    if clock_s is not None:
+        print(f"receiver clock bias  {clock_s * 1e9:.2f} ns")
 
 
 def _cmd_spp(ns: argparse.Namespace) -> int:
@@ -308,12 +322,43 @@ def _cmd_spp(ns: argparse.Namespace) -> int:
 
 
 def _cmd_rtk(ns: argparse.Namespace) -> int:
-    """Implement ``rinexpy rtk`` — single-baseline RTK fix."""
-    print(
-        "rinexpy rtk: not fully wired yet — use rinexpy.rtk.rtk_fix() "
-        "directly for now. See docs/COOKBOOK.md."
+    """Report a GPS L1 solution with an explicit ambiguity status."""
+    from .rtk_rinex import rtk_from_rinex
+
+    track = rtk_from_rinex(
+        ns.rover,
+        ns.base,
+        ns.nav,
+        base_position_ecef=ns.base_pos,
+        epoch=ns.epoch,
+        antex=ns.antex,
+        code=ns.code,
+        selection=ns.selection,
+        elevation_mask_deg=ns.elevation_mask,
+        sigma_pr=ns.sigma_pr,
+        sigma_phase=ns.sigma_phase,
+        ratio_threshold=ns.ratio_threshold,
+        min_likelihood_ratio=ns.min_likelihood_ratio,
+        max_gap_s=ns.max_gap,
     )
-    return 1
+    fix = track.isel(time=0)
+    status = fix.status.item()
+    if status not in ("float", "partial", "fixed"):
+        raise ValueError(f"no RTK solution at epoch {ns.epoch} ({status})")
+    print(f"{fix.time.values} GPS, {status}, {fix.n_used.item()} satellites")
+    if ns.base_pos is None:
+        print("Using approximate base position from the observation header")
+    _print_position(
+        fix.position.values,
+        (fix.latitude_deg.item(), fix.longitude_deg.item(), fix.height_m.item()),
+    )
+    x, y, z = fix.baseline.values
+    print(f"rover minus base ECEF (m)  {x:.4f}  {y:.4f}  {z:.4f}")
+    print(
+        f"reference {fix.reference_sv.item()}, {fix.n_fixed.item()} fixed ambiguities, "
+        f"{fix.carry_over_count.item()} carried over"
+    )
+    return 0
 
 
 def _cmd_ppp(ns: argparse.Namespace) -> int:

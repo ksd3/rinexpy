@@ -187,3 +187,33 @@ def test_ppp_on_archive_of_matched_products(tmp_path, capsys, caplog):
     assert main([*args, "--max-gf-step-m", "0.5"]) == 1
     assert main([*args, "--satellite-antenna"]) == 1
     assert "requires --antex" in caplog.text
+
+
+def test_rtk_reports_float_fixed_and_failure(capsys, caplog):
+    import rinexpy as rp
+
+    obs = str(fixture("14601736.18o"))
+    nav = str(fixture("14601736.18n"))
+    args = ["rtk", obs, obs, nav]
+    assert main(args) == 0
+    first = capsys.readouterr().out
+    assert "float, 5 satellites" in first and "approximate base position" in first
+    assert "receiver clock" not in first
+
+    xyz = rp.rinexobs(obs).attrs["position"]
+    calibrated = [
+        *args,
+        "-t", "-1",
+        "--sigma-pr", "0.01",
+        "--sigma-phase", "0.001",
+        "--base-pos", *map(str, xyz),
+    ]
+    assert main(calibrated) == 0
+    last = capsys.readouterr().out
+    assert "fixed, 5 satellites" in last and "4 fixed ambiguities" in last
+    assert "rover minus base ECEF (m)" in last and "approximate base position" not in last
+    for options in (["--epoch", "3"], ["--elevation-mask", "89"], ["--code", "C2W"]):
+        assert main([*args, *options]) == 1
+        assert "position ECEF" not in capsys.readouterr().out
+    assert "insufficient_satellites" in caplog.text
+    assert rp.rtk_from_rinex(obs, obs, nav, epoch=0).status.item() == "float"
