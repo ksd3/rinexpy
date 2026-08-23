@@ -26,6 +26,7 @@ from ._obs import _STATION_FIELDS
 from .glonass import _parse_slot_freq
 
 _BLANK = " " * 16
+_LEO_CODES = {"LA", "SA", "CH"}
 
 
 def _record(label: str, value: str = "") -> str:
@@ -50,7 +51,10 @@ def _observation_types(obs: xr.Dataset, svs: list[str], version: int) -> dict[st
         name = str(key)
         if name.endswith(("lli", "ssi")) or set(array.dims) != {"time", "sv"}:
             continue
-        if not re.fullmatch("[A-Z][0-9]" if version == 2 else "[A-Z][0-9][A-Z0-9]", name):
+        if not (
+            (version == 2 and name in _LEO_CODES)
+            or re.fullmatch("[A-Z][0-9]" if version == 2 else "[A-Z][0-9][A-Z0-9]", name)
+        ):
             raise ValueError(f"invalid RINEX {version} observation code {name!r}")
         declared = array.attrs.get("systems") if version != 2 else None
         for system in systems:
@@ -78,16 +82,85 @@ def _type_records(fields: dict[str, list[str]], version: int) -> Iterator[str]:
                 yield _record("SYS / # / OBS TYPES", prefix + suffix)
 
 
+def _storage_factors(
+    obs: xr.Dataset, fields: dict[str, list[str]], version: int
+) -> dict[str, dict[str, int]]:
+    """Validate per-variable metadata before scaling any physical values."""
+    factors: dict[str, dict[str, int]] = {}
+    variables = obs.variables
+    for code in dict.fromkeys(name for codes in fields.values() for name in codes):
+        attrs = variables[code].attrs
+        if "scale_factors" not in attrs:
+            continue
+        raw = attrs["scale_factors"]
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError(f"invalid scale_factors for {code}")
+        assigned = set()
+        for item in raw.split():
+            match = re.fullmatch(r"([A-Z*])=([0-9]{1,6})", item)
+            if not match:
+                raise ValueError(f"invalid scale_factors for {code}")
+            system, factor = match[1], int(match[2])
+            if version == 2:
+                valid = system == "*" and factor > 0
+            else:
+                valid = code in fields.get(system, []) and factor in (1, 10, 100, 1000)
+            if not valid or system in assigned:
+                raise ValueError(f"invalid scale_factors for {code} in system {system}")
+            assigned.add(system)
+            if factor != 1:
+                factors.setdefault(system, {})[code] = factor
+    return factors
+
+
+def _scale_records(
+    scales: dict[str, dict[str, int]], fields: dict[str, list[str]]
+) -> Iterator[str]:
+    """Emit a fresh scale table for the retained measurements only."""
+    for system, mapping in sorted(scales.items()):
+        by_factor: dict[int, list[str]] = {}
+        for name, factor in mapping.items():
+            by_factor.setdefault(factor, []).append(name)
+        for factor, codes in by_factor.items():
+            if system == "*":
+                for i in range(0, len(codes), 8):
+                    group = codes[i : i + 8]
+                    suffix = "".join(f"{name:>6}" for name in group)
+                    yield _record("OBS SCALE FACTOR", f"{factor:6d}{len(group):6d}" + suffix)
+            elif len(codes) == len(fields[system]):
+                yield _record("SYS / SCALE FACTOR", f"{system} {factor:4d}   0")
+            else:
+                # I2 limits the total count on one declaration, with
+                # twelve observation codes per physical record.
+                for i in range(0, len(codes), 99):
+                    group = codes[i : i + 99]
+                    prefix = f"{system} {factor:4d}  {len(group):2d}"
+                    for j in range(0, len(group), 12):
+                        suffix = "".join(f" {code}" for code in group[j : j + 12])
+                        yield _record("SYS / SCALE FACTOR", prefix + suffix)
+                        prefix = " " * 10
+
+
 def _header(
-    obs: xr.Dataset, fields: dict[str, list[str]], version: int, times: np.ndarray
+    obs: xr.Dataset,
+    fields: dict[str, list[str]],
+    version: int,
+    times: np.ndarray,
+    scales: dict[str, dict[str, int]],
 ) -> Iterator[str]:
     revision = {2: 2.11, 3: 3.05, 4: 4.02}[version]
+    if version == 2 and (
+        scales
+        or obs.attrs.get("version") == 2.20
+        or _LEO_CODES.intersection(next(iter(fields.values())))
+    ):
+        revision = 2.20
     system = next(iter(fields)) if len(fields) == 1 else "M"
     yield _record("RINEX VERSION / TYPE", f"{revision:9.2f}           OBSERVATION DATA    {system}")
     yield _record("PGM / RUN BY / DATE", "rinexpy             rinexpy")
     attrs = obs.attrs
     for label, key in _STATION_FIELDS.items():
-        if key == "marker_type" and version == 2:
+        if key == "marker_type" and revision < 2.20:
             continue
         if key == "antenna_delta_hen" and "position" in attrs:
             xyz = np.asarray(attrs["position"], dtype=float)
@@ -98,6 +171,7 @@ def _header(
         if key in attrs:
             yield _record(label, str(attrs[key]))
     yield from _type_records(fields, version)
+    yield from _scale_records(scales, fields)
     if times.size > 1 and "time_residual_ps" not in obs.coords:
         intervals = np.diff(times.astype(np.int64))
         if (
@@ -221,6 +295,7 @@ def _rows(
     codes: list[str],
     times: np.ndarray,
     satellites: np.ndarray,
+    scales: dict[str, int] | None,
 ) -> list[str]:
     """Encode a block of visible satellites sharing a single layout."""
     n = len(codes)
@@ -228,6 +303,13 @@ def _rows(
     flags = None
     for i, code in enumerate(codes):
         values[:, i] = columns[code][times, satellites]
+        if scales and code in scales:
+            # Only modify the bounded formatting buffer. A floating-point
+            # overflow would otherwise fit in the field as a literal "inf".
+            with np.errstate(over="ignore"):
+                values[:, i] *= scales[code]
+            if np.isinf(values[:, i]).any():
+                raise ValueError(f"{code} measurement exceeds RINEX field width")
         for k, suffix in enumerate(("lli", "ssi")):
             array = columns.get(code + suffix)
             if array is None:
@@ -259,6 +341,7 @@ def _encoded_observations(
     fields: dict[str, list[str]],
     svs: list[str],
     present: np.ndarray,
+    scales: dict[str, dict[str, int]],
 ) -> Iterator[str]:
     """Gather visible rows by constellation in bounded batches, then restore file order."""
     systems = np.array([sv[0] for sv in svs])
@@ -272,7 +355,8 @@ def _encoded_observations(
         for system, codes in fields.items():
             indices = np.flatnonzero(labels == system)
             if indices.size:
-                output[indices] = _rows(columns, codes, t[indices], j[indices])
+                factors = scales.get(system, scales.get("*"))
+                output[indices] = _rows(columns, codes, t[indices], j[indices], factors)
         yield from output
 
 
@@ -287,6 +371,7 @@ def _write_obs(
     if len(svs) != len(set(svs)) or any(not re.fullmatch("[A-Z][0-9]{2}", sv) for sv in svs):
         raise ValueError("expected unique three-character satellite IDs")
     fields = _observation_types(obs, svs, version)
+    scales = _storage_factors(obs, fields, version)
     times = obs.time.values.astype("datetime64[ns]")
     if np.isnat(times).any():
         raise ValueError("missing observation time")
@@ -305,8 +390,8 @@ def _write_obs(
     keep = np.flatnonzero(present.any(axis=1))
     if keep.size == 0:
         raise ValueError("no observations to write")
-    stream.writelines(_header(obs, fields, version, times[keep]))
-    rows = _encoded_observations(columns, fields, svs, present)
+    stream.writelines(_header(obs, fields, version, times[keep], scales))
+    rows = _encoded_observations(columns, fields, svs, present, scales)
     for t in keep.tolist():
         indices = np.flatnonzero(present[t]).tolist()
         satellites = [svs[j] for j in indices]
@@ -394,7 +479,9 @@ def to_rinex_obs(
         to decode these files.
         The destination is replaced only when the whole export succeeds.
     version:
-        Major version 2 (2.11), 3 (3.05) or 4 (4.02). Version 4 preserves
+        Major version 2, 3 (3.05) or 4 (4.02). Version 2 uses 2.11 unless
+        the source uses 2.20 or LEO signals or scale factors require it.
+        Version 4 preserves
         nanoseconds plus any 0-999 picosecond remainder supplied in
         ``time_residual_ps(time)``. Defaults to the input version,
         or 3 for unlabelled data. Observation codes must be appropriate for
@@ -410,7 +497,10 @@ def to_rinex_obs(
     ------
     ValueError
         For an unsupported version, incompatible layout or overflowing
-        fixed-width field. Measurements are rounded to three decimal places.
+        fixed-width field. Stored measurements are rounded to three decimal
+        places after multiplying by any declared storage factors. Supply
+        physical measurements and keep the per-variable ``scale_factors``
+        attribute from the reader to retain finer resolution.
     """
     version = int(obs.attrs.get("version", 3)) if version is None else version
     if version not in {2, 3, 4}:
