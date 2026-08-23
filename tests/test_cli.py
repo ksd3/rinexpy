@@ -167,7 +167,7 @@ def test_spp_reports_unsolved_or_unsupported_requests(capsys):
         assert "position ECEF" not in capsys.readouterr().out
 
 
-def test_ppp_on_archive_of_matched_products(tmp_path, capsys):
+def test_ppp_on_archive_of_matched_products(tmp_path, capsys, caplog):
     pytest.importorskip("netCDF4")
     from rinexpy.netcdf import write_dataset
 
@@ -185,3 +185,5 @@ def test_ppp_on_archive_of_matched_products(tmp_path, capsys):
     assert "position ECEF" in result
     assert main([*args, "--n-epochs", "0"]) == 1
     assert main([*args, "--max-gf-step-m", "0.5"]) == 1
+    assert main([*args, "--satellite-antenna"]) == 1
+    assert "requires --antex" in caplog.text

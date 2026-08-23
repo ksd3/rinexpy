@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from datetime import datetime
 from typing import Any
 
@@ -60,7 +60,7 @@ from .kalman import StaticPPPFilter
 from .kalman_ztd import StaticPPPFilterZTD
 from .multifreq import F1, F2, LAMBDA_L1, LAMBDA_L2
 from .positioning import _OMEGA_EARTH, spp_solve
-from .satellite_antenna import _nominal_sat_body_axes
+from .satellite_antenna import _nominal_sat_body_axes, _satellite_grid
 from .sp3 import _xyz_order
 from .tides import solid_earth_tides, sun_position_ecef
 
@@ -336,6 +336,7 @@ def ppp_solve(
     station_id: str = "",
     apply_wind_up: bool = False,
     apply_solid_tides: bool = False,
+    satellite_antennas: Iterable[dict[str, Any]] | None = None,
     ssr: Any | None = None,
 ) -> dict[str, Any]:
     """Static-receiver PPP driver.
@@ -458,6 +459,13 @@ def ppp_solve(
         and :func:`rinexpy.solid_earth_tides`. It excludes ocean loading
         and pole tides. Each trace row records the modelled displacement
         in ``solid_tide_ecef_m``. Default False.
+    satellite_antennas:
+        Optional ANTEX entries from ``load_antex`` for the same reference
+        frame as the precise centre-of-mass orbits and clocks. Apply GPS
+        L1/L2 phase centre offsets and NOAZI nadir variations using the
+        same nominal yaw as the wind-up model. Uncalibrated links are
+        excluded, and a wholly missing calibration raises ValueError.
+        Do not apply to broadcast or phase-centre orbits.
     ssr:
         Optional :class:`rinexpy.ssr.SSRCorrections` (or any object with
         the same ``orbit_correction_ecef``, ``clock_correction_s``,
@@ -497,8 +505,10 @@ def ppp_solve(
     """
     if not np.isfinite(elevation_mask_deg) or not -90 <= elevation_mask_deg <= 90:
         raise ValueError("elevation_mask_deg must be finite and between -90 and 90 degrees")
+    kind = str(sp3.attrs.get("orbit_type", "")).strip().upper()
+    if satellite_antennas is not None and (ssr is not None or kind == "BCT"):
+        raise ValueError("satellite_antennas requires precise centre-of-mass orbits")
     if ssr is not None:
-        kind = str(sp3.attrs.get("orbit_type", "")).strip().upper()
         if kind and kind != "BCT":
             raise ValueError("SSR requires a matching broadcast orbit, not a precise SP3 product")
         if clk is None and "clock" in sp3:
@@ -629,9 +639,20 @@ def ppp_solve(
                 receiver_offset_enu(obs, antenna, "G01"),
                 receiver_offset_enu(obs, antenna, "G02"),
             )
+    satellites = None
+    if satellite_antennas is not None:
+        satellites = _satellite_grid(satellite_antennas, times, gps_svs)
+        if not satellites.indices.any():
+            raise ValueError("no applicable GPS satellite antenna calibration")
     tides = None
-    if apply_solid_tides:
-        tides = solid_earth_tides(flt.position, gpst_to_utc(times))
+    solar = None
+    if apply_solid_tides or apply_wind_up or satellites is not None:
+        utc = gpst_to_utc(times)
+        sun_positions = sun_position_ecef(utc)
+        if apply_solid_tides:
+            tides = solid_earth_tides(flt.position, utc, sun_ecef_m=sun_positions)
+        if apply_wind_up or satellites is not None:
+            solar = sun_positions / np.linalg.norm(sun_positions, axis=1, keepdims=True)
     tracking = np.zeros(n_sv, dtype=bool)
     last_index = -1
     trace: list[dict[str, Any]] = []
@@ -663,6 +684,16 @@ def ppp_solve(
         # every satellite by minus the tidal offset of the receiver.
         rx_guess = np.array(flt.position)
         range_targets = sv_ecef if tides is None else sv_ecef - tides[k]
+        body_axes = None
+        sat_pcv = None
+        if satellites is not None:
+            assert solar is not None
+            body_axes = _nominal_sat_body_axes(sv_ecef, solar[k])
+            station = rx_guess if tides is None else rx_guess + tides[k]
+            sat_offset, sat_pcv, _ = satellites.evaluate(
+                satellites.indices[k], sv_ecef, station, *body_axes
+            )
+            range_targets = range_targets + sat_offset
         try:
             lat, lon, alt = ecef_to_lla(*flt.position)
         except (ValueError, ZeroDivisionError):
@@ -681,14 +712,21 @@ def ppp_solve(
         pr_if = _iono_free_code(pr1, pr2)
         ph_if = _iono_free_phase(ph1_m, ph2_m)
 
+        if sat_pcv is not None:
+            pr_if -= sat_pcv
+            ph_if -= sat_pcv
+
         if apply_wind_up:
             # Compute all nominal yaw axes at once. The antenna helper
             # returns cycles to add to the observed phase, not a range.
             active = arcs.valid[k] & (elev_deg > 0)
             wind_up_cycles[~active | arcs.start[k]] = 0.0
             if active.any():
-                sun = _sun_ecef_unit(epoch)
-                sat_x, sat_y = _nominal_sat_body_axes(sv_ecef[active], sun)
+                assert solar is not None
+                if body_axes is None:
+                    sat_x, sat_y = _nominal_sat_body_axes(sv_ecef[active], solar[k])
+                else:
+                    sat_x, sat_y = body_axes[0][active], body_axes[1][active]
                 rx_x, rx_y = _rx_antenna_axes(rx_guess)
                 wind_up_cycles[active] = phase_wind_up_correction(
                     sat_x,

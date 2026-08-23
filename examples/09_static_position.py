@@ -9,9 +9,9 @@ Example using 19 July 2018 and overlapping IGS products for GPS week 2010
 
 Use several station files from the same day and add --tro cod20104.tro.Z
 for the zenith comparison. Try --adaptive-slips --max-gf-step-m 0.5
---wind-up --solid-tides to include slip detection, carrier phase wind-up
-and solid-Earth motion. The step threshold depends on cadence and ionospheric
-conditions. It is a sensitivity test, not a universal cutoff.
+--wind-up --solid-tides --satellite-antenna to include slip detection,
+carrier phase wind-up, solid-Earth motion and satellite antenna calibration.
+Choose the step threshold for the cadence and ionospheric conditions.
 
 The CODE legacy product lacks a time-system
 declaration. This example compares identical epoch labels assuming GPS
@@ -50,6 +50,9 @@ def main() -> None:
     parser.add_argument("--wind-up", action="store_true", help="Correct carrier phase wind-up")
     parser.add_argument(
         "--solid-tides", action="store_true", help="Model solid-Earth displacements"
+    )
+    parser.add_argument(
+        "--satellite-antenna", action="store_true", help="Use GPS calibrations from the ANTEX file"
     )
     parser.add_argument("--adaptive-slips", action="store_true", help="Check for unreported slips")
     parser.add_argument("--max-gf-step-m", type=float, help="Optional geometry-free step limit")
@@ -126,6 +129,7 @@ def main() -> None:
                     estimate_zwd=mode == "wet",
                     apply_wind_up=args.wind_up,
                     apply_solid_tides=args.solid_tides,
+                    satellite_antennas=calibrations if args.satellite_antenna else None,
                     slip_masks=masks,
                 )
                 enu = ecef_to_enu(fix["position"], reference)

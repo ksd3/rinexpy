@@ -122,3 +122,51 @@ def test_antenna_model_requires_consistent_products():
         rp.gps_antenna_corrections(orb, [_entry("G01", pattern=(np.nan,))], rx)
     with pytest.raises(ValueError, match="offsets"):
         rp.gps_antenna_corrections(orb, [_entry("G01", x=None)], rx)
+
+
+def test_ppp_removes_offsets_and_nadir_differences():
+    from rinexpy.multifreq import LAMBDA_L1, LAMBDA_L2
+
+    from .test_ppp_driver import _synth_session
+
+    obs, sp3, clk, truth = _synth_session(n_epochs=80)
+    entries = [
+        _entry(sv, up=300 * k, x=80 * k, pattern=(-100 * k, 0, 25 * k))
+        for k, sv in enumerate(obs.sv.values)
+    ]
+    orbit = rp.interpolate_sp3(sp3, obs.time.values)
+    correction = rp.gps_antenna_corrections(orbit, entries, truth)
+    los = orbit.position.values - truth
+    delta = (
+        np.linalg.norm(los + correction.offset_ecef_m.values, axis=-1)
+        - np.linalg.norm(los, axis=-1)
+        + correction.pcv_m.values
+    )
+    observed = obs.copy(deep=True)
+    for name, units in (("C1C", 1), ("C2W", 1), ("L1C", LAMBDA_L1), ("L2W", LAMBDA_L2)):
+        observed[name].values[:] += delta / units
+    original = observed.copy(deep=True)
+    expected = rp.ppp_solve(obs, sp3, clk)
+    biased = rp.ppp_solve(observed, sp3, clk)
+    corrected = rp.ppp_solve(observed, sp3, clk, satellite_antennas=iter(entries))
+    assert observed.identical(original)
+    assert np.linalg.norm(np.subtract(biased["position"], expected["position"])) > 0.1
+    np.testing.assert_allclose(corrected["position"], expected["position"], atol=1e-4, rtol=0)
+
+    # A missing calibration excludes only that satellite.
+    partial = rp.ppp_solve(observed, sp3, clk, satellite_antennas=entries[:-1])
+    subset = rp.ppp_solve(obs.isel(sv=slice(None, -1)), sp3, clk)
+    np.testing.assert_allclose(partial["position"], subset["position"], atol=1e-4, rtol=0)
+    assert [r["n_used"] for r in partial["trace"]] == [r["n_used"] for r in subset["trace"]]
+
+
+def test_ppp_rejects_broadcast_or_missing_satellite_calibration():
+    from .test_ppp_driver import _synth_session
+
+    obs, sp3, clk, _ = _synth_session(n_epochs=10)
+    with pytest.raises(ValueError, match="no applicable"):
+        rp.ppp_solve(obs, sp3, clk, satellite_antennas=[_entry("G31")])
+    with pytest.raises(ValueError, match="centre-of-mass"):
+        rp.ppp_solve(obs, sp3.assign_attrs(orbit_type="BCT"), clk, satellite_antennas=[])
+    with pytest.raises(ValueError, match="centre-of-mass"):
+        rp.ppp_solve(obs, sp3, clk, ssr=object(), satellite_antennas=[])

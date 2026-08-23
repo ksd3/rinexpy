@@ -138,6 +138,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     p_ppp.add_argument("--no-prior", action="store_true", help="Initialize from measured code")
+    p_ppp.add_argument(
+        "--satellite-antenna", action="store_true", help="Apply GPS calibrations from --antex"
+    )
     p_ppp.add_argument("--solid-tides", action="store_true", help="Model solid-Earth displacements")
     p_ppp.add_argument("--wind-up", action="store_true", help="Correct carrier phase wind-up")
     p_ppp.add_argument("--estimate-zwd", action="store_true", help="Estimate zenith wet delay")
@@ -326,6 +329,8 @@ def _cmd_ppp(ns: argparse.Namespace) -> int:
 
     if ns.n_epochs is not None and ns.n_epochs < 1:
         raise ValueError("--n-epochs must be positive")
+    if ns.satellite_antenna and not ns.antex:
+        raise ValueError("--satellite-antenna requires --antex")
     if ns.max_gf_step_m is not None and not ns.adaptive_slips:
         raise ValueError("--max-gf-step-m requires --adaptive-slips")
     with ExitStack() as stack:
@@ -341,8 +346,10 @@ def _cmd_ppp(ns: argparse.Namespace) -> int:
             else load_clk(ns.clk, use="G")
         )
         antenna = None
+        calibrations = None
         if ns.antex:
-            antenna = receiver_antenna(load_antex(ns.antex), obs)
+            calibrations = load_antex(ns.antex)
+            antenna = receiver_antenna(calibrations, obs)
             if antenna is None:
                 raise ValueError("no matching receiver antenna in calibration file")
         masks = None
@@ -362,6 +369,7 @@ def _cmd_ppp(ns: argparse.Namespace) -> int:
             apply_marker_offset=ns.marker,
             apply_wind_up=ns.wind_up,
             apply_solid_tides=ns.solid_tides,
+            satellite_antennas=calibrations if ns.satellite_antenna else None,
             slip_masks=masks,
         )
     print(f"static GPS estimate from {fix['n_epochs']} epochs")
