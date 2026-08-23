@@ -574,3 +574,53 @@ def test_solid_tide_model_recovers_station_and_uses_utc(wet):
     np.testing.assert_allclose(adjusted["position"], pristine["position"], atol=1e-5, rtol=0)
     assert np.linalg.norm(np.subtract(uncorrected["position"], pristine["position"])) > 0.03
     assert obs.identical(original)
+
+
+@pytest.mark.parametrize("estimate_zwd", [True, False])
+def test_gross_false_lock_drops_both_observables_and_resets_ambiguity(estimate_zwd):
+    from rinexpy.multifreq import LAMBDA_L1, LAMBDA_L2
+
+    obs, sp3, clk, _ = _synth_session(n_epochs=30)
+    clean = obs.copy(deep=True)
+    # Both code and carrier have the same large range error, as on
+    # July 16, 2018 at YELL. A phase-only slip check cannot remove it.
+    for key, wavelength in (("C1C", 1), ("C2W", 1), ("L1C", LAMBDA_L1), ("L2W", LAMBDA_L2)):
+        obs[key].values[7:10, 1] += 38_000_000 / wavelength
+        clean[key].values[7:10, 1] = np.nan
+    saved = obs.copy(deep=True)
+    actual = ppp_solve(obs, sp3, clk, estimate_zwd=estimate_zwd)
+    expected = ppp_solve(clean, sp3, clk, estimate_zwd=estimate_zwd)
+    assert obs.identical(saved)
+    assert [row["code_outliers"] for row in actual["trace"]][6:11] == [
+        [],
+        ["G02"],
+        ["G02"],
+        ["G02"],
+        [],
+    ]
+    assert "G02" in actual["trace"][7]["ambiguity_resets"]
+    assert actual["position"] == expected["position"]
+
+
+def test_initial_bad_code_and_common_receiver_clock_step():
+    from rinexpy.multifreq import LAMBDA_L1, LAMBDA_L2
+
+    obs, sp3, clk, truth = _synth_session()
+    for key, wavelength in (("C1C", 1), ("C2W", 1), ("L1C", LAMBDA_L1), ("L2W", LAMBDA_L2)):
+        obs[key].values[0, 1] += 299792.458 / wavelength
+        obs[key].values[5:, :] += 299792.458 / wavelength
+    out = ppp_solve(obs, sp3, clk, initial_position_ecef=(0, 0, 0))
+    assert out["trace"][0]["code_outliers"] == ["G02"]
+    assert all(not row["code_outliers"] for row in out["trace"][1:])
+    assert np.linalg.norm(out["position"] - truth) < 0.1
+
+
+def test_range_screen_can_be_changed_or_disabled():
+    obs, sp3, clk, _ = _synth_session(n_epochs=5)
+    obs["C1C"].values[2, 1] += 120
+    for threshold, expected in ((100, ["G02"]), (None, []), (1000, [])):
+        out = ppp_solve(obs, sp3, clk, max_code_residual_m=threshold)
+        assert out["trace"][2]["code_outliers"] == expected
+    for bad in (0, -1, np.nan, np.inf):
+        with pytest.raises(ValueError, match="max_code_residual_m"):
+            ppp_solve(obs, sp3, clk, max_code_residual_m=bad)

@@ -185,6 +185,8 @@ def test_ppp_on_archive_of_matched_products(tmp_path, capsys, caplog):
     assert "position ECEF" in result
     assert main([*args, "--n-epochs", "0"]) == 1
     assert main([*args, "--max-gf-step-m", "0.5"]) == 1
+    assert main([*args, "--max-code-residual-m", "0"]) == 1
+    assert main([*args, "--no-code-screen"]) == 0
     assert main([*args, "--satellite-antenna"]) == 1
     assert "requires --antex" in caplog.text
 

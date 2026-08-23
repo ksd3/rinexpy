@@ -273,6 +273,8 @@ def _coarse_position(
     products: Iterator[tuple[int, datetime, np.ndarray, np.ndarray]],
     code1: np.ndarray,
     code2: np.ndarray,
+    *,
+    screen_gross_errors: bool = True,
 ) -> tuple[float, float, float]:
     """Bootstrap from the first epoch with independent dual-code geometry."""
     for k, _, xyz, clocks in products:
@@ -290,6 +292,14 @@ def _coarse_position(
         ranges = _iono_free_code(p1[keep], p2[keep]) + _C * clocks[keep]
         try:
             result = spp_solve(xyz[keep], ranges, max_iter=20)
+            # Before applying signal motion the fit can miss by hundreds
+            # of metres. A multi-km inconsistency is unsafe as a seed.
+            if screen_gross_errors and np.max(np.abs(result["residuals"])) > 1000:
+                if len(ranges) < 6:
+                    continue
+                result = spp_solve(xyz[keep], ranges, max_iter=20, raim=True, sigma_pr=100.0)
+                if result["raim_failed"]:
+                    continue
         except RuntimeError:
             continue
         guess = result["position"]
@@ -323,6 +333,7 @@ def ppp_solve(
     max_clock_gap: float | None = None,
     max_orbit_gap: float | None = None,
     max_phase_gap: float | None = None,
+    max_code_residual_m: float | None = 1000.0,
     slip_masks: Mapping[str, np.ndarray | xr.DataArray] | None = None,
     apply_light_time: bool | None = None,
     apply_relativity: bool | None = None,
@@ -389,6 +400,15 @@ def ppp_solve(
         to include the lock indicators. Observations flagged with
         unresolved half cycles are omitted. Zero code and phase values
         are treated as missing, as permitted by RINEX.
+    max_code_residual_m:
+        Gross-error screen in metres. Compare the corrected code range
+        minus the predicted range with the median across visible satellites
+        at each epoch. This cancels the common receiver clock, even across
+        clock steps. With at least three codes and a strict majority within
+        the threshold, reject both code and phase on outlying links. The
+        1000 m default targets gross acquisition errors. It does not detect
+        all tracking faults. Set to None to disable the screen, including
+        the loose check of the initial code-only position.
     slip_masks:
         Optional additional cycle-slip flags keyed by satellite, with
         one Boolean per input epoch, before any ``max_epochs`` limit.
@@ -486,7 +506,8 @@ def ppp_solve(
         Consult ``obs_codes_by_sv`` for the exact per-satellite choices. Each entry
         of ``trace`` contains ``epoch``, ``position``, ``clock_bias_s`` and
         ``n_used`` (satellites contributing measurements), plus
-        ``ambiguity_resets`` listing interrupted tracks. Epochs without
+        ``ambiguity_resets`` listing interrupted tracks and ``code_outliers``
+        listing links rejected by the gross-error screen. Epochs without
         any usable measurements are omitted.
 
         With ``estimate_zwd=True``, the final result and each trace
@@ -503,6 +524,10 @@ def ppp_solve(
         non-GPS time system, or if no initial position can be determined.
         Untagged times are assumed to be GPS time.
     """
+    if max_code_residual_m is not None and (
+        not np.isfinite(max_code_residual_m) or max_code_residual_m <= 0
+    ):
+        raise ValueError("max_code_residual_m must be positive and finite or None")
     if not np.isfinite(elevation_mask_deg) or not -90 <= elevation_mask_deg <= 90:
         raise ValueError("elevation_mask_deg must be finite and between -90 and 90 degrees")
     kind = str(sp3.attrs.get("orbit_type", "")).strip().upper()
@@ -628,7 +653,9 @@ def ppp_solve(
             light_time=False,
             relativity=False,
         )
-        flt.x[:3] = _coarse_position(approximate, c1, c2)
+        flt.x[:3] = _coarse_position(
+            approximate, c1, c2, screen_gross_errors=max_code_residual_m is not None
+        )
         del approximate
     offset_enu = None
     if apply_marker_offset:
@@ -794,24 +821,36 @@ def ppp_solve(
         pr_if[masked] = np.nan
         ph_if[masked] = np.nan
 
-        usable = np.isfinite(pr_if) | np.isfinite(ph_if)
+        valid_code = np.isfinite(pr_if)
+        outliers: list[str] = []
+        if last_time is None or max_code_residual_m is not None:
+            # Each code pair gives a noisy observation of one common
+            # receiver clock. Compare links to each other so a real clock
+            # step (including jumps by milliseconds) survives intact.
+            rho = np.linalg.norm(range_targets[valid_code] - rx_guess, axis=1)
+            clock_m = pr_if[valid_code] + _C * sat_clock_s[valid_code] - rho - tropo_m[valid_code]
+            if isinstance(flt, StaticPPPFilterZTD):
+                assert wet_mapping is not None
+                clock_m -= wet_mapping[valid_code] * flt.zwd_m
+            if (
+                max_code_residual_m is not None
+                and clock_m.size >= 3
+                and np.ptp(clock_m) > max_code_residual_m
+            ):
+                bad = np.abs(clock_m - np.median(clock_m)) > max_code_residual_m
+                if 0 < np.count_nonzero(bad) * 2 < clock_m.size:
+                    rejected = np.flatnonzero(valid_code)[bad]
+                    outliers = [gps_svs[j] for j in rejected]
+                    pr_if[rejected] = np.nan
+                    ph_if[rejected] = np.nan
+                    valid_code[rejected] = False
+                    clock_m = clock_m[~bad]
+            if last_time is None and clock_m.size:
+                flt.x[3] = float(np.median(clock_m))
+
+        usable = valid_code | np.isfinite(ph_if)
         if not usable.any():
             continue
-
-        if last_time is None:
-            # Start the filter near the receiver clock's actual range bias.
-            # An offset of just 1 ms is 300 km, far outside the configured
-            # prior. A single bad code should not set the clock for all SVs.
-            valid_code = np.isfinite(pr_if)
-            if valid_code.any():
-                rho = np.linalg.norm(range_targets[valid_code] - rx_guess, axis=1)
-                clock_m = (
-                    pr_if[valid_code] + _C * sat_clock_s[valid_code] - rho - tropo_m[valid_code]
-                )
-                if isinstance(flt, StaticPPPFilterZTD):
-                    assert wet_mapping is not None
-                    clock_m -= wet_mapping[valid_code] * flt.zwd_m
-                flt.x[3] = float(np.median(clock_m))
 
         dt = 0.0 if last_time is None else float((times[k] - last_time) / np.timedelta64(1, "s"))
         # A phase ambiguity only remains valid on one continuous arc.
@@ -847,6 +886,7 @@ def ppp_solve(
                 "epoch": epoch,
                 **delays,
                 "n_used": int(usable.sum()),
+                "code_outliers": outliers,
                 "ambiguity_resets": [gps_svs[j] for j in reset],
                 "position": flt.position,
                 "clock_bias_s": flt.clock_bias_s,

@@ -150,6 +150,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="cap the number of epochs processed (default all)",
     )
 
+    screen = p_ppp.add_mutually_exclusive_group()
+    screen.add_argument(
+        "--max-code-residual-m", type=float, default=1000.0,
+        help="Reject gross range outliers beyond this distance from the median (m)",
+    )
+    screen.add_argument(
+        "--no-code-screen", dest="max_code_residual_m", action="store_const", const=None,
+        help="Disable gross range rejection",
+    )
     p_ppp.add_argument("--no-prior", action="store_true", help="Initialize from measured code")
     p_ppp.add_argument(
         "--satellite-antenna", action="store_true", help="Apply GPS calibrations from --antex"
@@ -409,6 +418,7 @@ def _cmd_ppp(ns: argparse.Namespace) -> int:
             initial_position_ecef=(0.0, 0.0, 0.0) if ns.no_prior else None,
             elevation_mask_deg=ns.elevation_mask,
             max_epochs=ns.n_epochs,
+            max_code_residual_m=ns.max_code_residual_m,
             estimate_zwd=ns.estimate_zwd,
             antenna=antenna,
             apply_marker_offset=ns.marker,
@@ -418,6 +428,9 @@ def _cmd_ppp(ns: argparse.Namespace) -> int:
             slip_masks=masks,
         )
     print(f"static GPS estimate from {fix['n_epochs']} epochs")
+    excluded = sum(len(row["code_outliers"]) for row in fix["trace"])
+    if excluded:
+        print(f"excluded {excluded} satellite observations with gross range errors")
     _print_position(fix["position"], fix["lla"], fix["clock_bias_s"])
     if ns.estimate_zwd:
         print(f"final zenith wet delay  {fix['zwd_m']:.4f} m")

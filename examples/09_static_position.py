@@ -91,6 +91,7 @@ def main() -> None:
                     "zwd_m",
                     "ztd_m",
                     "reference_ztd_m",
+                    "code_outliers",
                 ]
             )
         for path in args.observations:
@@ -160,6 +161,7 @@ def main() -> None:
                                 row["zwd_m"],
                                 row["ztd_m"],
                                 ztd,
+                                " ".join(row["code_outliers"]),
                             ]
                         )
 
