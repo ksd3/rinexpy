@@ -236,3 +236,39 @@ def test_signed_minute_checkpoints_match_direct_steps_in_any_order(monkeypatch, 
         actual = model.state(labels[:2], epochs[i])
         for name in actual:
             np.testing.assert_array_equal(actual[name], direct[i][name][:2])
+
+
+def test_leap_second_changes_age_cutoff_and_nearest_upload():
+    # 23:45 to 00:00 is 901 elapsed seconds on a positive leap day.
+    midnight = np.datetime64("2017-01-01T00:00:00", "ns")
+    labels = midnight + np.array([-900, 900], "timedelta64[s]")
+    nav = _nav().isel(record=[0, 4]).assign_coords(time=("record", labels))
+    nav.MessageFrameTime.values[:] = [84600, 0]
+    nav.SVclockBias.values[:] = [1e-5, 2e-5]
+    nav.SVrelFreqBias.values[:] = 0
+    old = GlonassEphemeris(nav.isel(record=0))
+    times = midnight + np.array([-1_000_000_000, -1, 0, 1], "timedelta64[ns]")
+    for policy in ("nearest", "available"):
+        assert not old.state("R22", midnight, selection=policy)["valid"]
+        state = glonass_state(nav, "R22", times, selection=policy)
+        np.testing.assert_array_equal(state["clock_bias_s"], [1e-5, 1e-5, 2e-5, 2e-5])
+        np.testing.assert_allclose(
+            state["age_s"], [899, 900 - 1e-9, 900, 900 - 1e-9], rtol=0, atol=1e-12
+        )
+
+
+def test_leap_between_frame_and_toc_preserves_utc_availability_and_elapsed_seconds():
+    midnight = np.datetime64("2017-01-01T00:00:00", "ns")
+    nav = _nav().isel(record=[0]).assign_coords(time=("record", [midnight]))
+    nav.MessageFrameTime.values[:] = 86370
+    times = midnight + np.array([-30_000_000_001, -30_000_000_000, -1], "timedelta64[ns]")
+    result = glonass_state(nav, "R22", times, selection="available")
+    np.testing.assert_array_equal(result["valid"], [False, True, True])
+    np.testing.assert_allclose(result["age_s"], [np.nan, 31, 1 + 1e-9], rtol=0, atol=1e-12)
+
+    # Compare identical physical integration spans on an ordinary day.
+    ordinary = nav.assign_coords(time=("record", [_SUNDAY]))
+    stamps = _SUNDAY - np.array([31_000_000_000, 1_000_000_001], "timedelta64[ns]")
+    expected = glonass_state(ordinary, "R22", stamps)
+    for field in ("position_m", "velocity_m_per_s", "clock_bias_s"):
+        np.testing.assert_array_equal(result[field][1:], expected[field])

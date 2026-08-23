@@ -17,6 +17,7 @@ from numpy.typing import ArrayLike
 
 from ._glonass_orbit import EARTH_RADIUS_M, MAX_AGE_S, FdmaOrbit
 from ._nav import glonass_frame_offset, utc_week_seconds
+from .gpstime import utc_to_gpst
 from .keplerian import _GPS_GM, _WEEK_S, _NavRows, _OrbitRows, _position
 
 _CLOCK_FIELDS = ("SVclockBias", "SVclockDrift", "SVclockDriftRate")
@@ -178,6 +179,11 @@ class _Ephemeris:
         self._transmission[known] = self._reference[known] + np.rint(offset[known] * 1e9).astype(
             "timedelta64[ns]"
         )
+        if self._system == "GLO":
+            # Assemble civil frame labels before mapping both endpoints to
+            # continuous seconds. A leap can fall between the frame and tb.
+            self._reference = np.asarray(utc_to_gpst(self._reference))
+            self._transmission = np.asarray(utc_to_gpst(self._transmission))
 
     def _index(self, selection: _Selection, healthy_only: bool) -> _Index:
         key = selection, healthy_only
@@ -206,9 +212,10 @@ class _Ephemeris:
         times = np.asarray(time)
         if times.size and times.dtype.kind not in "MUSO":
             raise TypeError("time must contain datetimes, datetime64 values or ISO strings")
-        labels, times = np.broadcast_arrays(
-            np.asarray(sv, dtype=str), times.astype("datetime64[ns]", copy=False)
-        )
+        times = times.astype("datetime64[ns]", copy=False)
+        if self._system == "GLO":
+            times = np.asarray(utc_to_gpst(times))
+        labels, times = np.broadcast_arrays(np.asarray(sv, dtype=str), times)
         shape = times.shape
         labels, times = labels.ravel(), times.ravel()
         index = None if self._empty or not times.size else self._index(selection, healthy_only)
@@ -510,7 +517,10 @@ class GlonassEphemeris(_Ephemeris):
         time:
             Naive UTC datetimes, datetime64 values or ISO strings matching
             the RINEX GLONASS clock axis. Convert GPST epochs to UTC first.
-            Leap seconds cannot be represented by NumPy datetime64.
+            Elapsed time includes intervening leap seconds (GLONASS ICD
+            5.1 Appendix 2). The leap second itself has no datetime64 UTC
+            label. Use ``gpst_to_utc(..., leap_second="nat")`` to mark it
+            missing when converting a GPST grid.
         max_age_s:
             Maximum absolute time from the broadcast epoch, inclusive.
             The ICD model supports 0 through 900 seconds.
