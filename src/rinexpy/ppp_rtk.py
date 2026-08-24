@@ -1,26 +1,15 @@
-"""PPP-RTK fusion: parallel PPP filter + single-baseline RTK with
-baseline-length-weighted blending of their position estimates.
+"""Fuse PPP and short-baseline RTK positions in a common ECEF frame.
 
-Short-baseline RTK (rover within a few tens of km of a base station)
-converges to cm precision in seconds thanks to the double-differences
-cancelling the receiver / satellite clocks and most of the atmosphere.
-Long-baseline PPP converges slower (tens of minutes) but doesn't need
-a base. PPP-RTK fusion runs both simultaneously and blends:
+The rover measurements can feed both estimates. Covariance intersection
+handles unknown cross-correlation between the two position errors. For
+independent measurements the ordinary joint information sum is available.
 
-- When the baseline is short, RTK dominates -- its sigma is essentially
-  the carrier noise.
-- When the baseline grows past ~50 km, the differential atmosphere
-  bleeds back in, RTK sigma grows ~1 mm / km, and PPP starts to win.
-- The natural inverse-variance weighting handles the crossover without
-  any explicit switch.
-
-This class is an orchestration layer over :class:`StaticPPPFilterZTD`
-and :func:`rinexpy.rtk.double_difference_solve`. It does not introduce
-a new estimator; the two underlying solvers run on their own state and
-the fusion is at the position-output level only.
+Reference: Julier & Uhlmann (1997), doi:10.1109/ACC.1997.609105.
 """
 
 from __future__ import annotations
+
+from typing import Literal
 
 import numpy as np
 
@@ -29,8 +18,47 @@ from .multifreq import LAMBDA_L1
 from .rtk import double_difference_solve
 
 
+def _intersection_weight(ppp: np.ndarray, rtk: np.ndarray) -> float:
+    """Choose the RTK information weight that minimizes the covariance determinant.
+
+    In RTK-whitened axes let d be the eigenvalues of the PPP covariance.
+    Minimizing the log determinant amounts to maximizing the concave sum
+    of log(1 + w * (d - 1)). Its derivative is monotone on [0, 1].
+    """
+    lower = np.linalg.cholesky(rtk)
+    whitened = np.linalg.solve(lower, ppp)
+    whitened = np.linalg.solve(lower, whitened.T)
+    eigenvalues = np.linalg.eigvalsh(whitened)
+    if eigenvalues.min() < -1e-12 * max(1.0, eigenvalues.max()):
+        raise ValueError("PPP position covariance must be positive semidefinite")
+    shift = np.maximum(eigenvalues, 0) - 1
+    if np.max(np.abs(shift)) < 1e-12:
+        return 0.5
+    if shift.sum() <= 0:
+        return 0.0
+    if np.all(eigenvalues > 0) and (shift / eigenvalues).sum() >= 0:
+        return 1.0
+    x, y, z = shift.tolist()
+    low, high = 0.0, 1.0
+    for _ in range(44):
+        w = (low + high) / 2
+        derivative = x / (1 + w * x) + y / (1 + w * y) + z / (1 + w * z)
+        if derivative > 0:
+            low = w
+        else:
+            high = w
+    return (low + high) / 2
+
+
 class PPPRTKFusion:
-    """Parallel PPP + single-baseline RTK with inverse-variance blending.
+    """Combine a static PPP filter with a single-baseline rover estimate.
+
+    PPP and RTK positions must describe the same physical point, frame
+    and epoch. Their estimates remain separate until the output stage.
+    Earlier versions assumed independent, diagonal position errors.
+    The default now accounts for unknown correlation because both inputs
+    commonly use observations from the same rover. Reliable uncertainties
+    still require calibrated input covariances and controlled biases.
 
     Parameters
     ----------
@@ -49,6 +77,11 @@ class PPPRTKFusion:
     rtk_sigma_ppm_per_km:
         ppm scale for the RTK sigma growth model. Default 1 ppm =
         1 mm / km, which is a typical short-baseline standard.
+    fusion:
+        `"intersection"` minimizes the determinant of a covariance
+        intersection bound. It may choose one result outright when
+        the other has less information. Use `"independent"` for an
+        inverse-covariance sum only with independent position errors.
     **ppp_kwargs:
         Forwarded to :class:`StaticPPPFilterZTD`.
     """
@@ -61,13 +94,18 @@ class PPPRTKFusion:
         base_position: tuple[float, float, float] | None = None,
         rtk_sigma_floor_m: float = 0.01,
         rtk_sigma_ppm_per_km: float = 1.0,
+        fusion: Literal["intersection", "independent"] = "intersection",
         **ppp_kwargs,
     ) -> None:
+        if fusion not in ("intersection", "independent"):
+            raise ValueError("fusion must be 'intersection' or 'independent'")
+        self.fusion = fusion
         self.ppp = StaticPPPFilterZTD(n_sv, initial_position, **ppp_kwargs)
         self.base_position = (
             np.asarray(base_position, dtype=float) if base_position is not None else None
         )
         self.rtk_position: np.ndarray | None = None
+        self.rtk_covariance: np.ndarray | None = None
         self.rtk_sigma_m: float = float("inf")
         self.rtk_sigma_floor_m = float(rtk_sigma_floor_m)
         self.rtk_sigma_ppm_per_km = float(rtk_sigma_ppm_per_km)
@@ -97,7 +135,10 @@ class PPPRTKFusion:
         thin pass-through.
         """
         self.ppp.update(
-            sv_ecef, sat_clock_s, pr_if, phase_if,
+            sv_ecef,
+            sat_clock_s,
+            pr_if,
+            phase_if,
             wet_mapping=wet_mapping,
             tropo_apriori_m=tropo_apriori_m,
         )
@@ -121,18 +162,19 @@ class PPPRTKFusion:
         if self.base_position is None:
             raise ValueError("base_position must be set before update_rtk()")
         result = double_difference_solve(
-            rover_pr, base_pr, rover_phase, base_phase,
+            rover_pr,
+            base_pr,
+            rover_phase,
+            base_phase,
             sv_positions_ecef=sv_positions_ecef,
-            base_position_ecef=tuple(float(x) for x in self.base_position),
+            base_position_ecef=tuple(np.asarray(self.base_position).tolist()),
             wavelength=wavelength,
         )
         self.rtk_position = np.array(result["rover_position"])
         b_km = self.baseline_km or 0.0
         # sigma = floor + ppm * baseline_km
         # ppm = mm/km, so 1 ppm = 1 mm/km = 1e-3 m/km
-        self.rtk_sigma_m = self.rtk_sigma_floor_m + (
-            self.rtk_sigma_ppm_per_km * 1e-3 * b_km
-        )
+        self.rtk_sigma_m = self.rtk_sigma_floor_m + (self.rtk_sigma_ppm_per_km * 1e-3 * b_km)
         return result
 
     @property
@@ -143,45 +185,57 @@ class PPPRTKFusion:
     def ppp_sigma(self) -> tuple[float, float, float]:
         return self.ppp.position_sigma
 
+    def _fused(self) -> tuple[np.ndarray, np.ndarray, float]:
+        """Combine full position covariances without inverting a singular PPP prior."""
+        position = np.asarray(self.ppp.position)
+        ppp = self.ppp.P[:3, :3]
+        if self.rtk_position is None:
+            return position, ppp.copy(), 0.0
+        rtk = self.rtk_covariance
+        if rtk is None:
+            # Preserve scalar position estimates supplied by existing callers.
+            if not np.isfinite(self.rtk_sigma_m):
+                return position, ppp.copy(), 0.0
+            if self.rtk_sigma_m <= 0:
+                raise ValueError("rtk_sigma_m must be positive")
+            rtk = np.eye(3) * self.rtk_sigma_m**2
+        if self.fusion == "intersection":
+            b = _intersection_weight(ppp, rtk)
+            a = 1 - b
+            if b == 0.0:
+                return position, ppp.copy(), 0.0
+            if a == 0.0:
+                return np.asarray(self.rtk_position), rtk.copy(), 1.0
+        else:
+            a = b = 1.0
+        # (a P^-1 + b R^-1)^-1 = P (a R + b P)^-1 R. The
+        # covariance form also handles a precisely known PPP coordinate.
+        product = np.linalg.solve(a * rtk + b * ppp, ppp.T).T
+        gain = b * product
+        covariance = product @ rtk
+        fused = position + gain @ (self.rtk_position - position)
+        weight = float(np.clip(gain.trace() / 3, 0.0, 1.0))
+        return fused, (covariance + covariance.T) * 0.5, weight
+
     @property
     def fused_position(self) -> tuple[float, float, float]:
-        """Inverse-variance-weighted blend of the PPP and RTK positions.
+        """Combined ECEF position in metres, or PPP alone without RTK."""
+        return tuple(self._fused()[0].tolist())
 
-        When no RTK fix has been taken yet, returns the PPP estimate as-is.
-        """
-        pos_ppp = np.array(self.ppp.position)
-        if self.rtk_position is None:
-            return tuple(float(x) for x in pos_ppp)
-        sigma_ppp = np.array(self.ppp.position_sigma)
-        # Per-axis inverse-variance weighting.
-        w_ppp = 1.0 / (sigma_ppp ** 2)
-        w_rtk = 1.0 / (self.rtk_sigma_m ** 2)
-        fused = (w_ppp * pos_ppp + w_rtk * self.rtk_position) / (w_ppp + w_rtk)
-        return tuple(float(x) for x in fused)
+    @property
+    def fused_covariance(self) -> np.ndarray:
+        """Full covariance of the fused ECEF position in square metres."""
+        return self._fused()[1]
 
     @property
     def fused_sigma(self) -> tuple[float, float, float]:
-        """Per-axis 1-sigma of the fused position."""
-        sigma_ppp = np.array(self.ppp.position_sigma)
-        if self.rtk_position is None:
-            return tuple(float(x) for x in sigma_ppp)
-        w_ppp = 1.0 / (sigma_ppp ** 2)
-        w_rtk = 1.0 / (self.rtk_sigma_m ** 2)
-        fused_var = 1.0 / (w_ppp + w_rtk)
-        return tuple(float(np.sqrt(v)) for v in fused_var)
+        """Per-axis standard deviations of the fused ECEF position in metres."""
+        return tuple(np.sqrt(np.maximum(self.fused_covariance.diagonal(), 0)).tolist())
 
     @property
     def rtk_weight(self) -> float:
-        """Fraction of total weight assigned to the RTK estimate (axis-
-        averaged), in [0, 1]. 1.0 means RTK fully dominates the fused
-        position; 0.0 means PPP fully dominates."""
-        if self.rtk_position is None:
-            return 0.0
-        sigma_ppp = np.array(self.ppp.position_sigma)
-        avg_var_ppp = float(np.mean(sigma_ppp ** 2))
-        w_ppp = 1.0 / avg_var_ppp
-        w_rtk = 1.0 / (self.rtk_sigma_m ** 2)
-        return float(w_rtk / (w_ppp + w_rtk))
+        """Average diagonal of the position gain on RTK, from zero to one."""
+        return self._fused()[2]
 
 
 __all__ = ["PPPRTKFusion"]
