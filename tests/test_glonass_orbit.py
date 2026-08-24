@@ -368,3 +368,9 @@ def test_half_hour_frame_window_preserves_longest_update_interval(version):
         actual = model.state(nav.sv.values, epoch, selection="available", healthy_only=False)
         # The +1800 s frame is valid metadata but still in the future.
         np.testing.assert_array_equal(actual["valid"], [True, False, False, False])
+
+
+def test_glonass_long_invalid_prn_cannot_alias_a_slot():
+    nav = _nav().isel(record=[0]).assign_coords(sv=("record", ["R220"]))
+    with pytest.raises(ValueError, match="satellite label"):
+        GlonassEphemeris(nav)

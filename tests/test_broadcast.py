@@ -346,3 +346,17 @@ def test_velocity_does_not_differentiate_across_an_upload():
     first = broadcast_state(nav.isel(record=0), "G13", t, velocity=True)
     np.testing.assert_array_equal(both["velocity_m_per_s"], first["velocity_m_per_s"])
     assert 1000 < np.linalg.norm(both["velocity_m_per_s"]) < 6000
+
+
+@pytest.mark.parametrize(
+    "invalid", ["G130", "G13x", "G13_bad", "G13_0", "G13_1x", "G13_", "G1", "G 3", "Gxx"]
+)
+def test_unrecognized_satellite_labels_cannot_alias_a_prn(invalid):
+    nav = _two_broadcasts().isel(record=[0]).assign_coords(sv=("record", [invalid]))
+    with pytest.raises(ValueError, match="satellite label"):
+        BroadcastEphemeris(nav)
+
+
+def test_numeric_suffix_keeps_the_original_physical_prn():
+    nav = _two_broadcasts().isel(record=[0]).assign_coords(sv=("record", ["G13_117"]))
+    assert broadcast_state(nav, "G13", _EPOCH)["valid"]

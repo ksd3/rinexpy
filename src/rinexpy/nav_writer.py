@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Iterator
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -10,10 +9,9 @@ from tempfile import NamedTemporaryFile
 import numpy as np
 import xarray as xr
 
-from ._nav import KM_FIELDS, glonass_frame_offset, utc_week_seconds
+from ._nav import KM_FIELDS, NAV_LABEL, glonass_frame_offset, utc_week_seconds
 from .nav3 import _FIELDS_BY_SYS, _GLONASS_EXTRA, _nullable_fields, _system_fields
 
-_SV = re.compile(r"([A-Z][0-9]{2})(?:_([1-9][0-9]*))?")
 _BLANK = " " * 19
 _FORMAT = "% 19.12E"
 _TIME_SEPARATORS = str.maketrans("-T:", "   ")
@@ -21,7 +19,7 @@ _TIME_SEPARATORS = str.maketrans("-T:", "   ")
 
 def _prn(label: str) -> tuple[str, int]:
     """Return the physical PRN and numeric duplicate number."""
-    match = _SV.fullmatch(label)
+    match = NAV_LABEL.fullmatch(label)
     if not match or label[0] not in _FIELDS_BY_SYS:
         raise ValueError(f"unsupported NAV satellite label {label!r}")
     return match[1], int(match[2] or 0)

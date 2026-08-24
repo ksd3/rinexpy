@@ -270,6 +270,7 @@
 90. **Stop double counting when fusing PPP and RTK.** The two estimates can reuse measurements from one rover. `PPPRTKFusion` now combines full coordinate covariances using [covariance intersection](https://doi.org/10.1109/ACC.1997.609105) by default. Equal estimates with unknown correlation keep their uncertainty. For genuinely independent inputs, `fusion="independent"` halves their variance. A 10,001-point grid verified the choice of weight for complementary receiver errors.
 91. **Use the uncertainty of the RTK solution actually obtained.** The fusion update now uses the fitted covariance plus its noise floor and attempts integer fixing with both ratio and likelihood checks. A float solution keeps its code uncertainty. A failed epoch clears previous RTK coordinates. Pass `fix_ambiguities=False` to keep the float estimate. In a test with a 1 m code fault, the previous approach reported 9.95 mm uncertainty despite a 2.75 m error.
 92. **Reject ambiguous or overflowing broadcast times.** One query in 2584 silently wrapped to a valid satellite in 1999. Direct orbit lookups now reject dates outside the supported nanosecond range and sub-nanosecond loss. Offset-aware GLONASS times convert to UTC, while an explicit civil zone on a GPS label raises an error.
+93. **Keep malformed satellite labels from pointing to a real orbit.** Require the complete identifier or a valid numbered duplicate in custom broadcast data. Truncating `G130` and `G13_bad` to `G13` previously returned a plausible orbit for the wrong satellite.
 
 ## Measurements and verification
 

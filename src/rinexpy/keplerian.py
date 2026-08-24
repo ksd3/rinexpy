@@ -31,6 +31,7 @@ from __future__ import annotations
 import numpy as np
 import xarray as xr
 
+from ._nav import NAV_LABEL
 from .gpstime import _datetime_ns
 
 # Gravitational parameters are specific to each broadcast model, in m³/s².
@@ -73,6 +74,21 @@ def _systems(nav: xr.Dataset) -> set[str]:
     return advertised
 
 
+def _physical_prns(labels: np.ndarray) -> np.ndarray:
+    """Only a numeric duplicate suffix may be removed from an SV label."""
+    labels = labels.astype(str, copy=False)
+    # The constellation was already selected or checked by _systems.
+    # Validate ordinary compact labels without a Python loop or sort.
+    if labels.dtype == np.dtype("U3"):
+        digits = np.ascontiguousarray(labels).view("U1").reshape(-1, 3)[:, 1:]
+        if np.all((digits >= "0") & (digits <= "9")):
+            return labels
+    for label in np.unique(labels):
+        if NAV_LABEL.fullmatch(label) is None:
+            raise ValueError(f"invalid NAV satellite label {str(label)!r}")
+    return labels.astype("U3", copy=False)
+
+
 class _NavRows:
     """Gather populated NAV cells and coordinates by dimension name."""
 
@@ -88,14 +104,14 @@ class _NavRows:
             if "sv" in self._variables
             else np.full(self.size, next(iter(_systems(nav))))
         )
-        self.sv = labels.astype("U3", copy=False)
-        self.system = self.sv.astype("U1")
+        self.system = labels.astype("U1")
         if system is not None:
             keep = self.system == system
-            self.sv = self.sv[keep]
+            labels = labels[keep]
             self.system = self.system[keep]
-            self.size = self.sv.size
+            self.size = labels.size
             self._axes = {key: idx[keep] for key, idx in self._axes.items()}
+        self.sv = _physical_prns(labels) if "sv" in self._variables else labels
         self.index = tuple(self._axes.values())
         self.toc = _datetime_ns(self.get("time"), utc=system == "R", allow_iso=True).view(
             "datetime64[ns]"

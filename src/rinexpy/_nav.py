@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -15,6 +16,9 @@ from ._common import _TIME_SYSTEMS
 from ._time import datetime_to_ns, parse_nav2_epoch, parse_nav3_epoch
 
 log = logging.getLogger(__name__)
+
+# Duplicate suffixes are generated only on dense axes and start at one.
+NAV_LABEL = re.compile(r"([A-Z][0-9]{2})(?:_([1-9][0-9]*))?")
 
 # RINEX reports these GLONASS and SBAS components in km, km/s and km/s².
 KM_FIELDS = frozenset({"X", "Y", "Z", "dX", "dY", "dZ", "dX2", "dY2", "dZ2"})
