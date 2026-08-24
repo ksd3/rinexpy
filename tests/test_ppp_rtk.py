@@ -10,23 +10,26 @@ from rinexpy.ppp_rtk import PPPRTKFusion
 
 
 def _sky() -> np.ndarray:
-    return np.array([
-        [ 1.5e7,  0.0,    2.0e7],
-        [-1.5e7,  0.5e7,  2.0e7],
-        [ 0.5e7,  1.5e7,  1.8e7],
-        [-0.5e7, -1.5e7,  1.5e7],
-        [ 2.0e7, -0.5e7,  1.0e7],
-        [-2.0e7,  1.0e7,  0.8e7],
-        [ 1.0e7, -1.7e7,  1.2e7],
-        [-1.0e7,  0.0,    2.2e7],
-    ])
+    return np.array(
+        [
+            [1.5e7, 0.0, 2.0e7],
+            [-1.5e7, 0.5e7, 2.0e7],
+            [0.5e7, 1.5e7, 1.8e7],
+            [-0.5e7, -1.5e7, 1.5e7],
+            [2.0e7, -0.5e7, 1.0e7],
+            [-2.0e7, 1.0e7, 0.8e7],
+            [1.0e7, -1.7e7, 1.2e7],
+            [-1.0e7, 0.0, 2.2e7],
+        ]
+    )
 
 
 def test_default_fused_is_ppp_when_no_rtk():
     """Without a base / RTK update, the fused position equals the PPP
     estimate."""
     f = PPPRTKFusion(
-        n_sv=8, initial_position=(6_378_137.0, 0.0, 0.0),
+        n_sv=8,
+        initial_position=(6_378_137.0, 0.0, 0.0),
     )
     assert f.rtk_position is None
     assert f.fused_position == f.ppp_position
@@ -41,7 +44,7 @@ def test_update_rtk_requires_base():
 
 
 def test_short_baseline_rtk_dominates_fused_position():
-    """100-m baseline -> RTK sigma = 1 cm, PPP sigma = O(m); fused is RTK."""
+    """The accepted phase solution dominates the coarse PPP start."""
     rover_truth = np.array([6_378_137.0, 0.0, 0.0])
     base = rover_truth + np.array([100.0, 50.0, -25.0])
     sv = _sky()
@@ -54,16 +57,25 @@ def test_short_baseline_rtk_dominates_fused_position():
     base_phase = rho_b / LAMBDA_L1
 
     f = PPPRTKFusion(
-        n_sv=8, initial_position=tuple(base),
+        n_sv=8,
+        initial_position=tuple(base),
         base_position=tuple(base),
     )
-    f.update_rtk(rover_pr, base_pr, rover_phase, base_phase, sv)
+    result = f.update_rtk(
+        rover_pr, base_pr, rover_phase, base_phase, sv, sigma_pr=0.1, sigma_phase=0.001
+    )
+    assert result["fixed_accepted"] and f.rtk_fixed
     # RTK gets the rover position right to mm; PPP hasn't seen data yet.
-    np.testing.assert_allclose(f.fused_position, rover_truth, atol=0.05)
+    np.testing.assert_allclose(f.fused_position, rover_truth, rtol=0, atol=1e-5)
     assert f.rtk_weight > 0.9
     # baseline_km computes correctly.
     assert f.baseline_km is not None
-    assert f.baseline_km < 0.2   # 100 m = 0.1 km
+    assert f.baseline_km < 0.2  # 100 m = 0.1 km
+    expected = (
+        result["formal_position_covariance"] + np.eye(3) * (0.01 + 0.001 * f.baseline_km) ** 2
+    )
+    np.testing.assert_allclose(f.rtk_covariance, expected)
+    assert f.rtk_sigma_m == pytest.approx(np.sqrt(expected.diagonal().max()))
 
 
 def test_long_baseline_grows_rtk_sigma():
@@ -74,7 +86,8 @@ def test_long_baseline_grows_rtk_sigma():
     # Just exercise the sigma model; no need to make the RTK math itself
     # converge with this geometry.
     f = PPPRTKFusion(
-        n_sv=8, initial_position=tuple(rover_truth),
+        n_sv=8,
+        initial_position=tuple(rover_truth),
         base_position=tuple(base),
         rtk_sigma_floor_m=0.01,
         rtk_sigma_ppm_per_km=1.0,
@@ -102,12 +115,13 @@ def test_fused_sigma_drops_below_both_inputs():
     base_phase = rho_b / LAMBDA_L1
 
     f = PPPRTKFusion(
-        n_sv=8, initial_position=tuple(base),
+        n_sv=8,
+        initial_position=tuple(base),
         base_position=tuple(base),
         fusion="independent",
     )
     f.update_rtk(rover_pr, base_pr, rover_phase, base_phase, sv)
-    # PPP variance still at init (10 m); RTK at floor (1 cm).
+    # Independent information improves even a float solution.
     fused_sigma = f.fused_sigma
     # Both axes' fused sigma must be strictly less than the RTK sigma
     # (which is itself less than the PPP sigma).
@@ -117,7 +131,8 @@ def test_fused_sigma_drops_below_both_inputs():
 
 def test_weight_in_range():
     f = PPPRTKFusion(
-        n_sv=4, initial_position=(0.0, 0.0, 0.0),
+        n_sv=4,
+        initial_position=(0.0, 0.0, 0.0),
         base_position=(0.0, 0.0, 100.0),
     )
     # Inject a synthetic RTK fix to exercise the weight computation.
@@ -193,3 +208,72 @@ def test_intersection_keeps_the_more_precise_estimate_when_dominant():
     assert f.rtk_weight == 1
     with pytest.raises(ValueError, match="fusion"):
         _estimate("unsupported", np.eye(3), np.eye(3))
+
+
+def _weak_baseline():
+    base = np.array([6_378_137.0, 0.0, 0.0])
+    rover = base + [1.5, -1.35, 0.3]
+    sky = (
+        base
+        + np.array(
+            [
+                [2, 1, 1.5],
+                [-2, 1, 1.5],
+                [0, 2, 2],
+                [0, -2, 1],
+                [1.5, 0, 1.7],
+                [-1, -1.5, 1.3],
+            ]
+        )
+        * 1e7
+    )
+    rr = np.linalg.norm(sky - rover, axis=1)
+    rb = np.linalg.norm(sky - base, axis=1)
+    lr = rr / LAMBDA_L1 + [12, 34, 58, -27, 13, 22]
+    lb = rb / LAMBDA_L1 + [4, -9, 13, 110, -3, 6]
+    return base, rover, (rr, rb, lr, lb, sky)
+
+
+def test_uncertain_code_position_cannot_override_a_precise_ppp_prior():
+    base, rover, args = _weak_baseline()
+    args[0][3] += 1.0
+    fusion = PPPRTKFusion(6, tuple(rover), base_position=tuple(base), sigma_position_init=0.1)
+    result = fusion.update_rtk(*args)
+    assert not result["fixed_accepted"]
+    assert np.linalg.norm(fusion.rtk_position - rover) > 1
+    assert fusion.rtk_sigma_m > 5
+    assert fusion.rtk_weight == 0
+    np.testing.assert_allclose(fusion.fused_position, rover, rtol=0, atol=1e-10)
+    np.testing.assert_allclose(fusion.fused_sigma, [0.1] * 3)
+
+
+def test_search_gate_fallback_and_reset():
+    base, rover, args = _weak_baseline()
+    fusion = PPPRTKFusion(6, tuple(rover), base_position=tuple(base))
+    weak = fusion.update_rtk(*args)
+    assert not weak["fixed_accepted"] and weak["ratio"] > 3
+    accepted = fusion.update_rtk(*args, min_likelihood_ratio=1)
+    assert accepted["fixed_accepted"] and fusion.rtk_fixed
+    assert np.linalg.det(accepted["position_covariance"]) < np.linalg.det(
+        weak["position_covariance"]
+    )
+    aborted = fusion.update_rtk(*args, max_nodes=1)
+    assert aborted["aborted"] and not fusion.rtk_fixed
+    np.testing.assert_allclose(aborted["position_covariance"], weak["position_covariance"])
+    plain = fusion.update_rtk(*args, fix_ambiguities=False)
+    assert plain["ratio"] == 0 and not plain["aborted"]
+    np.testing.assert_allclose(plain["position_covariance"], weak["position_covariance"])
+    # Mutating the result cannot silently alter later fusion weights.
+    plain["position_covariance"][:] = 0
+    assert fusion.rtk_covariance[2, 2] > 1
+    with pytest.raises(ValueError, match=">= 5"):
+        fusion.update_rtk(*(a[:4] for a in args))
+    assert fusion.rtk_position is None and fusion.rtk_covariance is None
+    assert fusion.rtk_weight == 0 and fusion.baseline_km is None
+    assert fusion.fused_position == fusion.ppp_position
+
+
+def test_invalid_model_parameters():
+    for invalid in ({"rtk_sigma_floor_m": -1}, {"rtk_sigma_ppm_per_km": np.inf}):
+        with pytest.raises(ValueError, match="RTK sigma"):
+            PPPRTKFusion(6, (0.0, 0.0, 0.0), **invalid)
