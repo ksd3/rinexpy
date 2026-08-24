@@ -34,6 +34,11 @@ try:
 except ImportError:  # pragma: no cover
     _decode_obs_values = None
 
+try:
+    from rinexpy_native import format_obs_rows as format_obs_rows
+except ImportError:
+    format_obs_rows = None
+
 
 # Re-export the CRINEX kernels (small stateful classes) so the in-tree
 # crinex.py decoder can use them via the canonical `_native` module.
@@ -474,6 +479,7 @@ __all__ = [
     "decode_msm",
     "decode_obs_batch",
     "decode_obs_values",
+    "format_obs_rows",
     "have_crc24q",
     "have_decode_msm",
     "have_interpolate_ionex",

@@ -22,6 +22,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 import numpy as np
 import xarray as xr
 
+from . import _native
 from ._obs import _STATION_FIELDS
 from .glonass import _parse_slot_freq
 
@@ -319,11 +320,15 @@ def _rows(
             indicators = array[times, satellites]
             flags[:, i, k] = np.where(np.isnan(indicators), 32, 48 + indicators)
 
+    width = 16 * n
+    if _native.format_obs_rows is not None and width:
+        text = _native.format_obs_rows(values, flags)
+        return [text[i : i + width] for i in range(0, len(text), width)]
+
     # A single formatting operation per row avoids Python scalar access
     # and conditionals per cell. Each conversion is at least 14 columns
     # wide, so any overflow is detectable from the final row width.
     template = "%14.3f  " * n
-    width = 16 * n
     rows = [(template % tuple(row)).replace("           nan  ", _BLANK) for row in values.tolist()]
     if any(len(row) != width for row in rows):
         raise ValueError("measurement exceeds RINEX field width")

@@ -4,6 +4,7 @@ The compiled extension currently exposes:
 
 - :func:`decode_obs_batch` — fixed-width values with LLI and SSI.
 - :func:`decode_obs_values` — fixed-width values only.
+- :func:`format_obs_rows` — fixed-width observation output with optional indicators.
 - :func:`crc24q` — the RTCM3 CRC-24Q checksum.
 - :func:`read_bits` — MSB-first bit-cursor extraction (RTCM3 / SSR / MSM).
 - :func:`lambda_ils` — LAMBDA branch-and-bound integer least squares.
@@ -81,6 +82,13 @@ except ImportError:
     pass
 else:
     __all__.append("decode_obs_values")
+
+try:
+    from ._ext import format_obs_rows as format_obs_rows
+except ImportError:
+    pass
+else:
+    __all__.append("format_obs_rows")
 
 try:
     from ._ext import interpolate_ionex as interpolate_ionex

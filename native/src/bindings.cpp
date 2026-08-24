@@ -7,6 +7,7 @@
 #include "crinex_diff.hpp"
 #include "crinex_sv_decoder.hpp"
 #include "decode_obs_batch.hpp"
+#include "format_obs_rows.hpp"
 #include "gpt2w_eval.hpp"
 #include "hatch_filter.hpp"
 #include "ionex_interpolation.hpp"
@@ -83,6 +84,26 @@ decode_obs_batch_py(BytesArray flat, std::size_t n_lines, std::size_t n_obs) {
 }  // namespace
 
 namespace {
+
+std::string format_obs_rows_py(
+    nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu> values,
+    nb::ndarray<const std::uint8_t, nb::ndim<3>, nb::c_contig, nb::device::cpu> flags) {
+    const auto rows = values.shape(0), cols = values.shape(1);
+    constexpr auto max_cells = std::numeric_limits<std::ptrdiff_t>::max() /
+                               rinexpy_native::CELL_WIDTH;
+    if (cols && rows > max_cells / cols)
+        throw std::invalid_argument("observation output too large");
+    if (reinterpret_cast<std::uintptr_t>(values.data()) % alignof(double))
+        throw std::invalid_argument("observation values must be aligned");
+    const std::uint8_t* indicators = nullptr;
+    if (flags.is_valid()) {
+        if (flags.shape(0) != rows || flags.shape(1) != cols || flags.shape(2) != 2)
+            throw std::invalid_argument("indicator shape must match observations plus two digits");
+        indicators = flags.data();
+    }
+    nb::gil_scoped_release release;
+    return rinexpy_native::format_obs_rows(values.data(), indicators, rows * cols);
+}
 
 // CRC-24Q wrapper: accepts a Python `bytes` and returns the 24-bit
 // checksum as a Python int. Matches rinexpy.rtcm3.crc24q.
@@ -774,6 +795,13 @@ NB_MODULE(_ext, m) {
         nb::arg("n_lines"),
         nb::arg("n_obs"),
         "Decode fixed-width observation values into a (N, n_obs) float64 array.");
+
+    m.def(
+        "format_obs_rows",
+        &format_obs_rows_py,
+        nb::arg("values").noconvert(),
+        nb::arg("flags").noconvert().none() = nb::none(),
+        "Pack a float64 (row, signal) block as F14.3 with optional ASCII indicator pairs.");
 
     m.def(
         "crc24q",
