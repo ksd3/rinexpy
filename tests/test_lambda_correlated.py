@@ -35,6 +35,19 @@ def test_correlated_wrong_fix_rejected():
     assert not sol["accepted"]
 
 
+def test_likelihood_threshold_distinguishes_same_ratio_at_different_noise():
+    noisy = lambda_resolve([0.05], [[1.0]], min_likelihood_ratio=2)
+    quiet = lambda_resolve([0.05], [[0.01]], min_likelihood_ratio=2)
+    assert noisy["ratio"] == pytest.approx(quiet["ratio"])
+    assert noisy["log_likelihood_ratio"] == pytest.approx(0.45)
+    assert quiet["log_likelihood_ratio"] == pytest.approx(45)
+    assert not noisy["accepted"] and quiet["accepted"]
+    assert lambda_resolve([0.05], [[1.0]])["accepted"]
+    assert lambda_resolve([0.05], [[1.0]], max_nodes=1)["log_likelihood_ratio"] is None
+    with pytest.raises(ValueError, match="min_likelihood_ratio"):
+        lambda_resolve([0.05], [[1.0]], min_likelihood_ratio=0)
+
+
 @pytest.mark.parametrize("n", [2, 3])
 def test_best_five_against_exhaustive_grid(n):
     """Prove grid coverage using the largest eigenvalue of the covariance."""

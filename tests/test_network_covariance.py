@@ -7,6 +7,7 @@ import pytest
 
 from rinexpy.multifreq import LAMBDA_L1 as L1
 from rinexpy.network_dd import network_dd_solve, network_dd_solve_ar
+from rinexpy.rtk import rtk_fix
 
 
 def _network(subsets):
@@ -98,6 +99,33 @@ def test_repeated_rover_measurements_set_a_covariance_floor():
     np.testing.assert_allclose(independent["position_covariance"], Q / 4, rtol=1e-6)
     for field in ("position_covariance", "rover_position", "residuals"):
         np.testing.assert_allclose(shared[field], aligned[field], rtol=0, atol=5e-8)
+
+
+def test_likelihood_gate_shared_by_single_and_network_solvers():
+    block = _network([list(range(11))])[0]
+    # Equal single differences give a high ratio even with weak weights.
+    block["rover_pr"] = block["base_pr"]
+    block["rover_phase"] = block["base_phase"]
+    options = {"wavelength": L1, "min_likelihood_ratio": 10_000}
+    network = network_dd_solve_ar(
+        [block], initial_rover=block["base_position"], sigma_phase_cycles=1, **options
+    )
+    single = rtk_fix(
+        block["rover_pr"],
+        block["base_pr"],
+        block["rover_phase"],
+        block["base_phase"],
+        block["sv_positions"],
+        block["base_position"],
+        sigma_phase=L1,
+        reference_sv_index=0,
+        **options,
+    )
+    assert not network["all_fixed"] and not single["fixed_accepted"]
+    assert network["ratios"][0] > 3 and single["lambda"]["ratio"] > 3
+    assert network["log_likelihood_ratios"][0] == pytest.approx(
+        single["lambda"]["log_likelihood_ratio"]
+    )
 
 
 @pytest.mark.parametrize("solve", [network_dd_solve, network_dd_solve_ar])

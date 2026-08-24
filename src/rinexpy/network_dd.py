@@ -225,6 +225,7 @@ def network_dd_solve_ar(
     sigma_pr_m: float = 1.0,
     sigma_phase_cycles: float = 0.005,
     ratio_threshold: float = 3.0,
+    min_likelihood_ratio: float = 1.0,
     initial_rover: tuple[float, float, float] = (0.0, 0.0, 0.0),
     max_iter: int = 12,
     tol: float = 1e-3,
@@ -236,8 +237,9 @@ def network_dd_solve_ar(
 
     Inputs follow :func:`network_dd_solve`. The phase standard deviation is
     in cycles. Each LAMBDA search uses a baseline's marginal ambiguity
-    covariance, `ratio_threshold` and its own `max_nodes` and `max_seconds`
-    budget. Baseline tests can be correlated. Their acceptance does not
+    covariance, `ratio_threshold`, `min_likelihood_ratio` and its own
+    `max_nodes` and `max_seconds` budget. Baseline tests can be correlated.
+    Their acceptance does not
     guarantee a correct network fix.
 
     `float_rover_position` is always returned on convergence. A joint
@@ -261,6 +263,7 @@ def network_dd_solve_ar(
             item["ambiguities"],
             item["ambiguity_covariance"],
             ratio_threshold=ratio_threshold,
+            min_likelihood_ratio=min_likelihood_ratio,
             max_nodes=max_nodes,
             max_seconds=max_seconds,
         )
@@ -288,6 +291,7 @@ def network_dd_solve_ar(
         "ambiguity_covariances": [s["ambiguity_covariance"] for s in solutions],
         "integer_ambiguities": integers,
         "ratios": [item["ratio"] for item in searches],
+        "log_likelihood_ratios": [item["log_likelihood_ratio"] for item in searches],
         "accepted": [item["accepted"] for item in searches],
         "aborted": [item["aborted"] for item in searches],
         "all_fixed": fixed is not None,

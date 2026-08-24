@@ -85,6 +85,7 @@ def rtk_fix(
     sigma_pr: float = 1.0,
     sigma_phase: float = 0.005,
     ratio_threshold: float = 3.0,
+    min_likelihood_ratio: float = 1.0,
     initial_baseline: tuple[float, float, float] = (0.0, 0.0, 0.0),
     max_iter: int = 8,
     tol: float = 1e-3,
@@ -96,7 +97,8 @@ def rtk_fix(
 
     Inputs and noise units follow :func:`double_difference_solve`.
     `ratio_threshold` is the minimum second-best to best squared residual
-    ratio. A completed search passing this test triggers a new position fit
+    ratio. `min_likelihood_ratio` is the optional Gaussian likelihood gate
+    from :func:`rinexpy.lambda_resolve`. Passing both triggers a position fit
     using code and integer-corrected carrier phase. `max_nodes` and
     `max_seconds` bound the integer search. An incomplete search leaves
     the solution float.
@@ -123,6 +125,7 @@ def rtk_fix(
         floating["ambiguities"],
         floating["ambiguity_covariance"],
         ratio_threshold=ratio_threshold,
+        min_likelihood_ratio=min_likelihood_ratio,
         max_nodes=max_nodes,
         max_seconds=max_seconds,
     )
@@ -329,28 +332,24 @@ class SequentialRTK:
             if count < len(free) and (not self.partial or count < 2):
                 break
             chosen = priority[:count]
+            required = self.min_likelihood_ratio
+            if count < len(free):
+                required = max(required, 100)
             result = lambda_resolve(
                 conditional[chosen],
                 cov[np.ix_(chosen, chosen)],
                 ratio_threshold=self.ratio_threshold,
+                min_likelihood_ratio=required,
             )
             if count == len(free):
                 ratio = result["ratio"]
+                log_likelihood = result["log_likelihood_ratio"]
             if result["aborted"]:
                 return ratio, log_likelihood, True
-            errors = result["sq_errors"]
-            separation = float((errors[1] - errors[0]) * 0.5)
-            if count == len(free):
-                log_likelihood = separation
             if not result["accepted"]:
                 continue
-            required = self.min_likelihood_ratio
-            if count < len(free):
-                required = max(required, 100)
-            if separation < math.log(required):
-                continue
             fixed[chosen] = result["a_int"]
-            return result["ratio"], separation, False
+            return result["ratio"], result["log_likelihood_ratio"], False
         return ratio, log_likelihood, False
 
     def update(

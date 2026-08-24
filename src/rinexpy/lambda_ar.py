@@ -280,6 +280,7 @@ def lambda_resolve(
     Q: np.ndarray,
     *,
     ratio_threshold: float = 3.0,
+    min_likelihood_ratio: float = 1.0,
     max_nodes: int = 100_000,
     max_seconds: float | None = None,
 ) -> dict:
@@ -287,11 +288,20 @@ def lambda_resolve(
 
     `a_float` and `Q` are the float ambiguity vector and covariance.
     `ratio_threshold` is the minimum acceptable squared error ratio.
+    `min_likelihood_ratio` optionally requires additional separation of
+    the two nearest integer hypotheses. Under an unbiased Gaussian error
+    model with correct covariance, the natural log likelihood ratio is
+    half their squared cost difference. Increasing the threshold above
+    one can reject high-ratio candidates with large absolute uncertainty.
+    The test does not bound false fixes under miscalibrated noise or bias.
     `max_nodes` and `max_seconds` bound :func:`integer_least_squares`.
     An incomplete search returns partial candidates with `aborted=True`
     and `accepted=False`. A single partial candidate has no ratio and
-    is reported with ratio zero.
+    is reported with ratio zero. `log_likelihood_ratio` is None when
+    the search is incomplete.
     """
+    if not math.isfinite(min_likelihood_ratio) or min_likelihood_ratio < 1:
+        raise ValueError("min_likelihood_ratio must be finite and at least 1")
     aborted = False
     try:
         candidates, sq, _ = integer_least_squares(
@@ -302,11 +312,17 @@ def lambda_resolve(
         aborted = True
     ratio = 0.0
     if sq.size > 1:
-        ratio = float(sq[1] / sq[0]) if sq[0] > 0 else math.inf
+        ratio = float(sq[1]) / float(sq[0]) if sq[0] > 0 else math.inf
+    separation = None if aborted else float((sq[1] - sq[0]) * 0.5)
     return {
         "a_int": candidates[0],
         "ratio": ratio,
-        "accepted": bool(not aborted and ratio >= ratio_threshold),
+        "log_likelihood_ratio": separation,
+        "accepted": bool(
+            separation is not None
+            and ratio >= ratio_threshold
+            and separation >= math.log(min_likelihood_ratio)
+        ),
         "candidates": candidates,
         "sq_errors": sq,
         "aborted": aborted,
