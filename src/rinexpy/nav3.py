@@ -330,7 +330,6 @@ def _read_ephemerides(
 ) -> xr.Dataset:
     """Read NAV 3 broadcast ephemerides."""
     batches: dict[str, NavBatch] = {}
-    svtypes: list[str] = []
     epoch_cache: dict[str, datetime] = {}
 
     n_records = 0
@@ -366,8 +365,6 @@ def _read_ephemerides(
 
         batch.add(sv, t, raw, record=n_records if records else None)
         n_records += 1
-        if not svtypes or svtypes[-1] != system:
-            svtypes.append(system)
 
     nav = nav_dataset(batches, records=records)
 
@@ -385,7 +382,7 @@ def _read_ephemerides(
             nav.attrs["ionospheric_corr_IRN"] = np.hstack((corr["IRNA"], corr["IRNB"]))
 
     nav.attrs["version"] = header["version"]
-    nav.attrs["svtype"] = svtypes
+    nav.attrs["svtype"] = list(batches)  # Constellations in first-broadcast order.
     nav.attrs["rinextype"] = "nav"
     if isinstance(fn, Path):
         nav.attrs["filename"] = fn.name

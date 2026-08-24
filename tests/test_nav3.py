@@ -255,12 +255,14 @@ def test_nav3_compact_mixed_file_order_and_filtering():
     nav = rp.rinexnav3(text, records=True)
     assert nav.sizes == {"record": 4}
     assert nav.sv.values.tolist() == ["R01", "E12", "R01", "E12"]
+    assert nav.attrs["svtype"] == rp.rinexnav3(text).attrs["svtype"] == ["R", "E"]
     assert nav.time.values[0] > nav.time.values[1]
     np.testing.assert_array_equal(nav.TransTime.values, [np.nan, 121, np.nan, 122])
     np.testing.assert_array_equal(nav.X.values, [10_000, np.nan, 10_000, np.nan])
     epoch = datetime(2026, 5, 29, 2)
     selected = rp.rinexnav3(text, records=True, use={"E"}, tlim=(epoch, epoch))
     assert selected.TransTime.values.tolist() == [121, 122]
+    assert selected.attrs["svtype"] == ["E"]
     assert "X" not in selected
     empty = rp.rinexnav3(text, records=True, use={"J"})
     assert empty.sizes == {"record": 0}
