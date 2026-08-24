@@ -1,0 +1,145 @@
+"""Reproduce the GPS static position and wet delay check using IGS and CODE.
+
+    uv run python benchmarks/check_ppp_network.py --download --week
+    uv run python benchmarks/check_ppp_network.py --day 203 --site YELL --compare-screen
+
+Default day 200 (July 19, 2018). Use --week for July 16-22 at twelve sites.
+Downloads are optional and verified against igs_2018.sha256. Re-running
+offline uses the same files. Detailed epoch traces can be generated with
+examples/09_static_position.py. This benchmark starts from code ranges,
+with no initial coordinate from RINEX or SINEX, and times the solver only.
+Reference products are related to the IGS orbits and clocks. Legacy CODE
+delay labels are treated as GPS time. This is a product consistency check.
+"""
+
+from __future__ import annotations
+
+import argparse
+import statistics
+import time
+from functools import partial
+from itertools import chain
+from pathlib import Path
+
+import numpy as np
+
+import rinexpy as rp
+
+if __package__:
+    from .igs_2018 import DAYS, DEFAULT_FOLDER, STATIONS, gps_day, product, station_file
+else:
+    from igs_2018 import DAYS, DEFAULT_FOLDER, STATIONS, gps_day, product, station_file
+
+
+def _check(
+    args: argparse.Namespace,
+    day: int,
+    calibrations: list[dict],
+) -> list[tuple[float, int, list[float], int, float]]:
+    def file(name: str) -> Path:
+        return product(args.folder, name, args.download)
+
+    span = [gps_day(i) for i in (day - 1, day, day + 1)]
+    orbit = rp.stitch_sp3(*(file(f"igs{i}.sp3.Z") for i in span), mask_missing=True)
+    clock = rp.stitch_clk(*(file(f"igs{i}.clk.Z") for i in span), use="G")
+    reference = rp.load_sinex(file(f"igs18p{span[1]}.ssc.Z"))
+    delays = rp.load_tro(file(f"cod{span[1]}.tro.Z"))
+    if delays.attrs.get("time_system", "GPS") not in ("G", "GPS"):
+        raise ValueError("expected GPS time on the reference delays")
+
+    results = []
+    for site in args.site or STATIONS:
+        source = station_file(args.folder, site, day, args.download)
+        obs = rp.load(source, use="G", useindicators=True)
+        xyz = rp.sinex_position(reference, site)
+        domes = reference.domes.values[reference.station.values == site][0]
+        if obs.attrs["marker_name"][:4].upper() != site or domes != obs.attrs["marker_number"]:
+            raise ValueError(f"{source.name} marker differs from SINEX")
+        antenna = rp.receiver_antenna(calibrations, obs)
+        if antenna is None:
+            raise ValueError(f"missing receiver calibration for {site}")
+        masks = rp.detect_slips(obs, bands=(1, 2), adaptive=True, max_gf_step_m=0.5, as_mask=True)[
+            "slips_by_sv"
+        ]
+
+        solve = partial(
+            rp.ppp_solve,
+            obs,
+            orbit,
+            clock,
+            initial_position_ecef=(0.0, 0.0, 0.0),
+            antenna=antenna,
+            apply_marker_offset=True,
+            estimate_zwd=True,
+            apply_wind_up=True,
+            apply_solid_tides=True,
+            satellite_antennas=calibrations,
+            slip_masks=masks,
+        )
+
+        samples = []
+        for _ in range(args.repeat):
+            start = time.perf_counter()
+            fix = solve(max_code_residual_m=1000.0)
+            samples.append(time.perf_counter() - start)
+        elapsed = statistics.median(samples)
+        trace = fix["trace"]
+        error = float(np.linalg.norm(xyz - fix["position"])) * 1000
+        if not np.isfinite(error) or not trace:
+            raise ValueError(f"no solution at {site} on {day}")
+        flagged = sum(len(row["code_outliers"]) for row in trace)
+        residuals = []
+        if site in delays.station.values:
+            by_time = {np.datetime64(row["epoch"], "ns"): row["ztd_m"] for row in trace}
+            epochs = delays.time.values.astype("datetime64[ns]")
+            for label, ref in zip(epochs, delays.ztd.sel(station=site).values, strict=True):
+                if label in by_time and np.isfinite(ref):
+                    residuals.append(1000 * abs(by_time[label] - ref))
+        results.append((error, len(trace), residuals, flagged, elapsed))
+        comparison = ""
+        if args.compare_screen:
+            raw = solve(max_code_residual_m=None)
+            original = float(np.linalg.norm(xyz - raw["position"])) * 1000
+            comparison = f"  unscreened {original:10.3f} mm"
+        print(
+            f"{day}  {site}  {len(trace):6d}  {flagged:6d}  {error:8.3f}  {elapsed:7.3f}"
+            + comparison,
+            flush=True,
+        )
+    return results
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--folder", type=Path, default=DEFAULT_FOLDER)
+    parser.add_argument("--download", action="store_true", help="fetch missing public files")
+    period = parser.add_mutually_exclusive_group()
+    period.add_argument("--day", type=int, choices=DAYS, default=200)
+    period.add_argument("--week", action="store_true")
+    parser.add_argument("--site", action="append", choices=STATIONS)
+    parser.add_argument("--compare-screen", action="store_true", help="also disable range checks")
+    parser.add_argument("--repeat", type=int, default=1)
+    args = parser.parse_args()
+    if args.repeat < 1:
+        parser.error("--repeat must be positive")
+    if args.site and len(set(args.site)) != len(args.site):
+        parser.error("use each station only once")
+    calibrations = rp.load_antex(product(args.folder, "igs14.atx", args.download))
+    print("Day  Site  Updates  Rejects    3D mm  Solve s")
+    rows = []
+    for day in DAYS if args.week else (args.day,):
+        rows.extend(_check(args, day, calibrations))
+    errors, counts, ztd, flagged, elapsed = zip(*rows, strict=True)
+    print(f"{len(rows)} station-days, {sum(counts)} updates, {sum(flagged)} rejected links")
+    print(f"Median, 95th percentile and maximum in mm, solver median {np.median(elapsed):.3f} s")
+    for name, values in [
+        ("3D distance", errors),
+        ("Absolute zenith delay difference", list(chain.from_iterable(ztd))),
+    ]:
+        if values:
+            med, p95, worst = np.percentile(values, [50, 95, 100])
+            print(f"{name} ({len(values)})  {med:.3f}  {p95:.3f}  {worst:.3f}")
+
+
+if __name__ == "__main__":
+    main()
