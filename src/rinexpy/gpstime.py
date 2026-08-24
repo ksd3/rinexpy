@@ -89,7 +89,28 @@ def _transition_ns(
     return utc, utc + offsets[1:], offsets
 
 
-def _datetime_ns(times: datetime | ArrayLike, *, utc: bool) -> np.ndarray:
+def _iso_calendar(label: str | bytes) -> tuple[datetime | np.datetime64, int]:
+    """Read an ISO orbit epoch and preserve sub-microsecond digits."""
+    from ._time import _PRECISE_SECONDS
+
+    text = (label.decode("ascii") if isinstance(label, bytes) else label).strip()
+    if not text or text.upper() == "NAT":
+        return np.datetime64("NaT", "ns"), 0
+    # Keep NumPy's start-of-month or year meaning for partial ISO labels.
+    if len(text) == 4 and text.isdigit():
+        text += "-01-01"
+    elif len(text) == 7 and text[4] == "-":
+        text += "-01"
+    stamp = datetime.fromisoformat(text)
+    match = _PRECISE_SECONDS.search(text)
+    if not match:
+        return stamp, 0
+    if match[1][9:].rstrip("0"):
+        raise ValueError("orbit epochs must be representable exactly as datetime64[ns]")
+    return stamp, int(match[1][6:9].ljust(3, "0"))
+
+
+def _datetime_ns(times: datetime | ArrayLike, *, utc: bool, allow_iso: bool = False) -> np.ndarray:
     """Keep nanoseconds exact and reject dates which wrap during conversion."""
     values = np.asarray(times)
     if not values.size:
@@ -98,7 +119,7 @@ def _datetime_ns(times: datetime | ArrayLike, *, utc: bool) -> np.ndarray:
         # Mixed datetime64 units in a sequence can promote to ns and wrap
         # before the bounds check. Inspect the original inputs in that case.
         return np.asarray([_datetime_ns(t, utc=utc) for t in times])
-    if values.dtype.kind == "O":
+    if values.dtype.kind == "O" or (allow_iso and values.dtype.kind in "SU"):
         from ._time import datetime_to_ns
 
         # Python datetime objects have microsecond precision. Convert
@@ -108,11 +129,18 @@ def _datetime_ns(times: datetime | ArrayLike, *, utc: bool) -> np.ndarray:
         low, high = np.iinfo(np.int64).min, np.iinfo(np.int64).max
         flat = result.reshape(-1)
         for i, value in enumerate(values.flat):
+            extra_ns = 0
+            if allow_iso:
+                if value is None:
+                    flat[i] = low  # NaT
+                    continue
+                if isinstance(value, (str, bytes)):
+                    value, extra_ns = _iso_calendar(value)
             if isinstance(value, datetime):
                 if value.tzinfo is not None and not utc:
-                    raise ValueError("GPST calendar labels must be timezone-naive")
+                    raise ValueError("non-UTC calendar labels must be timezone-naive")
                 if type(value) is datetime:
-                    stamp = datetime_to_ns(_naive_utc(value))
+                    stamp = datetime_to_ns(_naive_utc(value)) + extra_ns
                     if not low < stamp <= high:
                         raise ValueError("times cannot be represented exactly as datetime64[ns]")
                     flat[i] = stamp

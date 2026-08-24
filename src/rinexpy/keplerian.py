@@ -31,6 +31,8 @@ from __future__ import annotations
 import numpy as np
 import xarray as xr
 
+from .gpstime import _datetime_ns
+
 # Gravitational parameters are specific to each broadcast model, in m³/s².
 _GM = 3.986004418e14  # Galileo and BeiDou
 _GPS_GM = 3.986005e14  # GPS
@@ -95,7 +97,9 @@ class _NavRows:
             self.size = self.sv.size
             self._axes = {key: idx[keep] for key, idx in self._axes.items()}
         self.index = tuple(self._axes.values())
-        self.toc = self.get("time").astype("datetime64[ns]", copy=False)
+        self.toc = _datetime_ns(self.get("time"), utc=system == "R", allow_iso=True).view(
+            "datetime64[ns]"
+        )
         self.message = self.get("message_type") if "message_type" in self._variables else None
 
     def get(self, name: str, default: float | None = None) -> np.ndarray:

@@ -17,7 +17,7 @@ from numpy.typing import ArrayLike
 
 from ._glonass_orbit import EARTH_RADIUS_M, MAX_AGE_S, FdmaOrbit
 from ._nav import glonass_frame_offset, utc_week_seconds
-from .gpstime import utc_to_gpst
+from .gpstime import _datetime_ns, utc_to_gpst
 from .keplerian import _GPS_GM, _WEEK_S, _NavRows, _OrbitRows, _position
 
 _CLOCK_FIELDS = ("SVclockBias", "SVclockDrift", "SVclockDriftRate")
@@ -212,7 +212,7 @@ class _Ephemeris:
         times = np.asarray(time)
         if times.size and times.dtype.kind not in "MUSO":
             raise TypeError("time must contain datetimes, datetime64 values or ISO strings")
-        times = times.astype("datetime64[ns]", copy=False)
+        times = _datetime_ns(time, utc=self._system == "GLO", allow_iso=True).view("datetime64[ns]")
         if self._system == "GLO":
             times = np.asarray(utc_to_gpst(times))
         labels, times = np.broadcast_arrays(np.asarray(sv, dtype=str), times)
@@ -321,8 +321,9 @@ class BroadcastEphemeris(_Ephemeris):
             ``time``, so a vector of PRNs and a scalar time evaluates an
             entire epoch. Use a time column for a time-by-satellite grid.
         time:
-            Naive GPST datetimes, datetime64 values or ISO strings. This
-            is signal transmission time at the satellite. No receiver
+            Naive GPST datetimes, datetime64 values or ISO strings at
+            nanosecond resolution. Explicit UTC offsets are rejected.
+            This is signal transmission time at the satellite. No receiver
             light-time, Earth rotation or GPS/UTC conversion is applied.
         max_age_s:
             Maximum absolute difference in seconds from the selected
@@ -579,8 +580,9 @@ class GlonassEphemeris(_Ephemeris):
             Physical PRNs, e.g. ``"R22"``. Broadcasts with ``time``. Duplicate
             suffixes in the source NAV grid refer to the same physical PRN.
         time:
-            Naive UTC datetimes, datetime64 values or ISO strings matching
-            the RINEX GLONASS clock axis. Convert GPST epochs to UTC first.
+            UTC datetimes, datetime64 values or ISO strings at nanosecond
+            resolution. Naive inputs are UTC. Explicit offsets are converted
+            to UTC. Convert GPST epochs to UTC first.
             Elapsed time includes intervening leap seconds (GLONASS ICD
             5.1 Appendix 2). The leap second itself has no datetime64 UTC
             label. Use ``gpst_to_utc(..., leap_second="nat")`` to mark it
