@@ -51,18 +51,18 @@ def _lane_wavelength(f1: float, f2: float) -> float:
 
 
 def _threshold(value: float) -> None:
-    if not math.isfinite(value) or value < 0:
-        raise ValueError("cycle threshold must be finite and nonnegative")
+    if not 0 <= value < 2**52:
+        raise ValueError("cycle threshold must be finite and between 0 and 2**52")
 
 
 def _nearest(values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Return rounded cycles and fractional distances, with infinity for gaps."""
+    """Round in floating point, leaving gaps with nonfinite distances."""
     values = np.asarray(values, dtype=float)
-    valid = np.isfinite(values) & (np.abs(values) < 2**52)
-    rounded = np.zeros(values.shape, dtype=np.int64)
-    np.rint(values, out=rounded, where=valid, casting="unsafe")
-    distance = np.where(valid, np.abs(values - rounded), np.inf)
-    return rounded, distance
+    rounded = np.asarray(np.rint(values))
+    # Beyond 2**52 a double cannot distinguish sub-cycle residuals.
+    # Clear nonfinite and out-of-range values before the single int cast.
+    rounded[~(np.abs(values) < 2**52)] = 0
+    return rounded.astype(np.int64), np.abs(values - rounded)
 
 
 def wide_lane_phase(phi1_cycles: np.ndarray, phi2_cycles: np.ndarray) -> np.ndarray:

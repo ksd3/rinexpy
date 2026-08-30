@@ -200,3 +200,14 @@ def test_arc_mixing_rejected():
         fix_iono_free_ambiguity(p1, p2[:, None], l1, l2, b_if)
     with pytest.raises(ValueError, match="single arc"):
         fix_iono_free_ambiguity(p1, p2[:1], l1, l2, b_if)
+
+
+def test_rounding_accepts_scalar_and_masks_unrepresentable_cycles():
+    zeros = np.zeros(6)
+    observed = np.array([1.0, -3.0, np.nan, -np.inf, np.inf, 2.0**70])
+    with np.errstate(all="raise"):
+        result = resolve_wide_lane(observed, zeros, zeros, zeros)
+        scalar = resolve_wide_lane(*[np.array(v) for v in (-3.0, 0, 0, 0)])
+    np.testing.assert_array_equal(result["N_WL"], [1, -3, 0, 0, 0, 0])
+    np.testing.assert_array_equal(result["fixed_mask"], [True, True, False, False, False, False])
+    assert scalar["fixed_mask"] and int(scalar["N_WL"]) == -3
