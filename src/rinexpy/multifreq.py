@@ -23,6 +23,7 @@ Frequencies (GPS L-band):
 from __future__ import annotations
 
 import math
+import warnings
 
 import numpy as np
 
@@ -346,79 +347,119 @@ def lambda_dual_freq(
     p1_m: np.ndarray | None = None,
     p2_m: np.ndarray | None = None,
     sigma_threshold: float = 0.25,
+    phi1_cycles: np.ndarray | None = None,
+    phi2_cycles: np.ndarray | None = None,
+    f1: float = F1,
+    f2: float = F2,
+    ratio_threshold: float = 3.0,
+    min_likelihood_ratio: float = 1.0,
+    max_nodes: int = 100_000,
+    max_seconds: float | None = None,
 ) -> dict:
-    """Dual-frequency LAMBDA-style integer ambiguity resolution.
+    """Resolve two carrier ambiguities per satellite in cycles.
 
-    Strategy:
+    Pass geometry-removed ambiguity estimates in ``a_l1_float`` and
+    ``a_l2_float``. With a positive definite ``cov_block`` in cycles²
+    ordered as ``[all L1, all L2]``, use joint integer least squares.
+    Only satellites with both estimates available enter the search.
+    ``ratio_threshold``, ``min_likelihood_ratio``, ``max_nodes`` and
+    ``max_seconds`` apply to :func:`rinexpy.lambda_ar.lambda_resolve`.
+    An incomplete or rejected search leaves every satellite unfixed.
 
-    1. If pseudoranges are supplied, fix Wide-Lane via Melbourne-Wübbena
-       (a single-epoch geometry-and-iono-free combination).
-    2. Otherwise estimate float ``N_WL = N_L1 - N_L2`` from the float
-       ambiguities and round.
-    3. Use the WL constraint to recover the L1 ambiguity from the float
-       L1 estimate (round to nearest integer; the WL-fixed N2 follows
-       directly).
+    Without a covariance, round the wide-lane difference and the L1
+    estimate independently and require both residuals to be below
+    ``sigma_threshold`` cycles. In either mode, optional simultaneous
+    raw phases (cycles) and code measurements (meters) add a per-satellite
+    Melbourne-Wuebbena check. Its wide-lane integer must match the candidate
+    and pass the same residual threshold. Use the same differencing and
+    bias convention as for the ambiguity estimates. Code alone cannot
+    reconstruct this combination and is ignored with a warning.
 
-    Parameters
-    ----------
-    a_l1_float, a_l2_float:
-        Float ambiguity vectors for L1 and L2, one entry per satellite.
-    cov_block:
-        Optional ``(2*n, 2*n)`` joint covariance of the stacked
-        ``[a_L1, a_L2]`` vectors. Currently used only for diagnostic
-        output; the WL/NL approach is not Cholesky-based.
-    p1_m, p2_m:
-        Optional L1/L2 pseudorange observations. When supplied, WL is
-        resolved via :func:`resolve_wide_lane` (geometry-and-iono-free).
-        Otherwise WL is rounded from ``a_l1 - a_l2``.
-    sigma_threshold:
-        Maximum acceptable rounding residual (cycles) for an SV to
-        count as "fixed".
-
-    Returns
-    -------
-    dict
-        ``{"N_L1": ndarray[int], "N_L2": ndarray[int],
-        "N_WL": ndarray[int], "fixed_mask": ndarray[bool],
-        "fraction_fixed": float}``.
+    Returns ``N_L1``, ``N_L2``, ``N_WL``, ``fixed_mask`` and ``fraction_fixed``.
+    Rejected and missing estimates are zeroed. The ``lambda`` entry holds
+    joint search diagnostics before the optional raw data check, or None
+    when no search ran. ``sv_indices`` maps each half of those candidates
+    back to the input satellites.
     """
-    a_l1 = np.asarray(a_l1_float, dtype=float)
-    a_l2 = np.asarray(a_l2_float, dtype=float)
-    if a_l1.shape != a_l2.shape:
+    _threshold(sigma_threshold)
+    a1 = np.asarray(a_l1_float, dtype=float)
+    a2 = np.asarray(a_l2_float, dtype=float)
+    if a1.shape != a2.shape:
         raise ValueError("L1 and L2 float ambiguity vectors must have same shape")
 
-    # Step 1: Wide-Lane.
-    if p1_m is not None and p2_m is not None:
-        wl = resolve_wide_lane(
-            a_l1, a_l2, p1_m, p2_m, sigma_threshold=sigma_threshold
+    raw = (phi1_cycles, phi2_cycles, p1_m, p2_m)
+    if any(v is not None and np.shape(v) != a1.shape for v in raw):
+        raise ValueError("raw phase and code must have the same shape as the ambiguities")
+    check = None
+    if phi1_cycles is not None or phi2_cycles is not None:
+        if phi1_cycles is None or phi2_cycles is None or p1_m is None or p2_m is None:
+            raise ValueError("Melbourne-Wuebbena requires both raw phases and both pseudoranges")
+        check = resolve_wide_lane(
+            phi1_cycles, phi2_cycles, p1_m, p2_m,
+            f1=f1, f2=f2, sigma_threshold=sigma_threshold,
         )
-        n_wl = wl["N_WL"]
-        wl_mask = wl["fixed_mask"]
+    elif p1_m is not None or p2_m is not None:
+        if p1_m is None or p2_m is None:
+            raise ValueError("supply both pseudoranges")
+        warnings.warn(
+            "Ignoring pseudoranges without raw phi1_cycles and phi2_cycles. "
+            "Float ambiguity estimates cannot replace raw carrier phases.",
+            UserWarning,
+            stacklevel=2,
+        )
+
+    result = None
+    indices = None
+    if cov_block is None:
+        if (
+            ratio_threshold != 3.0 or min_likelihood_ratio != 1.0
+            or max_nodes != 100_000 or max_seconds is not None
+        ):
+            raise ValueError("joint search options require cov_block")
+        with np.errstate(invalid="ignore", over="ignore"):
+            n_wl, wl_distance = _nearest(a1 - a2)
+        n1, l1_distance = _nearest(a1)
+        n2 = n1 - n_wl
+        fixed = (wl_distance < sigma_threshold) & (l1_distance < sigma_threshold)
     else:
-        float_wl = a_l1 - a_l2
-        n_wl = np.round(float_wl).astype(int)
-        wl_residual = float_wl - n_wl
-        wl_mask = np.abs(wl_residual) < sigma_threshold
+        from .lambda_ar import lambda_resolve
 
-    # Step 2: round L1 to nearest integer; N2 = N1 - N_WL.
-    n_l1 = np.round(a_l1).astype(int)
-    l1_residual = a_l1 - n_l1
-    l1_mask = np.abs(l1_residual) < sigma_threshold
+        covariance = np.asarray(cov_block, dtype=float)
+        if a1.ndim != 1 or covariance.shape != (2 * a1.size, 2 * a1.size):
+            raise ValueError("cov_block must be (2*n, 2*n) for two vectors of length n")
+        if not math.isfinite(ratio_threshold) or ratio_threshold < 1:
+            raise ValueError("ratio_threshold must be finite and at least 1")
+        indices = np.flatnonzero((np.abs(a1) < 2**52) & (np.abs(a2) < 2**52))
+        n1 = np.zeros(a1.shape, dtype=np.int64)
+        n2 = np.zeros(a1.shape, dtype=np.int64)
+        fixed = np.zeros(a1.shape, dtype=bool)
+        if indices.size:
+            if indices.size != a1.size:
+                retained = np.concatenate((indices, indices + a1.size))
+                covariance = covariance[np.ix_(retained, retained)]
+            result = lambda_resolve(
+                np.concatenate((a1[indices], a2[indices])),
+                covariance,
+                ratio_threshold=ratio_threshold,
+                min_likelihood_ratio=min_likelihood_ratio,
+                max_nodes=max_nodes,
+                max_seconds=max_seconds,
+            )
+            if result["accepted"]:
+                n1[indices], n2[indices] = result["a_int"].reshape(2, -1)
+                fixed[indices] = True
+        n_wl = n1 - n2
 
-    fixed = wl_mask & l1_mask
-    n_l2 = n_l1 - n_wl
-    # Where unfixed, zero everything to avoid downstream surprises.
-    n_l1_out = np.where(fixed, n_l1, 0)
-    n_l2_out = np.where(fixed, n_l2, 0)
-    n_wl_out = np.where(fixed, n_wl, 0)
-    _ = cov_block  # accepted for API symmetry; unused in this routine
-
+    if check is not None:
+        fixed = fixed & check["fixed_mask"] & (check["N_WL"] == n_wl)
     return {
-        "N_L1": n_l1_out,
-        "N_L2": n_l2_out,
-        "N_WL": n_wl_out,
+        "N_L1": np.where(fixed, n1, 0),
+        "N_L2": np.where(fixed, n2, 0),
+        "N_WL": np.where(fixed, n_wl, 0),
         "fixed_mask": fixed,
         "fraction_fixed": float(np.mean(fixed)) if fixed.size else 0.0,
+        "lambda": result,
+        "sv_indices": indices,
     }
 
 
