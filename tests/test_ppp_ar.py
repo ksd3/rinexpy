@@ -19,6 +19,8 @@ from rinexpy.multifreq import (
     LAMBDA_NL,
     LAMBDA_WL,
     fix_iono_free_ambiguity,
+    melbourne_wubbena,
+    resolve_wide_lane,
 )
 
 _C = 299_792_458.0
@@ -128,8 +130,8 @@ def test_handles_empty_input():
 
 def test_lambda_constants_match_derivation():
     """Sanity: lambda_WL * (f1 - f2) == c and lambda_NL * (f1 + f2) == c."""
-    assert LAMBDA_WL * (F1 - F2) == approx(_C, rel=1e-9)
-    assert LAMBDA_NL * (F1 + F2) == approx(_C, rel=1e-9)
+    assert approx(_C, rel=1e-9) == LAMBDA_WL * (F1 - F2)
+    assert approx(_C, rel=1e-9) == LAMBDA_NL * (F1 + F2)
 
 
 def test_iono_free_ambiguity_decomposition_identity():
@@ -142,3 +144,59 @@ def test_iono_free_ambiguity_decomposition_identity():
     alpha = (F1 / F2) ** 2
     direct = (alpha * n1 * LAMBDA_L1 - n2 * LAMBDA_L2) / (alpha - 1)
     assert b_if == approx(direct, rel=1e-9)
+
+
+@pytest.mark.parametrize(
+    ("f1", "f2"),
+    [
+        (F1, 1176.45e6),  # GPS L1/L5
+        (1561.098e6, 1207.14e6),  # BeiDou B1I/B2I
+        (1207.14e6, 1561.098e6),  # reversed frequency order
+        (1602e6 - 4 * 562500, 1246e6 - 4 * 437500),  # GLONASS channel -4
+    ],
+)
+def test_frequency_pair_survives_range_and_ionosphere(f1, f2):
+    n1, n2 = 35, -27
+    rho = 23e6 + 320.0 * np.arange(9)
+    i1 = np.linspace(4.7, 5.1, len(rho))
+    i2 = (f1 / f2) ** 2 * i1
+    lam1, lam2 = _C / f1, _C / f2
+    p1, p2 = rho + i1, rho + i2
+    l1, l2 = (rho - i1) / lam1 + n1, (rho - i2) / lam2 + n2
+    # Form B_IF directly from the two phase biases, independent of MW.
+    b_if = (f1**2 * lam1 * n1 - f2**2 * lam2 * n2) / (f1**2 - f2**2)
+    mw = melbourne_wubbena(l1, l2, p1, p2, f1=f1, f2=f2)
+    np.testing.assert_allclose(mw, (n1 - n2) * _C / (f1 - f2), rtol=0, atol=1e-7)
+    wl = resolve_wide_lane(l1, l2, p1, p2, f1=f1, f2=f2)
+    assert wl["fixed_mask"].all()
+    np.testing.assert_array_equal(wl["N_WL"], n1 - n2)
+
+    p1[:2] += 42.0  # outliers and a gap must not spoil the arc median
+    l2[2] = np.nan
+    fixed = fix_iono_free_ambiguity(p1, p2, l1, l2, b_if, f1=f1, f2=f2)
+    assert (fixed["n1"], fixed["n2"]) == (n1, n2)
+    assert fixed["fixed_iono_free_ambig_m"] == approx(b_if, abs=1e-10)
+
+
+@pytest.mark.parametrize("b_if", [np.nan, np.inf, -np.inf])
+def test_absent_ppp_ambiguity_keeps_only_wide_lane(b_if):
+    p1, p2, l1, l2, _ = _synthetic_arc(35, -27, sigma_code_m=0, sigma_phase_m=0)
+    with np.errstate(all="raise"):
+        fixed = fix_iono_free_ambiguity(p1, p2, l1, l2, b_if)
+    assert fixed["wl_fixed"] and fixed["n_wl"] == 62
+    assert not fixed["nl_fixed"] and not fixed["parity_ok"]
+    assert fixed["n1"] is None and fixed["fixed_iono_free_ambig_m"] is None
+
+
+@pytest.mark.parametrize("f1", [F2, 0.0, -1.0, np.inf, np.nan])
+def test_bad_frequencies_raise(f1):
+    with pytest.raises(ValueError, match="carrier frequencies"):
+        fix_iono_free_ambiguity(*_synthetic_arc(35, -27), f1=f1)
+
+
+def test_arc_mixing_rejected():
+    p1, p2, l1, l2, b_if = _synthetic_arc(35, -27)
+    with pytest.raises(ValueError, match="single arc"):
+        fix_iono_free_ambiguity(p1, p2[:, None], l1, l2, b_if)
+    with pytest.raises(ValueError, match="single arc"):
+        fix_iono_free_ambiguity(p1, p2[:1], l1, l2, b_if)

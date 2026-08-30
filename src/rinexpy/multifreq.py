@@ -4,11 +4,10 @@ For L1+L2 GPS the standard linear combinations of carrier-phase
 observables exploit the wide separation in wavelength to break the
 single-frequency ambiguity-fix problem in two:
 
-- **Wide-Lane (WL)** — long wavelength (~86 cm), the integer ambiguity
-  ``N_WL = N1 - N2`` is easy to fix even from noisy phase alone, and
-  the **Melbourne-Wübbena (MW)** combination of phase and code makes
-  the float estimate iono-free and geometry-free, so a single epoch is
-  often enough.
+- **Wide-Lane (WL)** — long wavelength (~86 cm). The
+  **Melbourne-Wübbena (MW)** combination of phase and code removes
+  geometry and first-order ionosphere. It leaves the wide-lane ambiguity
+  ``N_WL = N1 - N2``, hardware biases, multipath and observation noise.
 - **Narrow-Lane (NL)** — short wavelength (~10.7 cm), the integer
   ambiguity ``N_NL = N1 + N2`` is harder. Once ``N_WL`` is fixed,
   ``N1 = (N_WL + N_NL)/2`` decouples nicely.
@@ -22,6 +21,8 @@ Frequencies (GPS L-band):
 """
 
 from __future__ import annotations
+
+import math
 
 import numpy as np
 
@@ -43,6 +44,27 @@ LAMBDA_EWL_15 = _C / (F1 - F5)
 LAMBDA_EWL_25 = _C / (F2 - F5)
 
 
+def _lane_wavelength(f1: float, f2: float) -> float:
+    if not (math.isfinite(f1) and math.isfinite(f2) and f1 > 0 and f2 > 0 and f1 != f2):
+        raise ValueError("carrier frequencies must be distinct, positive and finite")
+    return _C / (f1 - f2)
+
+
+def _threshold(value: float) -> None:
+    if not math.isfinite(value) or value < 0:
+        raise ValueError("cycle threshold must be finite and nonnegative")
+
+
+def _nearest(values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return rounded cycles and fractional distances, with infinity for gaps."""
+    values = np.asarray(values, dtype=float)
+    valid = np.isfinite(values) & (np.abs(values) < 2**52)
+    rounded = np.zeros(values.shape, dtype=np.int64)
+    np.rint(values, out=rounded, where=valid, casting="unsafe")
+    distance = np.where(valid, np.abs(values - rounded), np.inf)
+    return rounded, distance
+
+
 def wide_lane_phase(phi1_cycles: np.ndarray, phi2_cycles: np.ndarray) -> np.ndarray:
     """Wide-Lane carrier-phase combination in cycles of lambda_WL.
 
@@ -54,9 +76,8 @@ def wide_lane_phase(phi1_cycles: np.ndarray, phi2_cycles: np.ndarray) -> np.ndar
     Returns
     -------
     ndarray
-        ``phi1 - phi2`` in cycles. For zero geometric range (or once
-        geometry is differenced out, e.g. by a baseline solver) the
-        result equals ``N1 - N2`` exactly.
+        ``phi1 - phi2`` in cycles. The raw phase difference still includes
+        geometry, first-order ionosphere and instrumental effects.
     """
     return np.asarray(phi1_cycles) - np.asarray(phi2_cycles)
 
@@ -75,6 +96,9 @@ def melbourne_wubbena(
     phi2_cycles: np.ndarray,
     p1_m: np.ndarray,
     p2_m: np.ndarray,
+    *,
+    f1: float = F1,
+    f2: float = F2,
 ) -> np.ndarray:
     """Melbourne-Wuebbena (MW) combination, in meters.
 
@@ -84,14 +108,14 @@ def melbourne_wubbena(
         L1 / L2 carrier-phase observations in cycles.
     p1_m, p2_m:
         L1 / L2 pseudorange observations in meters.
+    f1, f2:
+        Corresponding carrier frequencies in Hz, defaulting to GPS L1/L2.
 
     Returns
     -------
     ndarray
-        ``lambda_WL * N_WL + noise`` in meters. The combination removes
-        both the geometric range and the ionospheric delay, so a
-        single-epoch round-to-nearest-integer of ``MW / lambda_WL`` is
-        usually a reliable Wide-Lane ambiguity estimate.
+        ``lambda_WL * N_WL + biases + noise`` in meters. The signed
+        wavelength is ``c / (f1 - f2)``.
 
     Notes
     -----
@@ -99,15 +123,16 @@ def melbourne_wubbena(
 
         MW = lambda_WL * (Phi1 - Phi2) - (f1*P1 + f2*P2) / (f1 + f2)
 
-    where Phi_i are phase observations in cycles. The phase term equals
-    the WL phase in meters; the code term is the iono-free Narrow-Lane
-    pseudorange in meters; their difference cancels geometry and
-    ionosphere, leaving only the WL ambiguity.
+    where Phi_i are phase observations in cycles. The difference between
+    the wide-lane phase and the narrow-lane code cancels geometry and
+    first-order ionosphere. Biases, multipath and code noise can still
+    move the result by more than half a cycle.
     """
-    phi_diff_cycles = np.asarray(phi1_cycles) - np.asarray(phi2_cycles)
-    phase_combo_m = LAMBDA_WL * phi_diff_cycles
-    code_combo_m = (F1 * np.asarray(p1_m) + F2 * np.asarray(p2_m)) / (F1 + F2)
-    return phase_combo_m - code_combo_m
+    wavelength = _lane_wavelength(f1, f2)
+    with np.errstate(invalid="ignore", over="ignore"):
+        phase = np.asarray(phi1_cycles, dtype=float) - np.asarray(phi2_cycles, dtype=float)
+        code = (f1 * np.asarray(p1_m, dtype=float) + f2 * np.asarray(p2_m, dtype=float)) / (f1 + f2)
+        return wavelength * phase - code
 
 
 def resolve_wide_lane(
@@ -117,6 +142,8 @@ def resolve_wide_lane(
     p2_m: np.ndarray,
     *,
     sigma_threshold: float = 0.25,
+    f1: float = F1,
+    f2: float = F2,
 ) -> dict:
     """Round-to-nearest WL ambiguity from the Melbourne-Wübbena combination.
 
@@ -128,6 +155,8 @@ def resolve_wide_lane(
         Maximum acceptable per-SV deviation from the rounded integer,
         in cycles of λ_WL. Anything larger is flagged as unfixed.
         Default 0.25 cycles (~22 cm).
+    f1, f2:
+        Corresponding carrier frequencies in Hz, defaulting to GPS L1/L2.
 
     Returns
     -------
@@ -135,25 +164,17 @@ def resolve_wide_lane(
         ``{"N_WL": ndarray[int], "float_WL": ndarray, "fixed_mask": ndarray[bool],
         "fraction_fixed": float}``. ``N_WL`` is the rounded integer
         ambiguity per SV (zero where the round-to-int is rejected by
-        ``sigma_threshold``); ``fixed_mask`` is True where the fix is
-        confident.
+        ``sigma_threshold``). ``fixed_mask`` reports which values pass the
+        residual test. A nearby integer can still be incorrect.
     """
-    mw = melbourne_wubbena(phi1_cycles, phi2_cycles, p1_m, p2_m)
-    float_n = mw / LAMBDA_WL
-    # Cast only the finite entries to int; NaN/inf SVs are reported as
-    # unfixed (N_WL = 0, fixed_mask = False) without triggering the
-    # "invalid value encountered in cast" warning.
-    finite = np.isfinite(float_n)
-    n_int = np.zeros(float_n.shape, dtype=int)
-    if finite.any():
-        n_int[finite] = np.round(float_n[finite]).astype(int)
-    residual = np.where(finite, float_n - n_int, np.inf)
-    fixed_mask = finite & (np.abs(residual) < sigma_threshold)
-    n_int_safe = n_int.copy()
-    n_int_safe[~fixed_mask] = 0
+    _threshold(sigma_threshold)
+    mw = melbourne_wubbena(phi1_cycles, phi2_cycles, p1_m, p2_m, f1=f1, f2=f2)
+    float_n = mw / _lane_wavelength(f1, f2)
+    n_int, distance = _nearest(float_n)
+    fixed_mask = distance < sigma_threshold
     fraction = float(np.mean(fixed_mask)) if fixed_mask.size else 0.0
     return {
-        "N_WL": n_int_safe,
+        "N_WL": np.where(fixed_mask, n_int, 0),
         "float_WL": float_n,
         "fixed_mask": fixed_mask,
         "fraction_fixed": fraction,
@@ -212,9 +233,9 @@ def fix_iono_free_ambiguity(
     Implements the standard PPP Wide-Lane / Narrow-Lane decomposition
     (Ge et al. 2008, Geng et al. 2010):
 
-    1. Average the Melbourne-Wuebbena combination across all valid
-       epochs in the arc to get a float ``N_WL = N1 - N2`` estimate.
-       Round to the nearest integer; reject the fix if the fractional
+    1. Take the median Melbourne-Wuebbena combination across the valid
+       epochs of a single continuous arc to estimate ``N_WL = N1 - N2``.
+       Round to the nearest integer and reject the fix if the fractional
        residual exceeds ``sigma_wl_cycles``.
     2. With ``N_WL`` held at its integer, derive the float ``N_NL =
        N1 + N2`` from the PPP float iono-free phase ambiguity in meters:
@@ -225,7 +246,7 @@ def fix_iono_free_ambiguity(
 
            N_NL_float = 2 * (B_IF - (lambda_WL/2) * N_WL) / lambda_NL
 
-    3. Round ``N_NL_float`` to the nearest integer; reject the fix if
+    3. Round ``N_NL_float`` to the nearest integer and reject the fix if
        the fractional residual exceeds ``sigma_nl_cycles`` OR if
        ``N_NL`` and ``N_WL`` have different parities (the parity
        constraint enforces ``N1`` and ``N2`` being integer).
@@ -240,14 +261,15 @@ def fix_iono_free_ambiguity(
         ``p1_m`` / ``p2_m`` in length.
     float_iono_free_ambig_m:
         The PPP-derived float iono-free phase ambiguity, in meters,
-        for this satellite. Typically from
-        :func:`rinexpy.positioning.ppp_solve_static_batch`'s output.
+        for this satellite. Use observations and ambiguities with
+        consistent satellite and receiver phase bias corrections. An
+        uncalibrated PPP ambiguity can include fractional hardware delays.
     f1, f2:
         Carrier frequencies in Hz. Defaults are GPS L1, L2.
     sigma_wl_cycles, sigma_nl_cycles:
         Maximum fractional-cycle residual from the rounded integer.
-        Defaults: 0.25 cycles for WL (~22 cm at lambda_WL = 86 cm),
-        0.15 cycles for NL (~16 mm at lambda_NL = 10.7 cm).
+        The defaults correspond to about 22 cm in MW and 8 mm in B_IF
+        for GPS L1/L2.
 
     Returns
     -------
@@ -259,33 +281,32 @@ def fix_iono_free_ambiguity(
         Integer fields are ``None`` if the fix isn't accepted; the
         ``float_*`` fields are always populated for diagnostics.
     """
-    wl_fix = resolve_wide_lane(
-        phi1_cycles, phi2_cycles, p1_m, p2_m, sigma_threshold=sigma_wl_cycles
-    )
-    # resolve_wide_lane operates per-element; for a single arc we average
-    # the per-epoch MW values via the existing fixed_mask. Use the
-    # median for robustness to outliers.
-    mw = melbourne_wubbena(phi1_cycles, phi2_cycles, p1_m, p2_m)
+    _threshold(sigma_wl_cycles)
+    _threshold(sigma_nl_cycles)
+    shape = np.shape(p1_m)
+    if len(shape) > 1 or any(np.shape(v) != shape for v in (p2_m, phi1_cycles, phi2_cycles)):
+        raise ValueError("code and phase must describe a single arc with matching shapes")
+    mw = melbourne_wubbena(phi1_cycles, phi2_cycles, p1_m, p2_m, f1=f1, f2=f2)
+    lam_wl = _lane_wavelength(f1, f2)
+    lam_nl = _C / (f1 + f2)
     finite = np.isfinite(mw)
-    if not finite.any():
+    float_wl = float(np.median(mw[finite]) / lam_wl) if finite.any() else math.nan
+    if not abs(float_wl) < 2**52:
         return {
             "n_wl": None, "n_nl": None, "n1": None, "n2": None,
             "wl_fixed": False, "nl_fixed": False, "parity_ok": False,
             "fixed_iono_free_ambig_m": None,
             "float_n_wl": float("nan"), "float_n_nl": float("nan"),
         }
-    float_wl = float(np.median(mw[finite]) / LAMBDA_WL)
-    n_wl_int = int(round(float_wl))
+    n_wl_int = round(float_wl)
     wl_resid = abs(float_wl - n_wl_int)
     wl_fixed = wl_resid < sigma_wl_cycles
 
-    lam_wl = _C / (f1 - f2)
-    lam_nl = _C / (f1 + f2)
-    float_nl = 2.0 * (float_iono_free_ambig_m - 0.5 * lam_wl * n_wl_int) / lam_nl
-    n_nl_int = int(round(float_nl))
-    nl_resid = abs(float_nl - n_nl_int)
-    nl_fixed = nl_resid < sigma_nl_cycles
-    parity_ok = (n_wl_int + n_nl_int) % 2 == 0
+    float_nl = (2.0 * float(float_iono_free_ambig_m) - lam_wl * n_wl_int) / lam_nl
+    nl_valid = abs(float_nl) < 2**52
+    n_nl_int = round(float_nl) if nl_valid else 0
+    nl_fixed = nl_valid and abs(float_nl - n_nl_int) < sigma_nl_cycles
+    parity_ok = nl_valid and (n_wl_int + n_nl_int) % 2 == 0
 
     if wl_fixed and nl_fixed and parity_ok:
         n1 = (n_wl_int + n_nl_int) // 2
