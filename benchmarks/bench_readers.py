@@ -2,6 +2,8 @@
 
 Examples (from a checkout with uv):
 
+    uv run --with pygnss-tec==0.5.0 python benchmarks/bench_readers.py --reader pygnss-tec
+    uv run --with pygnss-tec==0.5.0 python benchmarks/bench_readers.py --reader pygnss-tec --systems CEGIJR
     uv run --with georinex==1.16.2 python benchmarks/bench_readers.py --reader georinex
     uv run --with 'git+https://github.com/geumjin99/PyRINEX.git@55aaa5b3e288cb4c2a5a06103e17e4535b5e9db3' python benchmarks/bench_readers.py --reader pyrinex
 
@@ -9,6 +11,11 @@ To check an archive of local files, pass --files followed by paths, e.g.
 ``--reader georinex --files /data/*_MO.crx.gz``. Each path gets its own
 temporary directory, so identically named files cannot contaminate one
 another. All files are checked and a failure sets a nonzero exit status.
+
+PyGNSS-TEC produces sparse Polars tables with one row per epoch and satellite.
+Include collection so both results are ready to use, then verify the locations
+of all reported measurements and count any unrepresented values. For
+single-thread timings set RAYON_NUM_THREADS=1 and POLARS_MAX_THREADS=1.
 
 GeoRinex produces comparable numeric grids. Its full-day cases may take
 several minutes per read. PyRINEX produces nested dictionaries of strings.
@@ -96,6 +103,46 @@ def _compare_numeric(ours: xr.Dataset, other: xr.Dataset) -> str:
     return note
 
 
+def _compare_table(ours: xr.Dataset, other: Any) -> str:
+    """Compare sparse rows with a dense grid without constructing a second grid."""
+    coordinate_names = {"time", "station", "prn", "epoch_flag"}
+    columns = set(other.columns) - coordinate_names
+    if columns - set(ours):
+        raise AssertionError(f"unknown signals {columns - set(ours)}")
+    missing = set(ours) - columns
+    if any(ours[c].notnull().any() for c in missing):
+        raise AssertionError(f"populated signals missing from table {missing}")
+    times = other["time"].to_numpy().astype("datetime64[ns]")
+    prns = other["prn"].to_numpy()
+    epoch = ours.get_index("time").get_indexer(times)
+    satellite = ours.get_index("sv").get_indexer(prns)
+    if (epoch < 0).any() or (satellite < 0).any():
+        raise AssertionError("unknown time or satellite label in table")
+    pairs = epoch * ours.sizes["sv"] + satellite
+    if np.unique(pairs).size != len(pairs):
+        raise AssertionError("duplicate time and satellite pair")
+    flags = ours.epoch_flag.values[epoch] if "epoch_flag" in ours.coords else np.zeros(len(epoch))
+    np.testing.assert_array_equal(other["epoch_flag"].to_numpy(), flags)
+    lost = 0
+    for code in sorted(columns):
+        dense = ours[code].values
+        flat = other[code].to_numpy()
+        np.testing.assert_allclose(
+            dense[epoch, satellite], flat, atol=1e-7, rtol=0, equal_nan=True, err_msg=code
+        )
+        lost += int(np.isfinite(dense).sum() - np.isfinite(flat).sum())
+    if lost:
+        raise AssertionError(f"{lost:,} measurements missing from table for omitted rows")
+    omitted = (
+        ours.sizes["time"] - np.unique(epoch).size,
+        ours.sizes["sv"] - np.unique(satellite).size,
+        len(missing),
+    )
+    if any(omitted):
+        return f"matched all values, table omitted empty (epochs, satellites, signals) {omitted}"
+    return ""
+
+
 def _epoch(label: str) -> np.datetime64:
     year, month, day, hour, minute, seconds = label.split()
     y = int(year)
@@ -171,6 +218,8 @@ def compare(name: str | Path, args: argparse.Namespace, directory: Path) -> None
             path.write_bytes(hatanaka.decompress(source))
     else:
         path = source
+    if args.systems and "use" not in kwargs:
+        kwargs = {**kwargs, "use": list(args.systems)}
     print(name, path.name, kwargs, flush=True)
     if args.reader == "pyrinex":
         from PyRINEX import read_obs
@@ -178,6 +227,20 @@ def compare(name: str | Path, args: argparse.Namespace, directory: Path) -> None
         t1, ours = _measure(lambda: rp.load(path, useindicators=True), args.repeat)
         t2, other = _measure(lambda: read_obs(path), args.repeat)
         note = _compare_text(ours, other)
+    elif args.reader == "pygnss-tec":
+        from gnss_tec.io.rinex import read_rinex_obs
+
+        def table():
+            return read_rinex_obs(
+                path,
+                utc=False,
+                constellations="".join(kwargs.get("use", "")) or None,
+                codes=kwargs.get("meas"),
+            )[1].collect()
+
+        t1, ours = _measure(lambda: rp.load(path, **kwargs), args.repeat)
+        t2, other = _measure(table, args.repeat)
+        note = _compare_table(ours, other)
     else:
         import georinex
 
@@ -195,7 +258,7 @@ def compare(name: str | Path, args: argparse.Namespace, directory: Path) -> None
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--reader", choices=("georinex", "pyrinex"), required=True)
+    parser.add_argument("--reader", choices=("georinex", "pyrinex", "pygnss-tec"), required=True)
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--case", choices=[*CASES, *EXTRA], action="append")
     selection.add_argument(
@@ -203,16 +266,36 @@ def main() -> None:
     )
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument(
+        "--systems", help="Compare PyGNSS-TEC on the requested constellations, e.g. CEGIJR"
+    )
+    parser.add_argument(
         "--expanded", action="store_true", help="Use the same plain text input for both readers"
     )
     args = parser.parse_args()
     if args.repeat < 1:
         parser.error("--repeat must be positive")
+    if args.systems is not None and (
+        args.reader != "pygnss-tec" or not args.systems or set(args.systems) - set("CEGIJRS")
+    ):
+        parser.error("--systems requires PyGNSS-TEC and one or more of CEGIJRS")
+    if args.systems and any("use" in EXTRA.get(c, ("", {}))[1] for c in args.case or []):
+        parser.error("cannot combine --systems with an existing constellation filter")
     if args.reader == "pyrinex" and set(args.case or []) & EXTRA.keys():
         parser.error("the PyRINEX comparison uses complete observation files")
-    cases = (
-        args.files or args.case or (list(CASES) if args.reader == "pyrinex" else [*CASES, *EXTRA])
-    )
+    if args.reader == "pygnss-tec" and "vill" in (args.case or []):
+        parser.error("the PyGNSS-TEC comparison uses observations only")
+    defaults = list(CASES)
+    if args.reader == "georinex":
+        defaults.extend(EXTRA)
+    elif args.reader == "pygnss-tec":
+        if not args.expanded:
+            defaults.remove("ab43")  # PyGNSS-TEC 0.5.0 does not support ZIP.
+        defaults.extend(
+            case
+            for case, (_, options) in EXTRA.items()
+            if case != "vill" and not (args.systems and "use" in options)
+        )
+    cases = args.files or args.case or defaults
     print(
         f"Python {platform.python_version()}, NumPy {np.__version__}, xarray {xr.__version__}, "
         f"{args.reader} {version(args.reader)}, median of {args.repeat} after one warm-up"
@@ -223,8 +306,6 @@ def main() -> None:
             try:
                 compare(name, args, Path(tmp))
             except Exception as error:
-                if not args.files:
-                    raise
                 failures += 1
                 print(f"  FAILED {type(error).__name__} {error}", flush=True)
     if failures:
