@@ -18,7 +18,7 @@ from numpy.typing import ArrayLike
 from ._glonass_orbit import EARTH_RADIUS_M, MAX_AGE_S, FdmaOrbit
 from ._nav import glonass_frame_offset, utc_week_seconds
 from .gpstime import _datetime_ns, utc_to_gpst
-from .keplerian import _GPS_GM, _WEEK_S, _NavRows, _OrbitRows, _position
+from .keplerian import _GPS_GM, _ORBIT_FIELDS, _WEEK_S, _NavRows, _OrbitRows, _position
 
 _CLOCK_FIELDS = ("SVclockBias", "SVclockDrift", "SVclockDriftRate")
 _RELATIVITY = -2.0 * np.sqrt(_GPS_GM) / (299_792_458.0**2)
@@ -230,6 +230,64 @@ class _Ephemeris:
         return _Query(valid.reshape(shape), rows[valid], times[valid], dt[valid])
 
 
+# IS-GPS-200N Tables 20-I, 20-III, 30-I and 30-III. CNAV-2 uses
+# the same bounds as CNAV (IS-GPS-800J Table 3.5-1). Convert semicircles
+# to radians and allow for rounding in RINEX's D19.12 fields.
+_LNAV_LIMITS = {
+    "Eccentricity": 0.03,
+    "M0": np.pi,
+    "omega": np.pi,
+    "Io": np.pi,
+    "Omega0": np.pi,
+    "DeltaN": np.pi * 2**-28,
+    "IDOT": np.pi * 2**-30,
+    "Cuc": 2**-14,
+    "Cus": 2**-14,
+    "Cic": 2**-14,
+    "Cis": 2**-14,
+    "Crc": 2**10,
+    "Crs": 2**10,
+}
+_CIVIL_LIMITS = {
+    **_LNAV_LIMITS,
+    "Cuc": 2**-10,
+    "Cus": 2**-10,
+    "Cic": 2**-15,
+    "Cis": 2**-15,
+    "Crc": 2**15,
+    "Crs": 2**15,
+    "ADot": 2**3,
+    "DeltaNDot": np.pi * 2**-35,
+}
+_RINEX_ROUNDING = 1 + 5e-12
+
+
+def _gps_parameters_valid(
+    orbit: dict[str, np.ndarray], clock: tuple[np.ndarray, ...], *, civil: bool
+) -> np.ndarray:
+    """Reject impossible orbit or clock values before selecting a message."""
+    root = orbit["sqrtA"]
+    rate = orbit["OmegaDot"]
+    if civil:
+        # Modern messages encode differences from reference A and Ω-dot.
+        valid = (root >= np.sqrt(26_559_710 - 2**16) / _RINEX_ROUNDING) & (
+            root <= np.sqrt(26_559_710 + 2**16) * _RINEX_ROUNDING
+        )
+        valid &= np.abs(rate + np.pi * 2.6e-9) <= np.pi * 2**-28 * _RINEX_ROUNDING
+        limits = _CIVIL_LIMITS
+        clock_limits = (2**-10, 2**-29, 2**-51)
+    else:
+        valid = (root >= 2530) & (root <= 8192)
+        valid &= (rate >= -6.33e-7 * np.pi * _RINEX_ROUNDING) & (rate <= 0)
+        limits = _LNAV_LIMITS
+        clock_limits = (2**-10, 2**-28, 2**-48)
+    for name, limit in limits.items():
+        valid &= np.abs(orbit[name]) <= limit * _RINEX_ROUNDING
+    for values, limit in zip(clock, clock_limits, strict=True):
+        valid &= np.abs(values) <= limit * _RINEX_ROUNDING
+    return valid
+
+
 class BroadcastEphemeris(_Ephemeris):
     """Index one GPS message family for repeated transmit-time queries.
 
@@ -248,7 +306,9 @@ class BroadcastEphemeris(_Ephemeris):
 
     Notes
     -----
-    The index is a snapshot. Construct another instance after adding
+    The index is a snapshot. Incomplete orbit or clock models and values
+    outside the broadcast parameter ranges are ineligible, even with
+    ``healthy_only=False``. Construct another instance after adding
     navigation records or editing a dataset. Use :func:`broadcast_state`
     for a single call.
     """
@@ -258,7 +318,7 @@ class BroadcastEphemeris(_Ephemeris):
             raise ValueError("GPS message_type must be 'LNAV', 'CNAV' or 'CNV2'")
         self._message_type = message_type
         super().__init__("GPS")
-        if "sqrtA" not in nav:
+        if not all(name in nav.variables for name in (*_ORBIT_FIELDS, *_CLOCK_FIELDS)):
             return
         rows = _OrbitRows(nav, gps_only=True)
         if not rows.size:
@@ -275,7 +335,7 @@ class BroadcastEphemeris(_Ephemeris):
         self._toc = rows.toc
         reference, self._toe = rows.reference()
         self._orbit = rows.elements()
-        self._clock = tuple(rows.get(name) for name in _CLOCK_FIELDS)
+        self._clock = tuple(rows.get(name).astype(float, copy=False) for name in _CLOCK_FIELDS)
         self._tgd = rows.get("TGD", np.nan)
         health = rows.get("health", np.nan)
         if message_type == "CNAV":
@@ -291,8 +351,7 @@ class BroadcastEphemeris(_Ephemeris):
             self._orbit["ADot"] = rows.get("ADot", np.nan)
             self._orbit["DeltaNDot"] = rows.get("DeltaNDot", np.nan)
             self._isc = rows.get("ISC_L1CA", np.nan)
-        for values in (*self._orbit.values(), *self._clock):
-            allowed &= np.isfinite(values)
+        allowed &= _gps_parameters_valid(self._orbit, self._clock, civil=message_type != "LNAV")
         # Reject inconsistent calendar/week pairings. Do not fold an old
         # ephemeris into the current week by taking time differences modulo 7d.
         age = (self._toc - reference) / np.timedelta64(1, "s")

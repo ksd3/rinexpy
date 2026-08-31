@@ -42,6 +42,9 @@ _BDS_OMEGA_E = 7.2921150e-5  # CGCS2000
 _BDS_GEO_TILT = np.deg2rad(5)
 _GPS_EPOCH = np.datetime64("1980-01-06", "ns")
 _WEEK_S = 604800
+_LAST_WEEK, _LAST_TOW_NS = divmod(
+    np.iinfo(np.int64).max - int(_GPS_EPOCH.view(np.int64)), _WEEK_S * 1_000_000_000
+)
 _ORBIT_FIELDS = (
     "sqrtA",
     "Eccentricity",
@@ -155,7 +158,7 @@ class _OrbitRows(_NavRows):
     def reference(self) -> tuple[np.ndarray, np.ndarray]:
         """Return absolute ephemeris epochs and seconds of the indicated week."""
         # RINEX writers align Galileo, QZSS and NavIC to the GPS week.
-        week = self.get("GPSWeek", np.nan)
+        week = self.get("GPSWeek", np.nan).astype(float, copy=False)
         for code, name in (("E", "GALWeek"), ("I", "IRNWeek")):
             if name in self._variables:
                 selected = self.system == code
@@ -166,7 +169,15 @@ class _OrbitRows(_NavRows):
             bds = self.system == "C"
             week[bds] = self.get("BDTWeek")[bds] + 1356
         toe = self.get("Toe", np.nan).astype(float, copy=False)
-        valid = (week >= 0) & (week < 15000) & (toe >= 0) & (toe <= _WEEK_S)
+        # A fractional week must never be truncated into an apparently
+        # current broadcast. Limit the last week to representable ns.
+        valid = (
+            (week >= 0)
+            & (week == np.trunc(week))
+            & ((week < _LAST_WEEK) | ((week == _LAST_WEEK) & (toe <= _LAST_TOW_NS * 1e-9)))
+            & (toe >= 0)
+            & (toe <= _WEEK_S)
+        )
         ref = np.full(week.shape, np.datetime64("NaT", "ns"))
         ref[valid] = (
             _GPS_EPOCH

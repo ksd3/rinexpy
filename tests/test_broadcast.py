@@ -360,3 +360,52 @@ def test_unrecognized_satellite_labels_cannot_alias_a_prn(invalid):
 def test_numeric_suffix_keeps_the_original_physical_prn():
     nav = _two_broadcasts().isel(record=[0]).assign_coords(sv=("record", ["G13_117"]))
     assert broadcast_state(nav, "G13", _EPOCH)["valid"]
+
+
+@pytest.mark.parametrize(
+    "field", ["sqrtA", "Eccentricity", "M0", "SVclockBias", "SVclockDriftRate"]
+)
+def test_partial_gps_products_do_not_publish_a_state(field):
+    nav = _two_broadcasts().drop_vars(field)
+    result = broadcast_state(nav, "G13", _EPOCH, velocity=True, healthy_only=False)
+    assert not result["valid"]
+    assert all(np.isnan(value).all() for key, value in result.items() if key != "valid")
+
+
+@pytest.mark.parametrize(
+    ("field", "invalid"),
+    [
+        ("sqrtA", 1e-120),
+        ("sqrtA", 1e180),
+        ("Eccentricity", 0.99),
+        ("M0", 1e290),
+        ("Crs", 2048),
+        ("SVclockBias", 1e200),
+        ("SVclockDriftRate", 1e300),
+        ("GPSWeek", 2012.5),
+    ],
+)
+def test_bad_orbit_cannot_hide_a_valid_duplicate(field, invalid):
+    nav = _two_broadcasts().isel(record=[0, 0])
+    nav[field].values[0] = invalid
+    nav.TGD.values[:] = [1e-9, 2e-9]
+    with np.errstate(all="raise"):
+        model = BroadcastEphemeris(nav)
+        for policy in ("nearest", "available"):
+            state = model.state("G13", _EPOCH, selection=policy, healthy_only=False)
+            assert state["valid"].item()
+            assert state["tgd_s"].item() == 2e-9
+        assert not broadcast_state(nav.isel(record=0), "G13", _EPOCH)["valid"]
+
+
+@pytest.mark.parametrize("message", ["CNAV", "CNV2"])
+def test_civil_parameters_use_their_own_ranges(message):
+    nav = _civil(message).assign(Crs=3000.0)
+    time = nav.time.values[0]
+    assert broadcast_state(nav, "G13", time, message_type=message)["valid"]
+    for bad in (
+        nav.assign(ADot=10),
+        nav.assign(sqrtA=("record", [5200])),
+        nav.assign(DeltaNDot=1e-8),
+    ):
+        assert not broadcast_state(bad, "G13", time, message_type=message)["valid"]
