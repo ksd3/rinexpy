@@ -22,6 +22,8 @@ import socket
 import ssl
 from collections.abc import AsyncIterator, Iterator
 
+from ._ntrip_response import CasterResponse
+
 _USER_AGENT = "NTRIP rinexpy/0.1"
 
 
@@ -201,28 +203,15 @@ def stream(
 
     try:
         sock.sendall(request)
-        # Read the response status line — NTRIP1 sends "ICY 200 OK\r\n",
-        # NTRIP2 sends "HTTP/1.1 200 OK\r\n\r\n".
-        buf = b""
-        while b"\r\n\r\n" not in buf and b"ICY 200 OK\r\n" not in buf:
-            chunk = sock.recv(256)
-            if not chunk:
-                break
-            buf += chunk
-        if not (b"ICY 200" in buf or b"200 OK" in buf):
-            raise ConnectionError(f"NTRIP caster rejected request: {buf[:200]!r}")
-        # Anything after the headers is RTCM payload.
-        if b"\r\n\r\n" in buf:
-            _, _, leftover = buf.partition(b"\r\n\r\n")
-        else:
-            _, _, leftover = buf.partition(b"\r\n")
-        if leftover:
-            yield leftover
-        while True:
+        response = CasterResponse()
+        while not response.done:
             chunk = sock.recv(chunk_size)
             if not chunk:
+                response.finish()
                 break
-            yield chunk
+            payload = response.feed(chunk)
+            if payload:
+                yield payload
     finally:
         sock.close()
 
@@ -306,25 +295,15 @@ async def astream(
         writer.write(request)
         await writer.drain()
 
-        buf = b""
-        while b"\r\n\r\n" not in buf and b"ICY 200 OK\r\n" not in buf:
-            chunk = await asyncio.wait_for(reader.read(256), timeout=timeout)
-            if not chunk:
-                break
-            buf += chunk
-        if not (b"ICY 200" in buf or b"200 OK" in buf):
-            raise ConnectionError(f"NTRIP caster rejected request: {buf[:200]!r}")
-        if b"\r\n\r\n" in buf:
-            _, _, leftover = buf.partition(b"\r\n\r\n")
-        else:
-            _, _, leftover = buf.partition(b"\r\n")
-        if leftover:
-            yield leftover
-        while True:
+        response = CasterResponse()
+        while not response.done:
             chunk = await asyncio.wait_for(reader.read(chunk_size), timeout=timeout)
             if not chunk:
+                response.finish()
                 break
-            yield chunk
+            payload = response.feed(chunk)
+            if payload:
+                yield payload
     finally:
         writer.close()
         try:

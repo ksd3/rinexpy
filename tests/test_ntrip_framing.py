@@ -18,7 +18,7 @@ class _Socket:
         self.request = request
 
     def recv(self, size):
-        n = min(3, size)
+        n = min(self.fragment, size)
         fragment, self.response = self.response[:n], self.response[n:]
         return fragment
 
@@ -42,8 +42,9 @@ class _AsyncSocket(_Socket):
 
 @pytest.fixture(params=[False, True], ids=["sync", "async"])
 def caster(monkeypatch, request):
-    def send(response, *, stream=False, **kwargs):
+    def send(response, *, stream=False, fragment=3, **kwargs):
         sock = _AsyncSocket(response)
+        sock.fragment = fragment
 
         async def connect(*args, **opts):
             return sock, sock
@@ -91,3 +92,38 @@ def test_empty_catalogue_can_be_complete(caster, protocol):
 def test_complete_utf8_catalogue(caster):
     result = caster("SOURCETABLE 200 OK\r\n\r\nSTR;A;Zürich\r\nENDSOURCETABLE\r\n".encode())
     assert result[0]["identifier"] == "Zürich"
+
+
+@pytest.mark.parametrize("fragment", [1, 3, 14, 4096])
+@pytest.mark.parametrize(
+    "head", [b"ICY 200 OK\r\n", b"HTTP/1.1 200 OK\r\nContent-Type: gnss/data\r\n\r\n"]
+)
+def test_binary_payload_is_preserved_after_status(caster, fragment, head):
+    binary = b"\xd3\x00\x04\r\n\r\n\x89\x01\x00\nHTTP/1.1 401\n"
+    assert caster(head + binary, stream=True, fragment=fragment) == binary
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        b"",
+        b"HTTP/1.1 200 OK\r\n",
+        b"HTTP/1.1 403 Forbidden\r\n\r\n200 OK",
+        b"ICY 2000 OK\r\n",
+        b"SOURCETABLE 200 OK\r\n\r\nENDSOURCETABLE\r\n",
+        b"HTTP/1.1 200 OK\r\nContent-Type: gnss/sourcetable\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\n",
+        b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\na",
+        b"HTTP/1.0 200 OK\r\nContent-Length: -1\r\n\r\na",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 0\r\n\r\na",
+        b"HTTP/1.0 200 OK\r\nHeader: " + b"x" * 65536 + b"\r\n\r\n",
+    ],
+)
+def test_reject_malformed_or_non_data_responses(caster, bad):
+    with pytest.raises(ConnectionError):
+        caster(bad, stream=True, fragment=4096)
+
+
+def test_stream_stops_after_explicit_response_length(caster):
+    head = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n"
+    assert caster(head + b"abmore", stream=True, fragment=100) == b"ab"
