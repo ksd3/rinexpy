@@ -1,4 +1,4 @@
-"""Dual-frequency carrier-phase combinations and ambiguity resolution.
+"""Dual- and triple-frequency carrier-phase combinations and ambiguity resolution.
 
 For L1+L2 GPS the standard linear combinations of carrier-phase
 observables exploit the wide separation in wavelength to break the
@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import math
 import warnings
+from functools import lru_cache
 
 import numpy as np
 
@@ -466,12 +467,7 @@ def lambda_dual_freq(
 def extra_wide_lane_phase(
     phi2_cycles: np.ndarray, phi5_cycles: np.ndarray
 ) -> np.ndarray:
-    """Extra-Wide-Lane (L2 - L5) carrier-phase combination in EWL cycles.
-
-    The EWL wavelength is ~5.86 m, which makes the integer
-    ``N_EWL = N2 - N5`` essentially trivial to resolve: one MW
-    sample is enough at any reasonable noise level.
-    """
+    """Extra-wide-lane phase difference in cycles, including range and ionosphere."""
     return np.asarray(phi2_cycles) - np.asarray(phi5_cycles)
 
 
@@ -485,35 +481,53 @@ def melbourne_wubbena_ewl(
     f5: float = F5,
 ) -> np.ndarray:
     """L2/L5 Melbourne-Wuebbena combination in EWL cycles."""
-    lam2 = _C / f2
-    lam5 = _C / f5
-    phi_diff = np.asarray(phi2_cycles) - np.asarray(phi5_cycles)
-    code_term = (
-        (f2 - f5) / (f2 + f5)
-        * (np.asarray(p2_m) / lam2 + np.asarray(p5_m) / lam5)
-    )
-    return phi_diff - code_term
+    mw = melbourne_wubbena(phi2_cycles, phi5_cycles, p2_m, p5_m, f1=f2, f2=f5)
+    return mw / _lane_wavelength(f2, f5)
 
 
 def resolve_extra_wide_lane(
     mw_ewl_cycles: np.ndarray,
     *,
     threshold_cycles: float = 0.25,
-) -> dict[str, np.ndarray]:
+) -> dict:
     """Round the EWL MW combination to integer N_EWL and validate.
 
-    Returns dict with ``N_EWL`` (int array), ``fixed_mask``, and
-    ``fraction_fixed``. SVs whose |float - round| exceeds
-    ``threshold_cycles`` are flagged as not-fixed.
+    Returns ``N_EWL`` (rounded even when rejected), ``fixed_mask``, and
+    ``fraction_fixed``. Finite residuals up to ``threshold_cycles`` pass.
     """
-    mw = np.asarray(mw_ewl_cycles, dtype=float)
-    n_ewl = np.round(np.where(np.isnan(mw), 0.0, mw)).astype(int)
-    fixed = np.isfinite(mw) & (np.abs(mw - n_ewl) <= threshold_cycles)
+    _threshold(threshold_cycles)
+    n_ewl, distance = _nearest(mw_ewl_cycles)
+    fixed = distance <= threshold_cycles
     return {
         "N_EWL": n_ewl,
         "fixed_mask": fixed,
         "fraction_fixed": float(np.mean(fixed)) if fixed.size else 0.0,
     }
+
+
+@lru_cache(maxsize=64)
+def _tcar_weights(
+    f1: float, f2: float, f5: float, sigma_code: float, sigma_phase: float,
+) -> tuple[np.ndarray, float]:
+    """Coefficients and formal uncertainty of N1 given the two lane integers."""
+    if not all(0 < x < math.inf for x in (sigma_code, sigma_phase)):
+        raise ValueError("code and phase standard deviations must be finite and positive")
+    _lane_wavelength(f1, f2)
+    _lane_wavelength(f2, f5)
+    _lane_wavelength(f1, f5)
+    frequencies = np.array((f1, f2, f5))
+    iono = (f1 / frequencies) ** 2
+    # Unknowns are common range, ionospheric delay on carrier 1 and N1.
+    # Add back the lane integers to put all phase rows on the same ambiguity.
+    design = np.ones((6, 3))
+    design[:3, 1], design[:3, 2] = iono, 0.0
+    design[3:, 1], design[3:, 2] = -iono, _C / frequencies
+    noise = np.repeat([sigma_code, sigma_phase], 3)
+    whitened = design / noise[:, None]
+    if np.linalg.matrix_rank(whitened) < 3:
+        raise ValueError("carrier frequencies or noise scales make the model singular")
+    row = np.linalg.pinv(whitened)[2]
+    return row / noise, float(np.linalg.norm(row))
 
 
 def tcar_resolve(
@@ -529,48 +543,103 @@ def tcar_resolve(
     f5: float = F5,
     threshold_ewl: float = 0.25,
     threshold_wl: float = 0.25,
-) -> dict[str, np.ndarray]:
-    """Three-Carrier Ambiguity Resolution (Forssell / Vollath 1997).
+    threshold_l1: float = 0.25,
+    axis: int | None = None,
+    sigma_code_m: float = 0.3,
+    sigma_phase_m: float = 0.003,
+    min_likelihood_ratio: float = 100.0,
+) -> dict:
+    """Resolve three phase ambiguities by a cascade of integer estimates.
 
-    Cascade:
+    Supply matching phase (cycles) and code (meters) arrays with consistent
+    hardware bias corrections for each carrier (Hz). By default process
+    each sample independently. Set ``axis`` to the time dimension to
+    average complete samples over one continuous arc per satellite.
+    Split at cycle slips before averaging. Range and ionosphere may vary.
 
-    1. EWL (L2-L5) via MW: ~5.86 m wavelength, single-epoch fix.
-    2. WL (L1-L2) via MW: ~0.86 m wavelength.
-    3. NL bootstrap to recover N_L1, N_L2, N_L5 integer triples.
+    Melbourne-Wuebbena yields N2 - N5 and N1 - N2. After rounding those
+    differences, weighted least squares estimates N1 alongside the common
+    range and first-order ionospheric delay. Each rounding residual must
+    pass its corresponding threshold in cycles. The result contains
+    ``N_EWL``, ``N_WL`` and their stage masks, then ``N_L1``, ``N_L2``,
+    ``N_L5`` (zero when rejected), ``fixed_mask`` and ``fraction_fixed``.
 
-    Returns dict with all three integer ambiguity vectors plus
-    per-stage and combined fixed masks.
+    ``float_N_L1``, ``sigma_N_L1`` (cycles) and ``log_likelihood_ratio``
+    are conditional on correct lane differences. The latter compares the
+    nearest and next nearest N1 integers. Both the formal sigma and the
+    likelihood assume independent, unbiased Gaussian measurements with
+    the stated meter standard deviations and ``n_samples`` complete epochs.
+
+    The default ``min_likelihood_ratio=100`` rejects weakly separated
+    integers. At the default noise levels one GPS epoch leaves about 2.7
+    cycles uncertainty in N1, so an arc of observations is needed to pass.
+    Set ``min_likelihood_ratio=1`` for residual-only acceptance, e.g. in
+    noise-free simulations. Neither rule guards against a wrong lane
+    integer, slips or unmodeled biases.
     """
-    mw_ewl = melbourne_wubbena_ewl(phi2_cycles, phi5_cycles, p2_m, p5_m, f2=f2, f5=f5)
-    ewl = resolve_extra_wide_lane(mw_ewl, threshold_cycles=threshold_ewl)
-    n_ewl = ewl["N_EWL"]
-    fixed_ewl = ewl["fixed_mask"]
+    for threshold in (threshold_ewl, threshold_wl, threshold_l1):
+        _threshold(threshold)
+    if not math.isfinite(min_likelihood_ratio) or min_likelihood_ratio < 1:
+        raise ValueError("min_likelihood_ratio must be finite and at least 1")
+    weights, sigma = _tcar_weights(f1, f2, f5, sigma_code_m, sigma_phase_m)
+    values = [
+        np.asarray(value, dtype=float)
+        for value in (phi1_cycles, phi2_cycles, phi5_cycles, p1_m, p2_m, p5_m)
+    ]
+    valid = np.isfinite(values[0])
+    for value in values[1:]:
+        if value.shape != valid.shape:
+            raise ValueError("three-frequency phase and code must have matching shapes")
+        valid &= np.isfinite(value)
 
-    # melbourne_wubbena() in this module returns meters; convert to WL
-    # cycles by dividing by LAMBDA_WL before rounding.
-    mw_wl_m = melbourne_wubbena(phi1_cycles, phi2_cycles, p1_m, p2_m)
-    mw_wl_cycles = mw_wl_m / LAMBDA_WL
-    n_wl = np.round(np.where(np.isnan(mw_wl_cycles), 0.0, mw_wl_cycles)).astype(int)
-    fixed_wl = np.isfinite(mw_wl_cycles) & (np.abs(mw_wl_cycles - n_wl) <= threshold_wl)
+    if axis is None:
+        count = valid.astype(np.int64)
+    else:
+        if not isinstance(axis, (int, np.integer)) or not -valid.ndim <= axis < valid.ndim:
+            raise ValueError("axis must identify the time dimension")
+        count = np.sum(valid, axis=axis)
+        divisor = np.where(count > 0, count, np.nan)
+        values = [np.sum(v, axis=axis, where=valid) / divisor for v in values]
+    l1, l2, l5, p1, p2, p5 = values
 
-    nl = narrow_lane_phase(phi1_cycles, phi2_cycles)
-    n_nl = np.round(np.where(np.isnan(nl), 0.0, nl)).astype(int)
-    # { N1 - N2 = N_WL,  N1 + N2 = N_NL } -> N1 = (N_NL + N_WL)/2
-    n_l1 = (n_nl + n_wl) // 2
-    n_l2 = n_l1 - n_wl
-    n_l5 = n_l2 - n_ewl
+    ewl = melbourne_wubbena_ewl(l2, l5, p2, p5, f2=f2, f5=f5)
+    wl = melbourne_wubbena(l1, l2, p1, p2, f1=f1, f2=f2) / _lane_wavelength(f1, f2)
+    n_ewl, ewl_distance = _nearest(ewl)
+    n_wl, wl_distance = _nearest(wl)
+    fixed_ewl = ewl_distance <= threshold_ewl
+    fixed_wl = wl_distance <= threshold_wl
 
-    fixed = fixed_ewl & fixed_wl
+    # Center all six observations on P1 before applying the weights.
+    # This removes the ~23,000 km common offset before summing in cycles.
+    with np.errstate(invalid="ignore", over="ignore"):
+        float_l1 = (
+            weights[1] * (p2 - p1)
+            + weights[2] * (p5 - p1)
+            + weights[3] * (l1 * (_C / f1) - p1)
+            + weights[4] * ((l2 + n_wl) * (_C / f2) - p1)
+            + weights[5] * ((l5 + n_wl + n_ewl) * (_C / f5) - p1)
+        )
+    n1, l1_distance = _nearest(float_l1)
+    formal_sigma = sigma / np.sqrt(np.where(count > 0, count, np.nan))
+    separation = (0.5 - l1_distance) / formal_sigma**2
+    fixed = (
+        fixed_ewl & fixed_wl & (l1_distance <= threshold_l1)
+        & (separation >= math.log(min_likelihood_ratio))
+    )
     return {
         "N_EWL": n_ewl,
         "N_WL": n_wl,
-        "N_L1": n_l1,
-        "N_L2": n_l2,
-        "N_L5": n_l5,
+        "N_L1": np.where(fixed, n1, 0),
+        "N_L2": np.where(fixed, n1 - n_wl, 0),
+        "N_L5": np.where(fixed, n1 - n_wl - n_ewl, 0),
         "fixed_mask_ewl": fixed_ewl,
         "fixed_mask_wl": fixed_wl,
         "fixed_mask": fixed,
         "fraction_fixed": float(np.mean(fixed)) if fixed.size else 0.0,
+        "n_samples": count,
+        "float_N_L1": float_l1,
+        "sigma_N_L1": formal_sigma,
+        "log_likelihood_ratio": separation,
     }
 
 
