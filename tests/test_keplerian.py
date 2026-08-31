@@ -235,3 +235,28 @@ def test_sparse_mask_aligns_independently_transposed_orbit_fields():
         keplerian2ecef(per_satellite), keplerian2ecef(reference_grid), strict=True
     ):
         xr.testing.assert_identical(actual, reference)
+
+
+@pytest.mark.parametrize("records", [True, False])
+@pytest.mark.parametrize(
+    ("path", "sv", "field", "propagate"),
+    [
+        ("demo.10n", "G13", "sqrtA", rp.broadcast_state),
+        ("p1462100.18g", "R22", "X", rp.glonass_state),
+    ],
+)
+def test_shared_scalar_template_broadcasts_over_orbit_axes(records, path, sv, field, propagate):
+    nav = rp.rinexnav(fixture(path), records=records)
+    if records:
+        first = np.flatnonzero(nav.sv.values == sv)[0]
+        nav = nav.isel(record=[first, first])
+    else:
+        nav = nav.sel(sv=[sv]).dropna("time", how="all").isel(time=[0, 0])
+    shared = nav.assign({field: float(nav[field].values.flat[0])})
+    for expected, actual in zip(keplerian2ecef(nav), keplerian2ecef(shared), strict=True):
+        xr.testing.assert_identical(expected, actual)
+    state = propagate(nav, sv, nav.time.values)
+    assert state["valid"].all()
+    result = propagate(shared, sv, nav.time.values)
+    for key in state:
+        np.testing.assert_array_equal(result[key], state[key])

@@ -92,6 +92,27 @@ def _physical_prns(labels: np.ndarray) -> np.ndarray:
     return labels.astype("U3", copy=False)
 
 
+def _nav_field(nav: xr.Dataset, name: str) -> xr.Variable:
+    """Broadcast a shared scalar or vector across the epoch and satellite axes."""
+    field = nav.variables[name]
+    if field.ndim < len(nav.sizes):
+        sizes = dict(field.sizes)
+        for coord in ("time", "sv"):
+            if coord in nav.coords:
+                sizes.update(nav.variables[coord].sizes)
+        if len(sizes) > field.ndim:
+            return field.set_dims(sizes)
+    return field
+
+
+def _labelled_field(nav: xr.Dataset, name: str) -> xr.DataArray:
+    """Also attach auxiliary coordinates on any newly broadcast dimensions."""
+    field = _nav_field(nav, name)
+    if field is not nav.variables[name]:
+        return nav.assign({name: field})[name]
+    return nav[name]
+
+
 class _NavRows:
     """Gather populated NAV cells and coordinates by dimension name."""
 
@@ -140,7 +161,7 @@ class _OrbitRows(_NavRows):
     """
 
     def __init__(self, nav: xr.Dataset, *, gps_only: bool = False) -> None:
-        template = nav.variables["sqrtA"]
+        template = _nav_field(nav, "sqrtA")
         roots = template.values
         eccentricity = nav.variables["Eccentricity"]
         if eccentricity.dims != template.dims:
@@ -363,9 +384,9 @@ def keplerian2ecef(
 
         return empty("X"), empty("Y"), empty("Z")
     if systems.issubset({"R", "S"}) and "X" in sv:
-        return sv["X"], sv["Y"], sv["Z"]
+        return _labelled_field(sv, "X"), _labelled_field(sv, "Y"), _labelled_field(sv, "Z")
 
-    template = sv["sqrtA"]
+    template = _labelled_field(sv, "sqrtA")
     rows = _OrbitRows(sv)
     ref, toe = rows.reference()
     tk = (rows.toc - ref) / np.timedelta64(1, "s")
@@ -392,7 +413,7 @@ def keplerian2ecef(
 
     def component(name: str, values: np.ndarray) -> xr.DataArray:
         if name in sv:
-            data = sv[name].transpose(*template.dims).values.astype(float, copy=True)
+            data = _nav_field(sv, name).transpose(*template.dims).values.astype(float, copy=True)
         else:
             data = np.full(template.shape, np.nan)
         if rows.size:

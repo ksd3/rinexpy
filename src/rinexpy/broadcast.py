@@ -18,7 +18,7 @@ from numpy.typing import ArrayLike
 from ._glonass_orbit import EARTH_RADIUS_M, MAX_AGE_S, FdmaOrbit
 from ._nav import glonass_frame_offset, utc_week_seconds
 from .gpstime import _datetime_ns, utc_to_gpst
-from .keplerian import _GPS_GM, _ORBIT_FIELDS, _WEEK_S, _NavRows, _OrbitRows, _position
+from .keplerian import _GPS_GM, _ORBIT_FIELDS, _WEEK_S, _nav_field, _NavRows, _OrbitRows, _position
 
 _CLOCK_FIELDS = ("SVclockBias", "SVclockDrift", "SVclockDriftRate")
 _RELATIVITY = -2.0 * np.sqrt(_GPS_GM) / (299_792_458.0**2)
@@ -539,14 +539,7 @@ class GlonassEphemeris(_Ephemeris):
         )
         if "X" not in nav:
             return
-        template = nav.variables["X"]
-        if template.ndim < len(nav.dims):
-            # A scalar or single-axis component can be shared by several rows.
-            sizes = dict(template.sizes)
-            for coord in ("time", "sv"):
-                if coord in nav.coords:
-                    sizes.update(nav.variables[coord].sizes)
-            template = template.set_dims(sizes)
+        template = _nav_field(nav, "X")
         rows = _NavRows(nav, template, np.isfinite(template.values), "R")
         if not rows.size:
             return
