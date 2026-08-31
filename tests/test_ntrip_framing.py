@@ -127,3 +127,67 @@ def test_reject_malformed_or_non_data_responses(caster, bad):
 def test_stream_stops_after_explicit_response_length(caster):
     head = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n"
     assert caster(head + b"abmore", stream=True, fragment=100) == b"ab"
+
+
+_CHUNKED = b"HTTP/1.1 200 OK\r\ntRaNsFeR-EnCoDiNg: Chunked\r\n\r\n"
+
+
+@pytest.mark.parametrize("fragment", [1, 4, 17, 8192])
+def test_chunked_stream_with_embedded_delimiters_and_trailers(caster, fragment):
+    binary = b"\xd3a\r\n\r\nb\r\n0\r\n"
+    chunks = b"2;note=one\r\n" + binary[:2] + b"\r\nA\r\n" + binary[2:]
+    chunks += b"\r\n0\r\nX-Count: two\r\n\r\n"
+    assert caster(_CHUNKED + chunks, stream=True, fragment=fragment) == binary
+
+
+def test_chunked_table_and_unframed_legacy_table(caster):
+    row = b"STR;A;Zurich\r\nENDSOURCETABLE\r\n"
+    body = b"".join(b"1\r\n" + bytes([c]) + b"\r\n" for c in row)
+    expected = caster(b"SOURCETABLE 200 OK\r\n" + row)
+    assert expected[0]["identifier"] == "Zurich"
+    assert caster(_CHUNKED + body + b"0\r\n\r\n") == expected
+    with pytest.raises(ConnectionError):
+        caster(_CHUNKED + body)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"",
+        b"0\r\n",
+        b"-1\r\n",
+        b"1_1\r\n",
+        b"3\r\na",
+        b"1\r\nab\r\n",
+        b"1\nX\r\n0\r\n\r\n",
+        b"0\r\nInvalid\r\n\r\n",
+        b"FFFFFFFFFFFFFFFFF\r\n",
+        b"1;" + b"x" * 8300,
+    ],
+)
+def test_chunked_eof_and_malformed_framing(caster, body):
+    with pytest.raises(ConnectionError):
+        caster(_CHUNKED + body, stream=True, fragment=4096)
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        b"Content-Length: 0\r\nTransfer-Encoding: chunked",
+        b"Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked",
+        b"Transfer-Encoding: gzip, chunked",
+        b"Content-Encoding: deflate",
+    ],
+)
+def test_ambiguous_or_unsupported_coding(caster, headers):
+    with pytest.raises(ConnectionError):
+        caster(b"HTTP/1.1 200 OK\r\n" + headers + b"\r\n\r\n", stream=True)
+
+
+def test_huge_chunk_does_not_delay_or_preallocate_payload():
+    from rinexpy._ntrip_response import CasterResponse
+
+    wire = CasterResponse()
+    assert wire.feed(_CHUNKED + b"FFFFFFFFFF\r\n\xd3") == b"\xd3"
+    assert wire.feed(b"\x00\x01") == b"\x00\x01"
+    assert not wire.done

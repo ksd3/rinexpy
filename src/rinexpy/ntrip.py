@@ -81,28 +81,22 @@ def fetch_sourcetable(
     ).encode("ascii")
     try:
         sock.sendall(request)
-        chunks: list[bytes] = []
-        while True:
+        response = CasterResponse(catalogue=True)
+        body = bytearray()
+        while not response.done:
             chunk = sock.recv(4096)
             if not chunk:
+                response.finish()
                 break
-            chunks.append(chunk)
+            body.extend(response.feed(chunk))
     finally:
         sock.close()
 
-    return _checked_sourcetable(b"".join(chunks))
+    return _checked_sourcetable(body)
 
 
-def _checked_sourcetable(response: bytes) -> list[dict]:
+def _checked_sourcetable(body: bytes | bytearray) -> list[dict]:
     """Distinguish an empty but complete table from a failed connection."""
-    first, _, body = response.partition(b"\n")
-    status = first.split(maxsplit=2)
-    if (
-        len(status) < 2
-        or status[0] not in (b"SOURCETABLE", b"HTTP/1.0", b"HTTP/1.1")
-        or status[1] != b"200"
-    ):
-        raise ConnectionError(f"NTRIP caster rejected sourcetable request: {first[:80]!r}")
     if b"ENDSOURCETABLE" not in body.splitlines():
         raise ConnectionError("incomplete NTRIP response, missing ENDSOURCETABLE")
     return _parse_sourcetable(body.decode("utf-8", errors="replace"))
@@ -179,7 +173,9 @@ def stream(
     Yields
     ------
     bytes
-        Raw bytes off the socket. Feed straight into
+        Binary data after removing ICY or HTTP response framing and
+        decoding chunked transfer coding. A socket read may provide
+        part of an RTCM message or several messages. Feed into
         :func:`rinexpy.rtcm3.iter_messages` after wrapping in a
         ``BytesIO`` (or a generator-to-stream adapter).
 
@@ -244,7 +240,14 @@ async def afetch_sourcetable(
         ).encode("ascii")
         writer.write(request)
         await writer.drain()
-        body = await asyncio.wait_for(reader.read(), timeout=timeout)
+        response = CasterResponse(catalogue=True)
+        body = bytearray()
+        while not response.done:
+            chunk = await asyncio.wait_for(reader.read(4096), timeout=timeout)
+            if not chunk:
+                response.finish()
+                break
+            body.extend(response.feed(chunk))
     finally:
         writer.close()
         try:
