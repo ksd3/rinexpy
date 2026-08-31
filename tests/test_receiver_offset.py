@@ -62,3 +62,32 @@ def test_ppp_removes_two_independent_antenna_range_offsets(calibrated):
     uncorrected = ppp_solve(obs, sp3, clk, **kwargs)
     assert np.linalg.norm(marker - uncorrected["position"]) > 1
     np.testing.assert_allclose(actual["position"], expected["position"], rtol=0, atol=2e-6)
+
+
+def test_ppp_combines_only_matching_antenna_grids():
+    from rinexpy.antex import _pcv_array
+    from rinexpy.ppp import _combined_receiver_pcv, _iono_free_code
+
+    def pattern(offset):
+        return {
+            "zenith_deg": np.array([0.0, 30.0, 80.0]),
+            "azimuth_deg": np.array([0.0, 120.0, 240.0, 360.0]),
+            "pcv": np.arange(12.0).reshape(4, 3) + offset,
+            "noazi": np.array([0.0, 5.0, 3.0]) - offset,
+        }
+
+    bands = {"G01": pattern(4), "G02": pattern(-3)}
+    model = {"frequencies": bands}
+    az = np.array([-10.0, 7.0, 197.3, 360.0, np.nan, 20, 0])
+    el = np.array([7.0, 10.0, 70, 90, 35, -1, np.nan])
+    combined = _combined_receiver_pcv(model)
+    assert combined is not None
+    expected = _iono_free_code(*(_pcv_array(model, name, az, el) for name in bands))
+    np.testing.assert_allclose(_pcv_array(combined, "IF", az, el), expected, atol=1e-15)
+    bands["G02"]["zenith_deg"][2] = 90.0
+    assert _combined_receiver_pcv(model) is None
+    bands["G02"]["zenith_deg"][2] = 80.0
+    del bands["G02"]["noazi"]
+    assert _combined_receiver_pcv(model) is None
+    del bands["G02"]
+    assert _combined_receiver_pcv(model) is None

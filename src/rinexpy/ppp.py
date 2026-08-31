@@ -120,6 +120,33 @@ def _iono_free_phase(phi1_m: np.ndarray, phi2_m: np.ndarray) -> np.ndarray:
     return _ALPHA_IF * phi1_m - _BETA_IF * phi2_m
 
 
+def _combined_receiver_pcv(antenna: dict[str, Any]) -> dict[str, Any] | None:
+    """Combine L1/L2 patterns before interpolation when their grids coincide.
+
+    Both the bilinear interpolation and the ionosphere-free combination
+    are linear in the pattern. Never assume shared axes in custom entries.
+    """
+    freqs = antenna.get("frequencies", {})
+    first = freqs.get("G01")
+    second = freqs.get("G02")
+    if not first or not second:
+        return None
+    common = {}
+    for key in ("zenith_deg", "azimuth_deg"):
+        if not np.array_equal(first.get(key), second.get(key)):
+            return None
+        if key in first:
+            common[key] = first[key]
+    for key in ("noazi", "pcv"):
+        a, b = first.get(key), second.get(key)
+        if a is None and b is None:
+            continue
+        if a is None or b is None or np.shape(a) != np.shape(b):
+            return None
+        common[key] = _iono_free_code(np.asarray(a, dtype=float), np.asarray(b, dtype=float))
+    return {"frequencies": {"IF": common}}
+
+
 _PRODUCT_BLOCK = 1024
 _EMPTY_DELAY = np.empty(0)
 _EMPTY_INDEX = np.empty(0, dtype=np.int32)
@@ -708,6 +735,7 @@ def ppp_solve(
                 receiver_offset_enu(obs, antenna, "G01"),
                 receiver_offset_enu(obs, antenna, "G02"),
             )
+    combined_pcv = _combined_receiver_pcv(antenna) if antenna is not None else None
     satellites = None
     if satellite_antennas is not None:
         satellites = _satellite_grid(satellite_antennas, times, gps_svs)
@@ -802,10 +830,13 @@ def ppp_solve(
             pr_if += projection
             ph_if += projection
         if antenna is not None:
-            pcv = _iono_free_code(
-                _pcv_array(antenna, "G01", azi_deg, elev_deg),
-                _pcv_array(antenna, "G02", azi_deg, elev_deg),
-            )
+            if combined_pcv is not None:
+                pcv = _pcv_array(combined_pcv, "IF", azi_deg, elev_deg)
+            else:
+                pcv = _iono_free_code(
+                    _pcv_array(antenna, "G01", azi_deg, elev_deg),
+                    _pcv_array(antenna, "G02", azi_deg, elev_deg),
+                )
             pr_if -= pcv
             ph_if -= pcv
 
