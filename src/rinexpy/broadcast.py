@@ -16,11 +16,10 @@ import xarray as xr
 from numpy.typing import ArrayLike
 
 from ._glonass_orbit import EARTH_RADIUS_M, MAX_AGE_S, FdmaOrbit
-from ._nav import glonass_frame_offset, utc_week_seconds
+from ._nav import CLOCK_FIELDS, KEPLERIAN_FIELDS, glonass_frame_offset, utc_week_seconds
 from .gpstime import _datetime_ns, utc_to_gpst
-from .keplerian import _GPS_GM, _ORBIT_FIELDS, _WEEK_S, _nav_field, _NavRows, _OrbitRows, _position
+from .keplerian import _GPS_GM, _WEEK_S, _nav_field, _NavRows, _OrbitRows, _position
 
-_CLOCK_FIELDS = ("SVclockBias", "SVclockDrift", "SVclockDriftRate")
 _RELATIVITY = -2.0 * np.sqrt(_GPS_GM) / (299_792_458.0**2)
 _Selection = Literal["nearest", "available"]
 _GPSMessage = Literal["LNAV", "CNAV", "CNV2"]
@@ -318,7 +317,7 @@ class BroadcastEphemeris(_Ephemeris):
             raise ValueError("GPS message_type must be 'LNAV', 'CNAV' or 'CNV2'")
         self._message_type = message_type
         super().__init__("GPS")
-        if not all(name in nav.variables for name in (*_ORBIT_FIELDS, *_CLOCK_FIELDS)):
+        if not all(name in nav.variables for name in (*KEPLERIAN_FIELDS, *CLOCK_FIELDS)):
             return
         rows = _OrbitRows(nav, gps_only=True)
         if not rows.size:
@@ -335,7 +334,7 @@ class BroadcastEphemeris(_Ephemeris):
         self._toc = rows.toc
         reference, self._toe = rows.reference()
         self._orbit = rows.elements()
-        self._clock = tuple(rows.get(name).astype(float, copy=False) for name in _CLOCK_FIELDS)
+        self._clock = tuple(rows.get(name).astype(float, copy=False) for name in CLOCK_FIELDS)
         self._tgd = rows.get("TGD", np.nan)
         health = rows.get("health", np.nan)
         if message_type == "CNAV":

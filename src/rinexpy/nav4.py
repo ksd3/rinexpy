@@ -546,7 +546,8 @@ def rinexnav4(
         units. The ``PCX``, ``PCY`` and ``PCZ`` phase-center offsets are in
         metres in the manufacturer frame. NavIC L1NV retains the reference
         signal flag (``RSF``) and its corresponding group delays. The clock
-        epoch is in ``time``. Blank FDMA and modern fields remain NaN. Unknown layouts
+        epoch is in ``time``. Blank FDMA and modern fields remain NaN, as
+        do missing orbit and clock inputs for legacy messages. Unknown layouts
         are logged and skipped. Use :func:`load_nav4` for their raw data
         and for STO, EOP and ION system messages.
 

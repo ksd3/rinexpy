@@ -20,6 +20,27 @@ log = logging.getLogger(__name__)
 # Duplicate suffixes are generated only on dense axes and start at one.
 NAV_LABEL = re.compile(r"([A-Z][0-9]{2})(?:_([1-9][0-9]*))?")
 
+# Keep the model inputs shared with propagation. A missing coefficient
+# and an actual zero transmit very different information.
+CLOCK_FIELDS = ("SVclockBias", "SVclockDrift", "SVclockDriftRate")
+KEPLERIAN_FIELDS = (
+    "sqrtA",
+    "Eccentricity",
+    "DeltaN",
+    "M0",
+    "omega",
+    "Cuc",
+    "Cus",
+    "Cic",
+    "Cis",
+    "Crc",
+    "Crs",
+    "Io",
+    "IDOT",
+    "Omega0",
+    "OmegaDot",
+)
+
 # RINEX reports these GLONASS and SBAS components in km, km/s and km/s².
 KM_FIELDS = frozenset({"X", "Y", "Z", "dX", "dY", "dZ", "dX2", "dY2", "dZ2"})
 
@@ -145,8 +166,8 @@ class NavBatch:
             raw[(raw == b"") | (raw == b" " * 19)] = b"nan"
             return raw.astype(float)
 
-        # NAV 3 fills required cells with zero. Preserve an unknown
-        # GLONASS status or health flag as NaN, distinct from a zero bitmask.
+        # Preserve unknown orbit, clock and health parameters as NaN,
+        # distinct from measured zeroes. Retain legacy auxiliary defaults.
         blanks = np.array([b"nan" if f in self.nullable else b"0" for f in self.fields])
         np.copyto(raw, blanks, where=raw == b" " * 19)
         defaults = np.array(

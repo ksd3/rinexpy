@@ -67,9 +67,9 @@ def _blocks(ds: xr.Dataset, version: float) -> Iterator[str]:
     else:
         present = np.ones(shape, dtype=bool)
 
-    # Resolve each xarray variable and field layout once. Missing ordinary
-    # values have historically defaulted to zero. Leave spare cells and
-    # unknown GLONASS extension fields blank.
+    # Resolve each xarray variable and field layout once. Keep absent
+    # orbit, clock and status inputs blank. Legacy auxiliary fields
+    # retain their historical zero defaults.
     source_version = float(ds.attrs.get("version", 3.04))
     layouts = {}
     zero = np.broadcast_to(0.0, shape)

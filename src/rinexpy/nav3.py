@@ -17,7 +17,16 @@ import numpy as np
 import xarray as xr
 
 from ._io import opener
-from ._nav import NavBatch, nav_blocks, nav_dataset, nav_times, pack_nav
+from ._nav import (
+    CLOCK_FIELDS,
+    KEPLERIAN_FIELDS,
+    KM_FIELDS,
+    NavBatch,
+    nav_blocks,
+    nav_dataset,
+    nav_times,
+    pack_nav,
+)
 from ._time import normalize_tlim, parse_nav3_epoch
 from ._types import FileLike, TimeLimit
 from .headers import navheader3
@@ -243,13 +252,30 @@ def _system_fields(system: str, version: float) -> list[str]:
     return fields
 
 
+_NULLABLE = frozenset(
+    {
+        *CLOCK_FIELDS,
+        *KEPLERIAN_FIELDS,
+        *KM_FIELDS,
+        "SVrelFreqBias",
+        "Toe",
+        "GPSWeek",
+        "GALWeek",
+        "BDTWeek",
+        "IRNWeek",
+        "health",
+        "SatH1",
+        "TransTime",
+        "MessageFrameTime",
+        "TGD",
+    }
+)
+
+
 def _nullable_fields(system: str) -> frozenset[str]:
-    # In FDMA even a single missing coordinate or velocity silently
-    # interpreted as zero would change the integrated orbit. Likewise
-    # health, group delays and frame times can legitimately be zero.
     if system == "R":
         return frozenset(_system_fields("R", 3.05))
-    return frozenset({"health", "SatH1", "TransTime", "MessageFrameTime", "TGD"})
+    return _NULLABLE
 
 
 def rinexnav3(
@@ -293,13 +319,16 @@ def rinexnav3(
 
     Notes
     -----
-    Missing trailing fields (e.g. a missing GPS ``FitIntvl``) are interpreted
-    as zero, per the RINEX 3.04 spec.
+    Missing or malformed orbit elements, reference epochs, Cartesian
+    states and clock coefficients remain NaN. This prevents a blank
+    coefficient from being used as an actual zero in orbit propagation.
+    The same applies to health, transmission time and ``TGD``. Numeric
+    unknown codes are retained verbatim. Missing optional trailing fields
+    such as GPS ``FitIntvl`` retain the historical zero default.
 
     RINEX 3.05 adds GLONASS ``StatusFlags``, ``DeltaTauN`` (seconds),
     ``URAI`` and ``HealthFlags``. Missing or malformed GLONASS FDMA fields
-    remain NaN, as do missing health, transmission time and ``TGD`` fields
-    in other systems. Numerical unknown codes are retained verbatim.
+    remain NaN.
     """
     tlim = normalize_tlim(tlim)
     if isinstance(fn, (str, Path)):

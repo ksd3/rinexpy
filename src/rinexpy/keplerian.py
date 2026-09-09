@@ -31,7 +31,7 @@ from __future__ import annotations
 import numpy as np
 import xarray as xr
 
-from ._nav import NAV_LABEL
+from ._nav import KEPLERIAN_FIELDS, NAV_LABEL
 from .gpstime import _datetime_ns
 
 # Gravitational parameters are specific to each broadcast model, in m³/s².
@@ -44,23 +44,6 @@ _GPS_EPOCH = np.datetime64("1980-01-06", "ns")
 _WEEK_S = 604800
 _LAST_WEEK, _LAST_TOW_NS = divmod(
     np.iinfo(np.int64).max - int(_GPS_EPOCH.view(np.int64)), _WEEK_S * 1_000_000_000
-)
-_ORBIT_FIELDS = (
-    "sqrtA",
-    "Eccentricity",
-    "DeltaN",
-    "M0",
-    "omega",
-    "Cuc",
-    "Cus",
-    "Cic",
-    "Cis",
-    "Crc",
-    "Crs",
-    "Io",
-    "IDOT",
-    "Omega0",
-    "OmegaDot",
 )
 
 
@@ -174,7 +157,7 @@ class _OrbitRows(_NavRows):
             self.modern_bds = (self.system == "C") & np.isin(self.message, ("CNV1", "CNV2", "CNV3"))
 
     def elements(self) -> dict[str, np.ndarray]:
-        return {field: self.get(field).astype(float, copy=False) for field in _ORBIT_FIELDS}
+        return {field: self.get(field).astype(float, copy=False) for field in KEPLERIAN_FIELDS}
 
     def reference(self) -> tuple[np.ndarray, np.ndarray]:
         """Return absolute ephemeris epochs and seconds of the indicated week."""

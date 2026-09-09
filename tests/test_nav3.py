@@ -88,14 +88,8 @@ def test_nav3_ionospheric_corr_gal():
     assert nav.attrs["ionospheric_corr_GAL"] == approx([0.1248e03, 0.5039, 0.2377e-01])
 
 
-def test_nav3_missing_fields_zero():
-    """Empty cells within a present record should be 0, not NaN.
-
-    rinexpy diverges intentionally on truncated records: trailing fields
-    that were never emitted by the receiver default to 0 for required
-    fields and stay NaN for the purely-decorative ``spare*`` slots, so
-    this assertion only counts non-spare columns.
-    """
+def test_nav3_galileo_nonspare_fields_complete():
+    """The Galileo sample carries every field except trailing spare slots."""
     nav = rp.load(fixture("BRDC00IGS_R_20201360000_01D_MN.rnx"), use="E")
     df = nav.to_dataframe()
     non_spare = [c for c in df.columns if not c.startswith("spare")]
@@ -119,8 +113,8 @@ def test_nav3_vs_reference_nc(rfn, ncfn):
     """Compare to upstream-georinex-emitted reference NetCDF.
 
     The reference files were emitted by an older georinex that left fields
-    not present in a record as NaN; rinexpy fills required fields with 0
-    per the RINEX 3.04 spec. We therefore skip ``spare*`` and ``FitIntvl``
+    not present in a record as NaN. Some optional fields retain a legacy
+    zero default. We therefore skip ``spare*`` and ``FitIntvl``
     in the per-variable check.
     """
     pytest.importorskip("netCDF4")
@@ -185,8 +179,8 @@ def test_nav3_batch_handles_partial_blanks_and_one_bad_cell(caplog):
     bad = bad.replace(" 4.000000000000E+00\n", "      \n", 1)
     ds = rp.load(_nav_text(valid, bad))
     assert "invalid NAV numeric field" in caplog.text
-    np.testing.assert_array_equal(ds.SVclockDrift.values, [[-2, 0]])
-    np.testing.assert_array_equal(ds.M0.values, [[4, 0]])
+    np.testing.assert_array_equal(ds.SVclockDrift.values, [[-2, np.nan]])
+    np.testing.assert_array_equal(ds.M0.values, [[4, np.nan]])
     np.testing.assert_array_equal(ds.Cuc.values, [[1, 1]])
     np.testing.assert_array_equal(ds.FitIntvl.values, [[0, 0]])
     assert np.isnan(ds.spare0.values).all()
@@ -356,7 +350,7 @@ def test_nav3_invalid_cells_retry_only_their_blocks(caplog):
     rows[-1] = good.replace(f"{-2: .12E}", "?" * 19)
     nav = rp.rinexnav3(_nav_text(*rows), records=True)
     drift = np.full(len(rows), -2.0)
-    drift[[63, -1]] = 0
+    drift[[63, -1]] = np.nan
     sent = np.full(len(rows), 40.0)
     sent[64] = np.nan
     np.testing.assert_array_equal(nav.SVclockDrift, drift)
@@ -400,3 +394,50 @@ def test_incomplete_glonass_motion_does_not_invent_zeroes(version, tmp_path):
             assert np.isnan(dataset[field].item())
         assert dataset.dX2.item() == 0
         assert dataset.health.item() == 0
+
+
+@pytest.mark.parametrize("version", [3.04, 4.02])
+@pytest.mark.parametrize(
+    ("field", "line", "start"),
+    [
+        ("SVclockBias", 0, 23),
+        ("SVclockDrift", 0, 42),
+        ("SVclockDriftRate", 0, 61),
+        ("M0", 1, 61),
+        ("Toe", 3, 4),
+        ("GPSWeek", 5, 42),
+    ],
+)
+def test_missing_model_input_cannot_become_a_valid_zero(tmp_path, version, field, line, start):
+    from rinexpy.nav_writer import write_nav3
+
+    source = rp.rinexnav(fixture("demo.10n")).sel(sv=["G13"])
+    path = write_nav3(source, tmp_path / "gps.rnx")
+    good = path.read_text().split("END OF HEADER\n", 1)[1]
+    prefix = "> EPH G13 LNAV\n" if version >= 4 else ""
+    blocks = []
+    for cell in (" " * 19, "?" * 19):
+        lines = good.splitlines()
+        lines[line] = lines[line][:start] + cell + lines[line][start + 19 :]
+        blocks.append(prefix + "\n".join(lines))
+    blocks.append(prefix + good.rstrip("\n"))
+    nav = rp.rinexnav3(_nav_text(*blocks, version=version), records=True)
+    assert np.isnan(nav[field].values[:2]).all()
+    assert nav[field].values[2] == source[field].item()
+    epoch = nav.time.values[0]
+    damaged = nav.isel(record=[0, 1])
+    assert not rp.broadcast_state(damaged, "G13", epoch, healthy_only=False)["valid"]
+    intact = rp.broadcast_state(source, "G13", epoch)
+    selected = rp.broadcast_state(nav, "G13", epoch)
+    assert selected["valid"]
+    np.testing.assert_array_equal(selected["position_m"], intact["position_m"])
+    assert selected["clock_bias_s"] == intact["clock_bias_s"]
+
+
+def test_missing_orbit_column_remains_unknown_across_nav3_write(tmp_path):
+    from rinexpy.nav_writer import write_nav3
+
+    source = rp.rinexnav(fixture("demo.10n")).drop_vars(["M0", "SVclockDrift"])
+    disk = rp.rinexnav(write_nav3(source, tmp_path / "gaps.rnx"))
+    assert np.isnan(disk.M0.values).all() and np.isnan(disk.SVclockDrift.values).all()
+    assert not rp.broadcast_state(disk, "G13", disk.time.values)["valid"].any()
