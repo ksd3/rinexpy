@@ -1,10 +1,8 @@
 // MSB-first bit reader for RTCM3 / similarly-packed binary protocols.
 //
-// The Python equivalent in rinexpy.rtcm3 is _bits(buf, start_bit, n_bits):
-// it walks bit-by-bit (divmod, shift, mask, conditional sign-extend). For
-// an MSM7 frame, _bits is called O(80 * n_cells) times per epoch; on a
-// 32-SV multi-system frame that's tens of thousands of Python calls per
-// second at 10 Hz.
+// The Python equivalent in rinexpy.rtcm3 reads only bytes touched by the
+// field. The native MSM decoder uses this helper without crossing the
+// Python boundary for each observation.
 //
 // This kernel:
 //
