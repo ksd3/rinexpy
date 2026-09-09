@@ -39,6 +39,11 @@ try:
 except ImportError:
     format_obs_rows = None
 
+try:
+    from rinexpy_native import pack_obs3_rows as pack_obs3_rows
+except ImportError:
+    pack_obs3_rows = None
+
 
 # Re-export the CRINEX kernels (small stateful classes) so the in-tree
 # crinex.py decoder can use them via the canonical `_native` module.

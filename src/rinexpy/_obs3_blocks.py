@@ -1,0 +1,116 @@
+"""Read plain OBS3/4 text in blocks while retaining Python epoch semantics."""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Iterator
+from typing import IO, NamedTuple
+
+import numpy as np
+
+from . import _native
+from ._obs import ObservationRows
+
+log = logging.getLogger(__name__)
+_BLOCK_CHARS = 1 << 19
+_BATCH_CELLS = 1 << 17
+
+
+def _blocks(stream: IO[str]) -> Iterator[str]:
+    """Finish the current line and the last epoch, even in a truncated file."""
+    pending = ""
+    while text := stream.read(_BLOCK_CHARS):
+        pieces = [pending, text]
+        pending = ""
+        if not text.endswith("\n"):
+            pieces.append(stream.readline())
+        # Three count columns allow at most 999 records. Bound read-ahead
+        # even if a marker is missing. Reuse the first marker we encounter.
+        for _ in range(999):
+            line = stream.readline()
+            if not line or line.startswith(">"):
+                pending = line
+                break
+            pieces.append(line)
+        # Drop the original read before packing the joined rows.
+        text = "".join(pieces)
+        del pieces
+        yield text
+    if pending:
+        yield pending
+
+
+class BlockRows(NamedTuple):
+    """Reference to the records after an already selected epoch marker."""
+
+    block: str
+    start: int
+    n_records: int
+
+
+class Obs3Blocks:
+    """Scan for markers without materializing individual observation lines."""
+
+    def __init__(self, stream: IO[str]) -> None:
+        self._blocks = _blocks(stream)
+        self.block = ""
+        self.position = 0
+
+    def next_header(self) -> str:
+        while True:
+            # A single-byte find uses memchr even on long records. A '>'
+            # inside a comment or malformed field is never an epoch.
+            marker = self.block.find(">", self.position)
+            while marker >= 0:
+                if marker == 0 or self.block[marker - 1] == "\n":
+                    self.position = marker
+                    return self.readline()
+                marker = self.block.find(">", marker + 1)
+            self.block = next(self._blocks, "")
+            self.position = 0
+            if not self.block:
+                return ""
+
+    def readline(self) -> str:
+        """Read one marker or special event record within its block."""
+        start = self.position
+        end = self.block.find("\n", start)
+        self.position = end + 1 if end >= 0 else len(self.block)
+        return self.block[start : self.position]
+
+
+class PackedEpochs:
+    """Group selected epochs from one block and pack just the requested fields."""
+
+    def __init__(self, groups: list[ObservationRows], layouts: list[tuple[str, list[int]]]) -> None:
+        self._groups = groups
+        self._layouts = layouts
+        self._width = max(1, max((len(fields) for _, fields in layouts), default=0))
+        self._block = ""
+        self._epochs: list[tuple[int, int, int]] = []
+        self._cells = 0
+
+    def append(self, i: int, rows: BlockRows) -> None:
+        # Even a short text file can declare hundreds of missing fields.
+        # Bound padded output separately from input, allowing one full
+        # epoch (at most 999 x 999 cells) to exceed the target batch size.
+        cells = rows.n_records * self._width
+        if self._block is not rows.block or self._cells + cells > _BATCH_CELLS:
+            self.flush()
+            self._block = rows.block
+        self._epochs.append((i, rows.start, rows.n_records))
+        self._cells += cells
+
+    def flush(self) -> None:
+        if not self._epochs:
+            return
+        assert _native.pack_obs3_rows is not None
+        packed, truncated = _native.pack_obs3_rows(
+            self._block.encode("ascii"), np.asarray(self._epochs, dtype=np.int64), self._layouts
+        )
+        for index in truncated:
+            log.warning("truncated OBS3 epoch at index %d", self._epochs[index][0])
+        for group, (labels, positions, cells) in zip(self._groups, packed, strict=True):
+            group.append_packed(labels, positions, cells)
+        self._epochs.clear()
+        self._cells = 0

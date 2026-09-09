@@ -168,6 +168,30 @@ class ObservationRows:
         if len(self._lines) >= self._batch_size:
             self._flush()
 
+    def append_packed(self, labels: list[str], positions: bytes, cells: bytes) -> None:
+        """Accept one native OBS3 block with its own satellite numbering."""
+        if not labels:
+            return
+        local = np.asarray([self.satellites.setdefault(sv, len(self.satellites)) for sv in labels])
+        if not self._fields:
+            return
+        pairs = np.frombuffer(positions, dtype=np.int64).reshape(-1, 2)
+        values = self._decode_packed(np.frombuffer(cells, dtype=np.uint8), len(pairs))
+        self._batches.append((pairs[:, 0], local[pairs[:, 1]], values, self.names))
+
+    def _decode_packed(self, packed: np.ndarray, n: int) -> np.ndarray:
+        """Decode selected fixed-width fields with either optional backend."""
+        backend = _native if self._use_native else _jit
+        if not self._indicators:
+            return backend.decode_obs_values(packed, n, self._fields)
+        decoded = backend.decode_obs_batch(packed, n, self._fields)
+        if self._triples:
+            return decoded
+        # The optional kernels produce triples. Keep only the requested
+        # outputs so missing indicators don't triple the working set.
+        selected = [*range(0, self._fields * 3, 3), *self._indicators]
+        return decoded[:, selected]
+
     def _decode_numeric(self, n: int, width: int) -> np.ndarray:
         """Select signal and indicator columns from native float64 rows."""
         rows = cast(list[bytes], self._lines)
@@ -204,17 +228,7 @@ class ObservationRows:
             cells = cells.take(self._select, axis=1)
 
         if self._use_native or self._use_jit:
-            packed = cells.view(np.uint8).reshape(-1)
-            backend = _native if self._use_native else _jit
-            if not self._indicators:
-                return backend.decode_obs_values(packed, n, self._fields)
-            decoded = backend.decode_obs_batch(packed, n, self._fields)
-            if self._triples:
-                return decoded
-            # The optional kernels produce triples. Keep only the requested
-            # outputs so missing indicators don't triple the working set.
-            selected = [*range(0, self._fields * 3, 3), *self._indicators]
-            return decoded[:, selected]
+            return self._decode_packed(cells.view(np.uint8).reshape(-1), n)
 
         values = _numbers(cells)
         if not self._indicators:

@@ -7,6 +7,7 @@ using the union of the observed satellite labels.
 
 from __future__ import annotations
 
+import io
 import logging
 from collections.abc import Hashable, Iterable, Iterator, Mapping, Sequence
 from datetime import datetime, timedelta
@@ -27,6 +28,7 @@ from ._obs import (
     attach_station_attrs,
     receiver_offset,
 )
+from ._obs3_blocks import BlockRows, Obs3Blocks, PackedEpochs
 from ._time import normalize_interval, normalize_tlim, observation_bounds, parse_obs3_epoch_ns
 from ._types import FileLike, MeasSelection, SystemSelection, TimeLimit
 from .crinex import _CompactRows
@@ -156,8 +158,24 @@ def rinexobs3(
             if use_native is not False and not jit
             else None
         )
+        # Only read ahead on owned ASCII text streams. Keep caller-owned
+        # streams, compact input and older wheels on the line reader.
+        buffered = (
+            native
+            and _native.pack_obs3_rows is not None
+            and isinstance(fn, (str, Path))
+            and isinstance(f, io.TextIOWrapper)
+            and compact is None
+            and hdr["Fmax"] <= 999
+        )
         epochs = _iter_obs3_epochs(
-            f, hdr, tlim=tlim, interval=interval, verbose=verbose, compact=compact
+            f,
+            hdr,
+            tlim=tlim,
+            interval=interval,
+            verbose=verbose,
+            compact=compact,
+            buffered=buffered,
         )
         data = _assemble_obs3(
             epochs,
@@ -171,9 +189,9 @@ def rinexobs3(
     return data
 
 
-# Timestamp (ns), SV names, text or float64 rows, receiver clock (s),
+# Timestamp (ns), SV names, text or float64 rows or a block reference, receiver clock (s),
 # optional sub-nanosecond remainder (ps), epoch flag.
-_Epoch = tuple[int, list[str], Sequence[str | bytes], float | None, int | None, int]
+_Epoch = tuple[int, list[str], Sequence[str | bytes] | BlockRows, float | None, int | None, int]
 
 
 def _extra_digits(line: str) -> tuple[int, int | None]:
@@ -194,6 +212,7 @@ def _iter_obs3_epochs(
     interval: timedelta | None = None,
     verbose: bool = False,
     compact: _CompactRows | None = None,
+    buffered: bool = False,
 ) -> Iterator[_Epoch]:
     """Yield the observation records shared by the bulk and streaming readers.
 
@@ -206,8 +225,11 @@ def _iter_obs3_epochs(
     bounds = observation_bounds(tlim, resolution_ps=1)
     spacing = (interval // timedelta(microseconds=1)) * 1_000_000 if interval else 0
     last_kept: int | None = None
+    blocks = Obs3Blocks(f) if buffered else None
+    read_header = blocks.next_header if blocks else f.readline
+    read_record = blocks.readline if blocks else f.readline
     pending = ""
-    while line := pending or f.readline():
+    while line := pending or read_header():
         pending = ""
         if line[0] != ">":
             continue
@@ -225,7 +247,7 @@ def _iter_obs3_epochs(
             # layout cannot safely be decoded with the original column map.
             if flag in ("2", "3", "4", "5", "6"):
                 for _ in range(count):
-                    record = f.readline()
+                    record = read_record()
                     if not record or record[0] == ">":
                         pending = record
                         break
@@ -274,6 +296,10 @@ def _iter_obs3_epochs(
             labels, values = compact.read()
             yield t_ns, labels, values, offset, residual, int(flag)
             continue
+        if blocks is not None:
+            rows = BlockRows(blocks.block, blocks.position, count)
+            yield t_ns, [], rows, offset, residual, int(flag)
+            continue
 
         svs: list[str] = []
         raws: list[str] = []
@@ -300,6 +326,7 @@ def _assemble_obs3(
 ) -> xr.Dataset:
     """Assemble a whole file or a chunk of selected epochs."""
     systems: dict[str, ObservationRows] = {}
+    layouts: list[tuple[str, list[int]]] = []
     declared_by: dict[str, str] = {}
     measurements: list[str] = []
     lli: list[str] = []
@@ -307,6 +334,7 @@ def _assemble_obs3(
     for system, labels in sorted(hdr["fields"].items()):
         mask = hdr["fields_ind"][system]
         indices = np.flatnonzero(mask[::3]) if isinstance(mask, np.ndarray) else range(len(labels))
+        layouts.append((system, [int(j) for j in indices]))
         indicators: dict[str, int] = {}
         measurements.extend(labels)
         if useindicators:
@@ -334,13 +362,21 @@ def _assemble_obs3(
     offsets = []
     residuals = []
     flags = []
+    packed = None
     for i, (t_ns, svs, raws, offset, residual, flag) in enumerate(epochs):
         times.append(t_ns)
         offsets.append(offset)
         residuals.append(residual)
         flags.append(flag)
+        if isinstance(raws, BlockRows):
+            if packed is None:
+                packed = PackedEpochs(list(systems.values()), layouts)
+            packed.append(i, raws)
+            continue
         for sv, raw in zip(svs, raws):
             systems[sv[0]].append(i, sv, raw)
+    if packed is not None:
+        packed.flush()
     data = assemble_observations(
         list(systems.values()), times, measurements + lli + ssi, systems=declared_by
     )

@@ -91,6 +91,13 @@ else:
     __all__.append("format_obs_rows")
 
 try:
+    from ._ext import pack_obs3_rows as pack_obs3_rows
+except ImportError:
+    pass
+else:
+    __all__.append("pack_obs3_rows")
+
+try:
     from ._ext import interpolate_ionex as interpolate_ionex
 except ImportError:
     pass

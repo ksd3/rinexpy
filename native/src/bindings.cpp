@@ -8,6 +8,7 @@
 #include "crinex_sv_decoder.hpp"
 #include "decode_obs_batch.hpp"
 #include "format_obs_rows.hpp"
+#include "pack_obs3.hpp"
 #include "gpt2w_eval.hpp"
 #include "hatch_filter.hpp"
 #include "ionex_interpolation.hpp"
@@ -26,7 +27,9 @@
 
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
+#include <nanobind/stl/pair.h>
 #include <nanobind/stl/tuple.h>
+#include <nanobind/stl/vector.h>
 
 #include <cmath>
 #include <cstdint>
@@ -84,6 +87,33 @@ decode_obs_batch_py(BytesArray flat, std::size_t n_lines, std::size_t n_obs) {
 }  // namespace
 
 namespace {
+
+nb::tuple pack_obs3_rows_py(
+    nb::bytes block,
+    nb::ndarray<const std::int64_t, nb::ndim<2>, nb::c_contig, nb::device::cpu> epochs,
+    const std::vector<rinexpy_native::Obs3Layout>& layouts) {
+    if (epochs.shape(1) != 3 ||
+        reinterpret_cast<std::uintptr_t>(epochs.data()) % alignof(std::int64_t)) {
+        throw std::invalid_argument("expected aligned epoch, byte offset, count triples");
+    }
+    const char* text = block.c_str();
+    const auto length = block.size();
+    std::vector<std::size_t> truncated;
+    std::vector<rinexpy_native::PackedObs3> packed;
+    {
+        nb::gil_scoped_release release;
+        packed = rinexpy_native::pack_obs3_rows(
+            text, length, epochs.data(), epochs.shape(0), layouts, truncated);
+    }
+    nb::list groups;
+    for (const auto& group : packed) {
+        groups.append(nb::make_tuple(
+            group.satellites,
+            nb::bytes(group.positions.data(), group.positions.size() * sizeof(std::int64_t)),
+            nb::bytes(group.cells.data(), group.cells.size())));
+    }
+    return nb::make_tuple(groups, truncated);
+}
 
 std::string format_obs_rows_py(
     nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu> values,
@@ -795,6 +825,12 @@ NB_MODULE(_ext, m) {
         nb::arg("n_lines"),
         nb::arg("n_obs"),
         "Decode fixed-width observation values into a (N, n_obs) float64 array.");
+
+    m.def(
+        "pack_obs3_rows",
+        &pack_obs3_rows_py,
+        nb::arg("block"), nb::arg("epochs").noconvert(), nb::arg("layouts"),
+        "Select and pack plain observation rows at validated epoch offsets.");
 
     m.def(
         "format_obs_rows",
