@@ -31,6 +31,7 @@ satellite, using joint measurement coverage. Pass
 from __future__ import annotations
 
 import logging
+import math
 import re
 from collections.abc import Iterable, Iterator, Mapping
 from datetime import datetime
@@ -338,14 +339,21 @@ def _aligned_products(
             yield int(k), epoch, coordinates, clocks[i]
 
 
+def _station_height(height_m: float) -> bool:
+    """Conservative guard for the ground receiver atmosphere and tide models."""
+    return -2000.0 <= height_m <= 20000.0
+
+
 def _coarse_position(
     products: Iterator[tuple[int, datetime, np.ndarray, np.ndarray]],
     code1: np.ndarray,
     code2: np.ndarray,
     *,
     screen_gross_errors: bool = True,
+    require_station: bool = False,
+    prior: tuple[float, float, float] | None = None,
 ) -> tuple[float, float, float]:
-    """Bootstrap from the first epoch with independent dual-code geometry."""
+    """Validate a prior or bootstrap from independent dual-code geometry."""
     for k, _, xyz, clocks in products:
         p1, p2 = code1[k], code2[k]
         keep = (
@@ -356,9 +364,17 @@ def _coarse_position(
             & np.isfinite(p2)
             & (p2 > 0)
         )
-        if keep.sum() < 4:
+        if keep.sum() < (4 if prior is None else 6):
             continue
         ranges = _iono_free_code(p1[keep], p2[keep]) + _C * clocks[keep]
+        if prior is not None:
+            # Keep a plausible prior unless redundant observations
+            # disagree as a group. A lone false lock should never force
+            # a restart. Allow for signal motion in the coarse geometry.
+            offsets = ranges - np.linalg.norm(xyz[keep] - prior, axis=1)
+            gross = np.abs(offsets - np.median(offsets)) > 1000
+            if 2 * np.count_nonzero(gross) < len(ranges):
+                return prior
         try:
             result = spp_solve(xyz[keep], ranges, max_iter=20)
             # Before applying signal motion the fit can miss by hundreds
@@ -374,6 +390,8 @@ def _coarse_position(
         guess = result["position"]
         if not np.isfinite(guess).all():
             continue
+        if require_station and not _station_height(result["lla"][2]):
+            continue
         # A rank-deficient least-squares fit can "converge" along the
         # supported directions even though the position is indeterminate.
         los = xyz[keep] - guess
@@ -383,8 +401,11 @@ def _coarse_position(
         design = np.column_stack((los / distance[:, None], np.ones(distance.size)))
         if np.linalg.matrix_rank(design) == 4:
             return guess
+    if prior is not None:
+        return prior
     raise ValueError(
         "initial position requires at least four independent GPS code pairs with clocks and orbits"
+        + (" giving a plausible station height" if require_station else "")
     )
 
 
@@ -438,8 +459,16 @@ def ppp_solve(
         grid's ``clock`` variable. SSR messages contain differences only.
     initial_position_ecef:
         Receiver position prior (m). Defaults to the observation header.
-        With a missing or all-zero prior, initialize from the first
-        epoch with four independent clock-corrected dual-code observations.
+        With a missing or all-zero prior, initialize from an epoch with
+        four independent clock-corrected dual-code observations. With a
+        ground receiver model (troposphere or solid tides), use the same
+        fallback for heights outside -2 to 20 km or if the initial
+        redundant code measurements strongly contradict the prior. The
+        consistency check needs six codes within the first 16 epochs and
+        allows 1 km scatter for unmodelled motion. The height bounds guard
+        against invalid inputs. They do not describe model accuracy.
+        The result's ``initial_position_source`` reports ``header``,
+        ``provided`` or ``code`` as appropriate.
     obs_codes:
         ``(code1, code2, phase1, phase2)`` to force on every GPS satellite.
         The default maximizes simultaneous L1/L2 phase and code coverage
@@ -590,7 +619,9 @@ def ppp_solve(
         If no valid observation-code quadruple is available in ``obs``,
         if the SP3 / CLK time ranges do not overlap the obs window,
         if products have duplicate satellite labels or an explicit
-        non-GPS time system, or if no initial position can be determined.
+        non-GPS time system, if no initial position can be determined,
+        or if the solution diverges. The static solver rejects nonfinite
+        estimates and excursions beyond 100 km from the initial estimate.
         Untagged times are assumed to be GPS time.
     """
     if max_code_residual_m is not None and (
@@ -631,12 +662,18 @@ def ppp_solve(
     gps_svs = [sv_labels[i] for i in gps_indices]
     n_sv = gps_indices.size
 
+    source = "provided"
     if initial_position_ecef is None:
+        source = "header"
         approx = obs.attrs.get("position")
         if approx is None:
             approx = obs.attrs.get("approx_position")
-        if approx is not None and len(approx) == 3:
-            initial_position_ecef = (float(approx[0]), float(approx[1]), float(approx[2]))
+        try:
+            header_position = np.asarray(approx, dtype=float)
+        except (TypeError, ValueError, OverflowError):
+            header_position = np.empty(0)
+        if header_position.shape == (3,) and np.isfinite(header_position).all():
+            initial_position_ecef = tuple(header_position.tolist())
         else:
             initial_position_ecef = (0.0, 0.0, 0.0)
 
@@ -705,14 +742,16 @@ def ppp_solve(
         for j, sv, code1_name, code2_name in bias_keys:
             c1[:, j] -= index.osb_m(times, prn=sv, obs_code=code1_name, station=station_id)
             c2[:, j] -= index.osb_m(times, prn=sv, obs_code=code2_name, station=station_id)
-    if not prior.any():
+    ground = apply_tropo or apply_solid_tides
+    plausible = bool(prior.any()) and (not ground or _station_height(ecef_to_lla(*prior)[2]))
+    if not plausible or (ground and max_code_residual_m is not None and n_sv >= 6):
         # The coarse pass runs without elevation masking. Once initialized,
         # the real pass starts over, now using the correct receiver frame
         # for flight time and elevation in the very first update.
         approximate = _aligned_products(
             sp3,
             clk,
-            times,
+            times[:16] if plausible else times,
             gps_svs,
             scale,
             ssr,
@@ -722,10 +761,19 @@ def ppp_solve(
             light_time=False,
             relativity=False,
         )
-        flt.x[:3] = _coarse_position(
-            approximate, c1, c2, screen_gross_errors=max_code_residual_m is not None
+        start = _coarse_position(
+            approximate,
+            c1,
+            c2,
+            screen_gross_errors=max_code_residual_m is not None,
+            require_station=ground,
+            prior=initial_position_ecef if plausible else None,
         )
         del approximate
+        if not plausible or not np.array_equal(prior, start):
+            source = "code"
+        flt.x[:3] = start
+    anchor = flt.position
     offset_enu = None
     if apply_marker_offset:
         if antenna is None:
@@ -792,10 +840,9 @@ def ppp_solve(
                 sv_ecef, station, solar[k], satellites, k, axes, wind_up_cycles
             )
         range_targets = target if tides is None else target - tides[k]
-        try:
-            lat, lon, alt = ecef_to_lla(*flt.position)
-        except (ValueError, ZeroDivisionError):
-            lat = lon = alt = 0.0
+        lat, lon, alt = ecef_to_lla(*flt.position)
+        if ground and not _station_height(alt):
+            raise ValueError(f"static PPP solution diverged before {epoch}: invalid station height")
         azi_deg, elev_deg = azimuth_elevation(rx_guess, range_targets)
 
         # SSR code bias: subtracts a per-(sv, obs_code) bias from each
@@ -938,6 +985,10 @@ def ppp_solve(
         else:
             flt.update(range_targets, sat_clock_s, pr_if, ph_if, tropo_m=tropo_m)
 
+        # A static station cannot move 100 km from a checked initial
+        # estimate. Catch a runaway update even on the final epoch.
+        if not math.dist(flt.position, anchor) <= 100_000 or not math.isfinite(flt.clock_bias_s):
+            raise ValueError(f"static PPP solution diverged at {epoch}")
         last_time = times[k]
         trace.append(
             {
@@ -958,11 +1009,11 @@ def ppp_solve(
         raise ValueError("no usable observations with overlapping SP3 orbit and CLK or SSR clock")
     pos = flt.position
     sigma = flt.position_sigma
-    try:
-        lla = ecef_to_lla(*pos)
-    except (ValueError, ZeroDivisionError):
-        lla = (float("nan"),) * 3
+    lla = ecef_to_lla(*pos)
+    if ground and not _station_height(lla[2]):
+        raise ValueError("static PPP solution diverged: invalid final station height")
     return {
+        "initial_position_source": source,
         "position": tuple(float(x) for x in pos),
         "lla": lla,
         "clock_bias_s": float(flt.clock_bias_s),
