@@ -218,3 +218,20 @@ def test_direct_nav2_uses_precise_mixed_bounds():
     assert (nav.time.values == end).all()
     empty = rinexnav2(path, tlim=("2018-07-29T03:59:44.000000000001", "2018-07-29T03:59:45"))
     assert empty.sizes["time"] == 0
+
+
+def test_nav2_corrupt_fields_leave_other_broadcasts_usable(caplog):
+    lines = fixture("minimal2.10n").read_text().splitlines()
+    intact = "\n".join(lines[2:])
+    broken = "\n".join([lines[2], lines[3][:60] + "?" * 18 + "\ufffd", *lines[4:]])
+    records = [intact] * 130
+    for i in (0, 63, 64, 129):
+        records[i] = broken
+    text = StringIO("\n".join([*lines[:2], *records]))
+    nav = rp.rinexnav2(text, records=True)
+    assert caplog.text.count("invalid NAV numeric field") == 1
+    np.testing.assert_array_equal(np.flatnonzero(np.isnan(nav.M0.values)), [0, 63, 64, 129])
+    np.testing.assert_allclose(nav.Cuc.values, 4.84101474285e-06)
+    t = nav.time.values[0]
+    assert not rp.broadcast_state(nav.isel(record=0), "G06", t)["valid"]
+    assert rp.broadcast_state(nav, "G06", t)["valid"]

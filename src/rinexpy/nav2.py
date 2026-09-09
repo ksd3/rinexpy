@@ -137,6 +137,8 @@ def rinexnav2(
         Coords ``time`` (``datetime64[ns]``) and ``sv`` (string). One data
         variable per Keplerian/orbital field for the file's system. GLONASS
         positions/velocities/accelerations are converted to meters.
+        Missing and malformed numeric cells remain NaN. Corrupt cells
+        are logged once per file.
         In the default layout, duplicate broadcasts for one satellite and epoch are assigned
         suffixes (e.g. ``G06_1``, ``G06_2``) in file order, as in NAV 3.
 

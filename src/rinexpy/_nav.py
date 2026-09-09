@@ -164,16 +164,18 @@ class NavBatch:
         self.raw = bytearray()
         if not self.zero_missing:
             raw[(raw == b"") | (raw == b" " * 19)] = b"nan"
-            return raw.astype(float)
-
-        # Preserve unknown orbit, clock and health parameters as NaN,
-        # distinct from measured zeroes. Retain legacy auxiliary defaults.
-        blanks = np.array([b"nan" if f in self.nullable else b"0" for f in self.fields])
-        np.copyto(raw, blanks, where=raw == b" " * 19)
-        defaults = np.array(
-            [b"nan" if f in self.nullable or f.startswith("spare") else b"0" for f in self.fields]
-        )
-        np.copyto(raw, defaults, where=raw == b"")
+        else:
+            # Preserve unknown orbit, clock and health parameters as NaN,
+            # distinct from measured zeroes. Retain legacy auxiliary defaults.
+            blanks = np.array([b"nan" if f in self.nullable else b"0" for f in self.fields])
+            np.copyto(raw, blanks, where=raw == b" " * 19)
+            defaults = np.array(
+                [
+                    b"nan" if f in self.nullable or f.startswith("spare") else b"0"
+                    for f in self.fields
+                ]
+            )
+            np.copyto(raw, defaults, where=raw == b"")
         # Failure in one D19.12 cell must not send a full day of valid
         # records through a Python scalar loop. Convert blocks directly
         # into the result, retrying just the affected rows.
@@ -193,7 +195,8 @@ class NavBatch:
                     try:
                         target[idx] = float(cell)
                     except ValueError:
-                        target[idx] = np.nan if self.fields[idx[1]] in self.nullable else 0.0
+                        use_zero = self.zero_missing and self.fields[idx[1]] not in self.nullable
+                        target[idx] = 0.0 if use_zero else np.nan
         return values
 
 
