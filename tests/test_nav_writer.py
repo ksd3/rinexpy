@@ -139,3 +139,46 @@ def test_nav2_glonass_frames_straddle_midnight(tmp_path):
     nav = rp.rinexnav3(out, records=True)
     np.testing.assert_array_equal(nav.MessageFrameTime.values, [604770, 172830, np.nan, 999999])
     np.testing.assert_array_equal(src.MessageFrameTime.values, [86370, 30, np.nan, 999999])
+
+
+@pytest.mark.parametrize("records", [True, False])
+@pytest.mark.parametrize("drop_bias", [True, False])
+def test_missing_clock_bias_does_not_delete_or_invent_broadcasts(tmp_path, records, drop_bias):
+    original = rp.rinexnav(fixture("ELKO00USA_R_20182100000_01D_MN.rnx.gz"), records=records)
+    # Reorder dense columns so each constellation may occupy several runs.
+    if not records:
+        order = np.random.default_rng(912).permutation(original.sizes["sv"])
+        original = original.isel(sv=order)
+    nav = original.drop_vars("SVclockBias") if drop_bias else original.copy(deep=True)
+    if not drop_bias:
+        nav.SVclockBias.values[:] = np.nan
+    path = write_nav3(nav, tmp_path / "partial.rnx")
+    restored = rp.rinexnav(path, records=records)
+    assert np.isnan(restored.SVclockBias).all()
+    if not records:
+        restored = restored.sel(sv=original.sv.values)
+    xr.testing.assert_allclose(
+        nav.drop_vars("SVclockBias", errors="ignore"),
+        restored.drop_vars("SVclockBias"),
+        rtol=2e-12,
+        atol=0,
+    )
+    assert rp.rinexnav(path, records=True).sizes["record"] == 2118
+
+
+def test_dense_occupancy_only_uses_the_satellites_own_fields(tmp_path):
+    nav = xr.Dataset(
+        {
+            "M0": (("time", "sv"), [[1.0, 2.0], [np.nan, np.nan]]),
+            "X": (("time", "sv"), [[np.nan, np.nan], [3.0, 4.0]]),
+        },
+        coords={
+            "time": np.array(["2020-01-01", "2020-01-02"], "datetime64[ns]"),
+            "sv": ["G01", "R01"],
+        },
+    )
+    actual = rp.rinexnav(write_nav3(nav, tmp_path / "sparse.rnx"), records=True)
+    np.testing.assert_array_equal(actual.sv.values, ["G01", "R01"])
+    np.testing.assert_array_equal(actual.time.values, nav.time.values)
+    np.testing.assert_array_equal(actual.M0.values, [1.0, np.nan])
+    np.testing.assert_array_equal(actual.X.values, [np.nan, 4.0])

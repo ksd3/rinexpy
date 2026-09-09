@@ -26,16 +26,14 @@ def _prn(label: str) -> tuple[str, int]:
 
 
 def _rows(
-    compact: bool,
     labels: list[str],
     stamps: list[str],
-    present: np.ndarray,
+    present: np.ndarray | None,
 ) -> Iterator[tuple[str, str, int | tuple[int, int]]]:
     """Yield only occupied grid slots, or compact records in original order."""
-    if compact:
-        for index in np.flatnonzero(present):
-            i = int(index)
-            yield _prn(labels[i])[0], stamps[i], i
+    if present is None:
+        for i, label in enumerate(labels):
+            yield _prn(label)[0], stamps[i], i
     else:
         # Sort _10 after _9 so reading the emitted PRNs regenerates the
         # original duplicate suffixes, even on a reordered dataset.
@@ -62,10 +60,9 @@ def _blocks(ds: xr.Dataset, version: float) -> Iterator[str]:
     ]
     labels = ds.sv.values.astype(str).tolist()
     shape = tuple(ds.sizes[dim] for dim in dims)
-    if "SVclockBias" in ds:
-        present = ~np.isnan(ds.SVclockBias.transpose(*dims).values)
-    else:
-        present = np.ones(shape, dtype=bool)
+    # A compact row explicitly denotes a broadcast. On a sparse grid,
+    # an absent clock bias does not imply that the orbit is absent.
+    present = None if compact else np.zeros(shape, dtype=bool)
 
     # Resolve each xarray variable and field layout once. Keep absent
     # orbit, clock and status inputs blank. Legacy auxiliary fields
@@ -79,10 +76,22 @@ def _blocks(ds: xr.Dataset, version: float) -> Iterator[str]:
             raise ValueError(f"unsupported NAV satellite system {system!r}")
         fields = _system_fields(system, version)
         nullable = _nullable_fields(system)
+        if present is not None:
+            members = [j for j, label in enumerate(labels) if label.startswith(system)]
+            # Reader-produced grids group each system's satellites together.
+            # Slice that block without copying, but also allow reordered grids.
+            selected = (
+                slice(members[0], members[-1] + 1)
+                if members[-1] - members[0] + 1 == len(members)
+                else members
+            )
+            occupied = np.zeros((len(times), len(members)), dtype=bool)
         columns = []
         for name in fields:
             if name in ds.data_vars:
                 values = ds.variables[name].transpose(*dims).values
+                if present is not None and not name.startswith("spare"):
+                    occupied |= ~np.isnan(values[:, selected])
             else:
                 values = blank if name.startswith("spare") or name in nullable else zero
             if system == "R" and name == "MessageFrameTime" and source_version < 3:
@@ -92,11 +101,13 @@ def _blocks(ds: xr.Dataset, version: float) -> Iterator[str]:
                 values = np.where(np.isfinite(delta), (tow + delta) % 604800, values)
             scale = 0.001 if system in {"R", "S"} and name in KM_FIELDS else 1.0
             columns.append((values, scale))
+        if present is not None:
+            present[:, selected] = occupied
         n_lines = (len(fields) - 3) // 4
         template = _FORMAT * 3 + ("\n    " + _FORMAT * 4) * n_lines
         layouts[system] = template, 57 + n_lines * 81, columns
 
-    for sv, stamp, index in _rows(compact, labels, stamps, present):
+    for sv, stamp, index in _rows(labels, stamps, present):
         template, width, columns = layouts[sv[0]]
         data = template % tuple(float(values[index]) * scale for values, scale in columns)
         # A three-digit exponent would push the following field out of
@@ -115,7 +126,9 @@ def write_nav3(ds: xr.Dataset, outpath: Path | str) -> Path:
     ds:
         The dense ``(time, sv)`` or compact ``(record,)`` layout from
         :func:`rinexpy.nav3.rinexnav3`. GLONASS and SBAS coordinates use SI
-        units in memory. Slots with a NaN clock bias are skipped. Duplicate
+        units in memory. Every compact record is written. A grid slot
+        is written when at least one non-spare field for that constellation
+        is present. Missing clock coefficients stay blank. Duplicate
         satellite suffixes are converted back to repeated PRNs. RINEX 2
         GLONASS frame times are converted from seconds of the UTC day
         to seconds of the UTC week using the dataset's version attribute.
