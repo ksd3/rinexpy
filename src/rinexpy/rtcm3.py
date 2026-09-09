@@ -21,6 +21,7 @@ CRC-24Q is *not* validated by default (see :func:`iter_messages` ``check_crc=``)
 from __future__ import annotations
 
 from collections.abc import Iterator
+from functools import cache
 from typing import Any, BinaryIO
 
 from . import _native
@@ -49,25 +50,33 @@ def _bits(buf: bytes, start_bit: int, n_bits: int, *, signed: bool = False) -> i
     return value
 
 
+@cache
+def _crc_table() -> tuple[int, ...]:
+    """Remainder after advancing each possible leading byte by eight bits."""
+    table = []
+    for byte in range(256):
+        value = byte << 16
+        for _ in range(8):
+            value = (value << 1) ^ (0x1864CFB if value & 0x800000 else 0)
+        table.append(value)
+    return tuple(table)
+
+
 def crc24q(data: bytes) -> int:
     """Compute the RTCM3 CRC-24Q checksum over ``data``.
 
     Polynomial 0x1864CFB, initial value 0. The CRC trails the message body.
 
-    Dispatches to the optional :mod:`rinexpy_native` C++ kernel (~150x
-    faster than this fallback) when the extension is importable; otherwise
-    uses the pure-Python loop below. The numerical contract is identical.
+    Uses the optional :mod:`rinexpy_native` C++ kernel when available.
+    The portable implementation caches one table of 256 byte remainders.
     """
     if _native.have_crc24q():
         return _native.crc24q(bytes(data))
+    table = _crc_table()
     crc = 0
     for byte in data:
-        crc ^= byte << 16
-        for _ in range(8):
-            crc <<= 1
-            if crc & 0x1000000:
-                crc ^= 0x1864CFB
-    return crc & 0xFFFFFF
+        crc = ((crc & 0xFFFF) << 8) ^ table[(crc >> 16) ^ byte]
+    return crc
 
 
 def iter_messages(stream: BinaryIO, *, check_crc: bool = False) -> Iterator[dict[str, Any]]:
