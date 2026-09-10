@@ -88,6 +88,7 @@ from .nav4 import iter_nav4_records, load_nav4, navtime4, rinexnav4
 from .nav_writer import write_nav3
 from .obs2 import obstime2, rinexobs2
 from .obs3 import obstime3, rinexobs3
+from .otl import read_blq
 from .positioning import spp_solve
 from .ppp import ppp_solve
 from .qc import code_multipath, detect_slips, hatch_filter, hatch_filter_divergence_free
@@ -163,6 +164,7 @@ __all__ = [
     "pierce_point",
     "pierce_point_ecef",
     "ppp_solve",
+    "read_blq",
     "read_bsx",
     "receiver_antenna",
     "receiver_offset_enu",

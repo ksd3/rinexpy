@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
@@ -14,7 +14,6 @@ from rinexpy.otl import (
     ocean_tide_loading_ecef,
     read_blq,
 )
-
 
 # A representative synthetic BLQ entry shaped like the Onsala output for
 # a real coastal site (Oslo, NO). The amplitudes / phases are realistic-
@@ -72,8 +71,8 @@ def test_otl_displacement_amplitude_in_centimeter_band(blq_file: Path):
     a few mm (slightly less than sum of M2+S2+K2 radials ~ 5 mm)."""
     e = read_blq(blq_file)["OSLO"]
     mags = []
-    for hour in range(0, 24):
-        epoch = datetime(2024, 6, 21, hour, 0, 0, tzinfo=timezone.utc)
+    for hour in range(24):
+        epoch = datetime(2024, 6, 21, hour, 0, 0, tzinfo=UTC)
         d = ocean_tide_loading_displacement(e, epoch)
         mags.append(np.linalg.norm(d))
     peak = max(mags)
@@ -84,7 +83,7 @@ def test_otl_displacement_amplitude_in_centimeter_band(blq_file: Path):
 def test_otl_returns_zero_with_zero_amplitudes(blq_file: Path):
     e = read_blq(blq_file)["OSLO"]
     e2 = {k: np.zeros_like(v) for k, v in e.items()}
-    epoch = datetime(2024, 6, 21, 12, 0, 0, tzinfo=timezone.utc)
+    epoch = datetime(2024, 6, 21, 12, 0, 0, tzinfo=UTC)
     d = ocean_tide_loading_displacement(e2, epoch)
     np.testing.assert_array_equal(d, np.zeros(3))
 
@@ -92,7 +91,7 @@ def test_otl_returns_zero_with_zero_amplitudes(blq_file: Path):
 def test_otl_enu_to_ecef_shape(blq_file: Path):
     e = read_blq(blq_file)["OSLO"]
     station = np.array(lla_to_ecef(59.91, 10.75, 50.0))   # Oslo-ish
-    epoch = datetime(2024, 6, 21, 12, 0, 0, tzinfo=timezone.utc)
+    epoch = datetime(2024, 6, 21, 12, 0, 0, tzinfo=UTC)
     d_ecef = ocean_tide_loading_ecef(e, station, epoch)
     assert d_ecef.shape == (3,)
     # Magnitude in ECEF matches the ENU magnitude (no scaling lost).
@@ -100,3 +99,49 @@ def test_otl_enu_to_ecef_shape(blq_file: Path):
     np.testing.assert_allclose(
         np.linalg.norm(d_ecef), np.linalg.norm(d_enu), rtol=1e-6
     )
+
+
+def test_onsala_station_labels_and_phase_order(tmp_path: Path):
+    """The station name appears before descriptive comments in published files."""
+    import gzip
+
+    from rinexpy import read_blq
+
+    header = """$$ Ocean loading displacement
+$$ COLUMN ORDER: M2 S2 N2 K2 K1 O1 P1 Q1 MF MM SSA
+$$ RADIAL
+$$ TANGENTL EW
+$$ TANGENTL NS
+$$ END HEADER
+"""
+    rows = "\n".join(SAMPLE_BLQ.splitlines()[-6:]) + "\n"
+    data = header + "  ALBU\n$$ FES2014b ID: date\n$$ ALBU RADI TANG lon/lat\n" + rows
+    data += "  1234\n$$ OTHER\n" + rows.replace(".00345", ".00654") + "$$ END TABLE\n"
+    p = tmp_path / "stations.blq.gz"
+    p.write_bytes(gzip.compress(data.encode("ascii")))
+    stations = read_blq(p)
+    assert list(stations) == ["ALBU", "1234"]
+    assert stations["ALBU"]["amp_radial"][0] == 0.00345
+    assert stations["1234"]["amp_radial"][0] == 0.00654
+    assert stations["1234"]["phase_west"][0] == 147
+    assert stations["1234"]["phase_south"][-1] == -77
+
+
+@pytest.mark.parametrize(
+    ("text", "reason"),
+    [
+        ("$$ AMPLITUDES (nm/s^2)\n" + SAMPLE_BLQ, "displacement"),
+        (SAMPLE_BLQ * 2, "duplicate station"),
+        (SAMPLE_BLQ + "ABCD\n", "incomplete"),
+        (SAMPLE_BLQ + "ABCD\n1 2 3\n", "11 columns"),
+        (SAMPLE_BLQ.replace(".00345", "nan"), "non-finite"),
+        (SAMPLE_BLQ.replace(".00345", "oops"), "invalid number"),
+        ("$$ COLUMN ORDER: S2 M2\n" + SAMPLE_BLQ, "column order"),
+        (SAMPLE_BLQ.replace("$$ OSLO", "$$ RADIAL"), "missing station"),
+    ],
+)
+def test_invalid_blq_files_raise(text, reason):
+    from io import StringIO
+
+    with pytest.raises(ValueError, match=reason):
+        read_blq(StringIO(text))

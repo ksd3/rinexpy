@@ -300,6 +300,7 @@
 108. **Preserve fractional times and valid duplicates in CLK files.** The clock reader keeps up to nine fractional digits. A 100 ns tag previously read back as 1 µs. Out-of-range dates no longer wrap, and a trailing invalid measurement no longer erases a valid bias. Lowercase Fortran exponents work and comments can mention the end of the header. Twenty comparisons on genuine CODE products at 5 and 30 s spacing retained identical datasets.
 109. **Preserve the exact time of an ionosphere query.** At a map boundary, rounding a request back just one nanosecond could hide a missing value needed for interpolation. Both fixed and rotating maps now preserve that difference. Invalid dates cannot silently wrap into another century.
 110. **Give consistent errors for dates outside the nanosecond range.** Different NumPy releases either wrap a far-future GPS date or raise an overflow. The conversion now reports the same actionable ValueError on both paths.
+111. **Read the station name in ocean-loading tables.** The [standard BLQ layout](https://barre.oso.chalmers.se/loading/example_blq.html) has a bare station name before the model comments. The [Australian FES2014b file](https://github.com/bmatv/AU-OTLD-BLQ/blob/master/GA_FES2014b_PREM_CE.blq) used to return just one entry called `RADIAL`. `rp.read_blq` now recovers all 363 stations and checks the column order, coefficients, units and duplicate names. Older comment-labelled blocks still work.
 
 ## Measurements and verification
 

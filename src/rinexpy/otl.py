@@ -23,12 +23,11 @@ level which is adequate for static PPP at non-extreme coastal sites.
 
 from __future__ import annotations
 
-import math
-from pathlib import Path
 from typing import Any
 
 import numpy as np
 
+from ._io import opener
 from .tides import (
     _fractional_hours_ut,
     _step2_fundamental_arguments,
@@ -56,88 +55,86 @@ _OTL_ARG_COEFS = np.array([
 ], dtype=float)
 
 
-def read_blq(path) -> dict[str, dict[str, Any]]:
-    """Parse a Scherneck BLQ ocean-loading file.
+_BLQ_FIELDS = (
+    "amp_radial", "amp_west", "amp_south", "phase_radial", "phase_west", "phase_south"
+)
 
-    The format is plain text. Each station block starts with a comment
-    line beginning ``$$`` followed by the station name, then 6 data lines
-    each carrying 11 floats: three amplitude rows (radial, west, south,
-    in meters) and three phase rows (radial, west, south, in degrees).
+
+def read_blq(path) -> dict[str, dict[str, Any]]:
+    """Read station displacement coefficients from a Scherneck BLQ file.
 
     Parameters
     ----------
     path:
-        Path to a BLQ file.
+        Path (including compressed files) or text stream. The standard
+        station line is a bare identifier followed by optional ``$$``
+        comments. Comment-only station labels are also supported.
 
     Returns
     -------
     dict
-        Map from station name to a dict with keys
-        ``amp_radial``, ``amp_west``, ``amp_south`` (numpy arrays in m)
-        and ``phase_radial``, ``phase_west``, ``phase_south`` (in
-        degrees). Each array has length 11 in the canonical Scherneck
-        constituent order.
+        Each station maps to six arrays, ``amp_radial``, ``amp_west``,
+        ``amp_south`` in metres and the corresponding ``phase_*`` values
+        in degrees of lag relative to Greenwich. The 11 columns are M2,
+        S2, N2, K2, K1, O1, P1, Q1, Mf, Mm and Ssa.
 
     Raises
     ------
     ValueError
-        If the file is empty or a station block is malformed.
+        For missing, duplicate or incomplete stations, invalid numbers
+        or an incompatible declared column order.
     """
-    path = Path(path)
     stations: dict[str, dict[str, Any]] = {}
-    with path.open("r", encoding="utf-8", errors="replace") as f:
-        lines = f.readlines()
-    last_name: str | None = None
-    i = 0
-    n = len(lines)
-    while i < n:
-        line = lines[i].rstrip("\n")
-        stripped = line.lstrip()
-        if stripped.startswith("$$"):
-            # Remember the most recent non-empty $$ comment as the
-            # candidate station name. BLQ files put the name on the
-            # last $$ line immediately before the 6 data lines.
-            tail = stripped[2:].strip()
-            # Station-name $$ lines have exactly one token in their tail
-            # (e.g. ``$$ ALGO`` or ``$$ OSLO,``); descriptive comments
-            # like ``$$ Site coordinates: ...`` have many tokens and are
-            # skipped. The last single-token $$ line before the data
-            # block is the station name.
-            first_part = tail.split(",")[0] if tail else ""
-            tokens = first_part.split()
-            if len(tokens) == 1:
-                last_name = tokens[0]
-            i += 1
-            continue
-        if not stripped:
-            i += 1
-            continue
-        # Try parsing 6 consecutive data lines of 11 floats each.
-        if i + 6 > n:
-            break
-        try:
-            data = [list(map(float, lines[i + k].split())) for k in range(6)]
-        except ValueError:
-            i += 1
-            continue
-        if any(len(row) != 11 for row in data):
-            i += 1
-            continue
-        if last_name is None:
-            i += 6
-            continue
-        stations[last_name] = {
-            "amp_radial": np.asarray(data[0], dtype=float),
-            "amp_west": np.asarray(data[1], dtype=float),
-            "amp_south": np.asarray(data[2], dtype=float),
-            "phase_radial": np.asarray(data[3], dtype=float),
-            "phase_west": np.asarray(data[4], dtype=float),
-            "phase_south": np.asarray(data[5], dtype=float),
-        }
-        last_name = None
-        i += 6
+    name = hint = ""
+    rows: list[list[float]] = []
+    with opener(path) as stream:
+        for number, line in enumerate(stream, start=1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("$$"):
+                comment = line[2:].strip()
+                if ("GRAVITY" in comment.upper() and "OCEAN LOADING" in comment.upper()) or (
+                    comment.upper().startswith("AMPLITUDES (") and comment.upper() != "AMPLITUDES (M)"
+                ):
+                    raise ValueError(f"BLQ line {number}: expected displacement in metres")
+                if comment.upper().startswith("COLUMN ORDER:"):
+                    order = comment.partition(":")[2].upper().split()
+                    if order != [label.upper() for label in _OTL_NAMES]:
+                        raise ValueError(f"BLQ line {number}: unsupported column order")
+                # A standard station name always wins over comments such
+                # as "$$ RADIAL" or a model identifier in the header.
+                token = comment.partition(",")[0].strip()
+                if len(token.split()) == 1 and token.upper() != "RADIAL":
+                    hint = token
+                continue
+            fields = line.split()
+            if len(fields) == 1 and not name and not rows:
+                name = fields[0]
+                continue
+            if not rows:
+                name = name or hint
+                if not name:
+                    raise ValueError(f"BLQ line {number}: missing station name")
+                if name in stations:
+                    raise ValueError(f"BLQ line {number}: duplicate station {name}")
+            if len(fields) != 11:
+                raise ValueError(f"BLQ line {number}: expected 11 columns for {name}")
+            try:
+                row = [float(value) for value in fields]
+            except ValueError as exc:
+                raise ValueError(f"BLQ line {number}: invalid number for {name}") from exc
+            if not np.isfinite(row).all():
+                raise ValueError(f"BLQ line {number}: non-finite coefficient for {name}")
+            rows.append(row)
+            if len(rows) == 6:
+                stations[name] = dict(zip(_BLQ_FIELDS, np.asarray(rows), strict=True))
+                name = hint = ""
+                rows.clear()
+    if name:
+        raise ValueError(f"incomplete BLQ station {name}, expected six rows")
     if not stations:
-        raise ValueError(f"{path}: no station blocks found in BLQ file")
+        raise ValueError("no station blocks found in BLQ file")
     return stations
 
 
@@ -216,7 +213,7 @@ def ocean_tide_loading_ecef(
     ndarray
         ``(3,)`` ECEF displacement in meters.
     """
-    from .geodesy import ecef_to_lla, enu_to_ecef
+    from .geodesy import enu_to_ecef
     station = np.asarray(station_ecef, dtype=float)
     enu = ocean_tide_loading_displacement(blq_entry, epoch)
     return enu_to_ecef(enu, station) - station
