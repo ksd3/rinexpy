@@ -10,6 +10,7 @@ See the RINEX Clock 3.04 format, Tables A15-A16.
 from __future__ import annotations
 
 import logging
+import math
 from datetime import datetime
 from pathlib import Path
 from typing import IO, Any
@@ -19,24 +20,29 @@ import xarray as xr
 
 from ._common import fortran_float
 from ._io import opener
-from ._time import normalize_tlim
+from ._time import datetime_to_ns, normalize_tlim, observation_bounds
 from ._types import FileLike, SystemSelection, TimeLimit
 
 log = logging.getLogger(__name__)
 
 
-def _clock_epoch(parts: list[str]) -> datetime:
-    # F9.6. Parsing the fraction separately avoids rounding down by a us.
+def _clock_epoch_ns(parts: list[str]) -> int:
+    # F9.6 in the standard. Some free-format records carry more digits.
     seconds, _, fraction = parts[5].partition(".")
-    return datetime(
+    if fraction and (not fraction.isdigit() or len(fraction) > 9):
+        raise ValueError(f"invalid CLK seconds: {parts[5]!r}")
+    stamp = datetime(
         int(parts[0]),
         int(parts[1]),
         int(parts[2]),
         int(parts[3]),
         int(parts[4]),
         int(seconds),
-        int(fraction.ljust(6, "0")),
     )
+    ns = datetime_to_ns(stamp) + int(fraction.ljust(9, "0"))
+    if not -(1 << 63) < ns < (1 << 63):
+        raise ValueError(f"CLK time outside datetime64[ns] range: {stamp}")
+    return ns
 
 
 def _clock_header(stream: IO[str]) -> dict[str, Any]:
@@ -44,7 +50,7 @@ def _clock_header(stream: IO[str]) -> dict[str, Any]:
     width = 60
     header: dict[str, Any] = {"rinextype": "clk"}
     for line in stream:
-        if "END OF HEADER" in line:
+        if line.rstrip().endswith("END OF HEADER"):
             break
         if "RINEX VERSION / TYPE" in line[59:]:
             width = 65 if line[65:85] == "RINEX VERSION / TYPE" else 60
@@ -82,16 +88,18 @@ def load_clk(
     xarray.Dataset
         Satellite ``bias(time, sv)`` in seconds, with missing cells as NaN.
         The ``stations`` attribute lists AR and CR receiver labels in the
-        entire file. If records repeat, the last valid bias wins.
+        entire file. If records repeat, the last finite bias wins.
+        Unreadable biases and timestamps outside the datetime64[ns] range
+        are skipped.
 
     Raises
     ------
     ValueError
         If the time bounds are invalid.
     """
-    bounds = normalize_tlim(tlim)
+    bounds = observation_bounds(normalize_tlim(tlim), resolution_ps=1000)
     systems = set(use) if use else None
-    rows: dict[datetime, dict[str, float]] = {}
+    rows: dict[int, dict[str, float]] = {}
     satellites: set[str] = set()
     stations: set[str] = set()
     with opener(fn) as f:
@@ -117,13 +125,15 @@ def load_clk(
             stamp = fields[2:8]
             try:
                 if stamp != last_fields:
-                    epoch = _clock_epoch(stamp)
+                    epoch = _clock_epoch_ns(stamp)
                     last_fields = stamp
                     in_range = bounds is None or bounds[0] <= epoch <= bounds[1]
                 if not in_range or int(fields[8]) < 1:
                     continue
-                value = fortran_float(fields[9])
-            except ValueError as e:
+                value = fortran_float(fields[9].replace("d", "e"))
+                if not math.isfinite(value):
+                    continue
+            except (OverflowError, ValueError) as e:
                 log.debug("skip clk line %r: %s", line[:80], e)
                 continue
             rows.setdefault(epoch, {})[name] = value
