@@ -591,6 +591,58 @@ def _bilinear_batch(
 
 
 _NS_PER_DEGREE = 86400e9 / 360  # Mean solar rotation in IONEX equation 3.
+_SITE_CELLS = 65_536
+
+
+def _interp_sites(
+    times: np.ndarray,
+    lat: np.ndarray,
+    lon: np.ndarray,
+    values: np.ndarray,
+    y: np.ndarray,
+    x: np.ndarray,
+    t: np.ndarray,
+    shape: tuple[int, ...],
+    limit: float,
+    seam: bool,
+) -> np.ndarray:
+    """Sample each map once per fixed site, then interpolate along time."""
+    y, x = np.broadcast_arrays(y, x)
+    out = np.empty((t.size, y.size))
+    stamps = t.reshape(-1) if t.flags.c_contiguous else t.flat
+    ticks = times.view(np.uint64)
+    maps = np.arange(times.size)[:, None]
+    # Tile both axes. Neither the table of map samples nor the temporary
+    # arrays for weighted sums need to span an entire station-day.
+    width = min(16_384, _SITE_CELLS // times.size)
+    for i in range(0, y.size, width):
+        sites = slice(i, i + width)
+        rows = _brackets(lat, y.flat[sites])
+        columns = _longitudes(lon, x.flat[sites], seam)
+        table = np.ascontiguousarray(_bilinear_batch(values, maps, rows, columns), dtype=float)
+        height = min(16_384, _SITE_CELLS // table.shape[1])
+        scratch = np.empty((min(height, t.size), table.shape[1]))
+        for j in range(0, t.size, height):
+            epochs = slice(j, j + height)
+            before, after, weight = _brackets(times, stamps[epochs])
+            if math.isfinite(limit):
+                weight[ticks[after] - ticks[before] > limit] = np.nan
+            target = out[epochs, sites]
+            # _brackets returns in-bounds indices even for missing queries.
+            # The non-raising take mode can write straight to our buffers.
+            np.take(table, before, axis=0, out=target, mode="clip")
+            if weight.any():
+                target *= (1 - weight)[:, None]
+                second = scratch[: weight.size]
+                np.take(table, after, axis=0, out=second, mode="clip")
+                second *= weight[:, None]
+                target += second
+
+    # Time axes may precede, follow or lie between the spatial axes.
+    # Restore their original positions with a view of the matrix.
+    time_shape = (1,) * (len(shape) - t.ndim) + t.shape
+    order = sorted(range(len(shape)), key=lambda i: time_shape[i] == 1)
+    return out.reshape(tuple(shape[i] for i in order)).transpose(np.argsort(order))
 
 
 def _interp_batch(
@@ -611,13 +663,24 @@ def _interp_batch(
     shape = np.broadcast_shapes(y.shape, x.shape, t.shape)
     if not times.size or not lat.size or not lon.size:
         return np.full(shape, np.nan) if shape else math.nan
-    output = np.empty(shape)
     seam = _global_seam(lon)
     native = (
         _native.have_interpolate_ionex()
         and values.dtype == np.float64
         and all(a.flags.aligned for a in (times, lat, lon, values, y, x, t))
     )
+    # A product of independent time and spatial axes permits reuse.
+    # Rotating maps depend on query time even at a fixed station. Keep
+    # paired tracks and small queries on the direct interpolation path.
+    if (
+        not rotate
+        and 1 < times.size <= _SITE_CELLS
+        and t.size >= 2 * times.size
+        and math.prod(shape) >= (16_384 if native else 1024)
+        and t.size * math.prod(np.broadcast_shapes(y.shape, x.shape)) == math.prod(shape)
+    ):
+        return _interp_sites(times, lat, lon, values, y, x, t, shape, limit, seam)
+    output = np.empty(shape)
     with np.nditer(
         [y, x, t, output],
         flags=["external_loop", "zerosize_ok", "buffered"],
@@ -701,7 +764,9 @@ def interp_tec(
 
     Examples
     --------
-    Query station positions for every epoch using one call.
+    Query station positions for every epoch using one call. Supplying
+    independent time and spatial axes lets long fixed-site series reuse
+    the spatial interpolation of each map.
 
     >>> interp_tec(ds, station_lats, station_lons, epochs[:, None])  # doctest: +SKIP
     """

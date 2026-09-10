@@ -3,6 +3,7 @@
 Use a local IONEX product. For example, after caching a CODE daily map,
 
     uv run python benchmarks/bench_ionex.py /tmp/igs_real_cache/codg1330.18i
+    uv run python benchmarks/bench_ionex.py codg1330.18i --sites 32
     uv run --with scipy python benchmarks/bench_ionex.py codg1330.18i --compare-scipy
 
 All coordinates are sampled inside the declared extents. Input data are
@@ -36,6 +37,12 @@ def main() -> None:
     parser.add_argument("path", type=Path)
     parser.add_argument("--queries", type=int, default=200_000)
     parser.add_argument("--repeat", type=int, default=5)
+    parser.add_argument(
+        "--sites",
+        type=int,
+        default=0,
+        help="also measure a 1 Hz VTEC series for N fixed positions over the first day",
+    )
     parser.add_argument("--height", type=float, help="Select one layer in km for 3-D products")
     parser.add_argument(
         "--compare-scipy",
@@ -45,6 +52,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.queries < 1 or args.repeat < 1:
         parser.error("queries and repeat must be positive")
+    if args.sites < 0:
+        parser.error("sites cannot be negative")
     ds = load_ionex(args.path)
     if "height" in ds.dims:
         if args.height is None:
@@ -103,6 +112,22 @@ def main() -> None:
             f"Native speedups vs NumPy, fixed {numpy_fixed / elapsed:.2f}x, "
             f"rotated {numpy_solar / solar:.2f}x"
         )
+    if args.sites:
+        count = min(86_400, max(seconds, 1))
+        times = tt[0] + np.arange(count, dtype="timedelta64[s]")[:, None]
+        sites = (
+            rng.uniform(yy.min(), yy.max(), args.sites),
+            rng.uniform(xx.min(), xx.max(), args.sites),
+            times,
+        )
+        expanded = np.broadcast_arrays(*sites)
+        np.testing.assert_allclose(
+            interp_tec(ds, *sites), interp_tec(ds, *expanded), rtol=1e-13, atol=1e-13
+        )
+        label = f"{count:,} x {args.sites:,}"
+        dense = measure(f"{label} explicit pairs", lambda: interp_tec(ds, *expanded), args.repeat)
+        fixed = measure(f"{label} fixed sites", lambda: interp_tec(ds, *sites), args.repeat)
+        print(f"{dense / fixed:.2f}x versus explicit pairs for the same station series")
     if args.compare_scipy:
         from scipy import __version__
         from scipy.interpolate import RegularGridInterpolator
