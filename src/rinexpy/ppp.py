@@ -409,6 +409,41 @@ def _coarse_position(
     )
 
 
+def _clock_consensus(values: np.ndarray, limit: float) -> float | None:
+    """A common clock requires agreement on at least two independent links."""
+    samples = values[np.isfinite(values)]
+    if samples.size < 2:
+        return None
+    if samples.size == 2 and abs(samples[0] - samples[1]) > limit:
+        return None
+    center = np.median(samples)
+    inliers = samples[np.abs(samples - center) <= limit]
+    if inliers.size * 2 <= samples.size:
+        return None
+    return float(center if inliers.size == samples.size else np.median(inliers))
+
+
+def _screen_clock_step(
+    code_clock: np.ndarray, phase_clock: np.ndarray, prior: float, limit: float
+) -> tuple[np.ndarray, np.ndarray, float | None]:
+    """Separate receiver clock steps from code blunders and carrier breaks.
+
+    Continuous, ambiguity-corrected phase supplies an independent reference
+    when code is sparse. Count each satellite once in the mixed fallback.
+    A single link cannot establish a clock step.
+    """
+    center = _clock_consensus(code_clock, limit)
+    if center is None:
+        center = _clock_consensus(phase_clock, limit)
+    if center is None:
+        center = _clock_consensus(np.where(np.isfinite(code_clock), code_clock, phase_clock), limit)
+    if center is None:
+        center = prior
+    bad_code = np.abs(code_clock - center) > limit
+    restart = np.abs(phase_clock - center) > limit
+    return bad_code, restart, center if abs(center - prior) > limit else None
+
+
 def ppp_solve(
     obs: xr.Dataset,
     sp3: xr.Dataset,
@@ -499,14 +534,17 @@ def ppp_solve(
         unresolved half cycles are omitted. Zero code and phase values
         are treated as missing, as permitted by RINEX.
     max_code_residual_m:
-        Gross-error screen in metres. Compare the corrected code range
-        minus the predicted range with the median across visible satellites
-        at each epoch. This cancels the common receiver clock, even across
-        clock steps. With at least three codes and a strict majority within
-        the threshold, reject both code and phase on outlying links. The
-        1000 m default targets gross acquisition errors. It does not detect
-        all tracking faults. Set to None to disable the screen, including
-        the loose check of the initial code-only position.
+        Gross-error screen in metres. Compare clock estimates from
+        corrected code with the median across visible satellites. After
+        initialization, use continuous carrier tracks as a fallback when
+        fewer than two codes agree. A common step larger than this limit
+        resets the clock when supported by a strict majority of at least
+        two satellites. Without agreement use the previous filter clock.
+        At startup, skip an epoch with conflicting codes and no majority.
+        Outlying code rejects both measurements. Inconsistent carrier
+        measurements start new ambiguities and retain usable code.
+        The 1000 m default targets gross acquisition errors. Set to None
+        to disable the screen, including the loose initial position check.
     slip_masks:
         Optional additional cycle-slip flags keyed by satellite, with
         one Boolean per input epoch, before any ``max_epochs`` limit.
@@ -605,8 +643,9 @@ def ppp_solve(
         of ``trace`` contains ``epoch``, ``position``, ``clock_bias_s`` and
         ``n_used`` (satellites contributing measurements), plus
         ``ambiguity_resets`` listing interrupted tracks and ``code_outliers``
-        listing links rejected by the gross-error screen. Epochs without
-        any usable measurements are omitted.
+        listing links rejected by the gross-error screen. ``clock_reset``
+        is true when a common step reinitialized the filter clock.
+        Epochs without any usable measurements are omitted.
 
         With ``estimate_zwd=True``, the final result and each trace
         entry include ``zhd_m``, ``zwd_m``, ``ztd_m`` (hydrostatic, wet
@@ -799,6 +838,7 @@ def ppp_solve(
         if apply_wind_up or satellites is not None:
             solar = sun_positions / np.linalg.norm(sun_positions, axis=1, keepdims=True)
     tracking = np.zeros(n_sv, dtype=bool)
+    initial_clock_variance = flt.P[3, 3]
     last_index = -1
     trace: list[dict[str, Any]] = []
     last_time: np.datetime64 | None = None
@@ -928,30 +968,60 @@ def ppp_solve(
 
         valid_code = np.isfinite(pr_if)
         outliers: list[str] = []
+        clock_reset = False
         if last_time is None or max_code_residual_m is not None:
-            # Each code pair gives a noisy observation of one common
-            # receiver clock. Compare links to each other so a real clock
-            # step (including jumps by milliseconds) survives intact.
-            rho = np.linalg.norm(range_targets[valid_code] - rx_guess, axis=1)
-            clock_m = pr_if[valid_code] + _C * sat_clock_s[valid_code] - rho - tropo_m[valid_code]
+            # After removing the known range terms, each code and each
+            # uninterrupted phase gives a noisy clock estimate in metres.
+            rho = np.linalg.norm(range_targets - rx_guess, axis=1)
+            correction = _C * sat_clock_s - rho - tropo_m
             if isinstance(flt, StaticPPPFilterZTD):
                 assert wet_mapping is not None
-                clock_m -= wet_mapping[valid_code] * flt.zwd_m
-            if (
-                max_code_residual_m is not None
-                and clock_m.size >= 3
-                and np.ptp(clock_m) > max_code_residual_m
-            ):
-                bad = np.abs(clock_m - np.median(clock_m)) > max_code_residual_m
-                if 0 < np.count_nonzero(bad) * 2 < clock_m.size:
-                    rejected = np.flatnonzero(valid_code)[bad]
-                    outliers = [gps_svs[j] for j in rejected]
-                    pr_if[rejected] = np.nan
-                    ph_if[rejected] = np.nan
-                    valid_code[rejected] = False
-                    clock_m = clock_m[~bad]
-            if last_time is None and clock_m.size:
-                flt.x[3] = float(np.median(clock_m))
+                # Both dry and wet mappings may be infinite below the horizon.
+                correction -= np.where(masked, 0.0, wet_mapping) * flt.zwd_m
+            code_clock = pr_if + correction
+            bad = None
+            if last_time is None:
+                samples = code_clock[valid_code]
+                if samples.size:
+                    if max_code_residual_m is not None and samples.size >= 2:
+                        center = _clock_consensus(code_clock, max_code_residual_m)
+                        if center is None:
+                            # No temporal reference can separate incompatible
+                            # codes before the first usable epoch.
+                            continue
+                        bad = np.abs(code_clock - center) > max_code_residual_m
+                        flt.x[3] = center
+                    else:
+                        flt.x[3] = float(np.median(samples))
+            elif max_code_residual_m is not None:
+                phase_clock = ph_if + correction - flt.ambiguities_m
+                if k == last_index + 1:
+                    phase_clock[~tracking | arcs.start[k]] = np.nan
+                else:
+                    phase_clock.fill(np.nan)
+                prior_clock = flt.x[3]
+                # Skip median and consensus work on ordinary clock motion.
+                half = 0.5 * max_code_residual_m
+                if np.any(np.abs(code_clock - prior_clock) > half) or np.any(
+                    np.abs(phase_clock - prior_clock) > half
+                ):
+                    bad, restart, new_clock = _screen_clock_step(
+                        code_clock, phase_clock, prior_clock, max_code_residual_m
+                    )
+                    arcs.start[k] |= restart
+                    if new_clock is not None:
+                        # A clock discontinuity breaks the correlation with
+                        # the pre-step state, even at subsecond sample rates.
+                        flt.x[3] = new_clock
+                        flt.P[3, :] = 0
+                        flt.P[:, 3] = 0
+                        flt.P[3, 3] = initial_clock_variance
+                        clock_reset = True
+            if bad is not None:
+                outliers = [gps_svs[j] for j in np.flatnonzero(bad)]
+                pr_if[bad] = np.nan
+                ph_if[bad] = np.nan
+                valid_code[bad] = False
 
         usable = valid_code | np.isfinite(ph_if)
         if not usable.any():
@@ -996,6 +1066,7 @@ def ppp_solve(
                 **delays,
                 "n_used": int(usable.sum()),
                 "code_outliers": outliers,
+                "clock_reset": clock_reset,
                 "ambiguity_resets": [gps_svs[j] for j in reset],
                 "position": flt.position,
                 "clock_bias_s": flt.clock_bias_s,
