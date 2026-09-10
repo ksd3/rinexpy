@@ -191,3 +191,36 @@ def test_huge_chunk_does_not_delay_or_preallocate_payload():
     assert wire.feed(_CHUNKED + b"FFFFFFFFFF\r\n\xd3") == b"\xd3"
     assert wire.feed(b"\x00\x01") == b"\x00\x01"
     assert not wire.done
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_live_message_loop_decodes_once_and_checks_crc(monkeypatch, chunked):
+    from rinexpy.realtime import ntrip_message_loop
+
+    from .test_rtcm3 import _build_frame
+
+    station = _build_frame(1005, [(45, 12), (0, 128)])
+    damaged = bytearray(station)
+    damaged[-1] ^= 1
+    payload = bytes(damaged) + station + _build_frame(3017, [(0xD3, 8)])
+    if chunked:
+        body = b"".join(b"1\r\n" + bytes([c]) + b"\r\n" for c in payload)
+        wire = _CHUNKED + body + b"0\r\n\r\n"
+    else:
+        wire = b"ICY 200 OK\r\n" + payload
+
+    sock = _Socket(wire)
+    sock.fragment = 5
+
+    def connect(host, port, timeout):
+        assert (host, port, timeout) == ("example.org", 443, 12)
+        return sock
+
+    monkeypatch.setattr(ntrip, "_open_connection", connect)
+    messages = ntrip_message_loop("example.org", 443, "G", timeout=12)
+    assert next(messages) == {"msg_id": 1005, "station_id": 45, "position": (0, 0, 0)}
+    unknown = next(messages)
+    assert unknown["msg_id"] == 3017 and unknown["payload_bytes"] == payload[-6:-3]
+    assert not sock.closed
+    messages.close()
+    assert sock.closed

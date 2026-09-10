@@ -29,8 +29,8 @@ from __future__ import annotations
 
 import argparse
 import logging
-import socket
 import sys
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterator
@@ -40,7 +40,7 @@ import numpy as np
 from . import _native
 from .has import decode_has_message
 from .keplerian import keplerian2ecef
-from .rtcm3 import decode_message, iter_messages
+from .rtcm3 import iter_messages
 
 log = logging.getLogger(__name__)
 
@@ -252,46 +252,32 @@ def ntrip_message_loop(
     user: str = "anonymous@example.com",
     password: str = "anonymous",
     timeout: float = 15.0,
+    check_crc: bool = True,
 ) -> Iterator[dict[str, Any]]:
     """Connect to an NTRIP caster and yield decoded RTCM3 messages.
 
-    Re-implements just enough of the NTRIP client to keep this module
-    self-contained for the CLI entry. For production use the higher-
-    level :func:`rinexpy.ntrip.stream` instead.
+    Parameters
+    ----------
+    caster, port, mountpoint:
+        Caster host, port and named correction stream. Port 443 uses TLS.
+    user, password, timeout:
+        Authentication and socket timeout forwarded to :func:`rinexpy.ntrip.stream`.
+    check_crc:
+        Verify CRC-24Q and skip corrupted frames, enabled by default.
+
+    Yields
+    ------
+    dict
+        Decoded messages. Unknown message types retain their binary payload.
     """
-    import base64
-    auth = base64.b64encode(f"{user}:{password}".encode()).decode()
-    request = (
-        f"GET /{mountpoint} HTTP/1.1\r\n"
-        f"Host: {caster}\r\n"
-        f"User-Agent: NTRIP rinexpy-realtime/0\r\n"
-        f"Authorization: Basic {auth}\r\n"
-        "Connection: close\r\n"
-        "\r\n"
-    )
+    from .ntrip import stream
+
     log.info("ntrip: connecting to %s:%s/%s", caster, port, mountpoint)
-    with socket.create_connection((caster, port), timeout=timeout) as sock:
-        sock.sendall(request.encode())
-        # Read until we see the HTTP 200 line, then start framing RTCM3.
-        sock.settimeout(timeout)
-        # We pop the headers out of the same socket file object.
-        f = sock.makefile("rb")
-        # Skip headers (a blank line terminates them).
-        first = f.readline()
-        if not first.startswith((b"ICY 200", b"HTTP/1.1 200", b"HTTP/1.0 200")):
-            raise RuntimeError(f"NTRIP refused: {first!r}")
-        while True:
-            line = f.readline()
-            if line in (b"\r\n", b"\n", b""):
-                break
-        for msg in iter_messages(f):
-            mid = msg.get("msg_id")
-            body = msg.get("body", b"")
-            try:
-                decoded = decode_message(mid, body)
-            except Exception:
-                decoded = msg
-            yield decoded
+    chunks = stream(
+        caster, mountpoint, port=port, user=user, password=password, timeout=timeout
+    )
+    with closing(chunks):
+        yield from iter_messages(chunks, check_crc=check_crc)
 
 
 def _cli() -> None:

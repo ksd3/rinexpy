@@ -20,7 +20,7 @@ import asyncio
 import base64
 import socket
 import ssl
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Generator
 
 from ._ntrip_response import CasterResponse
 
@@ -154,7 +154,7 @@ def stream(
     port: int = 2101,
     timeout: float = 30.0,
     chunk_size: int = 4096,
-) -> Iterator[bytes]:
+) -> Generator[bytes, None, None]:
     """Open a mountpoint and yield raw RTCM3 bytes indefinitely.
 
     Parameters
@@ -175,9 +175,8 @@ def stream(
     bytes
         Binary data after removing ICY or HTTP response framing and
         decoding chunked transfer coding. A socket read may provide
-        part of an RTCM message or several messages. Feed into
-        :func:`rinexpy.rtcm3.iter_messages` after wrapping in a
-        ``BytesIO`` (or a generator-to-stream adapter).
+        part of an RTCM message or several messages. Pass this generator
+        directly to :func:`rinexpy.rtcm3.iter_messages` with ``check_crc=True``.
 
     Raises
     ------
