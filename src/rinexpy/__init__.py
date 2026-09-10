@@ -91,6 +91,7 @@ from .obs3 import obstime3, rinexobs3
 from .positioning import spp_solve
 from .ppp import ppp_solve
 from .qc import code_multipath, detect_slips, hatch_filter, hatch_filter_divergence_free
+from .rtcm3 import RTCM3Decoder
 from .rtk_rinex import rtk_from_rinex
 from .satellite_antenna import gps_antenna_corrections
 from .sinex import load_sinex, sinex_position
@@ -105,6 +106,7 @@ __all__ = [
     "BiasIndex",
     "BroadcastEphemeris",
     "GlonassEphemeris",
+    "RTCM3Decoder",
     "__version__",
     "apply_antex_pcv",
     "batch_convert",

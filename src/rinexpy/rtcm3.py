@@ -1,26 +1,30 @@
-"""RTCM 3.x message decoder (minimum viable).
+"""RTCM 3.x message decoder.
 
 Reference: RTCM Standard 10403.x. RTCM3 frames every message as
 
     0xD3 (preamble) | 6 bits reserved | 10 bits length | length bytes | 24 bits CRC-24Q
 
 The payload's first 12 bits are the message number. This module decodes
-the framing and a small set of common message types:
+the framing and common message types including:
 
 - **1005**: Stationary RTK reference station ARP (station ECEF position)
 - **1006**: Same as 1005 plus antenna height
 - **1019**: GPS broadcast ephemeris
 - **1020**: GLONASS broadcast ephemeris
 
-Other messages parse as ``{"msg_id": N, "payload_bytes": b}`` and the
+- **1033**: Receiver and antenna descriptors
+- **MSM**: Multi-signal observations
+- **SSR**: Orbit, clock and signal bias corrections
+
+Unknown messages parse as ``{"msg_id": N, "payload_bytes": b}`` and the
 caller can dispatch them.
 
-CRC-24Q is *not* validated by default (see :func:`iter_messages` ``check_crc=``).
+CRC-24Q defaults on for :class:`RTCM3Decoder` and off for :func:`iter_messages`.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from functools import cache
 from typing import Any, BinaryIO
 
@@ -80,49 +84,137 @@ def crc24q(data: bytes) -> int:
     return crc
 
 
-def iter_messages(stream: BinaryIO, *, check_crc: bool = False) -> Iterator[dict[str, Any]]:
-    """Iterate RTCM3 messages from a binary stream.
+class RTCM3Decoder:
+    """Incrementally decode RTCM3 from arbitrary socket, file or serial reads.
+
+    Parameters
+    ----------
+    check_crc : bool
+        Check CRC-24Q and search for the next valid frame after a corrupt
+        preamble or frame. Enabled by default. Use False only on input
+        whose integrity has already been checked.
+
+    Notes
+    -----
+    Construct one decoder per connection. Each call to ``feed`` returns a
+    list of complete messages and retains at most 1,028 bytes for the
+    next read. Call ``finish`` on disconnect to recover complete frames
+    hidden behind a truncated prefix and discard any unfinished tail.
+
+    Examples
+    --------
+    An async consumer can keep the decoder between reads::
+
+        decoder = RTCM3Decoder()
+        async for block in ntrip.astream(host, mount):
+            for message in decoder.feed(block):
+                consume(message)
+        for message in decoder.finish():
+            consume(message)
+    """
+
+    def __init__(self, *, check_crc: bool = True) -> None:
+        self.check_crc = check_crc
+        self._pending = b""
+
+    def feed(self, data: bytes | bytearray | memoryview) -> list[dict[str, Any]]:
+        """Decode newly completed messages. An empty input is a no-op."""
+        return list(self._scan(data, final=False))
+
+    def finish(self) -> list[dict[str, Any]]:
+        """Recover complete messages after a damaged prefix and reset the buffer."""
+        return list(self._scan(b"", final=True))
+
+    def _scan(
+        self, data: bytes | bytearray | memoryview, *, final: bool
+    ) -> Iterator[dict[str, Any]]:
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            raise TypeError("RTCM chunks must be bytes-like")
+        buf = self._pending + bytes(data)
+        self._pending = b""
+        pos = 0
+        size = len(buf)
+        while pos < size:
+            pos = buf.find(b"\xd3", pos)
+            if pos < 0:
+                return
+            if pos + 3 > size:
+                break
+            length = ((buf[pos + 1] & 3) << 8) | buf[pos + 2]
+            if buf[pos + 1] & 0xFC or length < 2:
+                pos += 1
+                continue
+            end = pos + 6 + length
+            if end > size:
+                # During delivery the payload might contain a complete
+                # frame-like byte string. Wait until the outer length is
+                # known to be spurious before searching inside it.
+                if final and self.check_crc:
+                    pos += 1
+                    continue
+                break
+            # A valid message including its 24-bit remainder divides
+            # exactly by the CRC generator polynomial.
+            if self.check_crc and crc24q(buf[pos:end]):
+                pos += 1
+                continue
+            msg_id = (buf[pos + 3] << 4) | (buf[pos + 4] >> 4)
+            payload = buf[pos + 3:end - 3]
+            pos = end
+            yield decode_message(msg_id, payload)
+        if not final:
+            self._pending = buf[pos:]
+
+
+def iter_messages(
+    stream: BinaryIO | Iterable[bytes] | bytes,
+    *,
+    check_crc: bool = False,
+) -> Iterator[dict[str, Any]]:
+    """Iterate decoded RTCM3 messages from a file, bytes or a stream of byte chunks.
 
     Parameters
     ----------
     stream:
-        Anything supporting ``read(n)`` returning bytes. Typically a
-        ``socket.makefile("rb")`` from an NTRIP feed, or a ``BytesIO``.
+        A binary file, socket reader, byte string or iterable of byte
+        chunks such as ``ntrip.stream(...)``. Short reads are supported.
+        Buffered files can read ahead by up to 64 KiB. Keep the iterator
+        between messages. The caller retains ownership of the source.
     check_crc:
-        If True, verify CRC-24Q on every frame and skip frames that
-        fail. Default False (the framing layer above us usually verifies).
+        Verify CRC-24Q and resynchronize after damaged frames. Defaults
+        to False for compatibility. Enable for raw live data.
 
     Yields
     ------
     dict
-        Always contains ``msg_id`` and ``payload_bytes``. Decoded message
-        types add structured fields (see module docstring).
+        A decoded message including ``msg_id``. Unrecognized messages
+        include the original ``payload_bytes``.
     """
-    while True:
-        b = stream.read(1)
-        if not b:
-            return
-        if b[0] != PREAMBLE:
-            continue  # resync
-        head = stream.read(2)
-        if len(head) < 2:
-            return
-        # 6 reserved bits + 10 length bits.
-        length = ((head[0] & 0x03) << 8) | head[1]
-        body = stream.read(length)
-        crc = stream.read(3)
-        if len(body) < length or len(crc) < 3:
-            return
-        if check_crc:
-            calc = crc24q(b + head + body)
-            recv = (crc[0] << 16) | (crc[1] << 8) | crc[2]
-            if calc != recv:
-                continue
-        if length < 2:
-            continue
-        msg_id = (body[0] << 4) | (body[1] >> 4)
-        out = decode_message(msg_id, body)
-        yield out
+    decoder = RTCM3Decoder(check_crc=check_crc)
+    if isinstance(stream, (bytes, bytearray, memoryview)):
+        yield from decoder._scan(stream, final=True)
+        return
+    if hasattr(stream, "read"):
+        # read1 does at most one raw read. A plain read(n) on a socket
+        # can block until n bytes arrive, so only ask for missing bytes.
+        read1 = getattr(stream, "read1", None)
+        while True:
+            if read1 is not None:
+                block = read1(65536)
+            else:
+                pending = decoder._pending
+                if len(pending) < 3:
+                    needed = 3 if pending else 1
+                else:
+                    needed = 6 + ((pending[1] & 3) << 8) + pending[2]
+                block = stream.read(needed - len(pending))
+            if not block:
+                break
+            yield from decoder._scan(block, final=False)
+    else:
+        for block in stream:
+            yield from decoder._scan(block, final=False)
+    yield from decoder.finish()
 
 
 def decode_message(msg_id: int, body: bytes) -> dict[str, Any]:
@@ -131,21 +223,9 @@ def decode_message(msg_id: int, body: bytes) -> dict[str, Any]:
     Unknown message types come back as
     ``{"msg_id": N, "payload_bytes": body}``.
     """
-    decoders = {
-        1004: _decode_1004,
-        1005: _decode_1005,
-        1006: _decode_1006,
-        1019: _decode_1019,
-        1020: _decode_1020,
-        1029: _decode_1029,
-        1033: _decode_1033,
-        1042: _decode_1042,
-        1045: _decode_1045,
-        1046: _decode_1046,
-        1230: _decode_1230,
-    }
-    if msg_id in decoders:
-        return decoders[msg_id](body)
+    handler = _DECODERS.get(msg_id)
+    if handler is not None:
+        return handler(body)
     # SSR family (RTCM 10403.3): 1057-1068 + 1240-1263 across GPS,
     # GLONASS, Galileo, QZSS, SBAS, BeiDou.
     if msg_id in _SSR_DISPATCH:
@@ -566,13 +646,13 @@ def _decode_1230(body: bytes) -> dict[str, Any]:
 def _decode_1033(body: bytes) -> dict[str, Any]:
     """Receiver and antenna descriptor strings.
 
-    Six length-prefixed ASCII strings: antenna descriptor, antenna
+    Five length-prefixed ASCII strings: antenna descriptor, antenna
     serial, receiver type, receiver firmware, receiver serial.
     """
     bit = 12
     sta_id = _bits(body, bit, 12)
     bit += 12
-    out = {"msg_id": 1033, "station_id": sta_id}
+    out: dict[str, Any] = {"msg_id": 1033, "station_id": sta_id}
 
     def _read_str(field: str) -> None:
         nonlocal bit
@@ -1299,4 +1379,18 @@ def _dispatch_ssr(msg_id: int, body: bytes) -> dict[str, Any]:
     return fn(body, system, msg_id)
 
 
-__all__ = ["PREAMBLE", "crc24q", "decode_message", "iter_messages"]
+_DECODERS = {
+    1004: _decode_1004,
+    1005: _decode_1005,
+    1006: _decode_1006,
+    1019: _decode_1019,
+    1020: _decode_1020,
+    1029: _decode_1029,
+    1033: _decode_1033,
+    1042: _decode_1042,
+    1045: _decode_1045,
+    1046: _decode_1046,
+    1230: _decode_1230,
+}
+
+__all__ = ["PREAMBLE", "RTCM3Decoder", "crc24q", "decode_message", "iter_messages"]
