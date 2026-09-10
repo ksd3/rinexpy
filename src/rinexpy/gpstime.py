@@ -155,9 +155,16 @@ def _datetime_ns(times: datetime | ArrayLike, *, utc: bool, allow_iso: bool = Fa
         return result
     if values.dtype.kind != "M":
         raise ValueError("times must contain datetimes")
-    ns = values.astype("datetime64[ns]", copy=False)
-    if ns.dtype != values.dtype and np.any(~np.isnat(values) & (ns.astype(values.dtype) != values)):
-        raise ValueError("times cannot be represented exactly as datetime64[ns]")
+    try:
+        ns = values.astype("datetime64[ns]", copy=False)
+        if ns.dtype != values.dtype and np.any(
+            ~np.isnat(values) & (ns.astype(values.dtype) != values)
+        ):
+            raise ValueError("times cannot be represented exactly as datetime64[ns]")
+    except OverflowError as exc:
+        # Newer NumPy releases reject some overflowing casts directly.
+        # Keep the same public error as for a failed round trip.
+        raise ValueError("times cannot be represented exactly as datetime64[ns]") from exc
     return ns.view(np.int64)
 
 

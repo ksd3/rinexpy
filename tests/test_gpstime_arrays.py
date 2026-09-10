@@ -62,7 +62,7 @@ def test_modern_multidimensional_strided_arrays_and_empty_inputs(unit):
     np.testing.assert_array_equal(gps.gpst_to_utc(gpst), utc)
     np.testing.assert_array_equal(gps.gpst_to_utc(utc[:0]), utc[:0])
     assert gps.utc_to_gpst([]).size == 0
-    assert np.isnat(gps.utc_to_gpst(np.datetime64("NaT")))
+    assert np.isnat(gps.utc_to_gpst(np.datetime64("NaT", unit)))
 
 
 def test_python_datetimes_and_mixed_calendar_types():
@@ -90,6 +90,9 @@ def test_timestamp_subclasses_keep_nanoseconds():
     "value",
     [
         np.datetime64("3000"),
+        np.datetime64("2500-01-01", "s"),
+        np.array(["2000-01-01", "1600-01-01"], dtype="datetime64[us]"),
+        [np.datetime64("2500-01-01", "s"), np.datetime64("2018-01-01", "ns")],
         datetime(3000, 1, 1),
         np.datetime64(123, "ps"),
         [np.datetime64("3000"), np.datetime64("2018", "ns")],

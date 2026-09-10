@@ -297,6 +297,7 @@
 107. **Decode real-time corrections only once.** `realtime.ntrip_message_loop` now feeds the shared NTRIP response parser into the incremental RTCM decoder. This prevents a second decode with an empty payload, keeps unknown data intact, verifies checksums by default and closes the connection when iteration stops. Port 443 follows the existing TLS client. Tests cover a damaged frame followed by known and unknown messages on both ICY and chunked responses.
 108. **Preserve fractional times and valid duplicates in CLK files.** The clock reader keeps up to nine fractional digits. A 100 ns tag previously read back as 1 µs. Out-of-range dates no longer wrap, and a trailing invalid measurement no longer erases a valid bias. Lowercase Fortran exponents work and comments can mention the end of the header. Twenty comparisons on genuine CODE products at 5 and 30 s spacing retained identical datasets.
 109. **Preserve the exact time of an ionosphere query.** At a map boundary, rounding a request back just one nanosecond could hide a missing value needed for interpolation. Both fixed and rotating maps now preserve that difference. Invalid dates cannot silently wrap into another century.
+110. **Give consistent errors for dates outside the nanosecond range.** Different NumPy releases either wrap a far-future GPS date or raise an overflow. The conversion now reports the same actionable ValueError on both paths.
 
 ## Measurements and verification
 
