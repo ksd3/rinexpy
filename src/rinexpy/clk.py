@@ -11,9 +11,10 @@ from __future__ import annotations
 
 import logging
 import math
+from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Any, NamedTuple
 
 import numpy as np
 import xarray as xr
@@ -28,6 +29,8 @@ log = logging.getLogger(__name__)
 
 def _clock_epoch_ns(parts: list[str]) -> int:
     # F9.6 in the standard. Some free-format records carry more digits.
+    if len(parts) != 6:
+        raise ValueError("invalid CLK timestamp")
     seconds, _, fraction = parts[5].partition(".")
     if fraction and (not fraction.isdigit() or len(fraction) > 9):
         raise ValueError(f"invalid CLK seconds: {parts[5]!r}")
@@ -65,6 +68,173 @@ def _clock_header(stream: IO[str]) -> dict[str, Any]:
     return header
 
 
+# Keep both decoding paths bounded on high-rate files and one-way streams.
+_CLOCK_CHUNK_SIZE = 1 << 19
+
+
+class _ClockBatch(NamedTuple):
+    """Retain one timestamp per run, including unsorted or partial epochs."""
+
+    epochs: np.ndarray
+    counts: np.ndarray
+    names: np.ndarray
+    bias: np.ndarray
+
+
+def _clock_chunks(stream: IO[str]) -> Iterator[str]:
+    while text := stream.read(_CLOCK_CHUNK_SIZE):
+        if not text.endswith("\n"):
+            text += stream.readline()
+        yield text
+
+
+def _fixed_clocks(
+    text: str, systems: set[str] | None, bounds: tuple[int, int] | None, stations: set[str]
+) -> _ClockBatch | None:
+    """Decode equal-width AS/AR/CR blocks from 2.00 to 3.04 (Table A16)."""
+    # The epoch shifts by five columns with the longer station identifier.
+    # Check the actual layout, since some centres use legacy data columns
+    # with a newer header. Any irregular block uses the tolerant parser.
+    start = 13 if text[13:17].isdigit() else 8
+    width = text.find("\n") + 1
+    if width < start + 52 or len(text) % width:
+        raise ValueError("variable CLK line lengths")
+    raw = text.encode("ascii")
+    n = len(raw) // width
+
+    def field(pos: int, size: int = 1) -> np.ndarray:
+        return np.ndarray(n, f"S{size}", buffer=raw, offset=pos, strides=(width,))
+
+    if (
+        not np.all(field(width - 1) == b"\n")
+        or np.count_nonzero(np.frombuffer(raw, "u1") == 10) != n
+    ):
+        raise ValueError("misaligned CLK rows")
+    kinds = field(0, 3)
+    sat = kinds == b"AS "
+    if not np.all(sat | (kinds == b"AR ") | (kinds == b"CR ")):
+        raise ValueError("unsupported fixed CLK record")
+    if (
+        not np.all(field(start - 1) == b" ")
+        or not np.all(field(6, start - 6)[sat] == b" " * (start - 6))
+        or not np.all(~sat | ((field(3) > b" ") & (field(4) > b" ") & (field(5) > b" ")))
+    ):
+        raise ValueError("nonstandard CLK satellite columns")
+    count = field(start + 26, 6)
+    if not np.all((count == b"  1   ") | (count == b"  2   ")):
+        raise ValueError("shifted CLK fields or continuation record")
+    if not np.all(field(start + 51) <= b" "):
+        raise ValueError("shifted CLK bias")
+
+    # Receiver labels describe the whole file, even under time/system filters.
+    if not sat.all():
+        names = field(3, start - 3)[~sat].tolist()
+        stations.update(name.decode().split()[0] for name in names if name.strip())
+    if systems is not None:
+        system = field(3)
+        sat &= np.isin(system, [s.encode() for s in systems])
+    if not sat.any():
+        return None
+
+    stamps = field(start, 26)[sat]
+    starts = np.r_[0, np.flatnonzero(stamps[1:] != stamps[:-1]) + 1]
+    epochs = np.fromiter(
+        (_clock_epoch_ns(stamp.decode().split()) for stamp in stamps[starts]),
+        dtype=np.int64,
+        count=starts.size,
+    )
+    counts = np.diff(np.append(starts, stamps.size))
+    if bounds is not None:
+        keep = (bounds[0] <= epochs) & (epochs <= bounds[1])
+        if not keep.any():
+            return None
+        sat[sat] = np.repeat(keep, counts)
+        epochs, counts = epochs[keep], counts[keep]
+
+    # Postpone numeric decoding until after both filters. D exponents are
+    # uncommon in precise products and need one extra pass when present.
+    fields = field(start + 32, 19)[sat]
+    try:
+        bias = fields.astype(float)
+    except ValueError:
+        raw_fields = fields.tobytes().replace(b"D", b"E").replace(b"d", b"e")
+        bias = np.frombuffer(raw_fields, fields.dtype).astype(float)
+    if not np.isfinite(bias).all():
+        raise ValueError("nonfinite CLK bias")
+    return _ClockBatch(epochs, counts, field(3, 3)[sat], bias)
+
+
+def _loose_clocks(
+    text: str, systems: set[str] | None, bounds: tuple[int, int] | None, stations: set[str]
+) -> _ClockBatch | None:
+    """Preserve free-format, malformed and mixed-width product handling."""
+    epochs: list[int] = []
+    counts: list[int] = []
+    names: list[str] = []
+    values: list[float] = []
+    last_fields = None
+    for line in text.splitlines():
+        kind = line[:2]
+        if kind in {"AR", "CR"}:
+            fields = line.split(None, 2)
+            if len(fields) == 3:
+                stations.add(fields[1])
+            continue
+        if kind != "AS":
+            continue
+        fields = line.split(None, 10)
+        if len(fields) < 10:
+            continue
+        name = fields[1]
+        if systems is not None and name[0] not in systems:
+            continue
+        stamp = fields[2:8]
+        try:
+            if stamp != last_fields:
+                epoch = _clock_epoch_ns(stamp)
+                last_fields = stamp
+                in_range = bounds is None or bounds[0] <= epoch <= bounds[1]
+            if not in_range or int(fields[8]) < 1:
+                continue
+            value = fortran_float(fields[9].replace("d", "e"))
+            if not math.isfinite(value):
+                continue
+        except (OverflowError, ValueError) as e:
+            log.debug("skip clk line %r: %s", line[:80], e)
+            continue
+        if not epochs or epochs[-1] != epoch:
+            epochs.append(epoch)
+            counts.append(0)
+        counts[-1] += 1
+        names.append(name)
+        values.append(value)
+    if not names:
+        return None
+    return _ClockBatch(
+        np.asarray(epochs), np.asarray(counts), np.asarray(names), np.asarray(values)
+    )
+
+
+def _clock_grid(batches: list[_ClockBatch]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    if not batches:
+        return np.empty(0, "datetime64[ns]"), np.empty(0, str), np.empty((0, 0))
+    times = np.unique(np.concatenate([b.epochs for b in batches]))
+    labels = np.unique(np.concatenate([b.names for b in batches]))
+    bias = np.full((times.size, labels.size), np.nan)
+    for batch in batches:
+        rows = np.repeat(np.searchsorted(times, batch.epochs), batch.counts)
+        cells = rows * labels.size + np.searchsorted(labels, batch.names)
+        if np.any(cells[1:] <= cells[:-1]):
+            # Repeated indices in a single advanced assignment have no
+            # guaranteed order. Resolve them explicitly, last valid row first.
+            _, rev = np.unique(cells[::-1], return_index=True)
+            keep = cells.size - 1 - rev
+            bias.flat[cells[keep]] = batch.bias[keep]
+        else:
+            bias.flat[cells] = batch.bias
+    return times.view("datetime64[ns]"), labels.astype(str), bias
+
+
 def load_clk(
     fn: FileLike,
     *,
@@ -99,60 +269,22 @@ def load_clk(
     """
     bounds = observation_bounds(normalize_tlim(tlim), resolution_ps=1000)
     systems = set(use) if use else None
-    rows: dict[int, dict[str, float]] = {}
-    satellites: set[str] = set()
     stations: set[str] = set()
+    batches = []
     with opener(fn) as f:
         header = _clock_header(f)
-        last_fields = None
-        for line in f:
-            kind = line[:2]
-            if kind in {"AR", "CR"}:
-                fields = line.split(None, 2)
-                if len(fields) == 3:
-                    stations.add(fields[1])
-                continue
-            if kind != "AS":
-                continue
-            # Shifted columns occur even in final products. Whitespace
-            # tokenization accepts both 4- and 9-character name layouts.
-            fields = line.split(None, 10)
-            if len(fields) < 10:
-                continue
-            name = fields[1]
-            if systems is not None and name[0] not in systems:
-                continue
-            stamp = fields[2:8]
+        for text in _clock_chunks(f):
             try:
-                if stamp != last_fields:
-                    epoch = _clock_epoch_ns(stamp)
-                    last_fields = stamp
-                    in_range = bounds is None or bounds[0] <= epoch <= bounds[1]
-                if not in_range or int(fields[8]) < 1:
-                    continue
-                value = fortran_float(fields[9].replace("d", "e"))
-                if not math.isfinite(value):
-                    continue
-            except (OverflowError, ValueError) as e:
-                log.debug("skip clk line %r: %s", line[:80], e)
-                continue
-            rows.setdefault(epoch, {})[name] = value
-            satellites.add(name)
-
-    times = sorted(rows)
-    labels = sorted(satellites)
-    columns = {sv: i for i, sv in enumerate(labels)}
-    bias = np.full((len(times), len(labels)), np.nan)
-    for i, epoch in enumerate(times):
-        for sv, value in rows[epoch].items():
-            bias[i, columns[sv]] = value
+                batch = _fixed_clocks(text, systems, bounds, stations)
+            except (OverflowError, ValueError):
+                batch = _loose_clocks(text, systems, bounds, stations)
+            if batch is not None:
+                batches.append(batch)
+    times, labels, bias = _clock_grid(batches)
 
     ds = xr.Dataset(
         {"bias": (("time", "sv"), bias, {"units": "s"})},
-        coords={
-            "time": np.asarray(times, dtype="datetime64[ns]"),
-            "sv": np.asarray(labels, dtype=str),
-        },
+        coords={"time": times, "sv": labels},
         attrs=header,
     )
     ds.attrs["stations"] = sorted(stations)

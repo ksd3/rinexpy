@@ -1,0 +1,108 @@
+"""Measure and validate full-day and one-hour GPS RINEX CLK loading.
+
+Supply local products. Two benchmark inputs are available from CODE at
+
+https://www.aiub.unibe.ch/download/CODE/2024/COD0OPSFIN_20241000000_01D_05S_CLK.CLK.gz
+https://www.aiub.unibe.ch/download/CODE_MGEX/CODE/2024/COD0MGXFIN_20241000000_01D_30S_CLK.CLK.gz
+
+Example: uv run python benchmarks/bench_clocks.py --repeat 5 --verify *.CLK.gz
+
+Times are medians after a warm-up. Traced peak allocations (including
+NumPy buffers where supported) are measured in a separate read. Use
+--verify for an independent line-by-line check of standard F9.6 products.
+"""
+
+from __future__ import annotations
+
+import argparse
+import statistics
+import time
+import tracemalloc
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import numpy as np
+import xarray as xr
+
+from rinexpy import load_clk, opener
+
+
+def _verify(path: Path, clocks: xr.Dataset) -> None:
+    """Reconstruct each satellite bias from whitespace-separated records."""
+    times = {
+        stamp: i for i, stamp in enumerate(clocks.time.values.astype("datetime64[us]").tolist())
+    }
+    labels = {label: i for i, label in enumerate(clocks.sv.values)}
+    receivers = set()
+    expected = np.full_like(clocks.bias.values, np.nan)
+    with opener(path) as f:
+        for row in f:
+            if row.rstrip().endswith("END OF HEADER"):
+                break
+        for row in f:
+            if row.startswith(("AR ", "CR ")):
+                receivers.add(row.split()[1])
+            if not row.startswith("AS "):
+                continue
+            _, sv, year, month, day, hour, minute, second, count, value, *_ = row.split()
+            if int(count) < 1:
+                continue
+            stamp = datetime(*map(int, [year, month, day, hour, minute])) + timedelta(
+                seconds=float(second)
+            )
+            bias = float(value.upper().replace("D", "E"))
+            if np.isfinite(bias):
+                expected[times[stamp], labels[sv]] = bias
+    assert clocks.attrs["stations"] == sorted(receivers)
+    np.testing.assert_array_equal(expected, clocks.bias.values)
+    assert np.isfinite(expected).any(axis=0).all() and np.isfinite(expected).any(axis=1).all()
+    print(f"  checked {np.isfinite(expected).sum():,} biases and {len(receivers):,} station names")
+
+
+def _measure(path: Path, repeat: int, **kwargs) -> xr.Dataset:
+    load_clk(path, **kwargs)
+    samples = []
+    for _ in range(repeat):
+        start = time.perf_counter()
+        load_clk(path, **kwargs)
+        samples.append(time.perf_counter() - start)
+    tracemalloc.start()
+    try:
+        ds = load_clk(path, **kwargs)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    kind = "GPS hour" if kwargs else "full"
+    print(
+        f"  {kind:<8} {statistics.median(samples) * 1000:9.2f} ms  "
+        f"{ds.time.size:>6} x {ds.sv.size:3}  {ds.nbytes:12,d} B arrays  {peak:12,d} B peak"
+    )
+    return ds
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("inputs", nargs="+", type=Path)
+    parser.add_argument("--repeat", type=int, default=5)
+    parser.add_argument("--verify", action="store_true")
+    args = parser.parse_args()
+    if args.repeat < 1:
+        parser.error("--repeat must be positive")
+
+    for path in args.inputs:
+        print(path.name)
+        full = _measure(path, args.repeat)
+        if args.verify:
+            _verify(path, full)
+        if not full.time.size:
+            continue
+        start = full.time.values[0].astype("datetime64[D]") + np.timedelta64(10, "h")
+        end = start + np.timedelta64(1, "h") - np.timedelta64(1, "ns")
+        window = _measure(path, args.repeat, use="G", tlim=(start, end))
+        expected = full.sel(time=slice(start, end)).isel(sv=full.sv.str.startswith("G"))
+        expected = expected.dropna("time", how="all").dropna("sv", how="all")
+        xr.testing.assert_identical(window, expected)
+
+
+if __name__ == "__main__":
+    main()
