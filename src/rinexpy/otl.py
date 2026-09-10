@@ -1,63 +1,46 @@
-"""Ocean tide loading station displacement (IERS Conventions 2010 section 7.1.2).
+"""Ocean tide loading at a GNSS station.
 
-When the open ocean redistributes mass with the diurnal and semidiurnal
-tides, the elastic loading deforms the nearby crust. At coastal stations
-the resulting station displacement can reach 5 cm radial; even at inland
-sites it's typically 1-2 cm. Sub-cm PPP needs the correction applied.
+The direct method uses the eleven Greenwich arguments of IERS ARG2
+with BLQ displacement amplitudes in metres and positive phase lags.
+It omits the nodal and other minor constituents estimated by admittance
+interpolation in the full 342-constituent IERS HARDISP model.
 
-The standard input is a Scherneck "BLQ" file produced by the Onsala
-ocean-tide loading service (`http://holt.oso.chalmers.se/loading/`) for
-a given station. The file lists, for each of 11 main tidal constituents,
-the (radial, west, south) amplitude in meters and Greenwich phase lag
-in degrees. The displacement at any epoch is then the harmonic sum
-
-    d_c(t) = sum_j A_cj * cos(theta_j(t) - phi_cj)
-
-where the constituent argument ``theta_j(t)`` is built from the same
-Brown / Bretagnon fundamental arguments used by the solid-earth step-2
-tide code (see :mod:`rinexpy.tides`). This module ships the 11-
-constituent "short list" model used by HARDISP without the admittance
-spline interpolation to 71 sub-constituents — accuracy is at the few-mm
-level which is adequate for static PPP at non-extreme coastal sites.
+See https://barre.oso.chalmers.se/loading/BLQ_phases.html and
+https://iers-conventions.obspm.fr/content/chapter7/software/ARG2.F
 """
 
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
 
 from ._io import opener
-from .tides import (
-    _fractional_hours_ut,
-    _step2_fundamental_arguments,
-    _t_centuries_tt,
-)
+from .gpstime import _datetime_ns
 
-# Scherneck convention: 11 tidal constituents in the canonical order
-# (M2, S2, N2, K2, K1, O1, P1, Q1, Mf, Mm, Ssa). Each row gives the
-# coefficients of (TAU, S, H, P, ZNS, PS) for that constituent's
-# Doodson argument, with TAU the lunar hour angle and (S, H, P, ZNS, PS)
-# the slow Bretagnon mean elements.
 _OTL_NAMES = ("M2", "S2", "N2", "K2", "K1", "O1", "P1", "Q1", "Mf", "Mm", "Ssa")
-_OTL_ARG_COEFS = np.array([
-    (2,  0,  0,  0,  0,  0),   # M2
-    (2,  2, -2,  0,  0,  0),   # S2
-    (2, -1,  0,  1,  0,  0),   # N2
-    (2,  2,  0,  0,  0,  0),   # K2
-    (1,  0,  0,  0,  0,  0),   # K1
-    (1, -2,  0,  0,  0,  0),   # O1
-    (1,  0, -2,  0,  0,  0),   # P1
-    (1, -3,  0,  1,  0,  0),   # Q1
-    (0,  2,  0,  0,  0,  0),   # Mf
-    (0,  1,  0, -1,  0,  0),   # Mm
-    (0,  0,  2,  0,  0,  0),   # Ssa
-], dtype=float)
-
-
-_BLQ_FIELDS = (
-    "amp_radial", "amp_west", "amp_south", "phase_radial", "phase_west", "phase_south"
+# Schwiderski angular frequencies in radians per UTC second, in BLQ order.
+_SPEED = 1e-4 * np.array(
+    [
+        1.40519,
+        1.45444,
+        1.37880,
+        1.45842,
+        0.72921,
+        0.67598,
+        0.72523,
+        0.64959,
+        0.053234,
+        0.026392,
+        0.003982,
+    ]
 )
+_DAY_NS = 86_400_000_000_000
+_ORIGIN = np.datetime64("1974-12-31", "D").astype(np.int64)
+
+
+_BLQ_FIELDS = ("amp_radial", "amp_west", "amp_south", "phase_radial", "phase_west", "phase_south")
 
 
 def read_blq(path) -> dict[str, dict[str, Any]]:
@@ -95,7 +78,8 @@ def read_blq(path) -> dict[str, dict[str, Any]]:
             if line.startswith("$$"):
                 comment = line[2:].strip()
                 if ("GRAVITY" in comment.upper() and "OCEAN LOADING" in comment.upper()) or (
-                    comment.upper().startswith("AMPLITUDES (") and comment.upper() != "AMPLITUDES (M)"
+                    comment.upper().startswith("AMPLITUDES (")
+                    and comment.upper() != "AMPLITUDES (M)"
                 ):
                     raise ValueError(f"BLQ line {number}: expected displacement in metres")
                 if comment.upper().startswith("COLUMN ORDER:"):
@@ -138,6 +122,49 @@ def read_blq(path) -> dict[str, dict[str, Any]]:
     return stations
 
 
+@lru_cache(maxsize=32)
+def _midnight(day: int) -> np.ndarray:
+    """Greenwich phases at 0h, shared by all observations on the UTC day."""
+    # Julian centuries from 1900 Jan 0.5. Compute the small time-of-day
+    # part separately to avoid losing fractional seconds in a Julian date.
+    t = (27392.500528 + (day - int(_ORIGIN)) * 1.000000035) / 36525.0
+    sun = 279.69668 + t * (36000.768930485 + t * 0.000303)
+    moon = 270.434358 + t * (481267.88314137 + t * (-0.001133 + t * 1.9e-6))
+    perigee = 334.329653 + t * (4069.0340329577 - t * (0.010325 + t * 1.2e-5))
+
+    # Daily waves are sine terms. K1 also has the opposite sign to O1,
+    # P1 and Q1 in the tidal potential. Fold both effects into the angle.
+    m2 = 2 * (sun - moon)
+    mm = moon - perigee
+    k1 = sun + 90
+    o1 = m2 - k1
+    midnight = np.array(
+        [m2, 0, m2 - mm, 2 * sun, k1, o1, -k1, o1 - mm, 2 * moon, mm, 2 * sun]
+    )
+    # Retain ARG2's rounded degree conversion to reproduce its predictions
+    # for the unreduced longitudes, which can exceed half a million degrees.
+    return (midnight * 0.0174532925199) % (2 * np.pi)
+
+
+def _greenwich(ns: np.ndarray) -> np.ndarray:
+    """Compute the eleven BLQ arguments in radians at one UTC instant."""
+    day, tick = divmod(int(ns), _DAY_NS)
+    if day < _ORIGIN - 364:
+        raise ValueError("BLQ epochs must be valid UTC dates from 1974 onwards")
+    return _midnight(day) + (tick * 1e-9) * _SPEED
+
+
+def _coefficients(entry: dict[str, Any]) -> tuple[np.ndarray, np.ndarray]:
+    """Check values and dimensions before mixing directional components."""
+    try:
+        values = np.asarray([entry[key] for key in _BLQ_FIELDS], dtype=float)
+    except (TypeError, ValueError, KeyError) as exc:
+        raise ValueError("expected six BLQ displacement rows") from exc
+    if values.shape != (6, 11) or not np.isfinite(values).all():
+        raise ValueError("expected six rows of 11 finite BLQ coefficients")
+    return values[:3], np.deg2rad(values[3:])
+
+
 def ocean_tide_loading_displacement(
     blq_entry: dict[str, Any],
     epoch,
@@ -159,32 +186,16 @@ def ocean_tide_loading_displacement(
     blq_entry:
         One station entry as returned by :func:`read_blq`.
     epoch:
-        Observation epoch (``datetime`` or ``numpy.datetime64``).
+        UTC epoch from 1974 onwards (``datetime`` or ``numpy.datetime64``).
 
     Returns
     -------
     ndarray
         ``(3,)`` ENU displacement in meters.
     """
-    t = _t_centuries_tt(epoch)
-    fhr = _fractional_hours_ut(epoch)
-    S, H, P, ZNS, PS, TAU = _step2_fundamental_arguments(t, fhr)
-    elements = np.array([TAU, S, H, P, ZNS, PS])
-    theta_deg = _OTL_ARG_COEFS @ elements    # (11,)
-    theta = np.radians(theta_deg)
-
-    radial = float(np.sum(
-        blq_entry["amp_radial"]
-        * np.cos(theta - np.radians(blq_entry["phase_radial"]))
-    ))
-    west = float(np.sum(
-        blq_entry["amp_west"]
-        * np.cos(theta - np.radians(blq_entry["phase_west"]))
-    ))
-    south = float(np.sum(
-        blq_entry["amp_south"]
-        * np.cos(theta - np.radians(blq_entry["phase_south"]))
-    ))
+    amplitude, phase = _coefficients(blq_entry)
+    theta = _greenwich(_datetime_ns(epoch, utc=True))
+    radial, west, south = np.sum(amplitude * np.cos(theta - phase), axis=1)
     return np.array([-west, -south, radial])
 
 
@@ -214,6 +225,7 @@ def ocean_tide_loading_ecef(
         ``(3,)`` ECEF displacement in meters.
     """
     from .geodesy import enu_to_ecef
+
     station = np.asarray(station_ecef, dtype=float)
     enu = ocean_tide_loading_displacement(blq_entry, epoch)
     return enu_to_ecef(enu, station) - station

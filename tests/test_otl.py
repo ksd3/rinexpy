@@ -46,8 +46,7 @@ def test_read_blq_returns_one_station(blq_file: Path):
     stations = read_blq(blq_file)
     assert "OSLO" in stations
     e = stations["OSLO"]
-    for k in ("amp_radial", "amp_west", "amp_south",
-              "phase_radial", "phase_west", "phase_south"):
+    for k in ("amp_radial", "amp_west", "amp_south", "phase_radial", "phase_west", "phase_south"):
         assert e[k].shape == (11,)
 
 
@@ -90,15 +89,13 @@ def test_otl_returns_zero_with_zero_amplitudes(blq_file: Path):
 
 def test_otl_enu_to_ecef_shape(blq_file: Path):
     e = read_blq(blq_file)["OSLO"]
-    station = np.array(lla_to_ecef(59.91, 10.75, 50.0))   # Oslo-ish
+    station = np.array(lla_to_ecef(59.91, 10.75, 50.0))  # Oslo-ish
     epoch = datetime(2024, 6, 21, 12, 0, 0, tzinfo=UTC)
     d_ecef = ocean_tide_loading_ecef(e, station, epoch)
     assert d_ecef.shape == (3,)
     # Magnitude in ECEF matches the ENU magnitude (no scaling lost).
     d_enu = ocean_tide_loading_displacement(e, epoch)
-    np.testing.assert_allclose(
-        np.linalg.norm(d_ecef), np.linalg.norm(d_enu), rtol=1e-6
-    )
+    np.testing.assert_allclose(np.linalg.norm(d_ecef), np.linalg.norm(d_enu), rtol=1e-6)
 
 
 def test_onsala_station_labels_and_phase_order(tmp_path: Path):
@@ -145,3 +142,55 @@ def test_invalid_blq_files_raise(text, reason):
 
     with pytest.raises(ValueError, match=reason):
         read_blq(StringIO(text))
+
+
+def test_individual_constituents_match_iers_arg2():
+    """IERS ARG2.F, 2008 day 311 at noon, with one active constituent per call."""
+    angles = np.array(
+        [
+            2.849663065753788,
+            6.283180800000000,
+            4.926040134021299,
+            1.608450491115349,
+            2.375021572352622,
+            0.474641493398096,
+            3.908159227647346,
+            2.551018561669245,
+            5.041990012540758,
+            4.206816878908015,
+            1.608463638294886,
+        ]
+    )
+    epoch = np.datetime64("2008-11-06T12:00:00")
+    # Unequal horizontal coefficients catch a swapped direction. A
+    # quarter-cycle lag also detects the sign of the astronomical angle.
+    for weights, angle in zip(np.eye(11), angles, strict=True):
+        entry = {
+            "amp_radial": weights,
+            "amp_west": 2 * weights,
+            "amp_south": 3 * weights,
+            "phase_radial": np.zeros(11),
+            "phase_west": np.full(11, 90.0),
+            "phase_south": np.full(11, -90.0),
+        }
+        actual = ocean_tide_loading_displacement(entry, epoch)
+        np.testing.assert_allclose(
+            actual,
+            [-2 * np.sin(angle), 3 * np.sin(angle), np.cos(angle)],
+            atol=2e-10,
+            rtol=0,
+        )
+
+
+@pytest.mark.parametrize("date", ["1973-12-31T23:59:59", "NaT"])
+def test_invalid_ocean_epoch(blq_file, date):
+    with pytest.raises(ValueError, match="UTC"):
+        ocean_tide_loading_displacement(read_blq(blq_file)["OSLO"], np.datetime64(date))
+
+
+@pytest.mark.parametrize("datum", [np.ones(10), np.full(11, np.inf), None])
+def test_invalid_ocean_coefficients(blq_file, datum):
+    site = read_blq(blq_file)["OSLO"]
+    site["amp_west"] = datum
+    with pytest.raises(ValueError, match="BLQ"):
+        ocean_tide_loading_displacement(site, np.datetime64("2008-11-06T12:00:00"))
