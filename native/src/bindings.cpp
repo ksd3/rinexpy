@@ -404,6 +404,36 @@ using PppVector = nb::ndarray<const double, nb::ndim<1>, nb::c_contig, nb::devic
 using PppMatrix = nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu>;
 using PppFlags = nb::ndarray<const bool, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
 
+auto receiver_pcv_py(PppVector azimuth, PppVector elevation,
+                     PppVector zen_axis, PppVector az_axis,
+                     PppMatrix grid, PppVector noazi) {
+    const auto n = elevation.size(), width = zen_axis.size(), height = az_axis.size();
+    if (azimuth.size() != n || !width || (noazi.size() && noazi.size() != width) ||
+        (height && (grid.shape(0) != height || grid.shape(1) != width)) ||
+        (!height && grid.size())) {
+        throw std::invalid_argument("inconsistent receiver antenna grid or query dimensions");
+    }
+    for (const auto* data : {azimuth.data(), elevation.data(), zen_axis.data(),
+                             az_axis.data(), grid.data(), noazi.data()}) {
+        if (reinterpret_cast<std::uintptr_t>(data) % alignof(double)) {
+            throw std::invalid_argument("receiver antenna arrays require aligned doubles");
+        }
+    }
+    for (const auto& axis : {zen_axis, az_axis}) {
+        for (std::size_t j = 0; j < axis.size(); ++j) {
+            if (!std::isfinite(axis(j)) || (j && axis(j) <= axis(j-1))) {
+                throw std::invalid_argument("antenna angles must be finite and increasing");
+            }
+        }
+    }
+    std::vector<double> result(n);
+    rinexpy_native::receiver_pcv(
+        azimuth.data(), elevation.data(), n, zen_axis.data(), width,
+        az_axis.data(), height, grid.data(), noazi.size() ? noazi.data() : nullptr,
+        result.data());
+    return make_owned_1d(result);
+}
+
 nb::tuple ppp_prefit_py(
         PppVector receiver, PppMatrix orbit, PppMatrix target, PppVector elevation,
         double min_elevation, PppVector clocks, PppVector tropo, PppVector wet,
@@ -955,6 +985,12 @@ NB_MODULE(_ext, m) {
         nb::arg("rx_x"), nb::arg("rx_y"), nb::arg("previous"), nb::arg("index"),
         nb::arg("offsets"), nb::arg("angle"), nb::arg("variations"),
         "Correct satellite phase centres and compute wind-up, sharing nominal yaw axes.");
+
+    m.def(
+        "receiver_pcv", &receiver_pcv_py,
+        nb::arg("azimuth"), nb::arg("elevation"), nb::arg("zen_axis"),
+        nb::arg("az_axis"), nb::arg("grid"), nb::arg("noazi"),
+        "Interpolate a receiver ANTEX pattern for angular queries in degrees, returning metres.");
 
     m.def(
         "ppp_prefit", &ppp_prefit_py,

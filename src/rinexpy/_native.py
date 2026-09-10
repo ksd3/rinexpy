@@ -128,6 +128,11 @@ except ImportError:  # pragma: no cover
     ppp_antenna_effects = None
 
 try:
+    from rinexpy_native import receiver_pcv as receiver_pcv
+except ImportError:
+    receiver_pcv = None
+
+try:
     from rinexpy_native import ppp_prefit as ppp_prefit
 except ImportError:
     ppp_prefit = None

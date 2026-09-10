@@ -126,6 +126,13 @@ else:
     __all__.append("ppp_antenna_effects")
 
 try:
+    from ._ext import receiver_pcv as receiver_pcv
+except ImportError:
+    pass
+else:
+    __all__.append("receiver_pcv")
+
+try:
     from ._ext import ppp_prefit as ppp_prefit
 except ImportError:
     pass

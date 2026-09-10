@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from . import _native
 from ._common import fortran_float
 from ._io import opener
 from ._types import FileLike
@@ -428,26 +429,48 @@ def _weights(axis: np.ndarray, points: np.ndarray) -> tuple[np.ndarray, np.ndarr
     return lower, upper, weight
 
 
+_EMPTY_ROW = np.empty(0)
+_EMPTY_GRID = np.empty((0, 0))
+
+
 def _pcv_array(entry: dict[str, Any], freq_id: str, az: np.ndarray, el: np.ndarray) -> np.ndarray:
     """Apply the same angular and missing-data conventions as apply_antex_pcv."""
     freq = entry.get("frequencies", {}).get(freq_id)
-    result = np.zeros_like(el, dtype=float)
     if not freq:
-        return result
-    zen = 90.0 - el
-    visible = (zen >= 0) & (zen <= 90)
-    result[~np.isfinite(el)] = np.nan
+        return np.zeros_like(el, dtype=float)
     zen_axis = freq.get("zenith_deg")
     az_axis = freq.get("azimuth_deg")
     grid = freq.get("pcv")
-    if (
+    has_grid = (
         grid is not None
         and zen_axis is not None
         and az_axis is not None
         and az_axis.size
         and zen_axis.size
         and grid.shape == (az_axis.size, zen_axis.size)
+    )
+    row = freq.get("noazi")
+    if (
+        _native.receiver_pcv is not None
+        and zen_axis is not None
+        and zen_axis.size
+        and (has_grid or row is not None)
+        and (row is None or np.shape(row) == zen_axis.shape)
     ):
+        return _native.receiver_pcv(
+            az.reshape(-1),
+            el.reshape(-1),
+            zen_axis,
+            az_axis if has_grid else _EMPTY_ROW,
+            grid if has_grid else _EMPTY_GRID,
+            row if row is not None else _EMPTY_ROW,
+        ).reshape(el.shape)
+
+    result = np.zeros_like(el, dtype=float)
+    zen = 90.0 - el
+    visible = (zen >= 0) & (zen <= 90)
+    result[~np.isfinite(el)] = np.nan
+    if has_grid:
         use = visible & np.isfinite(az)
         a0, a1, wa = _weights(az_axis, az[use] % 360.0)
         z0, z1, wz = _weights(zen_axis, zen[use])

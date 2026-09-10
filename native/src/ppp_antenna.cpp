@@ -68,7 +68,56 @@ inline double wind_up(const Vec& sx, const Vec& sy, const Vec& rx, const Vec& ry
     const double phase = std::atan2(y, x) / (2 * PI);
     return phase + std::nearbyint(previous - phase);
 }
+
+struct Bracket {
+    std::size_t lo, hi;
+    double weight;
+};
+
+inline Bracket bracket(const double* axis, std::size_t size, double point) {
+    if (size == 1) return {0, 0, 0.0};
+    const auto upper = std::lower_bound(axis, axis + size, point);
+    const auto hi = std::clamp<std::size_t>(upper - axis, 1, size - 1);
+    const double w = (point - axis[hi-1]) / (axis[hi] - axis[hi-1]);
+    return {hi-1, hi, std::clamp(w, 0.0, 1.0)};
+}
+
+inline double blend(const double* row, const Bracket& z) {
+    return row[z.lo] * (1 - z.weight) + row[z.hi] * z.weight;
+}
 }  // namespace
+
+void receiver_pcv(
+        const double* azimuth, const double* elevation, std::size_t n,
+        const double* zen_axis, std::size_t width, const double* az_axis,
+        std::size_t height, const double* grid, const double* noazi, double* result) {
+    for (std::size_t i = 0; i < n; ++i) {
+        const double zenith = 90.0 - elevation[i];
+        if (!std::isfinite(zenith)) {
+            result[i] = MISSING;
+            continue;
+        }
+        if (zenith < 0 || zenith > 90) {
+            result[i] = 0;
+            continue;
+        }
+        const Bracket z = bracket(zen_axis, width, zenith);
+        double mm = 0;
+        if (height && std::isfinite(azimuth[i])) {
+            double direction = std::fmod(azimuth[i], 360.0);
+            if (direction < 0) direction += 360.0;
+            const Bracket a = bracket(az_axis, height, direction);
+            mm = blend(grid + a.lo * width, z) * (1 - a.weight)
+               + blend(grid + a.hi * width, z) * a.weight;
+        } else if (noazi) {
+            // Like numpy.interp, exact NOAZI nodes survive missing neighbours.
+            if (z.weight == 0) mm = noazi[z.lo];
+            else if (z.weight == 1) mm = noazi[z.hi];
+            else mm = blend(noazi, z);
+        }
+        result[i] = mm * 1e-3;
+    }
+}
 
 void ppp_antenna_effects(
         const double* position, const double* receiver, const double* sun,
