@@ -13,6 +13,7 @@ from ._obs import ObservationRows
 
 log = logging.getLogger(__name__)
 _BLOCK_CHARS = 1 << 19
+_MARKER_CHARS = 1 << 18
 _BATCH_CELLS = 1 << 17
 
 
@@ -40,6 +41,14 @@ def _blocks(stream: IO[str]) -> Iterator[str]:
         yield pending
 
 
+def _marker_blocks(stream: IO[str]) -> Iterator[str]:
+    """Time-only scans need complete lines but can split an epoch anywhere."""
+    while text := stream.read(_MARKER_CHARS):
+        if not text.endswith("\n"):
+            text += stream.readline()
+        yield text
+
+
 class BlockRows(NamedTuple):
     """Reference to the records after an already selected epoch marker."""
 
@@ -51,8 +60,8 @@ class BlockRows(NamedTuple):
 class Obs3Blocks:
     """Scan for markers without materializing individual observation lines."""
 
-    def __init__(self, stream: IO[str]) -> None:
-        self._blocks = _blocks(stream)
+    def __init__(self, stream: IO[str], *, markers_only: bool = False) -> None:
+        self._blocks = _marker_blocks(stream) if markers_only else _blocks(stream)
         self.block = ""
         self.position = 0
 

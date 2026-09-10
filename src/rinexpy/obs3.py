@@ -41,6 +41,11 @@ _FIELD_WIDTH = 14
 _CELL_WIDTH = 16  # value + LLI + SSI
 
 
+def _can_read_blocks(source: FileLike, stream: IO[str]) -> bool:
+    """Read ahead only on owned ASCII streams, never on a compact decoder."""
+    return isinstance(source, (str, Path)) and isinstance(stream, io.TextIOWrapper)
+
+
 def rinexobs3(
     fn: FileLike,
     use: SystemSelection = None,
@@ -163,8 +168,7 @@ def rinexobs3(
         buffered = (
             native
             and _native.pack_obs3_rows is not None
-            and isinstance(fn, (str, Path))
-            and isinstance(f, io.TextIOWrapper)
+            and _can_read_blocks(fn, f)
             and compact is None
             and hdr["Fmax"] <= 999
         )
@@ -482,7 +486,14 @@ def obstime3(
         # A compact stream can advance each observation's differential
         # state without formatting or allocating any measurement rows.
         numeric_rows(f, fn, (), False)
-        for line in f:
+        # Scanning for epoch markers works without any native extension.
+        # Leave caller streams and compact differential state line-oriented.
+        lines = (
+            iter(Obs3Blocks(f, markers_only=True).next_header, "")
+            if _can_read_blocks(fn, f)
+            else iter(f)
+        )
+        for line in lines:
             if not line.startswith("> ") or line[31:32] not in ("0", "1"):
                 continue
             try:

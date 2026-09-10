@@ -1,4 +1,4 @@
-"""Bulk native row packing must preserve line-reader selection and recovery."""
+"""Block scans and native packing must preserve line-reader selection and recovery."""
 
 from __future__ import annotations
 
@@ -12,8 +12,9 @@ import pytest
 import xarray as xr
 
 import rinexpy as rp
-from rinexpy import _native, _obs3_blocks
+from rinexpy import _native, _obs3_blocks, obs3
 
+from .conftest import fixture
 from .test_observation_scales import _cell, _record
 
 requires_packer = pytest.mark.skipif(
@@ -80,6 +81,36 @@ def _text():
         + "G01"
         + _cell(42.002).rstrip()  # no final newline or indicators
     )
+
+
+@pytest.mark.parametrize("size", [1, 63, 180, 1 << 20])
+@pytest.mark.parametrize("compressed", [False, True])
+def test_marker_only_scans_preserve_each_timestamp(monkeypatch, tmp_path, size, compressed):
+    path = tmp_path / "sample.rnx"
+    # A damaged observation containing a valid-looking marker must be
+    # ignored. A final marker without newline should still be read.
+    text = _text() + "\n?" + _epoch(6, 1) + _epoch(7, 0).rstrip()
+    raw = text.replace("\n", "\r\n").encode("ascii")
+    path.write_bytes(gzip.compress(raw) if compressed else raw)
+    monkeypatch.setattr(_obs3_blocks, "_MARKER_CHARS", size)
+    expected = rp.obstime3(StringIO(text), precise=True)
+    assert expected.size == 5
+    xr.testing.assert_identical(rp.gettime(path, precise=True), expected)
+    np.testing.assert_array_equal(rp.obstime3(path), expected.values.astype("datetime64[us]"))
+
+
+def test_marker_dispatch_excludes_borrowed_and_compact_streams(monkeypatch, tmp_path):
+    def fail(*args, **kwargs):
+        pytest.fail("unexpected block scan")
+
+    path = tmp_path / "sample.rnx"
+    path.write_text(_text(), encoding="ascii")
+    monkeypatch.setattr(obs3, "Obs3Blocks", fail)
+    with path.open(encoding="ascii") as stream:
+        assert rp.gettime(stream).size == 4
+        assert not stream.closed
+    compact = fixture("P43300USA_R_20190012056_17M_15S_MO.crx.bz2")
+    assert rp.gettime(compact, precise=True).size > 1
 
 
 @requires_packer
