@@ -137,3 +137,71 @@ def test_startup_with_conflicting_codes_waits_for_a_reference():
     assert result["n_epochs"] == 119
     assert np.datetime64(result["trace"][0]["epoch"]) == obs.time.values[1]
     np.testing.assert_allclose(result["position"], truth, atol=1e-4, rtol=0)
+
+
+@pytest.mark.parametrize("dt", [1, 30])
+@pytest.mark.parametrize("key", ["L1C", "L2W"])
+def test_unflagged_cycle_jump_restarts_only_its_carrier(dt, key):
+    obs, sp3, clk, truth = _session(dt)
+    obs[key].values[60:, 1] += 1  # one cycle on one carrier, no LLI
+    original = obs.copy(deep=True)
+    result = ppp_solve(obs, sp3, clk)
+    assert obs.identical(original)
+    row = result["trace"][60]
+    assert row["phase_outliers"] == row["ambiguity_resets"] == ["G02"]
+    assert not row["code_outliers"] and not row["clock_reset"]
+    assert sum(len(row["phase_outliers"]) for row in result["trace"]) == 1
+    np.testing.assert_allclose(result["position"], truth, atol=1e-4, rtol=0)
+    unchecked = ppp_solve(obs, sp3, clk, max_phase_residual_m=None)
+    assert not unchecked["trace"][60]["ambiguity_resets"]
+    assert np.linalg.norm(unchecked["position"] - truth) > 0.5
+
+
+@pytest.mark.parametrize("wet", [False, True])
+def test_phase_restart_matches_explicit_slip_during_code_outage(wet):
+    obs, sp3, clk, _ = _session()
+    _shift(obs, np.nan, _CODE, 60)
+    _shift(obs, 1.0, _PHASE, sv=1)
+    masks = {"G02": np.arange(120) == 60}
+    implicit = ppp_solve(obs, sp3, clk, estimate_zwd=wet)
+    explicit = ppp_solve(obs, sp3, clk, estimate_zwd=wet, slip_masks=masks)
+    assert implicit["trace"][60]["phase_outliers"] == ["G02"]
+    assert explicit["trace"][60]["phase_outliers"] == []
+    assert implicit["position"] == explicit["position"]
+    assert implicit["clock_bias_s"] == explicit["clock_bias_s"]
+
+
+def test_disagreement_between_two_phases_restarts_both():
+    obs, sp3, clk, truth = _session()
+    _shift(obs, np.nan, _PHASE, 60, np.setdiff1d(np.arange(12), [1, 4]))
+    _shift(obs, 1.0, _PHASE, sv=1)
+    result = ppp_solve(obs, sp3, clk)
+    row = result["trace"][60]
+    assert row["phase_outliers"] == ["G02", "G05"]
+    assert row["n_used"] == result["trace"][59]["n_used"]
+    np.testing.assert_allclose(result["position"], truth, atol=1e-4, rtol=0)
+
+
+def test_common_clock_drift_does_not_trigger_phase_residuals():
+    obs, sp3, clk, _ = _session()
+    _shift(obs, np.arange(120)[:, None] * 30.0, _CODE + _PHASE, slice(None))
+    result = ppp_solve(obs, sp3, clk)
+    assert not any(row["phase_outliers"] for row in result["trace"])
+
+
+def test_temporary_phase_corruption_restarts_at_both_boundaries():
+    obs, sp3, clk, truth = _session()
+    _shift(obs, 0.4, _PHASE, 60, 1)
+    result = ppp_solve(obs, sp3, clk)
+    assert [k for k, row in enumerate(result["trace"]) if row["phase_outliers"]] == [60, 61]
+    np.testing.assert_allclose(result["position"], truth, atol=1e-4, rtol=0)
+    for opts in ({"max_code_residual_m": None}, {"max_phase_residual_m": 0.6}):
+        unchecked = ppp_solve(obs, sp3, clk, **opts)
+        assert not any(row["phase_outliers"] for row in unchecked["trace"])
+
+
+@pytest.mark.parametrize("limit", [-1.0, 0.0, np.nan, np.inf])
+def test_reject_invalid_phase_threshold(limit):
+    obs, sp3, clk, _ = _session()
+    with pytest.raises(ValueError, match="max_phase_residual_m"):
+        ppp_solve(obs, sp3, clk, max_phase_residual_m=limit)

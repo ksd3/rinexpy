@@ -459,6 +459,7 @@ def ppp_solve(
     max_orbit_gap: float | None = None,
     max_phase_gap: float | None = None,
     max_code_residual_m: float | None = 1000.0,
+    max_phase_residual_m: float | None = 0.25,
     slip_masks: Mapping[str, np.ndarray | xr.DataArray] | None = None,
     apply_light_time: bool | None = None,
     apply_relativity: bool | None = None,
@@ -544,7 +545,18 @@ def ppp_solve(
         Outlying code rejects both measurements. Inconsistent carrier
         measurements start new ambiguities and retain usable code.
         The 1000 m default targets gross acquisition errors. Set to None
-        to disable the screen, including the loose initial position check.
+        to disable both residual screens, including the loose initial
+        position check. LLI, gap and explicit slip flags still apply.
+    max_phase_residual_m:
+        Maximum difference in metres between a continuing carrier's
+        ambiguity-corrected clock and the median across tracked carriers.
+        Larger differences start a new ambiguity while preserving code.
+        With conflicting estimates and no majority, restart all competing
+        tracks. A single continuous carrier cannot detect a discrepancy.
+        The default 0.25 m is below the ionosphere-free effect of one
+        cycle on either GPS band alone. Smaller or common slips can pass.
+        This complements the lock flags and explicit slip detector.
+        Set to None to keep only the coarser code and clock step check.
     slip_masks:
         Optional additional cycle-slip flags keyed by satellite, with
         one Boolean per input epoch, before any ``max_epochs`` limit.
@@ -643,7 +655,8 @@ def ppp_solve(
         of ``trace`` contains ``epoch``, ``position``, ``clock_bias_s`` and
         ``n_used`` (satellites contributing measurements), plus
         ``ambiguity_resets`` listing interrupted tracks and ``code_outliers``
-        listing links rejected by the gross-error screen. ``clock_reset``
+        listing links rejected by the gross-error screen. ``phase_outliers``
+        lists the tracks restarted by the carrier residual check. ``clock_reset``
         is true when a common step reinitialized the filter clock.
         Epochs without any usable measurements are omitted.
 
@@ -667,6 +680,10 @@ def ppp_solve(
         not np.isfinite(max_code_residual_m) or max_code_residual_m <= 0
     ):
         raise ValueError("max_code_residual_m must be positive and finite or None")
+    if max_phase_residual_m is not None and (
+        not np.isfinite(max_phase_residual_m) or max_phase_residual_m <= 0
+    ):
+        raise ValueError("max_phase_residual_m must be positive and finite or None")
     if not np.isfinite(elevation_mask_deg) or not -90 <= elevation_mask_deg <= 90:
         raise ValueError("elevation_mask_deg must be finite and between -90 and 90 degrees")
     kind = str(sp3.attrs.get("orbit_type", "")).strip().upper()
@@ -968,6 +985,7 @@ def ppp_solve(
 
         valid_code = np.isfinite(pr_if)
         outliers: list[str] = []
+        phase_outliers: list[str] = []
         clock_reset = False
         if last_time is None or max_code_residual_m is not None:
             # After removing the known range terms, each code and each
@@ -1002,13 +1020,19 @@ def ppp_solve(
                 prior_clock = flt.x[3]
                 # Skip median and consensus work on ordinary clock motion.
                 half = 0.5 * max_code_residual_m
-                if np.any(np.abs(code_clock - prior_clock) > half) or np.any(
-                    np.abs(phase_clock - prior_clock) > half
+                # Explicit identities handle an empty or all-missing arc.
+                high = np.fmax.reduce(phase_clock, initial=-np.inf)
+                low = np.fmin.reduce(phase_clock, initial=np.inf)
+                if (
+                    low < prior_clock - half
+                    or high > prior_clock + half
+                    or np.any(np.abs(code_clock - prior_clock) > half)
                 ):
                     bad, restart, new_clock = _screen_clock_step(
                         code_clock, phase_clock, prior_clock, max_code_residual_m
                     )
                     arcs.start[k] |= restart
+                    phase_clock[bad | restart] = np.nan
                     if new_clock is not None:
                         # A clock discontinuity breaks the correlation with
                         # the pre-step state, even at subsecond sample rates.
@@ -1017,6 +1041,18 @@ def ppp_solve(
                         flt.P[:, 3] = 0
                         flt.P[3, 3] = initial_clock_variance
                         clock_reset = True
+                if (
+                    max_phase_residual_m is not None
+                    and high - low > max_phase_residual_m
+                    and np.count_nonzero(np.isfinite(phase_clock)) > 1
+                ):
+                    phase_center = _clock_consensus(phase_clock, max_phase_residual_m)
+                    if phase_center is None:
+                        restart = np.isfinite(phase_clock)
+                    else:
+                        restart = np.abs(phase_clock - phase_center) > max_phase_residual_m
+                    arcs.start[k] |= restart
+                    phase_outliers = [gps_svs[j] for j in np.flatnonzero(restart)]
             if bad is not None:
                 outliers = [gps_svs[j] for j in np.flatnonzero(bad)]
                 pr_if[bad] = np.nan
@@ -1066,6 +1102,7 @@ def ppp_solve(
                 **delays,
                 "n_used": int(usable.sum()),
                 "code_outliers": outliers,
+                "phase_outliers": phase_outliers,
                 "clock_reset": clock_reset,
                 "ambiguity_resets": [gps_svs[j] for j in reset],
                 "position": flt.position,
