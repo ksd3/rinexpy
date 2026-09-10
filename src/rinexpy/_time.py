@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 from datetime import UTC, datetime, timedelta
+from functools import lru_cache
 
 import numpy as np
 import xarray as xr
@@ -108,6 +109,16 @@ def parse_obs3_epoch(line: str) -> datetime:
 _UNIX_EPOCH_ORDINAL = datetime(1970, 1, 1).toordinal()
 
 
+@lru_cache(maxsize=48)
+def _obs3_hour_seconds(prefix: str) -> int:
+    """Validate the common marker, date and hour once per observed prefix."""
+    if not prefix.startswith("> "):
+        raise ValueError("RINEX 3 epoch line must begin with '> '")
+    hour = int(prefix[13:15])
+    day = datetime(int(prefix[2:6]), int(prefix[7:9]), int(prefix[10:12]), hour)
+    return (day.toordinal() - _UNIX_EPOCH_ORDINAL) * 86400 + hour * 3600
+
+
 def parse_obs3_epoch_ns(line: str) -> int:
     """Parse a RINEX-3 OBS epoch line directly into nanoseconds-since-1970.
 
@@ -133,22 +144,19 @@ def parse_obs3_epoch_ns(line: str) -> int:
         For an invalid date, timestamp outside the ``datetime64[ns]`` range,
         or a line without the ``"> "`` observation marker.
     """
-    if not line.startswith("> "):
-        raise ValueError("RINEX 3 epoch line must begin with '> '")
-    y = int(line[2:6])
-    mo = int(line[7:9])
-    d = int(line[10:12])
-    h = int(line[13:15])
+    # A one-second receiver repeats this prefix 3600 times per hour.
+    # Cache only the first 15 characters, never an entire record.
+    hour_s = _obs3_hour_seconds(line[:15])
     mi = int(line[16:18])
     s = int(line[19:21])
     fraction = _fraction_ns(line[22:29])
-    # datetime validates the calendar date before the Unix conversion.
+    if not 0 <= mi < 60:
+        raise ValueError("minute must be in 0..59")
     # Keep second 60 for UTC observations at a leap second, mapped to the
     # following minute because NumPy has no distinct leap-second timestamp.
-    days = datetime(y, mo, d, h, mi).toordinal() - _UNIX_EPOCH_ORDINAL
     if not 0 <= s <= 60:
         raise ValueError(f"invalid observation second {s}")
-    ns = (days * 86400 + h * 3600 + mi * 60 + s) * 1_000_000_000 + fraction
+    ns = (hour_s + mi * 60 + s) * 1_000_000_000 + fraction
     if not -(1 << 63) < ns < (1 << 63):
         raise ValueError("observation time outside datetime64[ns] range")
     return ns

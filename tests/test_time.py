@@ -61,6 +61,21 @@ def test_parse_obs3_epoch_ns_rejects_bad_line():
         parse_obs3_epoch_ns("X 2018 05 13 01 30 00.0000000  0 25")
 
 
+def test_obs3_repeated_hours_preserve_validation_and_rollovers():
+    from rinexpy._time import datetime_to_ns, parse_obs3_epoch_ns
+
+    midnight = datetime_to_ns(datetime(2017, 1, 1))
+    assert parse_obs3_epoch_ns("> 2016 12 31 23 59 59.9999999") == midnight - 100
+    assert parse_obs3_epoch_ns("> 2016 12 31 23 59 60.0000000") == midnight
+    assert parse_obs3_epoch_ns("> 2017 01 01 00 00 00.0000001") == midnight + 100
+    assert parse_obs3_epoch_ns("> 2016 12 31 23 30 00.0000000") == midnight - 1800 * 10**9
+    for stamp in ("23 -1 30", "23 60 00", "24 00 00", "23 59 61"):
+        with pytest.raises(ValueError):
+            parse_obs3_epoch_ns(f"> 2016 12 31 {stamp}.0000000")
+    with pytest.raises(ValueError):
+        parse_obs3_epoch_ns("! 2016 12 31 23 30 00.0000000")
+
+
 @pytest.mark.parametrize(
     ("second", "ns"),
     [
