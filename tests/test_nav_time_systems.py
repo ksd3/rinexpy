@@ -171,3 +171,20 @@ def test_iso_queries_keep_nanosecond_boundaries_and_missing_labels():
     np.testing.assert_array_equal(state["valid"], [True, False, False])
     assert state["age_s"][0] == 1e-9
     assert not index.state("G13", None)["valid"]
+
+
+@pytest.mark.parametrize("records", [True, False])
+@pytest.mark.parametrize(("scale", "wrong"), [("GAL", "UTC"), ("BDT", "GPS"), ("GPS", "BDT")])
+def test_keplerian_epoch_labels_use_native_whole_second_scale(records, scale, wrong):
+    nav = rp.rinexnav(fixture(_MIXED), records=records)
+    subset = nav.isel({nav.sv.dims[0]: nav.time_system == scale})
+    with pytest.raises(ValueError, match="broadcast epochs"):
+        rp.keplerian2ecef(subset.assign_attrs(time_system=wrong))
+    with pytest.raises(ValueError, match="broadcast epochs"):
+        rp.keplerian2ecef(subset.assign_coords(time=subset.time.assign_attrs(time_system=wrong)))
+    tags = nav.time_system.where(nav.time_system != scale, wrong)
+    with pytest.raises(ValueError, match="broadcast epochs"):
+        rp.keplerian2ecef(nav.assign_coords(time_system=tags))
+    # Older manually assembled products can omit scale metadata.
+    actual = rp.keplerian2ecef(subset.drop_vars("time_system"))
+    np.testing.assert_array_equal(actual, rp.keplerian2ecef(subset))

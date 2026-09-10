@@ -18,39 +18,20 @@ from numpy.typing import ArrayLike
 from ._glonass_orbit import EARTH_RADIUS_M, MAX_AGE_S, FdmaOrbit
 from ._nav import CLOCK_FIELDS, KEPLERIAN_FIELDS, glonass_frame_offset, utc_week_seconds
 from .gpstime import _datetime_ns, utc_to_gpst
-from .keplerian import _GPS_GM, _WEEK_S, _nav_field, _NavRows, _OrbitRows, _position
+from .keplerian import (
+    _GPS_GM,
+    _WEEK_S,
+    _check_nav_time,
+    _check_time_system,
+    _nav_field,
+    _NavRows,
+    _OrbitRows,
+    _position,
+)
 
 _RELATIVITY = -2.0 * np.sqrt(_GPS_GM) / (299_792_458.0**2)
 _Selection = Literal["nearest", "available"]
 _GPSMessage = Literal["LNAV", "CNAV", "CNV2"]
-
-
-def _check_time_system(expected: str, tags: object) -> None:
-    """Reject explicit epoch tags inconsistent with the requested model."""
-    if tags is None:
-        return
-    values = np.asarray(tags)
-    if values.dtype.kind == "S":
-        values = values.astype(str)
-    if values.dtype.kind == "U" and (values == expected).all():
-        return
-    accepted = ("", "GPS", "G", "GPST") if expected == "GPS" else ("", "GLO", "UTC", "UTC(SU)")
-    for tag in values.flat:
-        if tag is not None and str(tag).strip().upper() not in accepted:
-            system = "GPS" if expected == "GPS" else "GLONASS (UTC)"
-            raise ValueError(f"broadcast epochs require {system} time, got {str(tag)!r}")
-
-
-def _check_nav_time(nav: xr.Dataset, rows: _NavRows, expected: str) -> None:
-    """Check only the populated rows of the selected constellation."""
-    _check_time_system(expected, nav.attrs.get("time_system"))
-    _check_time_system(expected, nav.variables["time"].attrs.get("time_system"))
-    if "time_system" in nav.variables:
-        try:
-            tags = rows.get("time_system")
-        except KeyError as exc:
-            raise ValueError("NAV time_system must use the broadcast dimensions") from exc
-        _check_time_system(expected, tags)
 
 
 def _wide_keys(sv: np.ndarray, times: np.ndarray) -> np.ndarray:

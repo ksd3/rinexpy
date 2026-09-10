@@ -31,6 +31,7 @@ from __future__ import annotations
 import numpy as np
 import xarray as xr
 
+from ._common import _TIME_SYSTEMS
 from ._nav import KEPLERIAN_FIELDS, NAV_LABEL
 from .gpstime import _datetime_ns
 
@@ -133,6 +134,54 @@ class _NavRows:
         if not var.dims:
             return np.full(self.size, var.values[()])
         return var.values[tuple(self._axes[dim] for dim in var.dims)]
+
+
+def _check_time_system(expected: str, tags: object, *, nominal: bool = False) -> None:
+    """Reject explicit epoch tags inconsistent with the requested model."""
+    if tags is None:
+        return
+    values = np.asarray(tags)
+    if values.dtype.kind == "S":
+        values = values.astype(str)
+    if values.dtype.kind == "U" and (values == expected).all():
+        return
+    accepted: tuple[str, ...]
+    if expected == "GLO":
+        accepted = ("", "GLO", "UTC", "UTC(SU)")
+    elif expected == "BDT":
+        accepted = ("", "BDT")
+    elif nominal:
+        # RINEX 4.02 Table 1. Orbit geometry at a clock epoch uses the
+        # same whole-second readings for these four time systems.
+        accepted = ("", "GPS", "G", "GPST", "GAL", "QZS", "IRN")
+    else:
+        accepted = ("", "GPS", "G", "GPST")
+    for tag in values.flat:
+        if tag is not None and str(tag).strip().upper() not in accepted:
+            system = "GLONASS (UTC)" if expected == "GLO" else expected
+            raise ValueError(f"broadcast epochs require {system} time, got {str(tag)!r}")
+
+
+def _check_nav_time(nav: xr.Dataset, rows: _NavRows, expected: str | None = None) -> None:
+    """Check labels only for the populated rows of each model."""
+    global_scale = nav.attrs.get("time_system")
+    epoch_scale = nav.variables["time"].attrs.get("time_system")
+    tags = None
+    if "time_system" in nav.variables:
+        try:
+            tags = rows.get("time_system")
+        except KeyError as exc:
+            raise ValueError("NAV time_system must use the broadcast dimensions") from exc
+    if expected is not None:
+        for source in (global_scale, epoch_scale, tags):
+            _check_time_system(expected, source)
+    else:
+        for code in np.unique(rows.system):
+            scale = _TIME_SYSTEMS[str(code)]
+            _check_time_system(scale, global_scale, nominal=True)
+            _check_time_system(scale, epoch_scale, nominal=True)
+            if tags is not None:
+                _check_time_system(scale, tags[rows.system == code], nominal=True)
 
 
 class _OrbitRows(_NavRows):
@@ -337,6 +386,9 @@ def keplerian2ecef(
         36,000 km use the BeiDou geostationary transformation.
         The ``sv`` coordinate identifies each system in a mixed file.
         If missing, a single-system ``svtype`` attribute is required.
+        Explicit Keplerian epoch labels must match the native time
+        system to whole seconds. GPS, GAL, QZS and IRN are nominally
+        aligned. BeiDou requires BDT, 14 seconds behind GPS time.
 
     Returns
     -------
@@ -348,7 +400,8 @@ def keplerian2ecef(
     Raises
     ------
     ValueError
-        If a satellite system is unsupported or cannot be identified.
+        If a satellite system is unsupported, cannot be identified or
+        has a conflicting time system for Keplerian propagation.
     """
     systems = _systems(sv)
     unsupported = systems.difference("GERSJIC")
@@ -371,6 +424,7 @@ def keplerian2ecef(
 
     template = _labelled_field(sv, "sqrtA")
     rows = _OrbitRows(sv)
+    _check_nav_time(sv, rows)
     ref, toe = rows.reference()
     tk = (rows.toc - ref) / np.timedelta64(1, "s")
     orbit = rows.elements()
