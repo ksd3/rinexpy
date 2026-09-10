@@ -150,6 +150,7 @@ def _combined_receiver_pcv(antenna: dict[str, Any]) -> dict[str, Any] | None:
 
 _PRODUCT_BLOCK = 1024
 _EMPTY_DELAY = np.empty(0)
+_EMPTY_TRACKING = np.empty(0, dtype=bool)
 _EMPTY_INDEX = np.empty(0, dtype=np.int32)
 _EMPTY_TABLE = np.empty((0, 0))
 
@@ -407,6 +408,63 @@ def _coarse_position(
         "initial position requires at least four independent GPS code pairs with clocks and orbits"
         + (" giving a plausible station height" if require_station else "")
     )
+
+
+def _prefit(
+    receiver: np.ndarray,
+    orbit: np.ndarray,
+    target: np.ndarray,
+    elevation: np.ndarray,
+    min_elevation: float,
+    clocks: np.ndarray,
+    tropo: np.ndarray,
+    wet: np.ndarray,
+    zwd: float,
+    code: np.ndarray,
+    phase: np.ndarray,
+    ambiguities: np.ndarray,
+    tracking: np.ndarray,
+    start: np.ndarray,
+    prior: float,
+) -> tuple[np.ndarray, float, float, float]:
+    """Mask one epoch and estimate clocks before the measurement update.
+
+    Return four rows in metres (code, phase, code clock, phase clock),
+    the bounds of the continuing phase clocks and the largest code clock
+    change. All outlier decisions remain in the shared caller.
+    """
+    if _native.ppp_prefit is not None:
+        return _native.ppp_prefit(
+            receiver, orbit, target, elevation, min_elevation, clocks, tropo, wet, zwd,
+            code, phase, ambiguities, tracking, start, prior,
+        )
+    masked = (
+        ~np.isfinite(elevation)
+        | (elevation < min_elevation)
+        | ~np.isfinite(clocks)
+        | ~np.isfinite(tropo)
+        | ~np.isfinite(orbit).all(axis=1)
+        | (orbit == 0).all(axis=1)
+    )
+    rows = np.empty((4, code.size))
+    rows[0], rows[1] = code, phase
+    rows[:2, masked] = np.nan
+    # Test the raw orbit marker above but use the corrected phase centre
+    # and station displacement when computing this geometric range.
+    rho = np.linalg.norm(target - receiver, axis=1)
+    correction = _C * clocks - rho - tropo
+    if wet.size:
+        correction -= np.where(masked, 0.0, wet) * zwd
+    rows[2] = rows[0] + correction
+    if tracking.size:
+        rows[3] = rows[1] + correction - ambiguities
+        rows[3, ~tracking | start] = np.nan
+    else:
+        rows[3].fill(np.nan)
+    low = np.fmin.reduce(rows[3], initial=np.inf)
+    high = np.fmax.reduce(rows[3], initial=-np.inf)
+    change = np.fmax.reduce(np.abs(rows[2] - prior), initial=0.0)
+    return rows, low, high, change
 
 
 def _clock_consensus(values: np.ndarray, limit: float) -> float | None:
@@ -972,34 +1030,26 @@ def ppp_solve(
             # Negative elevation masks are useful for synthetic geometry.
             tropo_m[elev_deg <= 0] = 0.0
 
-        masked = (
-            ~np.isfinite(elev_deg)
-            | (elev_deg < elevation_mask_deg)
-            | ~np.isfinite(sat_clock_s)
-            | ~np.isfinite(tropo_m)
-            | ~np.isfinite(sv_ecef).all(axis=1)
-            | (sv_ecef == 0).all(axis=1)
+        prior_clock = flt.x[3]
+        if isinstance(flt, StaticPPPFilterZTD):
+            assert wet_mapping is not None
+            wet, zwd = wet_mapping, flt.zwd_m
+        else:
+            wet, zwd = _EMPTY_DELAY, 0.0
+        rows, low, high, code_change = _prefit(
+            rx_guess, sv_ecef, range_targets, elev_deg, elevation_mask_deg, sat_clock_s,
+            tropo_m, wet, zwd, pr_if, ph_if, flt.ambiguities_m,
+            tracking if k == last_index + 1 else _EMPTY_TRACKING,
+            arcs.start[k], prior_clock,
         )
-        pr_if[masked] = np.nan
-        ph_if[masked] = np.nan
-
-        valid_code = np.isfinite(pr_if)
+        pr_if, ph_if, code_clock, phase_clock = rows
         outliers: list[str] = []
         phase_outliers: list[str] = []
         clock_reset = False
         if last_time is None or max_code_residual_m is not None:
-            # After removing the known range terms, each code and each
-            # uninterrupted phase gives a noisy clock estimate in metres.
-            rho = np.linalg.norm(range_targets - rx_guess, axis=1)
-            correction = _C * sat_clock_s - rho - tropo_m
-            if isinstance(flt, StaticPPPFilterZTD):
-                assert wet_mapping is not None
-                # Both dry and wet mappings may be infinite below the horizon.
-                correction -= np.where(masked, 0.0, wet_mapping) * flt.zwd_m
-            code_clock = pr_if + correction
             bad = None
             if last_time is None:
-                samples = code_clock[valid_code]
+                samples = code_clock[np.isfinite(code_clock)]
                 if samples.size:
                     if max_code_residual_m is not None and samples.size >= 2:
                         center = _clock_consensus(code_clock, max_code_residual_m)
@@ -1012,22 +1062,9 @@ def ppp_solve(
                     else:
                         flt.x[3] = float(np.median(samples))
             elif max_code_residual_m is not None:
-                phase_clock = ph_if + correction - flt.ambiguities_m
-                if k == last_index + 1:
-                    phase_clock[~tracking | arcs.start[k]] = np.nan
-                else:
-                    phase_clock.fill(np.nan)
-                prior_clock = flt.x[3]
                 # Skip median and consensus work on ordinary clock motion.
                 half = 0.5 * max_code_residual_m
-                # Explicit identities handle an empty or all-missing arc.
-                high = np.fmax.reduce(phase_clock, initial=-np.inf)
-                low = np.fmin.reduce(phase_clock, initial=np.inf)
-                if (
-                    low < prior_clock - half
-                    or high > prior_clock + half
-                    or np.any(np.abs(code_clock - prior_clock) > half)
-                ):
+                if low < prior_clock - half or high > prior_clock + half or code_change > half:
                     bad, restart, new_clock = _screen_clock_step(
                         code_clock, phase_clock, prior_clock, max_code_residual_m
                     )
@@ -1057,16 +1094,15 @@ def ppp_solve(
                 outliers = [gps_svs[j] for j in np.flatnonzero(bad)]
                 pr_if[bad] = np.nan
                 ph_if[bad] = np.nan
-                valid_code[bad] = False
 
-        usable = valid_code | np.isfinite(ph_if)
+        active_phase = np.isfinite(ph_if)
+        usable = np.isfinite(pr_if) | active_phase
         if not usable.any():
             continue
 
         dt = 0.0 if last_time is None else float((times[k] - last_time) / np.timedelta64(1, "s"))
         # A phase ambiguity only remains valid on one continuous arc.
         # Reset at the first missing phase as well as on an explicit slip.
-        active_phase = np.isfinite(ph_if)
         if k > last_index + 1:
             reset = np.flatnonzero(tracking)
         else:

@@ -400,6 +400,41 @@ nb::tuple ppp_antenna_effects_py(
     return nb::make_tuple(make_owned_2d(target, n, 3), make_owned_1d(pcv), make_owned_1d(cycles));
 }
 
+using PppVector = nb::ndarray<const double, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
+using PppMatrix = nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu>;
+using PppFlags = nb::ndarray<const bool, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
+
+nb::tuple ppp_prefit_py(
+        PppVector receiver, PppMatrix orbit, PppMatrix target, PppVector elevation,
+        double min_elevation, PppVector clocks, PppVector tropo, PppVector wet,
+        double zwd, PppVector code, PppVector phase, PppVector ambiguities,
+        PppFlags tracking, PppFlags start, double prior) {
+    const auto n = code.size();
+    if (receiver.size() != 3 || orbit.shape(0) != n || orbit.shape(1) != 3 ||
+        target.shape(0) != n || target.shape(1) != 3 || elevation.size() != n ||
+        clocks.size() != n || tropo.size() != n || (wet.size() && wet.size() != n) ||
+        phase.size() != n || ambiguities.size() != n || start.size() != n ||
+        (tracking.size() && tracking.size() != n) ||
+        n > std::numeric_limits<std::ptrdiff_t>::max() / (4 * sizeof(double))) {
+        throw std::invalid_argument("expected receiver XYZ and aligned PPP epoch arrays");
+    }
+    for (const auto* data : {receiver.data(), orbit.data(), target.data(), elevation.data(),
+                             clocks.data(), tropo.data(), wet.data(), code.data(),
+                             phase.data(), ambiguities.data()}) {
+        if (reinterpret_cast<std::uintptr_t>(data) % alignof(double)) {
+            throw std::invalid_argument("PPP epoch arrays require aligned doubles");
+        }
+    }
+    std::vector<double> output(4*n);
+    const auto limits = rinexpy_native::ppp_prefit(
+        receiver.data(), orbit.data(), target.data(), elevation.data(), min_elevation,
+        clocks.data(), tropo.data(), wet.size() ? wet.data() : nullptr, zwd,
+        code.data(), phase.data(), ambiguities.data(),
+        tracking.size() ? tracking.data() : nullptr, start.data(), prior, n, output.data());
+    return nb::make_tuple(make_owned_2d(output, 4, n), limits.lowest_phase,
+                          limits.highest_phase, limits.max_code_change);
+}
+
 nb::tuple ppp_transmit_positions_py(
         nb::ndarray<const double, nb::ndim<1>, nb::c_contig, nb::device::cpu> receiver,
         nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu> position,
@@ -920,6 +955,14 @@ NB_MODULE(_ext, m) {
         nb::arg("rx_x"), nb::arg("rx_y"), nb::arg("previous"), nb::arg("index"),
         nb::arg("offsets"), nb::arg("angle"), nb::arg("variations"),
         "Correct satellite phase centres and compute wind-up, sharing nominal yaw axes.");
+
+    m.def(
+        "ppp_prefit", &ppp_prefit_py,
+        nb::arg("receiver"), nb::arg("orbit"), nb::arg("target"), nb::arg("elevation"),
+        nb::arg("min_elevation"), nb::arg("clocks"), nb::arg("tropo"), nb::arg("wet"),
+        nb::arg("zwd"), nb::arg("code"), nb::arg("phase"), nb::arg("ambiguities"),
+        nb::arg("tracking"), nb::arg("start"), nb::arg("prior"),
+        "Return masked PPP observations, clock estimates and screening bounds in metres.");
 
     m.def(
         "ppp_transmit_positions", &ppp_transmit_positions_py,

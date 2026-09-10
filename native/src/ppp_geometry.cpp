@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <vector>
 
 namespace rinexpy_native {
@@ -10,13 +11,50 @@ namespace {
 constexpr double C = 299792458.0;
 constexpr double OMEGA = 7.2921151467e-5;
 
-inline double flight(const double* point, const double* receiver) {
+inline double range(const double* point, const double* receiver) {
     const double x = point[0] - receiver[0];
     const double y = point[1] - receiver[1];
     const double z = point[2] - receiver[2];
-    return std::sqrt(x * x + y * y + z * z) / C;
+    return std::sqrt(x * x + y * y + z * z);
 }
 }  // namespace
+
+PrefitLimits ppp_prefit(
+        const double* receiver, const double* orbit, const double* target,
+        const double* elevation, double min_elevation, const double* clocks,
+        const double* tropo, const double* wet, double zwd, const double* code,
+        const double* phase, const double* ambiguities, const bool* tracking,
+        const bool* start, double prior, std::size_t n, double* output) {
+    constexpr double missing = std::numeric_limits<double>::quiet_NaN();
+    constexpr double inf = std::numeric_limits<double>::infinity();
+    PrefitLimits limits{inf, -inf, 0};
+    for (std::size_t j = 0; j < n; ++j) {
+        const auto* xyz = orbit + 3 * j;
+        if (!std::isfinite(elevation[j]) || elevation[j] < min_elevation ||
+            !std::isfinite(clocks[j]) || !std::isfinite(tropo[j]) ||
+            !std::isfinite(xyz[0]) || !std::isfinite(xyz[1]) || !std::isfinite(xyz[2]) ||
+            (xyz[0] == 0 && xyz[1] == 0 && xyz[2] == 0)) {
+            output[j] = output[n+j] = output[2*n+j] = output[3*n+j] = missing;
+            continue;
+        }
+        output[j] = code[j];
+        output[n+j] = phase[j];
+        // Mask against the original orbit but compute ranges after the
+        // phase centre and site displacement corrections.
+        double correction = C * clocks[j] - range(target + 3*j, receiver) - tropo[j];
+        if (wet) correction -= wet[j] * zwd;
+        const double cc = code[j] + correction;
+        const double pc = tracking && tracking[j] && !start[j]
+            ? phase[j] + correction - ambiguities[j] : missing;
+        output[2*n+j] = cc;
+        output[3*n+j] = pc;
+        // NaNs fail both comparisons and leave these bounds unchanged.
+        limits.lowest_phase = std::min(limits.lowest_phase, pc);
+        limits.highest_phase = std::max(limits.highest_phase, pc);
+        limits.max_code_change = std::max(limits.max_code_change, std::abs(cc - prior));
+    }
+    return limits;
+}
 
 void ppp_transmit_positions(
         const double* receiver, const double* position, const double* velocity,
@@ -35,7 +73,7 @@ void ppp_transmit_positions(
         }
         for (std::size_t j = 0; j < n; ++j) {
             const std::size_t i = 3 * j;
-            const double dt = flight((step == 0 ? position : output) + i, receiver);
+            const double dt = range((step == 0 ? position : output) + i, receiver) / C;
             const double delta = step == 0 && delay && std::abs(delay[j] - dt) < 0.5
                 ? delay[j] : dt + receiver_clock;
             double tx[3], rv = 0;
@@ -50,7 +88,7 @@ void ppp_transmit_positions(
             output[i + 1] = cosine * tx[1] - sine * tx[0];
             output[i + 2] = tx[2];
             if (step == 0 && delay) {
-                const double offset = delay[j] - flight(output + i, receiver);
+                const double offset = delay[j] - range(output + i, receiver) / C;
                 if (std::abs(offset) < 0.5) offsets.push_back(offset);
             }
             if (step == 2) relativity[j] = (-2.0 / (C * C)) * rv;
