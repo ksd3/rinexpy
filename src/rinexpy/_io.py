@@ -4,7 +4,8 @@ A single public entry point, :func:`opener`, returns a context manager that
 yields a text stream for any supported input:
 
 - plain ASCII RINEX (any extension);
-- gzip (``.gz``) — including gzip-compressed CRINEX;
+- gzip (``.gz``) — including gzip-compressed CRINEX, optionally accelerated
+  with ``isal>=1.9``;
 - bzip2 (``.bz2``) — including bzip2-compressed CRINEX;
 - zip (``.zip``) — yields the first member as a text stream;
 - LZW (``.Z``) — requires the optional ``ncompress`` extra;
@@ -26,6 +27,7 @@ import logging
 import zipfile
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
+from functools import cache
 from importlib.util import find_spec
 from pathlib import Path
 from typing import IO, cast
@@ -49,6 +51,36 @@ _MAGIC_LZW = b"\x1f\x9d"
 # Files larger than this trigger an INFO log message at open time so the user
 # notices when they're about to wait for a multi-hundred-MB read.
 _LARGE_FILE_THRESHOLD_BYTES = 100_000_000
+
+
+@cache
+def _gzip_backend() -> tuple[type[gzip.GzipFile], tuple[type[Exception], ...]]:
+    """Resolve the optional decoder only when a gzip signature is seen."""
+    try:
+        from isal import __version__ as isal_version
+
+        # Versions before 1.9 retained stale compressed bytes on backward
+        # seeks, including the rewind after probing the first RINEX line.
+        if tuple(map(int, isal_version.split(".")[:3])) >= (1, 9, 0):
+            from isal import igzip, igzip_lib
+
+            return igzip.IGzipFile, (igzip_lib.IsalError,)
+    except (ImportError, OSError, ValueError):
+        pass
+    return gzip.GzipFile, ()
+
+
+@contextmanager
+def _gzip_stream(raw: IO[bytes]) -> Iterator[IO[bytes]]:
+    reader, decode_errors = _gzip_backend()
+    try:
+        with reader(fileobj=raw, mode="rb") as stream:
+            yield cast(IO[bytes], stream)
+    except decode_errors as exc:
+        # ISA-L already reports checksum failures as BadGzipFile and
+        # truncation as EOFError. Also classify its invalid deflate errors
+        # without exposing the optional dependency's exception type.
+        raise gzip.BadGzipFile(f"Invalid gzip payload: {exc}") from exc
 
 
 def _compact_version(stream: IO[str]) -> float | None:
@@ -143,7 +175,7 @@ def opener(fn: FileLike, *, header: bool = False) -> Iterator[IO[str]]:
         # plain or zipped file to StringIO for a one-line header probe.
         binary: IO[bytes]
         if magic.startswith(_MAGIC_GZIP):
-            binary = cast(IO[bytes], stack.enter_context(gzip.GzipFile(fileobj=raw, mode="rb")))
+            binary = stack.enter_context(_gzip_stream(raw))
         elif magic.startswith(_MAGIC_BZIP2):
             binary = stack.enter_context(bz2.BZ2File(raw, mode="rb"))
         elif magic.startswith(_MAGIC_ZIP):
