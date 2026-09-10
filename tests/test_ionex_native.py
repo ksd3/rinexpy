@@ -40,7 +40,7 @@ def test_random_exact_wrapped_and_out_of_range_queries(monkeypatch, rotate, long
     t[::11] = rng.choice(times, t[::11].size)
     y[::11] = rng.choice(lat, y[::11].size)
     x[::11] = rng.choice(lon, x[::11].size)
-    t[1] = np.datetime64("NaT")
+    t[1] = np.datetime64("NaT", "ns")
     y[2:5] = [-np.inf, np.nan, np.inf]
     x[5:8] = [-np.inf, np.nan, np.inf]
     y[8:12] = [np.nextafter(lat[0], 0), np.nextafter(lat[-1], 0), lat[0], lat[-1]]

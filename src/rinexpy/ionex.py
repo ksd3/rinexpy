@@ -24,6 +24,8 @@ from . import _native
 from ._io import opener
 from ._types import FileLike
 
+_NAT_NS = int(np.iinfo(np.int64).min)
+
 
 def load_ionex(
     fn: FileLike, *, include_rms: bool = False, include_height: bool = False
@@ -207,11 +209,13 @@ def _parse_epoch(line: str) -> datetime:
     """Parse an IONEX epoch line (``yyyy mm dd hh mm ss`` in the first 36 cols)."""
     year, month, day, hour, minute, second = (int(line[i : i + 6]) for i in range(0, 36, 6))
     if (hour, minute, second) == (24, 0, 0):
-        epoch = datetime(year, month, day) + timedelta(days=1)
+        try:
+            epoch = datetime(year, month, day) + timedelta(days=1)
+        except OverflowError as exc:
+            raise ValueError("IONEX epoch outside datetime64[ns] range") from exc
     else:
         epoch = datetime(year, month, day, hour, minute, second)
-    stamp = np.datetime64(epoch, "s")
-    if stamp.astype("datetime64[ns]").astype("datetime64[s]") != stamp:
+    if _utc_ns(epoch) == _NAT_NS:
         raise ValueError(f"IONEX epoch {epoch} outside datetime64[ns] range")
     return epoch
 
@@ -399,9 +403,13 @@ def _tec_grid(ds: xr.Dataset) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.nd
         grid = grid.transpose(*required)
     values = grid.values
     time = variables["time"].values
-    if time.dtype.kind != "M" or np.isnat(time).any():
+    if time.dtype.kind != "M":
         raise ValueError("IONEX time coordinates must be valid datetimes")
-    times = time.astype("datetime64[ns]", copy=False).view(np.int64)
+    # A lower-resolution coordinate can represent epochs well outside
+    # the nanosecond range. Reject them before a cast can wrap centuries.
+    times = _query_times(time)
+    if (times == _NAT_NS).any():
+        raise ValueError("IONEX time coordinates must be valid datetime64[ns] values")
     lat = np.asarray(variables["lat"].values, dtype=float)
     lon = np.asarray(variables["lon"].values, dtype=float)
     if len(times) > 1 and times[0] > times[-1]:
@@ -431,12 +439,21 @@ def _gap_limit_ns(ds: xr.Dataset, max_gap_s: float | None) -> float:
 
 def _utc_ns(epoch: datetime | np.datetime64) -> int:
     """Preserve exact numpy timestamps and avoid implicit local timezone conversion."""
-    if isinstance(epoch, datetime) and epoch.tzinfo is not None:
-        epoch = epoch.astimezone(UTC).replace(tzinfo=None)
+    if isinstance(epoch, datetime):
+        if epoch.tzinfo is not None:
+            epoch = epoch.astimezone(UTC).replace(tzinfo=None)
+        # pandas.Timestamp and NaT are datetime subclasses. Going through
+        # the Python datetime constructor loses the last three digits.
+        convert = getattr(epoch, "to_datetime64", None)
+        if convert is not None:
+            epoch = convert()
     stamp = epoch if isinstance(epoch, np.datetime64) else np.datetime64(epoch)
-    ns = stamp.astype("datetime64[ns]")
-    if stamp.dtype != ns.dtype and ns.astype(stamp.dtype) != stamp:
-        return int(np.iinfo(np.int64).min)
+    try:
+        ns = stamp.astype("datetime64[ns]")
+        if stamp.dtype != ns.dtype and ns.astype(stamp.dtype) != stamp:
+            return _NAT_NS
+    except OverflowError:
+        return _NAT_NS
     return int(ns.astype(np.int64))
 
 
@@ -446,6 +463,11 @@ def _bracket(axis: np.ndarray, x: int | float) -> tuple[int, int, float]:
     if axis[right] == x:
         return right, right, 0.0
     left = right - 1
+    if axis.dtype == np.int64:
+        # Subtract as Python integers before converting to float. A pair
+        # of valid nanosecond times can span more than 2**63 - 1 ns.
+        lo, hi = int(axis[left]), int(axis[right])
+        return left, right, (x - lo) / (hi - lo)
     return left, right, float((x - axis[left]) / (axis[right] - axis[left]))
 
 
@@ -491,11 +513,20 @@ def _query_times(epoch: datetime | np.datetime64 | ArrayLike) -> np.ndarray:
     """Convert once per supplied epoch, before broadcasting to all stations or pixels."""
     stamps = np.asarray(epoch)
     if stamps.dtype.kind == "M":
-        ns = stamps.astype("datetime64[ns]", copy=False)
-        if stamps.dtype != ns.dtype:
-            ns[ns.astype(stamps.dtype) != stamps] = np.datetime64("NaT")
-        return ns.view(np.int64)
-    if stamps.dtype.kind not in "OUS" and stamps.size:
+        if isinstance(epoch, (tuple, list)):
+            # Promotion of mixed units can already have wrapped inside
+            # np.asarray. Check each original time before combining.
+            return np.asarray([_query_times(value) for value in epoch])
+        try:
+            ns = stamps.astype("datetime64[ns]", copy=False)
+            if stamps.dtype != ns.dtype:
+                ns[ns.astype(stamps.dtype) != stamps] = np.datetime64("NaT", "ns")
+            return ns.view(np.int64)
+        except OverflowError:
+            # A bad element must not invalidate neighboring query times.
+            # Some NumPy releases raise on conversion instead of wrapping.
+            pass
+    elif stamps.dtype.kind not in "OUS" and stamps.size:
         raise ValueError("epoch must contain datetimes")
     return np.fromiter(
         (_utc_ns(t) for t in stamps.flat), dtype=np.int64, count=stamps.size
@@ -515,6 +546,11 @@ def _brackets(
         right[right == len(axis)] = 0
     exact = points == axis[right]
     left[exact] = right[exact]
+    if axis.dtype == np.int64:
+        # Ordered nanosecond differences remain exact across the signed
+        # boundary when evaluated modulo 2**64.
+        points = points.view(np.uint64)
+        axis = axis.view(np.uint64)
     span = axis[right] - axis[left]
     if seam:
         span[right < left] += 360
@@ -600,8 +636,10 @@ def _interp_batch(
                 # Only interior epochs have a nonzero shift. Substitute
                 # a valid epoch before differencing to avoid NaT overflow.
                 query = np.where(np.isfinite(wt), stamps, times[before])
-                x0 = longitude + (query - times[before]) / _NS_PER_DEGREE
-                x1 = longitude + (query - times[after]) / _NS_PER_DEGREE
+                ticks = times.view(np.uint64)
+                query = query.view(np.uint64)
+                x0 = longitude + (query - ticks[before]) / _NS_PER_DEGREE
+                x1 = longitude - (ticks[after] - query) / _NS_PER_DEGREE
                 columns = _longitudes(lon, x0, seam)
                 next_columns = _longitudes(lon, x1, seam)
             else:
@@ -611,7 +649,8 @@ def _interp_batch(
                 second = _bilinear_batch(values, after, rows, next_columns)
                 out[:] = first * (1 - wt) + second * wt
                 if math.isfinite(limit):
-                    out[times[after] - times[before] > limit] = np.nan
+                    ticks = times.view(np.uint64)
+                    out[ticks[after] - ticks[before] > limit] = np.nan
             else:
                 out[:] = first
     return output if shape else float(output)
@@ -688,12 +727,13 @@ def interp_tec(
     ):
         return math.nan
     before, after, weight = _bracket(times, target)
-    if times[after] - times[before] > limit:
+    start, stop = int(times[before]), int(times[after])
+    if stop - start > limit:
         return math.nan
     row = _bracket(lat, latitude)
     if rotate and before != after:
-        column = _longitude(lon, longitude + (target - times[before]) / _NS_PER_DEGREE)
-        next_column = _longitude(lon, longitude + (target - times[after]) / _NS_PER_DEGREE)
+        column = _longitude(lon, longitude + (target - start) / _NS_PER_DEGREE)
+        next_column = _longitude(lon, longitude + (target - stop) / _NS_PER_DEGREE)
     else:
         column = next_column = _longitude(lon, longitude)
     if column is None or next_column is None:

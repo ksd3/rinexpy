@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 import xarray as xr
 
+from rinexpy import _native
 from rinexpy.ionex import interp_tec
 
 from .test_ionex_grid import _header, _map, _read, _record, _row
@@ -43,6 +44,61 @@ def test_known_codg_values_next_to_missing_longitude_and_initial_hour():
     assert interp_tec(ds, 0, -105, T1) == 27.6
     assert interp_tec(ds, 0, -100, T0 + np.timedelta64(30, "m")) == pytest.approx(30.2)
     assert np.isnan(interp_tec(ds, 0, -105, T0 + np.timedelta64(30, "m")))
+
+
+def test_pandas_timestamps_keep_ns_utc_and_missing_queries():
+    import pandas as pd
+
+    times = [T0, T0 + np.timedelta64(2, "ns")]
+    ds = _grid([[[1]], [[5]]], lat=(0,), lon=(0,), time=times)
+    mid = pd.Timestamp(T0 + np.timedelta64(1, "ns"))
+    aware = mid.tz_localize("UTC").tz_convert(timezone(timedelta(hours=-5)))
+    assert interp_tec(ds, 0, 0, mid) == 3
+    assert interp_tec(ds, 0, 0, aware) == 3
+    assert np.isnan(interp_tec(ds, 0, 0, pd.NaT))
+    np.testing.assert_equal(interp_tec(ds, 0, 0, [mid, aware, pd.NaT]), [3, 3, np.nan])
+    ds.tec.values[1] = np.nan
+    assert np.isnan(interp_tec(ds, 0, 0, aware))
+
+
+def test_mixed_datetime_units_do_not_wrap_to_another_century():
+    far = np.datetime64("2500-01-01", "s")
+    wrapped = np.datetime64("1915-06-14T00:25:26.290448384", "ns")
+    ds = _grid([[[2]], [[6]]], lat=(0,), lon=(0,), time=(wrapped, T0))
+    assert np.isnan(interp_tec(ds, 0, 0, far))
+    np.testing.assert_equal(interp_tec(ds, 0, 0, [wrapped, far, T0]), [2, np.nan, 6])
+    np.testing.assert_equal(interp_tec(ds, 0, 0, [[far, T0]]), [[np.nan, 6]])
+    seconds = np.array([far, T0], dtype="datetime64[s]")
+    np.testing.assert_equal(interp_tec(ds, 0, 0, seconds), [np.nan, 6])
+    try:
+        future = ds.assign_coords(time=np.array([far, far + np.timedelta64(1, "h")]))
+    except (ValueError, OverflowError):
+        # Older xarray enforces the nanosecond time range on construction.
+        return
+    with pytest.raises(ValueError, match="datetime64"):
+        interp_tec(future, 0, 0, wrapped)
+
+
+@pytest.mark.parametrize("rotate", [False, True])
+@pytest.mark.parametrize("numpy_only", [False, True])
+def test_valid_far_apart_times_cannot_overflow_differences(monkeypatch, rotate, numpy_only):
+    if numpy_only:
+        monkeypatch.setattr(_native, "have_interpolate_ionex", lambda: False)
+    start, target, end = np.array(["1700-01-01", "2000-01-01", "2200-01-01"], dtype="M8[D]")
+    expected = (target - start) / (end - start)
+    ds = _grid(
+        [[[0, 0]], [[1, 1]]],
+        lat=(0,),
+        lon=(0, 180),
+        time=np.array([start, end], dtype="M8[ns]"),
+    )
+    assert interp_tec(ds, 0, 0, target, rotate=rotate) == pytest.approx(expected)
+    assert np.isnan(interp_tec(ds, 0, 0, target, max_gap_s=3600, rotate=rotate))
+    stamps = np.array([start, target, end])
+    actual = interp_tec(ds, 0, 0, stamps, rotate=rotate)
+    np.testing.assert_allclose(actual, [0, expected, 1])
+    actual = interp_tec(ds, 0, 0, stamps, max_gap_s=3600, rotate=rotate)
+    np.testing.assert_equal(actual, [0, np.nan, 1])
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -107,7 +163,7 @@ def test_empty_singleton_nonfinite_queries_and_invalid_axes():
     assert np.isnan(interp_tec(_read(_header()), 0, -180, T0))
     ds = _grid([[[12]]], lat=(5,), lon=(7,), time=(T0,))
     assert interp_tec(ds, 5, 7, T0) == 12
-    assert np.isnan(interp_tec(ds, 5, 7, np.datetime64("NaT")))
+    assert np.isnan(interp_tec(ds, 5, 7, np.datetime64("NaT", "ns")))
     assert np.isnan(interp_tec(ds, 5, 7, T1))
     assert np.isnan(interp_tec(ds, np.nan, 7, T0))
     assert np.isnan(interp_tec(ds, 5, np.inf, T0))
@@ -162,7 +218,7 @@ def test_mixed_validity_timezone_and_fractional_seconds_in_broadcast_queries():
     dates = [
         datetime(2018, 5, 13, 2, tzinfo=timezone(timedelta(hours=2))),
         datetime(2018, 5, 13),
-        np.datetime64("NaT"),
+        np.datetime64("NaT", "ns"),
     ]
     np.testing.assert_allclose(interp_tec(ds, 0, [0, 90, 180], dates), [1, 3, np.nan])
     assert isinstance(interp_tec(ds, np.array(0.0), 0, T0), float)
@@ -200,7 +256,7 @@ def test_rotated_global_interpolation_tracks_a_moving_field_across_the_dateline(
     np.testing.assert_allclose(rotated, expected, rtol=0, atol=1e-13)
     assert interp_tec(ds, 0, 165, T1, rotate=True) == pytest.approx(7.0)
     assert interp_tec(ds, 0, 165, T1) > 7.1
-    targets = np.array([*times, np.datetime64("NaT")])[:, None]
+    targets = np.array([*times, np.datetime64("NaT", "ns")])[:, None]
     exact = interp_tec(ds, 0, lon, targets, rotate=True)
     np.testing.assert_equal(exact[:2], values[:, 0, :])
     assert np.isnan(exact[-1]).all()
