@@ -35,6 +35,7 @@ dependencies = [
 # C++ wheel; if both are present, the in-tree path is preferred.
 hatanaka = ["hatanaka>=2.7"]
 gzip = ["isal>=1.9"]
+ocean = ["pyhardisp>=0.2.4,<0.3"]
 lzw = ["ncompress>=1.0.1"]
 netcdf = ["netCDF4>=1.6"]
 geo = ["pymap3d>=3.1"]

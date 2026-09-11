@@ -1591,6 +1591,18 @@ wheels = [
 ]
 
 [[package]]
+name = "pyhardisp"
+version = "0.2.4"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/9a/8f/396deb6fe6d224632f9f1d8cf5ee61f82cf2abe52f9752050ebdc8501513/pyhardisp-0.2.4.tar.gz", hash = "sha256:3a986c7592c5d85f34c4bfd92c62b582d317131147cfcb3924705d65d9585ea0", size = 52125, upload-time = "2026-05-25T00:16:58.545Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/cb/87/6bbe3586cfa3d20159c566cde5b9266faf66a0bd51b9cbe98d462532e5c1/pyhardisp-0.2.4-py3-none-any.whl", hash = "sha256:d1b772bd4a9ade194e10ad55c17185308bd5edcf4092f11380b1b56d5b0539a8", size = 20777, upload-time = "2026-05-25T00:16:57.1Z" },
+]
+
+[[package]]
 name = "pymap3d"
 version = "3.2.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1808,6 +1820,9 @@ native = [
 netcdf = [
     { name = "netcdf4" },
 ]
+ocean = [
+    { name = "pyhardisp" },
+]
 plot = [
     { name = "matplotlib" },
 ]
@@ -1844,6 +1859,7 @@ requires-dist = [
     { name = "netcdf4", marker = "extra == 'netcdf'", specifier = ">=1.6" },
     { name = "numba", marker = "extra == 'jit'", specifier = ">=0.60" },
     { name = "numpy", specifier = ">=1.26" },
+    { name = "pyhardisp", marker = "extra == 'ocean'", specifier = ">=0.2.4,<0.3" },
     { name = "pymap3d", marker = "extra == 'all'", specifier = ">=3.1" },
     { name = "pymap3d", marker = "extra == 'geo'", specifier = ">=3.1" },
     { name = "python-dateutil", specifier = ">=2.9" },
@@ -1851,7 +1867,7 @@ requires-dist = [
     { name = "xarray", specifier = ">=2024.1" },
     { name = "zarr", marker = "extra == 'zarr'", specifier = ">=2.18" },
 ]
-provides-extras = ["hatanaka", "gzip", "lzw", "netcdf", "geo", "plot", "all", "jit", "zarr", "native"]
+provides-extras = ["hatanaka", "gzip", "ocean", "lzw", "netcdf", "geo", "plot", "all", "jit", "zarr", "native"]
 
 [package.metadata.requires-dev]
 dev = [

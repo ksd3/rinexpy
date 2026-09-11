@@ -179,6 +179,8 @@ def _coefficients(entry: dict[str, Any]) -> tuple[np.ndarray, np.ndarray]:
 def ocean_tide_loading_displacement(
     blq_entry: dict[str, Any],
     epoch,
+    *,
+    constituents: int = 11,
 ) -> np.ndarray:
     """Local (east, north, up) ocean-tide-loading displacement at UTC epochs.
 
@@ -200,6 +202,12 @@ def ocean_tide_loading_displacement(
         UTC epoch or array of times from 1974 onwards, given as
         ``datetime`` or ``numpy.datetime64``.
 
+    constituents:
+        Use the 11 directly measured constituents (default) or the expanded
+        342-line spectrum (``uv sync --extra ocean``, GPS era only). The
+        latter uses IERS-style complex admittance interpolation and the
+        tidal potential catalogue distributed with pyhardisp.
+
     Returns
     -------
     ndarray
@@ -207,7 +215,9 @@ def ocean_tide_loading_displacement(
     """
     amplitude, phase = _coefficients(blq_entry)
     ns = _datetime_ns(epoch, utc=True)
-    if ns.ndim == 0:
+    if constituents not in (11, 342):
+        raise ValueError("constituents must be 11 or 342")
+    if ns.ndim == 0 and constituents == 11:
         radial, west, south = np.sum(amplitude * np.cos(_greenwich(ns) - phase), axis=1)
         return np.array([-west, -south, radial])
 
@@ -217,6 +227,10 @@ def ocean_tide_loading_displacement(
     lags = phase[[1, 2, 0]]
     cosine = (enu * np.cos(lags)).T
     sine = (enu * np.sin(lags)).T
+    if constituents == 342:
+        from ._ocean_spectrum import expanded_loading
+
+        return expanded_loading(ns, cosine, sine)
     result = np.empty((ns.size, 3))
     times = ns.ravel()
     for start in range(0, times.size, 4096):
@@ -230,6 +244,8 @@ def ocean_tide_loading_ecef(
     blq_entry: dict[str, Any],
     station_ecef,
     epoch,
+    *,
+    constituents: int = 11,
 ) -> np.ndarray:
     """ECEF ocean-tide-loading displacement at a station.
 
@@ -246,6 +262,12 @@ def ocean_tide_loading_ecef(
     epoch:
         UTC epoch or array of epochs from 1974 onwards.
 
+    constituents:
+        Use the 11 directly measured constituents (default) or the expanded
+        342-line spectrum (``uv sync --extra ocean``, GPS era only). The
+        latter uses IERS-style complex admittance interpolation and the
+        tidal potential catalogue distributed with pyhardisp.
+
     Returns
     -------
     ndarray
@@ -255,7 +277,7 @@ def ocean_tide_loading_ecef(
     if station.shape != (3,) or not np.isfinite(station).all() or not station.any():
         raise ValueError("station_ecef must be a finite nonzero XYZ vector")
     lat, lon, _ = ecef_to_lla(station[0], station[1], station[2])
-    enu = ocean_tide_loading_displacement(blq_entry, epoch)
+    enu = ocean_tide_loading_displacement(blq_entry, epoch, constituents=constituents)
     # Rotate a displacement vector directly. Adding millimetres to a
     # geocentric coordinate and subtracting it again loses small terms.
     return enu @ _enu_rotation(np.deg2rad(lat), np.deg2rad(lon))

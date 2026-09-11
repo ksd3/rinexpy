@@ -224,3 +224,72 @@ def test_empty_ocean_times(blq_file):
 def test_invalid_loading_station(blq_file, station):
     with pytest.raises(ValueError, match="XYZ"):
         ocean_tide_loading_ecef(read_blq(blq_file)["OSLO"], station, np.datetime64("2025-01-01"))
+
+
+def test_expanded_convention_matches_compiled_hardisp(blq_file):
+    """Run IERS HARDISP on SAMPLE_BLQ for 24 hourly outputs starting at 0h."""
+    pytest.importorskip("pyhardisp")
+    times, expected = [], []
+    # Reference components are converted from up, south, west in metres
+    # (rounded to six decimal places) to ENU in integer micrometres.
+    for date, values in (
+        ("1980-01-06", [[1576, -1323, 6027], [780, 1080, 2293], [61, -600, 3642]]),
+        ("2009-06-25", [[1622, 1484, 1112], [1967, -1799, 7761], [1177, 2094, 1831]]),
+        ("2018-07-19", [[-644, 949, 1019], [-239, 522, 834], [-1489, 724, -1894]]),
+        ("2024-12-31", [[2621, -2450, 5009], [571, 759, -808], [2020, -2342, 7072]]),
+        ("2025-01-01", [[2530, -2498, 6255], [1035, 1183, 311], [1412, -1949, 6960]]),
+    ):
+        times.append(np.datetime64(date) + np.array([0, 12, 23], dtype="timedelta64[h]"))
+        expected.append(values)
+    entry = read_blq(blq_file)["OSLO"]
+    utc = np.array(times)[::-1].T
+    enu = ocean_tide_loading_displacement(entry, utc, constituents=342)
+    np.testing.assert_allclose(enu * 1e6, np.swapaxes(expected[::-1], 0, 1), atol=0.53, rtol=0)
+    station = [6378137, 0, 0]
+    xyz = ocean_tide_loading_ecef(entry, station, utc[1, 2], constituents=342)
+    np.testing.assert_allclose(xyz, enu[1, 2, [2, 0, 1]], rtol=0, atol=1e-14)
+
+
+def test_expanded_model_rejects_unavailable_catalogue(monkeypatch, blq_file):
+    import sys
+
+    from rinexpy._ocean_spectrum import _catalogue
+
+    entry = read_blq(blq_file)["OSLO"]
+    _catalogue.cache_clear()
+    monkeypatch.setitem(sys.modules, "pyhardisp.core", None)
+    with pytest.raises(ImportError, match="extra ocean"):
+        ocean_tide_loading_displacement(entry, np.datetime64("2025-01-01"), constituents=342)
+
+
+@pytest.mark.parametrize("constituents", [0, 12, 341, "11"])
+def test_unknown_spectrum_rejected(blq_file, constituents):
+    entry = read_blq(blq_file)["OSLO"]
+    with pytest.raises(ValueError, match="constituents"):
+        ocean_tide_loading_displacement(
+            entry, np.datetime64("2024-01-01"), constituents=constituents
+        )
+
+
+def test_expanded_interpolation_weights():
+    from rinexpy._ocean_spectrum import _spline_weights
+
+    x = np.array([0.1, 0.25, 0.9, 1.4])
+    q = np.linspace(-1, 2, 81)
+    for nodes in (x, x[:3]):
+        weights = _spline_weights(nodes, q)
+        clipped = q.clip(nodes[0], nodes[-1])
+        np.testing.assert_allclose(weights.sum(axis=1), 1)
+        np.testing.assert_allclose(weights @ nodes, clipped)
+        np.testing.assert_allclose(_spline_weights(nodes, nodes), np.eye(nodes.size))
+    np.testing.assert_allclose(_spline_weights(x, q) @ x**2, q.clip(x[0], x[-1]) ** 2)
+
+
+def test_expanded_shape_and_dates(blq_file):
+    pytest.importorskip("pyhardisp")
+    entry = read_blq(blq_file)["OSLO"]
+    for date in ("NaT", "1980-01-05T23:59:59"):
+        with pytest.raises(ValueError, match="1980"):
+            ocean_tide_loading_displacement(entry, np.datetime64(date), constituents=342)
+    empty = np.empty((0, 5), dtype="datetime64[ns]")
+    assert ocean_tide_loading_displacement(entry, empty, constituents=342).shape == (0, 5, 3)
