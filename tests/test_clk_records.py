@@ -133,3 +133,67 @@ def test_orphan_sigma_never_supplies_a_clock_correction(legacy):
     ds = load_clk(_product(entry + damaged + damaged.replace("G08", "G09")))
     np.testing.assert_array_equal(ds.sv, ["G08"])
     assert ds.bias.item() == 0.0025
+
+
+def _complete(name, second, values, *, kind="AS", legacy=False):
+    primary = _row(name, second, values[0], sigma=values[1], kind=kind, legacy=legacy)
+    count = 36 if legacy else 41
+    primary = primary[:count] + str(len(values)) + primary[count + 1 :]
+    continuation = "   " + "  ".join(
+        f"{value:19.12E}" if value is not None else " " * 19 for value in values[2:]
+    )
+    return primary + continuation + "\n"
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_auxiliary_clock_reports_do_not_fill_missing_epochs(legacy):
+    body = _row("G01", 0, 1e-4, legacy=legacy, sigma=2e-13, exponent="D")
+    body += _row("G01", 5, 1.1e-4, legacy=legacy, exponent="D")
+    body += _row("G01", 10, 1.2e-4, legacy=legacy, sigma=0, exponent="D")
+    ds = load_clk(_product(body), include_auxiliary=True)
+    xr.testing.assert_identical(ds[["bias"]], load_clk(_product(body)))
+    np.testing.assert_array_equal(ds.bias_sigma[:, 0], [2e-13, np.nan, 0])
+    assert ds.bias_sigma.units == "s"
+    for field in ("rate", "rate_sigma", "acceleration", "acceleration_sigma"):
+        assert np.isnan(ds[field]).all()
+    assert ds.rate.units == "s/s"
+    assert ds.acceleration_sigma.units == "s/s^2"
+    empty = load_clk(_product(body), include_auxiliary=True, use="C")
+    assert set(empty.data_vars) == set(ds.data_vars)
+    assert empty.sizes == {"time": 0, "sv": 0}
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("chunk", [9, 94, 512 * 1024])
+def test_clock_continuations_and_sibling_records(monkeypatch, legacy, chunk):
+    monkeypatch.setattr(clk, "_CLOCK_CHUNK_SIZE", chunk)
+    body = _complete("G01", 0, [4e-6, 0, 1e-12, 2e-14, -8e-19, 5e-20], legacy=legacy)
+    body += _complete("G01", 5, [5e-6, 6e-13, -1e-12, 0], legacy=legacy)
+    body += _complete("G01", 10, [4e-6, 0, None, 9e-15, 8e-19, 2e-20], legacy=legacy)
+    body += "AS G01 2024 04 09 00 00 15.000000 4 7.0D-6 bad\n   2e-12 9e-14\n"
+    body += "AS G01 2024 04 09 00 00 20.000000 6 8.0D-6 8e-14\n"
+    body += _row("G01", 25, 1e-5, legacy=legacy)
+    ds = load_clk(_product(body), include_auxiliary=True)
+    xr.testing.assert_identical(ds[["bias"]], load_clk(_product(body)))
+    np.testing.assert_array_equal(ds.bias[:, 0], [4e-6, 5e-6, 4e-6, 7e-6, 8e-6, 1e-5])
+    np.testing.assert_array_equal(ds.bias_sigma[:, 0], [0, 6e-13, 0, np.nan, 8e-14, np.nan])
+    np.testing.assert_array_equal(ds.rate[:, 0], [1e-12, -1e-12, np.nan, 2e-12, np.nan, np.nan])
+    np.testing.assert_array_equal(ds.rate_sigma[:, 0], [2e-14, 0, 9e-15, 9e-14, np.nan, np.nan])
+    np.testing.assert_array_equal(
+        ds.acceleration[:, 0], [-8e-19, np.nan, 8e-19, np.nan, np.nan, np.nan]
+    )
+    np.testing.assert_array_equal(
+        ds.acceleration_sigma[:, 0], [5e-20, np.nan, 2e-20, np.nan, np.nan, np.nan]
+    )
+
+
+@pytest.mark.parametrize("chunk", [84, 512 * 1024])
+def test_last_valid_clock_row_replaces_all_uncertainties(monkeypatch, chunk):
+    monkeypatch.setattr(clk, "_CLOCK_CHUNK_SIZE", chunk)
+    body = _complete("E11", 0, [-4e-4, 3e-12, 5e-9, 3e-15])
+    body += _row("E11", 0, -4.1e-4)
+    body += _row("E11", 0, np.nan, sigma=3e-15)
+    ds = load_clk(_product(body), include_auxiliary=True)
+    assert ds.bias.item() == -4.1e-4
+    assert np.isnan(ds.bias_sigma.item())
+    assert np.isnan(ds.rate.item())

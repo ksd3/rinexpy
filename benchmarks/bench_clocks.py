@@ -35,6 +35,7 @@ def _verify(path: Path, clocks: xr.Dataset) -> None:
     labels = {label: i for i, label in enumerate(clocks.sv.values)}
     receivers = set()
     expected = np.full_like(clocks.bias.values, np.nan)
+    sigma = np.full_like(expected, np.nan) if "bias_sigma" in clocks else None
     with opener(path) as f:
         for row in f:
             if row.rstrip().endswith("END OF HEADER"):
@@ -44,7 +45,7 @@ def _verify(path: Path, clocks: xr.Dataset) -> None:
                 receivers.add(row.split()[1])
             if not row.startswith("AS "):
                 continue
-            _, sv, year, month, day, hour, minute, second, count, value, *_ = row.split()
+            _, sv, year, month, day, hour, minute, second, count, value, *other = row.split()
             if int(count) < 1:
                 continue
             stamp = datetime(*map(int, [year, month, day, hour, minute])) + timedelta(
@@ -52,9 +53,17 @@ def _verify(path: Path, clocks: xr.Dataset) -> None:
             )
             bias = float(value.upper().replace("D", "E"))
             if np.isfinite(bias):
-                expected[times[stamp], labels[sv]] = bias
+                index = times[stamp], labels[sv]
+                expected[index] = bias
+                if sigma is not None:
+                    sigma[index] = (
+                        float(other[0].upper().replace("D", "E")) if int(count) >= 2 else np.nan
+                    )
     assert clocks.attrs["stations"] == sorted(receivers)
     np.testing.assert_array_equal(expected, clocks.bias.values)
+    if sigma is not None:
+        np.testing.assert_array_equal(sigma, clocks.bias_sigma.values)
+        print(f"  checked {np.isfinite(sigma).sum():,} bias uncertainties")
     assert np.isfinite(expected).any(axis=0).all() and np.isfinite(expected).any(axis=1).all()
     print(f"  checked {np.isfinite(expected).sum():,} biases and {len(receivers):,} station names")
 
@@ -72,7 +81,7 @@ def _measure(path: Path, repeat: int, **kwargs) -> xr.Dataset:
         peak = tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()
-    kind = "GPS hour" if kwargs else "full"
+    kind = "GPS hour" if "use" in kwargs else "full"
     print(
         f"  {kind:<8} {statistics.median(samples) * 1000:9.2f} ms  "
         f"{ds.time.size:>6} x {ds.sv.size:3}  {ds.nbytes:12,d} B arrays  {peak:12,d} B peak"
@@ -85,20 +94,24 @@ def main() -> None:
     parser.add_argument("inputs", nargs="+", type=Path)
     parser.add_argument("--repeat", type=int, default=5)
     parser.add_argument("--verify", action="store_true")
+    parser.add_argument(
+        "--auxiliary", action="store_true", help="Also load uncertainties and derivatives"
+    )
     args = parser.parse_args()
+    options = {"include_auxiliary": True} if args.auxiliary else {}
     if args.repeat < 1:
         parser.error("--repeat must be positive")
 
     for path in args.inputs:
         print(path.name)
-        full = _measure(path, args.repeat)
+        full = _measure(path, args.repeat, **options)
         if args.verify:
             _verify(path, full)
         if not full.time.size:
             continue
         start = full.time.values[0].astype("datetime64[D]") + np.timedelta64(10, "h")
         end = start + np.timedelta64(1, "h") - np.timedelta64(1, "ns")
-        window = _measure(path, args.repeat, use="G", tlim=(start, end))
+        window = _measure(path, args.repeat, use="G", tlim=(start, end), **options)
         expected = full.sel(time=slice(start, end)).isel(sv=full.sv.str.startswith("G"))
         expected = expected.dropna("time", how="all").dropna("sv", how="all")
         xr.testing.assert_identical(window, expected)

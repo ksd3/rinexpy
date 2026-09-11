@@ -70,6 +70,15 @@ def _clock_header(stream: IO[str]) -> dict[str, Any]:
 
 # Keep both decoding paths bounded on high-rate files and one-way streams.
 _CLOCK_CHUNK_SIZE = 1 << 19
+# The field order is specified by Table A16 of RINEX Clock 3.04.
+_CLOCK_FIELDS = (
+    ("bias", "s"),
+    ("bias_sigma", "s"),
+    ("rate", "s/s"),
+    ("rate_sigma", "s/s"),
+    ("acceleration", "s/s^2"),
+    ("acceleration_sigma", "s/s^2"),
+)
 
 
 class _ClockBatch(NamedTuple):
@@ -78,18 +87,45 @@ class _ClockBatch(NamedTuple):
     epochs: np.ndarray
     counts: np.ndarray
     names: np.ndarray
-    bias: np.ndarray
+    columns: tuple[np.ndarray, ...]
 
 
-def _clock_chunks(stream: IO[str]) -> Iterator[str]:
+def _clock_chunks(stream: IO[str], auxiliary: bool) -> Iterator[str]:
+    carry = ""
     while text := stream.read(_CLOCK_CHUNK_SIZE):
         if not text.endswith("\n"):
             text += stream.readline()
-        yield text
+        if auxiliary:
+            # Keep each primary row and its continuation in one block.
+            # If the continuation is missing, retain the next primary row.
+            text = carry + text
+            carry = ""
+            cut = text.rfind("\n", 0, -1) + 1
+            last = text[cut:].split(None, 9)
+            if len(last) == 10 and last[0] == "AS" and last[8] not in ("1", "2"):
+                carry = text[cut:]
+                text = text[:cut]
+        if text:
+            yield text
+    if carry:
+        yield carry
+
+
+def _clock_numbers(fields: np.ndarray) -> np.ndarray:
+    # D exponents are uncommon and need an extra pass when present.
+    try:
+        return fields.astype(float)
+    except ValueError:
+        raw_fields = fields.tobytes().replace(b"D", b"E").replace(b"d", b"e")
+        return np.frombuffer(raw_fields, fields.dtype).astype(float)
 
 
 def _fixed_clocks(
-    text: str, systems: set[str] | None, bounds: tuple[int, int] | None, stations: set[str]
+    text: str,
+    systems: set[str] | None,
+    bounds: tuple[int, int] | None,
+    stations: set[str],
+    auxiliary: bool,
 ) -> _ClockBatch | None:
     """Decode equal-width AS/AR/CR blocks from 2.00 to 3.04 (Table A16)."""
     # The epoch shifts by five columns with the longer station identifier.
@@ -151,17 +187,21 @@ def _fixed_clocks(
         sat[sat] = np.repeat(keep, counts)
         epochs, counts = epochs[keep], counts[keep]
 
-    # Postpone numeric decoding until after both filters. D exponents are
-    # uncommon in precise products and need one extra pass when present.
-    fields = field(start + 32, 19)[sat]
-    try:
-        bias = fields.astype(float)
-    except ValueError:
-        raw_fields = fields.tobytes().replace(b"D", b"E").replace(b"d", b"e")
-        bias = np.frombuffer(raw_fields, fields.dtype).astype(float)
+    # Postpone numeric decoding until after both filters.
+    bias = _clock_numbers(field(start + 32, 19)[sat])
     if not np.isfinite(bias).all():
         raise ValueError("nonfinite CLK bias")
-    return _ClockBatch(epochs, counts, field(3, 3)[sat], bias)
+    columns: tuple[np.ndarray, ...] = (bias,)
+    if auxiliary:
+        present = count[sat] == b"  2   "
+        if present.any():
+            if width < start + 73 or not np.all(field(start + 52) <= b" "):
+                raise ValueError("shifted CLK sigma")
+            sigma = np.full_like(bias, np.nan)
+            sigma[present] = _clock_numbers(field(start + 53, 19)[sat][present])
+            sigma[~np.isfinite(sigma)] = np.nan
+            columns = (bias, sigma)
+    return _ClockBatch(epochs, counts, field(3, 3)[sat], columns)
 
 
 def _blank_bias(line: str) -> bool:
@@ -177,16 +217,55 @@ def _blank_bias(line: str) -> bool:
     )
 
 
+def _clock_extras(tokens: list[str], n: int) -> list[float]:
+    """Keep optional fields independent. A missing sigma is not zero."""
+    out = [math.nan] * n
+    for i, token in enumerate(tokens[:n]):
+        try:
+            value = fortran_float(token.replace("d", "e"))
+        except ValueError:
+            continue
+        if math.isfinite(value):
+            out[i] = value
+    return out
+
+
+def _continuation(line: str, n: int) -> list[float]:
+    # Fallback to whitespace for shortened records. On a fixed-width
+    # line a blank rate must not shift the acceleration to another slot.
+    if (
+        len(line) >= 1 + n * 21
+        and line[:3].isspace()
+        and all(line[pos : pos + 2].isspace() for pos in range(22, 1 + n * 21, 21))
+    ):
+        tokens = [line[3 + i * 21 : 22 + i * 21] for i in range(n)]
+    else:
+        tokens = line.split()
+    return _clock_extras(tokens, n)
+
+
 def _loose_clocks(
-    text: str, systems: set[str] | None, bounds: tuple[int, int] | None, stations: set[str]
+    text: str,
+    systems: set[str] | None,
+    bounds: tuple[int, int] | None,
+    stations: set[str],
+    auxiliary: bool,
 ) -> _ClockBatch | None:
     """Preserve free-format, malformed and mixed-width product handling."""
     epochs: list[int] = []
     counts: list[int] = []
     names: list[str] = []
     values: list[float] = []
+    extra: list[list[float]] = []
+    pending = 0
     last_fields = None
     for line in text.splitlines():
+        if pending:
+            if line[:1].isspace():
+                extra[-1][1 : pending + 1] = _continuation(line, pending)
+                pending = 0
+                continue
+            pending = 0
         kind = line[:2]
         if kind in {"AR", "CR"}:
             fields = line.split(None, 2)
@@ -207,7 +286,8 @@ def _loose_clocks(
                 epoch = _clock_epoch_ns(stamp)
                 last_fields = stamp
                 in_range = bounds is None or bounds[0] <= epoch <= bounds[1]
-            if not in_range or int(fields[8]) < 1:
+            count = int(fields[8])
+            if not in_range or count < 1:
                 continue
             value = fortran_float(fields[9].replace("d", "e"))
             if not math.isfinite(value):
@@ -221,19 +301,29 @@ def _loose_clocks(
         counts[-1] += 1
         names.append(name)
         values.append(value)
+        if auxiliary:
+            tokens = fields[10].split() if len(fields) > 10 else []
+            n = min(count, len(_CLOCK_FIELDS)) - 1
+            extra.append(_clock_extras(tokens[:n], len(_CLOCK_FIELDS) - 1))
+            if n > 1 and len(tokens) < 2:
+                pending = n - 1
     if not names:
         return None
-    return _ClockBatch(
-        np.asarray(epochs), np.asarray(counts), np.asarray(names), np.asarray(values)
-    )
+    columns: tuple[np.ndarray, ...] = (np.asarray(values),)
+    if extra:
+        columns += tuple(np.asarray(extra).T)
+    return _ClockBatch(np.asarray(epochs), np.asarray(counts), np.asarray(names), columns)
 
 
-def _clock_grid(batches: list[_ClockBatch]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    if not batches:
-        return np.empty(0, "datetime64[ns]"), np.empty(0, str), np.empty((0, 0))
-    times = np.unique(np.concatenate([b.epochs for b in batches]))
-    labels = np.unique(np.concatenate([b.names for b in batches]))
-    bias = np.full((times.size, labels.size), np.nan)
+def _clock_grid(batches: list[_ClockBatch], auxiliary: bool) -> xr.Dataset:
+    if batches:
+        times = np.unique(np.concatenate([b.epochs for b in batches]))
+        labels = np.unique(np.concatenate([b.names for b in batches]))
+    else:
+        times = np.empty(0, np.int64)
+        labels = np.empty(0, str)
+    fields = _CLOCK_FIELDS if auxiliary else _CLOCK_FIELDS[:1]
+    arrays = [np.full((times.size, labels.size), np.nan) for _ in fields]
     for batch in batches:
         rows = np.repeat(np.searchsorted(times, batch.epochs), batch.counts)
         cells = rows * labels.size + np.searchsorted(labels, batch.names)
@@ -242,10 +332,21 @@ def _clock_grid(batches: list[_ClockBatch]) -> tuple[np.ndarray, np.ndarray, np.
             # guaranteed order. Resolve them explicitly, last valid row first.
             _, rev = np.unique(cells[::-1], return_index=True)
             keep = cells.size - 1 - rev
-            bias.flat[cells[keep]] = batch.bias[keep]
+            cells = cells[keep]
+            columns = tuple(column[keep] for column in batch.columns)
         else:
-            bias.flat[cells] = batch.bias
-    return times.view("datetime64[ns]"), labels.astype(str), bias
+            columns = batch.columns
+        # A newer bias without a sigma must clear a previous duplicate's
+        # sigma as well. Each result cell comes from one source record.
+        for i, array in enumerate(arrays):
+            array.flat[cells] = columns[i] if i < len(columns) else np.nan
+    return xr.Dataset(
+        {
+            key: (("time", "sv"), array, {"units": units})
+            for (key, units), array in zip(fields, arrays, strict=True)
+        },
+        coords={"time": times.view("datetime64[ns]"), "sv": labels.astype(str)},
+    )
 
 
 def load_clk(
@@ -253,6 +354,7 @@ def load_clk(
     *,
     use: SystemSelection = None,
     tlim: TimeLimit = None,
+    include_auxiliary: bool = False,
 ) -> xr.Dataset:
     """Read satellite clock biases from a RINEX clock file.
 
@@ -265,6 +367,12 @@ def load_clk(
     tlim:
         Inclusive time bounds in the file's time system. Accepts datetime
         objects or ISO strings.
+    include_auxiliary:
+        Also return ``bias_sigma`` (seconds), ``rate`` and ``rate_sigma``
+        (seconds per second), ``acceleration`` and ``acceleration_sigma``
+        (seconds per second squared) from the same record as each bias.
+        Omitted or unreadable fields are NaN, including sigma at epochs
+        between reported uncertainties. No uncertainties are inferred.
 
     Returns
     -------
@@ -286,20 +394,15 @@ def load_clk(
     batches = []
     with opener(fn) as f:
         header = _clock_header(f)
-        for text in _clock_chunks(f):
+        for text in _clock_chunks(f, include_auxiliary):
             try:
-                batch = _fixed_clocks(text, systems, bounds, stations)
+                batch = _fixed_clocks(text, systems, bounds, stations, include_auxiliary)
             except (OverflowError, ValueError):
-                batch = _loose_clocks(text, systems, bounds, stations)
+                batch = _loose_clocks(text, systems, bounds, stations, include_auxiliary)
             if batch is not None:
                 batches.append(batch)
-    times, labels, bias = _clock_grid(batches)
-
-    ds = xr.Dataset(
-        {"bias": (("time", "sv"), bias, {"units": "s"})},
-        coords={"time": times, "sv": labels},
-        attrs=header,
-    )
+    ds = _clock_grid(batches, include_auxiliary)
+    ds.attrs.update(header)
     ds.attrs["stations"] = sorted(stations)
     if isinstance(fn, (str, Path)):
         ds.attrs["filename"] = Path(fn).name
