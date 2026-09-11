@@ -164,6 +164,19 @@ def _fixed_clocks(
     return _ClockBatch(epochs, counts, field(3, 3)[sat], bias)
 
 
+def _blank_bias(line: str) -> bool:
+    # A damaged fixed-width record can retain the optional sigma with
+    # its mandatory bias erased. Splitting alone would promote the sigma
+    # to a clock correction, overwriting a valid duplicate.
+    start = 13 if line[13:17].isdigit() else 8
+    return (
+        line[start : start + 4].isdigit()
+        and line[start + 19 : start + 20] == "."
+        and line[start + 29 : start + 32] == "   "
+        and line[start + 32 : start + 51].isspace()
+    )
+
+
 def _loose_clocks(
     text: str, systems: set[str] | None, bounds: tuple[int, int] | None, stations: set[str]
 ) -> _ClockBatch | None:
@@ -183,7 +196,7 @@ def _loose_clocks(
         if kind != "AS":
             continue
         fields = line.split(None, 10)
-        if len(fields) < 10:
+        if len(fields) < 10 or _blank_bias(line):
             continue
         name = fields[1]
         if systems is not None and name[0] not in systems:

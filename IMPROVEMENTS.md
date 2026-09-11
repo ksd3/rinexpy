@@ -308,6 +308,7 @@
 110. **Give consistent errors for dates outside the nanosecond range.** Different NumPy releases either wrap a far-future GPS date or raise an overflow. The conversion now reports the same actionable ValueError on both paths.
 111. **Read the station name in ocean-loading tables.** The [standard BLQ layout](https://barre.oso.chalmers.se/loading/example_blq.html) has a bare station name before the model comments. The [Australian FES2014b file](https://github.com/bmatv/AU-OTLD-BLQ/blob/master/GA_FES2014b_PREM_CE.blq) used to return just one entry called `RADIAL`. `rp.read_blq` now recovers all 363 stations and checks the column order, coefficients, units and duplicate names. Older comment-labelled blocks still work.
 112. **Correct the daily ocean tides.** The previous calculation applied the wrong lunar arguments to four daily constituents and missed their sine phase shifts. This changed ALIC’s predicted displacement by up to 2.52 mm in one day. The eleven-component calculation now matches each [IERS ARG2 test angle](https://iers-conventions.obspm.fr/content/chapter7/software/ARG2.F), including the [loading service’s phase convention](https://barre.oso.chalmers.se/loading/BLQ_phases.html). The full IERS HARDISP model also considers minor tides.
+113. **Keep a clock uncertainty out of the bias column.** When a mandatory value was blank, the next number could slide into its place and even overwrite a valid clock estimate from the same epoch. Both legacy and wider CLK records now skip the damaged sample.
 
 ## Measurements and verification
 

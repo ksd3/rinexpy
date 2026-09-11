@@ -123,3 +123,13 @@ def test_mixed_and_damaged_blocks_keep_the_correct_satellite(monkeypatch):
             [np.nan, 1e-5, np.nan],
         ],
     )
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_orphan_sigma_never_supplies_a_clock_correction(legacy):
+    entry = _row("G08", 5, 0.0025, legacy=legacy, sigma=1e-11)
+    start = 40 if legacy else 45
+    damaged = entry[:start] + " " * 19 + entry[start + 19 :]
+    ds = load_clk(_product(entry + damaged + damaged.replace("G08", "G09")))
+    np.testing.assert_array_equal(ds.sv, ["G08"])
+    assert ds.bias.item() == 0.0025
