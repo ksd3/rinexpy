@@ -194,3 +194,33 @@ def test_invalid_ocean_coefficients(blq_file, datum):
     site["amp_west"] = datum
     with pytest.raises(ValueError, match="BLQ"):
         ocean_tide_loading_displacement(site, np.datetime64("2008-11-06T12:00:00"))
+
+
+def test_multiple_days_without_sorting_or_flattening(blq_file):
+    from rinexpy import ocean_tide_loading_displacement, ocean_tide_loading_ecef
+
+    entry = read_blq(blq_file)["OSLO"]
+    times = np.datetime64("2018-07-19T00:00:00.000000123") + np.arange(8646) * np.timedelta64(
+        30, "s"
+    )
+    times = times[::-1].reshape(3, -1)
+    enu = ocean_tide_loading_displacement(entry, times)
+    # At lat=lon=0, each component maps onto one coordinate axis.
+    xyz = ocean_tide_loading_ecef(entry, [6378137, 0, 0], times)
+    assert enu.shape == xyz.shape == (*times.shape, 3)
+    np.testing.assert_allclose(xyz, enu[..., [2, 0, 1]], atol=1e-16)
+    for i in (0, 1, 145, 2885, 4095, 4096, -1):
+        scalar = ocean_tide_loading_displacement(entry, times.ravel()[i])
+        np.testing.assert_allclose(enu.reshape(-1, 3)[i], scalar, atol=1e-16)
+
+
+def test_empty_ocean_times(blq_file):
+    entry = read_blq(blq_file)["OSLO"]
+    empty = np.empty((0, 2), dtype="datetime64[ns]")
+    assert ocean_tide_loading_displacement(entry, empty).shape == (0, 2, 3)
+
+
+@pytest.mark.parametrize("station", [[1, 2], [0, 0, 0], [1, 2, np.inf]])
+def test_invalid_loading_station(blq_file, station):
+    with pytest.raises(ValueError, match="XYZ"):
+        ocean_tide_loading_ecef(read_blq(blq_file)["OSLO"], station, np.datetime64("2025-01-01"))

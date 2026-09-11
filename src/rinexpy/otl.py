@@ -17,6 +17,7 @@ from typing import Any
 import numpy as np
 
 from ._io import opener
+from .geodesy import _enu_rotation, ecef_to_lla
 from .gpstime import _datetime_ns
 
 _OTL_NAMES = ("M2", "S2", "N2", "K2", "K1", "O1", "P1", "Q1", "Mf", "Mm", "Ssa")
@@ -138,20 +139,30 @@ def _midnight(day: int) -> np.ndarray:
     mm = moon - perigee
     k1 = sun + 90
     o1 = m2 - k1
-    midnight = np.array(
-        [m2, 0, m2 - mm, 2 * sun, k1, o1, -k1, o1 - mm, 2 * moon, mm, 2 * sun]
-    )
+    midnight = np.array([m2, 0, m2 - mm, 2 * sun, k1, o1, -k1, o1 - mm, 2 * moon, mm, 2 * sun])
     # Retain ARG2's rounded degree conversion to reproduce its predictions
     # for the unreduced longitudes, which can exceed half a million degrees.
     return (midnight * 0.0174532925199) % (2 * np.pi)
 
 
 def _greenwich(ns: np.ndarray) -> np.ndarray:
-    """Compute the eleven BLQ arguments in radians at one UTC instant."""
-    day, tick = divmod(int(ns), _DAY_NS)
-    if day < _ORIGIN - 364:
+    """Compute the eleven BLQ arguments in radians for a block of UTC times."""
+    if ns.ndim == 0:
+        day, tick = divmod(int(ns), _DAY_NS)
+        if day < _ORIGIN - 364:
+            raise ValueError("BLQ epochs must be valid UTC dates from 1974 onwards")
+        return _midnight(day) + (tick * 1e-9) * _SPEED
+    days, ticks = np.divmod(ns, _DAY_NS)
+    first = int(days.min())
+    if first < _ORIGIN - 364:
         raise ValueError("BLQ epochs must be valid UTC dates from 1974 onwards")
-    return _midnight(day) + (tick * 1e-9) * _SPEED
+    result = (ticks * 1e-9)[:, None] * _SPEED
+    if first == days.max():
+        result += _midnight(first)
+    else:
+        unique, inverse = np.unique(days, return_inverse=True)
+        result += np.stack([_midnight(int(d)) for d in unique])[inverse]
+    return result
 
 
 def _coefficients(entry: dict[str, Any]) -> tuple[np.ndarray, np.ndarray]:
@@ -169,7 +180,7 @@ def ocean_tide_loading_displacement(
     blq_entry: dict[str, Any],
     epoch,
 ) -> np.ndarray:
-    """Local (east, north, up) ocean-tide-loading displacement at an epoch.
+    """Local (east, north, up) ocean-tide-loading displacement at UTC epochs.
 
     The Scherneck convention is
 
@@ -186,17 +197,33 @@ def ocean_tide_loading_displacement(
     blq_entry:
         One station entry as returned by :func:`read_blq`.
     epoch:
-        UTC epoch from 1974 onwards (``datetime`` or ``numpy.datetime64``).
+        UTC epoch or array of times from 1974 onwards, given as
+        ``datetime`` or ``numpy.datetime64``.
 
     Returns
     -------
     ndarray
-        ``(3,)`` ENU displacement in meters.
+        ENU displacements in metres with shape ``epoch.shape + (3,)``.
     """
     amplitude, phase = _coefficients(blq_entry)
-    theta = _greenwich(_datetime_ns(epoch, utc=True))
-    radial, west, south = np.sum(amplitude * np.cos(theta - phase), axis=1)
-    return np.array([-west, -south, radial])
+    ns = _datetime_ns(epoch, utc=True)
+    if ns.ndim == 0:
+        radial, west, south = np.sum(amplitude * np.cos(_greenwich(ns) - phase), axis=1)
+        return np.array([-west, -south, radial])
+
+    # Rotate the three sets of phase lags into sine/cosine coefficients
+    # once. All epochs then share one pair of trigonometric evaluations.
+    enu = amplitude[[1, 2, 0]] * np.array([[-1], [-1], [1]])
+    lags = phase[[1, 2, 0]]
+    cosine = (enu * np.cos(lags)).T
+    sine = (enu * np.sin(lags)).T
+    result = np.empty((ns.size, 3))
+    times = ns.ravel()
+    for start in range(0, times.size, 4096):
+        block = slice(start, start + 4096)
+        theta = _greenwich(times[block])
+        result[block] = np.cos(theta) @ cosine + np.sin(theta) @ sine
+    return result.reshape((*ns.shape, 3))
 
 
 def ocean_tide_loading_ecef(
@@ -217,18 +244,21 @@ def ocean_tide_loading_ecef(
     station_ecef:
         ``(3,)`` station position in meters ECEF.
     epoch:
-        Observation epoch.
+        UTC epoch or array of epochs from 1974 onwards.
 
     Returns
     -------
     ndarray
-        ``(3,)`` ECEF displacement in meters.
+        ECEF displacements in metres with shape ``epoch.shape + (3,)``.
     """
-    from .geodesy import enu_to_ecef
-
     station = np.asarray(station_ecef, dtype=float)
+    if station.shape != (3,) or not np.isfinite(station).all() or not station.any():
+        raise ValueError("station_ecef must be a finite nonzero XYZ vector")
+    lat, lon, _ = ecef_to_lla(station[0], station[1], station[2])
     enu = ocean_tide_loading_displacement(blq_entry, epoch)
-    return enu_to_ecef(enu, station) - station
+    # Rotate a displacement vector directly. Adding millimetres to a
+    # geocentric coordinate and subtracting it again loses small terms.
+    return enu @ _enu_rotation(np.deg2rad(lat), np.deg2rad(lon))
 
 
 __all__ = [

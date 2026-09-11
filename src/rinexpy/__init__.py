@@ -88,7 +88,7 @@ from .nav4 import iter_nav4_records, load_nav4, navtime4, rinexnav4
 from .nav_writer import write_nav3
 from .obs2 import obstime2, rinexobs2
 from .obs3 import obstime3, rinexobs3
-from .otl import read_blq
+from .otl import ocean_tide_loading_displacement, ocean_tide_loading_ecef, read_blq
 from .positioning import spp_solve
 from .ppp import ppp_solve
 from .qc import code_multipath, detect_slips, hatch_filter, hatch_filter_divergence_free
@@ -159,6 +159,8 @@ __all__ = [
     "obsheader3",
     "obstime2",
     "obstime3",
+    "ocean_tide_loading_displacement",
+    "ocean_tide_loading_ecef",
     "opener",
     "pcv_corrections_for_observations",
     "pierce_point",
