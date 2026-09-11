@@ -46,7 +46,8 @@ from .antex import _pcv_array, receiver_offset_enu
 from .clk import interpolate_clocks
 from .dcb import BiasIndex
 from .geodesy import (
-    azimuth_elevation,
+    _azimuth_elevation,
+    _enu_rotation,
     ecef_to_lla,
     niell_mapping,
     phase_wind_up_correction,
@@ -942,7 +943,12 @@ def ppp_solve(
 
         # Keep a stationary state. The same range is obtained by moving
         # every satellite by minus the tidal offset of the receiver.
-        rx_guess = np.array(flt.position)
+        position = flt.position
+        rx_guess = np.array(position)
+        lat, lon, alt = ecef_to_lla(*position)
+        if ground and not _station_height(alt):
+            raise ValueError(f"static PPP solution diverged before {epoch}: invalid station height")
+        rotation = _enu_rotation(math.radians(lat), math.radians(lon))
         target = sv_ecef
         sat_pcv = _EMPTY_DELAY
         if solar is not None:
@@ -950,15 +956,14 @@ def ppp_solve(
             axes = None
             if apply_wind_up:
                 wind_up_cycles[arcs.start[k]] = 0.0
-                axes = _rx_antenna_axes(rx_guess)
+                # Receiver antenna axes are north and west in the same
+                # local frame used for the elevation mask and atmosphere.
+                axes = _rx_antenna_axes(rx_guess, rotation=rotation)
             target, sat_pcv, wind_up_cycles = _antenna_effects(
                 sv_ecef, station, solar[k], satellites, k, axes, wind_up_cycles
             )
         range_targets = target if tides is None else target - tides[k]
-        lat, lon, alt = ecef_to_lla(*flt.position)
-        if ground and not _station_height(alt):
-            raise ValueError(f"static PPP solution diverged before {epoch}: invalid station height")
-        azi_deg, elev_deg = azimuth_elevation(rx_guess, range_targets)
+        azi_deg, elev_deg = _azimuth_elevation(rx_guess, range_targets, rotation)
 
         # SSR code bias: subtracts a per-(sv, obs_code) bias from each
         # band's pseudorange (RTCM 1059-style; sign convention is
@@ -1201,13 +1206,14 @@ def _sun_ecef_unit(epoch: datetime) -> np.ndarray:
     return sun / np.linalg.norm(sun)
 
 
-def _rx_antenna_axes(rx_ecef: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def _rx_antenna_axes(
+    rx_ecef: np.ndarray, *, rotation: np.ndarray | None = None
+) -> tuple[np.ndarray, np.ndarray]:
     """Receiver reference axes in ECEF, x north and y west."""
-    lat, lon, _ = ecef_to_lla(*rx_ecef)
-    lr, gr = np.deg2rad(lat), np.deg2rad(lon)
-    sl, cl = np.sin(lr), np.cos(lr)
-    sg, cg = np.sin(gr), np.cos(gr)
-    return np.array([-sl * cg, -sl * sg, cl]), np.array([sg, -cg, 0.0])
+    if rotation is None:
+        lat, lon, _ = ecef_to_lla(*rx_ecef)
+        rotation = _enu_rotation(math.radians(lat), math.radians(lon))
+    return rotation[1], -rotation[0]
 
 
 __all__ = ["ppp_solve"]

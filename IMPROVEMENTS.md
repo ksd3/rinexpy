@@ -190,6 +190,7 @@
 69. **Interpolate receiver antenna variations for all tracked satellites together.** The native lookup respects azimuth wrap, irregular grids and missing corrections. A 32-link lookup on a 73 by 19 grid fell from 19.08 to 1.85 µs. Whole-day positioning fell from about 400 to 328 ms on ABMF, ALGO and YELL with identical positions and screening decisions.
 70. **Speed up gzip input with an optional decoder.** Install with `uv sync --extra gzip`. On a 2024 CODE clock file, ISA-L reduced a full load from 802 to 441 ms and a GPS-only hour from 601 to 242 ms. Version 1.9 or later is needed to rewind correctly after reading the header. Older or absent versions use Python’s gzip reader. There is no extra import on plain inputs.
 71. **Sample an ionosphere map once for each fixed site.** When receivers share a time axis, only the time interpolation has to run for every second. For 32 sites and 86,400 epochs on a CODE map, runtime fell from 45.60 to 5.26 ms with the extension and from 149.46 to 5.13 ms with NumPy. The calculation needed 0.71 MB of temporary storage in addition to the 22 MB result. Moving and rotated tracks retain the general algorithm.
+72. **Reuse the receiver’s local coordinate frame.** Azimuth and elevation, atmospheric mapping and carrier wind-up all need the same latitude and longitude in a given epoch. Computing them together reduced the 32-satellite angle calculation from 8.89 to 5.80 µs and three whole-day solutions by about 7%. Across 8,640 epochs the largest coordinate change was 0.402 µm.
 
 ## Correctness and interoperability
 

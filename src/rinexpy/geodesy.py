@@ -243,18 +243,19 @@ def azimuth_elevation(
     """
     rx = np.asarray(rx_ecef, dtype=float)
     sv = np.asarray(sv_ecef, dtype=float)
-    los = sv - rx  # line of sight in ECEF
+    if rx.shape != (3,) or sv.shape[-1:] != (3,):
+        raise ValueError("expected (3,) receiver and (..., 3) satellite ECEF coordinates")
     lat_deg, lon_deg, _ = ecef_to_lla(*rx)
-    lat = np.radians(lat_deg)
-    lon = np.radians(lon_deg)
+    rotation = _enu_rotation(math.radians(lat_deg), math.radians(lon_deg))
+    return _azimuth_elevation(rx, sv, rotation)
 
-    # ENU rotation matrix.
-    sl, cl = np.sin(lon), np.cos(lon)
-    sp, cp = np.sin(lat), np.cos(lat)
-    east = -sl * los[..., 0] + cl * los[..., 1]
-    north = -sp * cl * los[..., 0] - sp * sl * los[..., 1] + cp * los[..., 2]
-    up = cp * cl * los[..., 0] + cp * sl * los[..., 1] + sp * los[..., 2]
 
+def _azimuth_elevation(
+    rx: np.ndarray, sv: np.ndarray, rotation: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Project every line of sight onto a shared east, north and up basis."""
+    enu = (sv - rx) @ rotation.T
+    east, north, up = enu[..., 0], enu[..., 1], enu[..., 2]
     horiz = np.hypot(east, north)
     el = np.degrees(np.arctan2(up, horiz))
     az = np.degrees(np.arctan2(east, north)) % 360.0
@@ -671,8 +672,8 @@ def saastamoinen(
 
 def _enu_rotation(lat_rad: float, lon_rad: float) -> np.ndarray:
     """ECEF -> ENU rotation matrix at the given geodetic lat/lon."""
-    sl, cl = np.sin(lat_rad), np.cos(lat_rad)
-    sg, cg = np.sin(lon_rad), np.cos(lon_rad)
+    sl, cl = math.sin(lat_rad), math.cos(lat_rad)
+    sg, cg = math.sin(lon_rad), math.cos(lon_rad)
     return np.array(
         [
             [-sg, cg, 0.0],
