@@ -80,3 +80,92 @@ def test_arrays_match_scalar_mapping_on_strided_views():
             np.testing.assert_allclose(col.ravel(), ref, atol=1e-12, rtol=0)
         assert func(el[:0])[0].shape == (0, 6)
     np.testing.assert_array_equal(old, el)
+
+
+@pytest.mark.parametrize(
+    "day, lat, height, elevation, ah, aw, nmf, vmf",
+    [
+        (
+            50,
+            35.7,
+            30,
+            7.5,
+            0.001235,
+            0.000562,
+            (7.199677906063273, 7.430997894517529),
+            (7.202635915616782, 7.4351154429766835),
+        ),
+        (
+            235.5,
+            -62.5,
+            1400,
+            16.1,
+            0.001228,
+            0.000558,
+            (3.558478896376034, 3.580688857676269),
+            (3.5567545850270044, 3.58244690749546),
+        ),
+        (
+            10.625,
+            -85,
+            0,
+            5,
+            0.001246,
+            0.000583,
+            (10.134252534302234, 10.719284104452896),
+            (10.126625950157194, 10.74890933715914),
+        ),
+        (
+            366,
+            21.5,
+            -300,
+            70,
+            0.001236,
+            0.000566,
+            (1.0639991864816016, 1.0640970162373165),
+            (1.064003702373009, 1.0640982653528988),
+        ),
+        (
+            182.25,
+            5.0,
+            800,
+            23,
+            0.001247,
+            0.000575,
+            (2.5419248938960672, 2.5511728692477105),
+            (2.542335025386566, 2.551247416634239),
+        ),
+    ],
+)
+def test_mapping_against_compiled_references(day, lat, height, elevation, ah, aw, nmf, vmf):
+    # RTKLIB 71db0ffa tropmapf and https://vmf.geo.tuwien.ac.at/codes/vmf1_ht.f
+    # (gfortran -fdefault-real-8 -fdefault-double-8). Day 1 is MJD 44239.
+    # The Fortran source rounds pi after 11 decimal places.
+    for el in (elevation, np.array([elevation])):
+        nm = niell_mapping(el, lat, height, day)
+        vm = vmf1(ah, aw, el, lat, height, day)
+        np.testing.assert_allclose(np.ravel(nm), nmf, atol=5e-13, rtol=0)
+        np.testing.assert_allclose(np.ravel(vm), vmf, atol=3e-11, rtol=0)
+
+
+@pytest.mark.parametrize("lat", [-84.0, -39.0, 0.0, 17.0, 50.0, 89.0])
+def test_native_mapping_matches_numpy_near_horizon(monkeypatch, lat):
+    from rinexpy import _native
+
+    if _native.troposphere_mapping is None:
+        pytest.skip("native mapping unavailable")
+    rng = np.random.default_rng(8240)
+    angles = rng.uniform(0.1, 90, (83, 7)).T
+    angles[1, :6] = [-13, 0, np.nan, 0.1, 1e-6, 90]
+    angles.flags.writeable = False
+    for func in (
+        lambda el: niell_mapping(el, lat, 1357.6, 138),
+        lambda el: vmf1(0.001205, 0.000612, el, lat, 1357.6, 138),
+    ):
+        actual = func(angles)
+        with monkeypatch.context() as patch:
+            patch.setattr(_native, "troposphere_mapping", None)
+            expected = func(angles)
+        np.testing.assert_allclose(actual, expected, atol=1e-12, rtol=2e-14)
+        for el in (np.array(23.0), angles[:0]):
+            assert all(m.shape == el.shape for m in func(el))

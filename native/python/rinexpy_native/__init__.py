@@ -126,6 +126,13 @@ else:
     __all__.append("ppp_antenna_effects")
 
 try:
+    from ._ext import troposphere_mapping as troposphere_mapping
+except ImportError:
+    pass
+else:
+    __all__.append("troposphere_mapping")
+
+try:
     from ._ext import receiver_pcv as receiver_pcv
 except ImportError:
     pass

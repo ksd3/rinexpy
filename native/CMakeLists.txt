@@ -60,6 +60,7 @@ nanobind_add_module(
     src/spp_solve.cpp
     src/ssr_apply.cpp
     src/text_diff.cpp
+    src/troposphere.cpp
     src/bindings.cpp
 )
 

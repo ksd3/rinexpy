@@ -15,6 +15,8 @@ from typing import Any, overload
 
 import numpy as np
 
+from . import _native
+
 # WGS-84 ellipsoid
 _WGS84_A = 6378137.0
 _WGS84_F = 1 / 298.257223563
@@ -415,7 +417,7 @@ _NIELL = np.array(
         [1.4275268e-3, 1.5138625e-3, 1.4572752e-3, 1.5007428e-3, 1.7599082e-3],
         [4.3472961e-2, 4.6729510e-2, 4.3908931e-2, 4.4626982e-2, 5.4736038e-2],
     ]
-).T.copy()
+).T.tolist()
 
 
 def _mapping_pair(
@@ -433,6 +435,9 @@ def _mapping_pair(
         sine = math.sin(math.radians(float(el_deg)))
     else:
         angles = np.asarray(el_deg, dtype=float)
+        if _native.troposphere_mapping is not None:
+            factors = _native.troposphere_mapping(angles.reshape(-1), altitude_m, *dry, *wet)
+            return factors[0].reshape(angles.shape), factors[1].reshape(angles.shape)
         hidden = angles <= 0
         sine = np.sin(np.deg2rad(angles))
         # Use a safe placeholder in both continued fractions.
@@ -506,14 +511,19 @@ def niell_mapping(
     # repeatedly allocating and searching the same five-point grid.
     if not math.isfinite(lat_deg):
         raise ValueError("receiver latitude must be finite")
-    bin_pos = min(max(abs(lat_deg) / 15.0 - 1, 0), 4)
+    bin_pos = min(max(abs(float(lat_deg)) / 15.0 - 1, 0.0), 4.0)
     lower = min(int(bin_pos), 3)
-    left = _NIELL[lower]
-    values = left + (bin_pos - lower) * (_NIELL[lower + 1] - left)
+    weight = bin_pos - lower
+    # Interpolate the short coefficient rows as scalars. This avoids
+    # creating temporary NumPy arrays on every single-station epoch.
+    a, b, c, da, db, dc, aw, bw, cw = (
+        x + weight * (y - x)
+        for x, y in zip(_NIELL[lower], _NIELL[lower + 1], strict=True)
+    )
     phase = (doy - 28) / 365.25 * math.tau
     season = math.cos(phase) * (-1 if lat_deg < 0 else 1)
-    a, b, c = values[:3] - season * values[3:6]
-    return _mapping_pair(el_deg, altitude_m, (a, b, c), (values[6], values[7], values[8]))
+    dry = a - season * da, b - season * db, c - season * dc
+    return _mapping_pair(el_deg, altitude_m, dry, (aw, bw, cw))
 
 
 @overload
@@ -581,7 +591,7 @@ def vmf1(
     """
     # Latitudinal + seasonal c_h (eq. 7).
     if lat_deg < 0:
-        psi = np.pi
+        psi = math.pi
         c10_h = 0.002
         c11_h = 0.007
     else:
@@ -589,8 +599,8 @@ def vmf1(
         c10_h = 0.001
         c11_h = 0.005
     c0_h = 0.062
-    cos_phase = np.cos((doy - 28) / 365.25 * 2 * np.pi + psi)
-    c_h = c0_h + ((cos_phase + 1) * c11_h / 2 + c10_h) * (1 - np.cos(np.radians(lat_deg)))
+    cos_phase = math.cos((doy - 28) / 365.25 * math.tau + psi)
+    c_h = c0_h + ((cos_phase + 1) * c11_h / 2 + c10_h) * (1 - math.cos(math.radians(lat_deg)))
 
     return _mapping_pair(el_deg, altitude_m, (a_h, 0.0029, c_h), (a_w, 0.00146, 0.04391))
 

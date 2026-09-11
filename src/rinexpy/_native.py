@@ -128,6 +128,11 @@ except ImportError:  # pragma: no cover
     ppp_antenna_effects = None
 
 try:
+    from rinexpy_native import troposphere_mapping as troposphere_mapping
+except ImportError:
+    troposphere_mapping = None
+
+try:
     from rinexpy_native import receiver_pcv as receiver_pcv
 except ImportError:
     receiver_pcv = None

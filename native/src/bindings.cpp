@@ -22,6 +22,7 @@
 #include "spp_solve.hpp"
 #include "ssr_apply.hpp"
 #include "text_diff.hpp"
+#include "troposphere.hpp"
 
 #include <nanobind/stl/string.h>
 
@@ -403,6 +404,20 @@ nb::tuple ppp_antenna_effects_py(
 using PppVector = nb::ndarray<const double, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
 using PppMatrix = nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu>;
 using PppFlags = nb::ndarray<const bool, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
+
+auto troposphere_mapping_py(
+        PppVector elevation, double altitude, double ah, double bh, double ch,
+        double aw, double bw, double cw) {
+    const auto n = elevation.size();
+    if (reinterpret_cast<std::uintptr_t>(elevation.data()) % alignof(double) ||
+        n > std::numeric_limits<std::ptrdiff_t>::max() / (2 * sizeof(double))) {
+        throw std::invalid_argument("expected aligned, addressable elevation array");
+    }
+    std::vector<double> result(2*n);
+    rinexpy_native::troposphere_mapping(
+        elevation.data(), n, altitude, ah, bh, ch, aw, bw, cw, result.data());
+    return make_owned_2d(result, 2, n);
+}
 
 auto receiver_pcv_py(PppVector azimuth, PppVector elevation,
                      PppVector zen_axis, PppVector az_axis,
@@ -985,6 +1000,12 @@ NB_MODULE(_ext, m) {
         nb::arg("rx_x"), nb::arg("rx_y"), nb::arg("previous"), nb::arg("index"),
         nb::arg("offsets"), nb::arg("angle"), nb::arg("variations"),
         "Correct satellite phase centres and compute wind-up, sharing nominal yaw axes.");
+
+    m.def(
+        "troposphere_mapping", &troposphere_mapping_py,
+        nb::arg("elevation"), nb::arg("altitude"), nb::arg("ah"), nb::arg("bh"),
+        nb::arg("ch"), nb::arg("aw"), nb::arg("bw"), nb::arg("cw"),
+        "Evaluate Niell or gridded VMF1 mapping factors at elevations in degrees.");
 
     m.def(
         "receiver_pcv", &receiver_pcv_py,
