@@ -147,19 +147,67 @@ def _spectrum(day: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     return phases, frequencies * (2 * np.pi), projection
 
 
+_BLOCKS = 144  # ten-minute intervals
+_BLOCK_NS = _NS_DAY // _BLOCKS
+
+
+@lru_cache(maxsize=8)
+def _daily_basis(day: int) -> np.ndarray:
+    """Taylor series of the 22 real basis functions around each block centre.
+
+    Over five minutes a wave below 2.5 cycles/day advances by less than
+    0.055 rad. The remainder after degree seven is below 0.055**8 / 8!,
+    about 2.1e-15 per unit-amplitude wave. Projecting each derivative
+    onto the eleven main constituents also makes the basis independent
+    of the station. Eight days of coefficients take about 1.6 MiB.
+    """
+    phase, rate, weights = _spectrum(day)
+    centres = (np.arange(_BLOCKS) + 0.5) / _BLOCKS
+    theta = phase + centres[:, None] * rate
+    c, s = np.cos(theta), np.sin(theta)
+    result = np.empty((8, _BLOCKS, 22))
+    factor = weights
+    for degree in range(8):
+        # Differentiating cosine and sine exchanges them with one sign
+        # change. The time variable is scaled to [-1, 1] in each block.
+        result[degree, :, :11] = c @ factor
+        result[degree, :, 11:] = s @ factor
+        factor = factor * (rate / (2 * _BLOCKS * (degree + 1)))[:, None]
+        c, s = -s, c
+    return result.reshape(-1, 22)
+
+
+def _evaluate_day(day: int, ticks: np.ndarray, cosine: np.ndarray, sine: np.ndarray) -> np.ndarray:
+    """Use the direct harmonic sum for sparse samples and the series for dense data."""
+    if ticks.size < 512:
+        phase, rate, weights = _spectrum(day)
+        theta = phase + (ticks[:, None] / _NS_DAY) * rate
+        return np.cos(theta) @ (weights @ cosine) + np.sin(theta) @ (weights @ sine)
+    coefficients = (_daily_basis(day) @ np.vstack([cosine, sine])).reshape(8, _BLOCKS, 3)
+    block, offset = np.divmod(ticks, _BLOCK_NS)
+    x = (offset * (2.0 / _BLOCK_NS) - 1)[:, None]
+    output = coefficients[-1, block]
+    for terms in coefficients[-2::-1]:
+        output *= x
+        output += terms[block]
+    return output
+
+
 def expanded_loading(ns: np.ndarray, cosine: np.ndarray, sine: np.ndarray) -> np.ndarray:
     """Evaluate the 342-line model on arbitrary, possibly unsorted UTC times."""
     _catalogue()
     days, ticks = np.divmod(ns.ravel(), _NS_DAY)
     if np.any(days < 3657):  # start of the GPS era, 1980-01-06 UTC
         raise ValueError("expanded ocean loading requires valid UTC dates from 1980-01-06")
+    shape = (*ns.shape, 3)
+    if days.size and days.min() == days.max():
+        return _evaluate_day(int(days[0]), ticks, cosine, sine).reshape(shape)
     output = np.empty((ns.size, 3))
-    for day in np.unique(days):
-        selected = np.flatnonzero(days == day)
-        phase, rate, weights = _spectrum(int(day))
-        c, s = weights @ cosine, weights @ sine
-        for start in range(0, len(selected), 512):
-            indices = selected[start : start + 512]
-            theta = phase + (ticks[indices, None] / _NS_DAY) * rate
-            output[indices] = np.cos(theta) @ c + np.sin(theta) @ s
-    return output.reshape((*ns.shape, 3))
+    # Group once even for sparse, multi-year requests.
+    order = np.argsort(days, kind="stable")
+    boundaries = np.flatnonzero(np.diff(days[order])) + 1
+    for group in np.split(order, boundaries):
+        if group.size:
+            day = int(days[group[0]])
+            output[group] = _evaluate_day(day, ticks[group], cosine, sine)
+    return output.reshape(shape)

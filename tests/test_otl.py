@@ -293,3 +293,22 @@ def test_expanded_shape_and_dates(blq_file):
             ocean_tide_loading_displacement(entry, np.datetime64(date), constituents=342)
     empty = np.empty((0, 5), dtype="datetime64[ns]")
     assert ocean_tide_loading_displacement(entry, empty, constituents=342).shape == (0, 5, 3)
+
+
+def test_dense_expanded_tides_match_direct_at_block_edges_and_random_instants(blq_file):
+    pytest.importorskip("pyhardisp")
+    entry = read_blq(blq_file)["OSLO"]
+    # Multiple days, both ends of every ten-minute interval, fractional
+    # seconds, repeated and randomly ordered epochs.
+    edges = np.arange(289) * 600_000_000_000
+    random = np.random.default_rng(74)
+    ticks = np.hstack((edges, edges - 1, edges + 1, random.integers(0, edges[-1], 4096)))
+    utc = np.datetime64("2024-12-31", "ns") + random.permutation(ticks).astype("timedelta64[ns]")
+    dense = ocean_tide_loading_displacement(entry, utc, constituents=342)
+    direct = np.vstack(
+        [
+            ocean_tide_loading_displacement(entry, chunk, constituents=342)
+            for chunk in np.array_split(utc, 17)
+        ]
+    )
+    np.testing.assert_allclose(dense, direct, rtol=0, atol=2e-16)
