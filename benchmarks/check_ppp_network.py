@@ -1,6 +1,7 @@
 """Reproduce the GPS static position and wet delay check using IGS and CODE.
 
     uv run python benchmarks/check_ppp_network.py --download --week
+    uv run python benchmarks/check_ppp_network.py --week --no-phase-screen
     uv run python benchmarks/check_ppp_network.py --day 203 --site YELL --compare-screen
 
 Default day 200 (July 19, 2018). Use --week for July 16-22 at twelve sites.
@@ -35,7 +36,7 @@ def _check(
     args: argparse.Namespace,
     day: int,
     calibrations: list[dict],
-) -> list[tuple[float, int, list[float], int, float]]:
+) -> list[tuple[float, int, list[float], int, int, float]]:
     def file(name: str) -> Path:
         return product(args.folder, name, args.download)
 
@@ -75,6 +76,7 @@ def _check(
             apply_solid_tides=True,
             satellite_antennas=calibrations,
             slip_masks=masks,
+            max_phase_residual_m=None if args.no_phase_screen else 0.25,
         )
 
         samples = []
@@ -88,6 +90,7 @@ def _check(
         if not np.isfinite(error) or not trace:
             raise ValueError(f"no solution at {site} on {day}")
         flagged = sum(len(row["code_outliers"]) for row in trace)
+        restarted = sum(len(row["phase_outliers"]) for row in trace)
         residuals = []
         if site in delays.station.values:
             by_time = {np.datetime64(row["epoch"], "ns"): row["ztd_m"] for row in trace}
@@ -95,14 +98,14 @@ def _check(
             for label, ref in zip(epochs, delays.ztd.sel(station=site).values, strict=True):
                 if label in by_time and np.isfinite(ref):
                     residuals.append(1000 * abs(by_time[label] - ref))
-        results.append((error, len(trace), residuals, flagged, elapsed))
+        results.append((error, len(trace), residuals, flagged, restarted, elapsed))
         comparison = ""
         if args.compare_screen:
             raw = solve(max_code_residual_m=None)
             original = float(np.linalg.norm(xyz - raw["position"])) * 1000
-            comparison = f"  unscreened {original:10.3f} mm"
+            comparison = f"  no range screen {original:10.3f} mm"
         print(
-            f"{day}  {site}  {len(trace):6d}  {flagged:6d}  {error:8.3f}  {elapsed:7.3f}"
+            f"{day}  {site}  {len(trace):6d}  {flagged:6d}  {restarted:6d}  {error:8.3f}  {elapsed:7.3f}"
             + comparison,
             flush=True,
         )
@@ -118,6 +121,9 @@ def main() -> None:
     period.add_argument("--week", action="store_true")
     parser.add_argument("--site", action="append", choices=STATIONS)
     parser.add_argument("--compare-screen", action="store_true", help="also disable range checks")
+    parser.add_argument(
+        "--no-phase-screen", action="store_true", help="disable the phase innovation check"
+    )
     parser.add_argument("--repeat", type=int, default=1)
     args = parser.parse_args()
     if args.repeat < 1:
@@ -125,12 +131,15 @@ def main() -> None:
     if args.site and len(set(args.site)) != len(args.site):
         parser.error("use each station only once")
     calibrations = rp.load_antex(product(args.folder, "igs14.atx", args.download))
-    print("Day  Site  Updates  Rejects    3D mm  Solve s")
+    print("Day  Site  Updates    Code   Phase     3D mm  Solve s")
     rows = []
     for day in DAYS if args.week else (args.day,):
         rows.extend(_check(args, day, calibrations))
-    errors, counts, ztd, flagged, elapsed = zip(*rows, strict=True)
-    print(f"{len(rows)} station-days, {sum(counts)} updates, {sum(flagged)} rejected links")
+    errors, counts, ztd, flagged, restarted, elapsed = zip(*rows, strict=True)
+    print(
+        f"{len(rows)} station-days, {sum(counts)} updates, {sum(flagged)} rejected code links, "
+        f"{sum(restarted)} restarted phase arcs"
+    )
     print(f"Median, 95th percentile and maximum in mm, solver median {np.median(elapsed):.3f} s")
     for name, values in [
         ("3D distance", errors),
