@@ -50,3 +50,28 @@ def test_filter_one_or_both_files():
 def test_incompatible_headers(setting):
     with pytest.raises(ValueError, match="incompatible"):
         stitch_clk(_file(_LATE), _file(_EARLY, **setting))
+
+
+def test_overlapping_fields_remain_attached_to_their_own_bias():
+    header = f"{'GPS':60}TIME SYSTEM ID\n{'':60}END OF HEADER\n"
+    early = StringIO(
+        header
+        + "AS G01 2020 02 03 00 00 0.000000 1 1.0e-6\n"
+        + "AS G02 2020 02 03 00 05 0.000000 3 2.0e-6 0\n   3.0e-12\n"
+    )
+    late = StringIO(
+        header
+        + "AS G01 2020 02 03 00 00 0.000000 3 4.0e-6 5.0e-12\n   6.0e-12\n"
+        + "AS G02 2020 02 03 00 00 0.000000 2 5.0e-6 7.0e-12\n"
+        + "AS G02 2020 02 03 00 05 0.000000 1 8.0e-6\n"
+    )
+    first = stitch_clk(early, late, include_auxiliary=True)
+    xr.testing.assert_identical(first[["bias"]], stitch_clk(early, late))
+    np.testing.assert_array_equal(first.bias, [[1e-6, 5e-6], [np.nan, 2e-6]])
+    np.testing.assert_array_equal(first.bias_sigma, [[np.nan, 7e-12], [np.nan, 0]])
+    np.testing.assert_array_equal(first.rate, [[np.nan, np.nan], [np.nan, 3e-12]])
+
+    reverse = stitch_clk(late, early, include_auxiliary=True)
+    np.testing.assert_array_equal(reverse.bias_sigma, [[5e-12, 7e-12], [np.nan, np.nan]])
+    np.testing.assert_array_equal(reverse.rate, [[6e-12, np.nan], [np.nan, np.nan]])
+    assert reverse.rate.units == "s/s"
