@@ -341,6 +341,19 @@ def _aligned_products(
             yield int(k), epoch, coordinates, clocks[i]
 
 
+def _mapping_days(times: np.ndarray, *, vienna: bool) -> np.ndarray:
+    """Supply the fractional day argument on the observation GPS time scale."""
+    dates = times.astype("datetime64[D]")
+    fraction = (times - dates) / np.timedelta64(1, "D")
+    # Niell uses the calendar day of year. TU Wien vmf1_ht.f instead
+    # keeps a continuous seasonal cycle starting at MJD 44239.
+    if vienna:
+        days = dates - np.datetime64("1980-01-01")
+    else:
+        days = dates - dates.astype("datetime64[Y]")
+    return days.astype(float) + 1.0 + fraction
+
+
 def _station_height(height_m: float) -> bool:
     """Conservative guard for the ground receiver atmosphere and tide models."""
     return -2000.0 <= height_m <= 20000.0
@@ -637,7 +650,8 @@ def ppp_solve(
         Outlying offsets of half a second or more are ignored.
     apply_tropo:
         Apply troposphere corrections. The default uses the
-        Saastamoinen slant model.
+        Saastamoinen slant model. Seasonal Niell and VMF1 mapping
+        functions use the fractional observation day in GPS time.
     estimate_zwd:
         Estimate a time-varying zenith wet delay jointly with the
         station coordinates. Requires ``apply_tropo=True`` and uses
@@ -913,6 +927,9 @@ def ppp_solve(
             tides = solid_earth_tides(flt.position, utc, sun_ecef_m=sun_positions)
         if apply_wind_up or satellites is not None:
             solar = sun_positions / np.linalg.norm(sun_positions, axis=1, keepdims=True)
+    mapping_days = None
+    if apply_tropo and (estimate_zwd or gpt2w_grid is not None):
+        mapping_days = _mapping_days(times, vienna=gpt2w_grid is not None)
     tracking = np.zeros(n_sv, dtype=bool)
     initial_clock_variance = flt.P[3, 3]
     last_index = -1
@@ -1011,8 +1028,8 @@ def ppp_solve(
         # component already included in an a priori slant correction.
         wet_mapping = None
         zhd = 0.0
-        if apply_tropo and (estimate_zwd or gpt2w_grid is not None):
-            doy = epoch.timetuple().tm_yday
+        if mapping_days is not None:
+            doy = float(mapping_days[k])
             model_zwd = 0.0
             if gpt2w_grid is not None:
                 w = gpt2w(gpt2w_grid, lat, lon, epoch, altitude_m=alt)

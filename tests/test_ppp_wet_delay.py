@@ -86,3 +86,48 @@ def test_estimated_troposphere_survives_power_reset_and_missing_clocks():
     for rate in (-1, np.nan, np.inf):
         with pytest.raises(ValueError, match="rate"):
             ppp_solve(obs, sp3, clk, estimate_zwd=True, sigma_zwd_rate_m_per_sqrt_hr=rate)
+
+
+def test_mapping_day_preserves_fraction_and_uses_the_requested_epoch():
+    from rinexpy.ppp import _mapping_days
+
+    times = np.array(
+        ["2018-07-19T12:00:00", "2024-12-31T18:00:00", "2025-01-01T06:00:00"],
+        dtype="datetime64[ns]",
+    )
+    np.testing.assert_array_equal(_mapping_days(times, vienna=False), [200.5, 366.75, 1.25])
+    # vmf1_ht.f uses MJD - 44239 + 1 before subtracting its 28-day offset.
+    mjd = np.array([58318.5, 60675.75, 60676.25])
+    np.testing.assert_array_equal(_mapping_days(times, vienna=True), mjd - 44239 + 1)
+
+
+@pytest.mark.parametrize("grid", [False, True])
+def test_ppp_mapping_follows_subday_motion_across_new_year(monkeypatch, grid):
+    import rinexpy.ppp as driver
+
+    obs, orbit, clocks, _ = _synth_session(n_epochs=4, dt_s=30)
+    delta = np.datetime64("2024-12-31T23:59:30", "ns") - obs.time.values[0]
+    for source in (obs, orbit, clocks):
+        source["time"] = source.time.values + delta
+    day_args = []
+
+    def record(*args):
+        day_args.append(args[-1])
+        return (vmf1 if grid else niell_mapping)(*args)
+
+    if grid:
+        weather = {
+            "pressure_hpa": 985.0,
+            "temperature_k": 289.0,
+            "e_hpa": 4.0,
+            "a_h": 0.00122,
+            "a_w": 0.00056,
+        }
+        monkeypatch.setattr(driver, "gpt2w", lambda *args, **kwargs: weather)
+    monkeypatch.setattr(driver, "vmf1" if grid else "niell_mapping", record)
+    ppp_solve(obs, orbit, clocks, estimate_zwd=True, gpt2w_grid={} if grid else None)
+    midnight = 60676 - 44239 + 1 if grid else 1
+    expected = np.array([midnight - 1 / 2880, midnight, midnight + 1 / 2880, midnight + 2 / 2880])
+    if not grid:
+        expected[0] += 366
+    np.testing.assert_allclose(day_args, expected, rtol=0, atol=1e-11)

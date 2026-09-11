@@ -459,7 +459,7 @@ def niell_mapping(
     el_deg: float,
     lat_deg: float,
     altitude_m: float,
-    doy: int,
+    doy: float,
 ) -> tuple[float, float]: ...
 
 
@@ -468,7 +468,7 @@ def niell_mapping(
     el_deg: np.ndarray,
     lat_deg: float,
     altitude_m: float,
-    doy: int,
+    doy: float,
 ) -> tuple[np.ndarray, np.ndarray]: ...
 
 
@@ -476,7 +476,7 @@ def niell_mapping(
     el_deg: float | np.ndarray,
     lat_deg: float,
     altitude_m: float,
-    doy: int,
+    doy: float,
 ) -> tuple[float, float] | tuple[np.ndarray, np.ndarray]:
     """Niell (1996) hydrostatic + wet mapping functions.
 
@@ -490,8 +490,8 @@ def niell_mapping(
     altitude_m:
         Receiver altitude in meters above sea level.
     doy:
-        Day-of-year (1-366), used for the seasonal interpolation of the
-        hydrostatic coefficients.
+        Fractional day of year, starting at 1 on January 1 at midnight.
+        Used for seasonal interpolation of the hydrostatic coefficients.
 
     Returns
     -------
@@ -533,7 +533,7 @@ def vmf1(
     el_deg: float,
     lat_deg: float,
     altitude_m: float,
-    doy: int,
+    doy: float,
 ) -> tuple[float, float]: ...
 
 
@@ -544,7 +544,7 @@ def vmf1(
     el_deg: np.ndarray,
     lat_deg: float,
     altitude_m: float,
-    doy: int,
+    doy: float,
 ) -> tuple[np.ndarray, np.ndarray]: ...
 
 
@@ -554,7 +554,7 @@ def vmf1(
     el_deg: float | np.ndarray,
     lat_deg: float,
     altitude_m: float,
-    doy: int,
+    doy: float,
 ) -> tuple[float, float] | tuple[np.ndarray, np.ndarray]:
     """Vienna Mapping Function 1 (Boehm 2006) hydrostatic + wet mapping.
 
@@ -569,10 +569,12 @@ def vmf1(
     lat_deg:
         Receiver latitude in degrees (used in the seasonal ``c_h`` term).
     altitude_m:
-        Receiver altitude in meters above sea level (height correction
+        Receiver ellipsoidal height in meters (height correction
         for the hydrostatic mapping).
     doy:
-        Day-of-year (1-366) for the seasonal term in ``c_h``.
+        Fractional day number for the seasonal term in ``c_h``. For TU Wien
+        gridded VMF1 use ``MJD - 44239 + 1`` as in ``vmf1_ht.f``. A calendar
+        day of year is accepted as an approximation.
 
     Returns
     -------
