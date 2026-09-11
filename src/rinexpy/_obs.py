@@ -127,8 +127,7 @@ class ObservationRows:
         self._use_jit = use_jit
         self._numeric = numeric
         self._scales = scales
-        # OBS2 and phase-only selections can request both indicator digits
-        # for every signal. Keep complete (value, LLI, SSI) triples so
+        # Keep complete (value, LLI, SSI) triples when requested so
         # dropping empty flags needs only one copy.
         self._triples = bool(names) and len(indicators) == 2 * len(names)
         if self._triples:
@@ -177,7 +176,7 @@ class ObservationRows:
             return
         pairs = np.frombuffer(positions, dtype=np.int64).reshape(-1, 2)
         values = self._decode_packed(np.frombuffer(cells, dtype=np.uint8), len(pairs))
-        self._batches.append((pairs[:, 0], local[pairs[:, 1]], values, self.names))
+        self._retain(pairs[:, 0], local[pairs[:, 1]], values)
 
     def _decode_packed(self, packed: np.ndarray, n: int) -> np.ndarray:
         """Decode selected fixed-width fields with either optional backend."""
@@ -246,18 +245,20 @@ class ObservationRows:
             out[:, j] = _INDICATOR[cells[key][:, field]]
         return out
 
+    def _retain(self, times: np.ndarray, satellites: np.ndarray, values: np.ndarray) -> None:
+        names = self.names
+        if self._required is not None:
+            # An optional indicator can first appear hours into a
+            # station-day. Retain it only in batches where it occurs.
+            keep = self._required | np.isfinite(values).any(axis=0)
+            if not keep.all():
+                names = [name for name, seen in zip(names, keep) if seen]
+                values = values[:, keep]
+        self._batches.append((times, satellites, values, names))
+
     def _flush(self) -> None:
         if self._lines:
-            values = self._decode()
-            names = self.names
-            if self._required is not None:
-                # An optional indicator can first appear hours into a
-                # station-day. Retain it only in batches where it occurs.
-                keep = self._required | np.isfinite(values).any(axis=0)
-                if not keep.all():
-                    names = [name for name, seen in zip(names, keep) if seen]
-                    values = values[:, keep]
-            self._batches.append((np.asarray(self._times), np.asarray(self._svs), values, names))
+            self._retain(np.asarray(self._times), np.asarray(self._svs), self._decode())
             self._times.clear()
             self._svs.clear()
             self._lines.clear()

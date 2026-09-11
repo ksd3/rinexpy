@@ -74,8 +74,11 @@ def rinexobs3(
         offsets convert to UTC clock readings without applying any
         GPS/UTC leap-second correction.
     useindicators:
-        If True, emit ``Lxxxlli`` and ``Xxxxssi`` indicator columns alongside
-        the measurement values.
+        If True, emit phase ``lli`` and signal strength ``ssi`` columns
+        alongside the measurements. Some receivers also populate the
+        first digit after non-phase measurements. Preserve such digits
+        in optional columns like ``C1Clli``, without interpreting them
+        as loss-of-lock indicators.
     meas:
         Optional list of measurement-label prefixes to keep.
     verbose:
@@ -335,19 +338,23 @@ def _assemble_obs3(
     measurements: list[str] = []
     lli: list[str] = []
     ssi: list[str] = []
+    nonphase: set[str] = set()
     for system, labels in sorted(hdr["fields"].items()):
         mask = hdr["fields_ind"][system]
         indices = np.flatnonzero(mask[::3]) if isinstance(mask, np.ndarray) else range(len(labels))
         layouts.append((system, [int(j) for j in indices]))
         indicators: dict[str, int] = {}
+        optional: set[str] = set()
         measurements.extend(labels)
         if useindicators:
             for i, label in enumerate(labels):
-                if label.startswith("L"):
-                    lli.append(f"{label}lli")
-                    indicators[f"{label}lli"] = i * 3 + 1
+                lli.append(f"{label}lli")
+                indicators[f"{label}lli"] = i * 3 + 1
+                if not label.startswith("L"):
+                    optional.add(f"{label}lli")
                 ssi.append(f"{label}ssi")
                 indicators[f"{label}ssi"] = i * 3 + 2
+            nonphase.update(optional)
         systems[system] = ObservationRows(
             labels,
             indices,
@@ -355,6 +362,7 @@ def _assemble_obs3(
             use_native=use_native,
             use_jit=use_jit,
             numeric=numeric,
+            optional=optional,
             scales=hdr.get("scale_factors", {}).get(system),
         )
         # A variable can be shared by several constellations. Inferring
@@ -381,9 +389,21 @@ def _assemble_obs3(
             systems[sv[0]].append(i, sv, raw)
     if packed is not None:
         packed.flush()
+    # RINEX 3.05 section 6.7.1 defines LLI for phase only. Keep other
+    # receiver digits just where supplied, including explicit zeros.
+    # A shared code may be populated by only one constellation.
+    missing = nonphase
+    for group in systems.values():
+        if not missing:
+            break
+        missing = group.empty_indicators(missing)
+    if missing:
+        lli = [name for name in lli if name not in missing]
     data = assemble_observations(
         list(systems.values()), times, measurements + lli + ssi, systems=declared_by
     )
+    for name in nonphase - missing:
+        data.variables[name].attrs["long_name"] = "Raw digit in the non-phase LLI position"
     attach_epoch_coords(data, offsets, flags)
     _add_residuals(data, residuals)
     return data

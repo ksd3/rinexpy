@@ -471,6 +471,8 @@ def to_rinex_obs(
     obs:
         Dataset returned by :func:`rinexpy.rinexobs`. Load with
         ``useindicators=True`` to retain loss-of-lock and strength indicators.
+        Raw digits supplied in non-phase ``lli`` columns are also written.
+        Drop those variables to restrict LLI output to carrier phases.
         Epochs without observations in the selected systems are omitted.
     fn:
         Destination path. A ``.gz``, ``.bz2`` or ``.zip`` suffix streams
