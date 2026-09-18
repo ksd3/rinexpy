@@ -53,7 +53,7 @@ from .antex import (
 )
 from .api import batch_convert, gettime, load, rinexnav, rinexobs
 from .broadcast import BroadcastEphemeris, GlonassEphemeris, broadcast_state, glonass_state
-from .clk import interpolate_clk, interpolate_clocks, load_clk, stitch_clk
+from .clk import interpolate_clk, interpolate_clocks, load_clk, load_receiver_clocks, stitch_clk
 from .dcb import BiasIndex, get_bias, read_bsx
 from .eop import interp_eop, load_eop
 from .glonass import glonass_channels, glonass_dual_phase
@@ -147,6 +147,7 @@ __all__ = [
     "load_ionex",
     "load_met",
     "load_nav4",
+    "load_receiver_clocks",
     "load_sinex",
     "load_sp3",
     "load_tro",

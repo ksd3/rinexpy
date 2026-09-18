@@ -68,23 +68,64 @@ def _verify(path: Path, clocks: xr.Dataset) -> None:
     print(f"  checked {np.isfinite(expected).sum():,} biases and {len(receivers):,} station names")
 
 
-def _measure(path: Path, repeat: int, **kwargs) -> xr.Dataset:
-    load_clk(path, **kwargs)
+def _verify_receivers(path: Path, ds: xr.Dataset) -> None:
+    """Compare order, labels and numbers directly with each source record."""
+    stamps = ds.time.values.astype("datetime64[us]").tolist()
+    labels, kinds = ds.station.values, ds.clock_type.values
+    biases, sigmas = ds.bias.values, ds.bias_sigma.values
+    i = 0
+    with opener(path) as f:
+        for row in f:
+            if row.rstrip().endswith("END OF HEADER"):
+                break
+        for row in f:
+            if not row.startswith(("AR ", "CR ", "DR ")):
+                continue
+            kind, name, year, month, day, hour, minute, second, count, value, *other = row.split()
+            bias = float(value.upper().replace("D", "E"))
+            if int(count) < 1 or not np.isfinite(bias):
+                continue
+            stamp = datetime(*map(int, [year, month, day, hour, minute])) + timedelta(
+                seconds=float(second)
+            )
+            assert (kind, name, stamp) == (kinds[i], labels[i], stamps[i])
+            assert bias == biases[i]
+            if int(count) >= 2:
+                assert float(other[0].upper().replace("D", "E")) == sigmas[i]
+            else:
+                assert np.isnan(sigmas[i])
+            i += 1
+    assert i == ds.sizes["record"]
+    print(f"  checked {i:,} receiver records from {len(ds.attrs['stations']):,} stations")
+
+
+def _measure(path: Path, repeat: int, *, receivers=False, **kwargs) -> xr.Dataset:
+    if receivers:
+        from rinexpy.clk import load_receiver_clocks
+
+        read = load_receiver_clocks
+    else:
+        read = load_clk
+    read(path, **kwargs)
     samples = []
     for _ in range(repeat):
         start = time.perf_counter()
-        load_clk(path, **kwargs)
+        read(path, **kwargs)
         samples.append(time.perf_counter() - start)
     tracemalloc.start()
     try:
-        ds = load_clk(path, **kwargs)
+        ds = read(path, **kwargs)
         peak = tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()
-    kind = "GPS hour" if "use" in kwargs else "full"
+    if receivers:
+        kind, size = "stations", f"{ds.sizes['record']:>12,}"
+    else:
+        kind = "GPS hour" if "use" in kwargs else "full"
+        size = f"{ds.time.size:>6} x {ds.sv.size:3}"
     print(
         f"  {kind:<8} {statistics.median(samples) * 1000:9.2f} ms  "
-        f"{ds.time.size:>6} x {ds.sv.size:3}  {ds.nbytes:12,d} B arrays  {peak:12,d} B peak"
+        f"{size}  {ds.nbytes:12,d} B arrays  {peak:12,d} B peak"
     )
     return ds
 
@@ -97,6 +138,7 @@ def main() -> None:
     parser.add_argument(
         "--auxiliary", action="store_true", help="Also load uncertainties and derivatives"
     )
+    parser.add_argument("--receivers", action="store_true", help="Also load all station records")
     args = parser.parse_args()
     options = {"include_auxiliary": True} if args.auxiliary else {}
     if args.repeat < 1:
@@ -107,6 +149,10 @@ def main() -> None:
         full = _measure(path, args.repeat, **options)
         if args.verify:
             _verify(path, full)
+        if args.receivers:
+            receiver = _measure(path, args.repeat, receivers=True)
+            if args.verify:
+                _verify_receivers(path, receiver)
         if not full.time.size:
             continue
         start = full.time.values[0].astype("datetime64[D]") + np.timedelta64(10, "h")

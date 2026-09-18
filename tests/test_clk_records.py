@@ -197,3 +197,78 @@ def test_last_valid_clock_row_replaces_all_uncertainties(monkeypatch, chunk):
     assert ds.bias.item() == -4.1e-4
     assert np.isnan(ds.bias_sigma.item())
     assert np.isnan(ds.rate.item())
+
+
+@pytest.mark.parametrize("chunk", [1, 512 * 1024])
+def test_sparse_receiver_clock_types_jumps_and_missing_derivatives(monkeypatch, chunk):
+    monkeypatch.setattr(clk, "_CLOCK_CHUNK_SIZE", chunk)
+    body = _complete("WSRT00NLD", 0, [-4e-5, 3e-13, 1e-12, 0], kind="AR")
+    body += _row("WSRT", 0, -2e-5, kind="AR")
+    body += _row("G09", 0, 9e-4)
+    body += _row("WSRT00NLD", 0, 3e-6, kind="CR")
+    body += _row("WSRT00NLD", 0, -3e-5, kind="AR", sigma=2e-13)
+    body += "DR WSRT00NLD 2024 04 09 00 00 10.123456 1 1e-5\n"
+    body += "MS G09 2024 04 09 00 00 10.123456 1 1e-4\n"
+    body += "AR OUTSIDE 2024 04 09 00 00 10.123456 1 NaN\n"
+    ds = clk.load_receiver_clocks(_product(body))
+    assert ds.sizes == {"record": 5}
+    assert ds.attrs["stations"] == ["WSRT", "WSRT00NLD"]
+    np.testing.assert_array_equal(ds.clock_type, ["AR", "AR", "CR", "AR", "DR"])
+    np.testing.assert_array_equal(ds.repeated_epoch, [True, False, False, True, False])
+    np.testing.assert_array_equal(ds.bias, [-4e-5, -2e-5, 3e-6, -3e-5, 1e-5])
+    np.testing.assert_array_equal(ds.bias_sigma, [3e-13, np.nan, np.nan, 2e-13, np.nan])
+    np.testing.assert_array_equal(ds.rate, [1e-12, np.nan, np.nan, np.nan, np.nan])
+    assert ds.time.values[-1] == np.datetime64("2024-04-09T00:00:10.123456")
+    assert ds.attrs["time_system"] == "GPS"
+    jump = clk.load_receiver_clocks(
+        _product(body), types={"DR", "AR"}, tlim=("2024-04-09T00:00:10.123456",) * 2
+    )
+    assert jump.bias.item() == 1e-5
+    assert jump.clock_type.item() == "DR"
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_fixed_receiver_selection_preserves_source_order_and_shorthand(legacy):
+    long = "BRUX" if legacy else "WSRT00NLD"
+    body = _row(long, 0, 1e-6, kind="AR", legacy=legacy, sigma=4e-13)
+    body += _row("WSRT", 0, 2e-6, kind="AR", legacy=legacy, sigma=3e-13)
+    body += _row("G01", 0, 9e-4, legacy=legacy)
+    body += _row("WSRT", 5, -2e-6, kind="CR", legacy=legacy)
+    body += _row("WSRT", 0, 3e-6, kind="AR", legacy=legacy)
+    ds = clk.load_receiver_clocks(_product(body))
+    np.testing.assert_array_equal(ds.station, [long, "WSRT", "WSRT", "WSRT"])
+    np.testing.assert_array_equal(ds.clock_type, ["AR", "AR", "CR", "AR"])
+    np.testing.assert_array_equal(ds.repeated_epoch, [False, True, False, True])
+    keep = clk.load_receiver_clocks(_product(body), stations="WSRT", types="AR")
+    np.testing.assert_array_equal(keep.bias, [2e-6, 3e-6])
+    np.testing.assert_array_equal(keep.bias_sigma, [3e-13, np.nan])
+    assert keep.attrs["stations"] == ["WSRT"]
+    assert clk.load_receiver_clocks(_product(body), stations=[long], types="CR").bias.size == 0
+    assert clk.load_receiver_clocks(_product(body), stations=[]).time.dtype == "datetime64[ns]"
+    assert clk.load_receiver_clocks(_product(body), types=[]).sizes == {"record": 0}
+    with pytest.raises(ValueError, match="AR, CR or DR"):
+        clk.load_receiver_clocks(_product(body), types="AS")
+
+
+def test_receiver_time_system_and_reference_intervals_survive_netcdf(tmp_path):
+    pytest.importorskip("netCDF4")
+    from rinexpy.netcdf import open_products, write_dataset
+
+    lines = [
+        f"{'     1 2024 04 09 00 00 00.000000':65}# OF CLK REF",
+        f"{'SITE00USA 11111M001':65}ANALYSIS CLK REF",
+        f"{'     1 2024 04 09 12 00 00.000000':65}# OF CLK REF",
+        f"{'SITE00AUS 22222M001':65}ANALYSIS CLK REF",
+    ]
+    src = f"{'3.04                 C                    M':65}RINEX VERSION / TYPE\n"
+    src += f"{'   GLO':65}TIME SYSTEM ID\n" + "\n".join(lines)
+    src += f"\n{'':65}END OF HEADER\n"
+    src += _row("SITE00USA", 0, 1e-5, kind="AR")
+    src += _row("SITE00USA", 0, 3e-5, kind="AR")
+    ds = clk.load_receiver_clocks(StringIO(src))
+    assert ds.attrs["time_system"] == "GLO"
+    assert ds.time.values[0] == np.datetime64("2024-04-09T00:00:00")
+    assert ds.attrs["reference_records"].splitlines() == lines
+    path = write_dataset(ds, tmp_path / "stations.nc", group="CLK")
+    with open_products(path) as loaded:
+        xr.testing.assert_identical(loaded, ds)
