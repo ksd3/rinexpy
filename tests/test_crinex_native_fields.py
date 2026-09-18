@@ -70,13 +70,16 @@ def test_crinex3_padded_fields_and_indicator_inheritance():
     assert sv.decode_line("0 0 0 0 0 0    &") == line.replace(".001 7", ".001  ")
 
 
-@pytest.mark.skipif(not hasattr(decoder, "decode_record"), reason="requires native record method")
+@pytest.mark.skipif(
+    not getattr(decoder, "blank_indicators", False), reason="requires CRINEX 3 gap indicators"
+)
 def test_crinex3_prefixed_records_and_terminators():
     sv = decoder("G01", 2)
     assert sv.decode_record("3&1000 3&2000 &712\r\n") == "G01         1.000 7         2.00012\n"
-    assert sv.decode_record("200\n") == "G01         1.200 7\n"
-    assert sv.decode_record("\n") == "G01\n"
-    assert sv.decode_record("3&-5  &&") == "G01         -.005\n"
+    assert sv.decode_record("200\n") == "G01         1.200 7              12\n"
+    assert sv.decode_record("\n") == "G01               7              12\n"
+    assert sv.decode_record("3&-5  &&") == "G01         -.005                12\n"
+    assert sv.decode_record("0  &&&&") == "G01         -.005\n"
     with pytest.raises(ValueError, match="truncated"):
         sv.decode_record("")
     with pytest.raises(ValueError, match="overlong"):
@@ -117,11 +120,14 @@ def test_native_crinex_numeric_records_share_state_with_text(legacy):
 @pytest.mark.skipif(not hasattr(decoder, "decode_values"), reason="requires numeric CRINEX rows")
 @pytest.mark.parametrize("legacy", [False, True])
 def test_native_crinex_numeric_gaps_and_indicators(legacy):
+    if not legacy and not getattr(decoder, "blank_indicators", False):
+        pytest.skip("requires CRINEX 3 gap indicators")
     sv = decoder("G01", 1, legacy)
     sv.advance("3&1 12\n")
-    np.testing.assert_equal(np.frombuffer(sv.decode_values("\n", True)), [np.nan] * 3)
+    flags = [np.nan] * 2 if legacy else [1, 2]
+    np.testing.assert_equal(np.frombuffer(sv.decode_values("\n", True)), [np.nan, *flags])
     restored = sv.decode_values("3&0\n", True)
-    np.testing.assert_equal(np.frombuffer(restored), [0, *([np.nan] * 2 if legacy else [1, 2])])
+    np.testing.assert_equal(np.frombuffer(restored), [0, *flags])
     np.testing.assert_equal(np.frombuffer(sv.decode_values("0 &?\n", True)), [0, np.nan, np.nan])
 
 

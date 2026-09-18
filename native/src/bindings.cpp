@@ -1088,6 +1088,7 @@ NB_MODULE(_ext, m) {
              nb::arg("crx_line"), "Consume a skipped observation, preserving difference state.")
         .def_prop_ro("sv_label", &rinexpy_native::CrinexSVDecoder::sv_label)
         .attr("validated_fields") = true;
+    m.attr("CrinexSVDecoder").attr("blank_indicators") = true;
 
     nb::class_<rinexpy_native::TextDiffState>(m, "TextDiffState",
         "CRINEX TextDiff state: position-wise character-delta encoder.\n"

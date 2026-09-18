@@ -167,7 +167,7 @@ class _Satellite:
         self._restore(line)
         flags = self.flags
         fields = [
-            " " * 16 if v is None else _fixed(v, 3) + flags[2 * j] + flags[2 * j + 1]
+            (" " * 14 if v is None else _fixed(v, 3)) + flags[2 * j] + flags[2 * j + 1]
             for j, v in enumerate(self.values)
         ]
         return "".join(fields)
@@ -185,8 +185,10 @@ class _Satellite:
         for j, v in enumerate(self.values):
             if v is not None:
                 out[3 * j] = v / 1000
-                out[3 * j + 1] = _INDICATORS.get(flags[2 * j], nan)
-                out[3 * j + 2] = _INDICATORS.get(flags[2 * j + 1], nan)
+            # Modern character differences are independent of numeric
+            # gaps. _restore already clears both flags on a legacy gap.
+            out[3 * j + 1] = _INDICATORS.get(flags[2 * j], nan)
+            out[3 * j + 2] = _INDICATORS.get(flags[2 * j + 1], nan)
         return self._triples.pack(*out)
 
 
@@ -322,6 +324,10 @@ def _iter_crinex(stream: IO[str], *, compact: _CompactRows | None = None) -> Ite
     # opener() calls always see the complete RINEX text stream.
     if compact is not None and compact.systems is None:
         compact = None
+    if modern and (compact is None or compact.indicators):
+        # Older wheels suppressed both digits whenever the associated
+        # value was blank. They remain usable for value-only requests.
+        native = native and bool(getattr(_native.CrinexSVDecoder, "blank_indicators", False))
     text = _native.TextDiffState() if native else _EpochText()
     make_decoder = _native.CrinexSVDecoder if native else _Satellite
     complete = modern and native and hasattr(make_decoder, "decode_record")

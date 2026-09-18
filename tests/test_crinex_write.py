@@ -13,6 +13,26 @@ from .test_crinex_31 import _STAMP
 from .test_crinex_records import compact3
 
 
+@pytest.mark.parametrize("version", [3, 4])
+def test_compact_writer_round_trips_digits_on_blank_observations(tmp_path, version):
+    pytest.importorskip("hatanaka")
+    source = StringIO(
+        "     3.05           OBSERVATION DATA    G                   RINEX VERSION / TYPE\n"
+        f"{'G    2 C1C L1C':60s}SYS / # / OBS TYPES\n"
+        f"{'':60s}END OF HEADER\n"
+        "> 2019 07 19 00 00 00.0000000  0  1\n"
+        "G01              4       3333.55515\n"
+        "> 2019 07 19 00 00 01.0000000  0  1\n"
+        "G01              07              12\n"
+        "> 2019 07 19 00 00 02.0000000  0  1\n"
+        "G01       123.000 6              03\n"
+    )
+    original = rp.load(source, useindicators=True)
+    assert np.isnan(original.L1C.values[1, 0]) and original.L1Clli.values[1, 0] == 1
+    output = rp.to_rinex_obs(original, tmp_path / "site.crx.gz", version=version)
+    xr.testing.assert_equal(rp.load(output, useindicators=True), original)
+
+
 @pytest.mark.parametrize("suffix", [".crx", ".crx.gz", ".crx.bz2", ".crx.zip"])
 def test_write_compact31_differential_digits_and_clocks(tmp_path, suffix):
     pytest.importorskip("hatanaka")

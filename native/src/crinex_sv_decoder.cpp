@@ -166,18 +166,14 @@ void CrinexSVDecoder::decode_fields(const std::string& line, char* text) {
         if (p[k] != ' ') flags_[k] = p[k] == '&' ? ' ' : p[k];
     }
     // Keep the flag history for later epochs even when skipping rows.
-    // CRINEX 1 clears that history on a gap. Neither format reports
-    // flags on an absent observation.
+    // CRINEX 1 clears that history on a gap. In CRINEX 3 an indicator
+    // can remain present or change independently of the measurement.
     if constexpr (output == Output::Values || output == Output::Skip) {
         if (!flags_absolute_) return;
     }
     for (std::size_t i = 0; i < n_obs_; ++i) {
-        if (!filled_[i]) {
-            if (flags_absolute_) flags_[2 * i] = flags_[2 * i + 1] = ' ';
-            if constexpr (output == Output::Triples) {
-                values_[3 * i + 1] = values_[3 * i + 2] = MISSING;
-            }
-        } else if constexpr (output == Output::Text) {
+        if (flags_absolute_ && !filled_[i]) flags_[2 * i] = flags_[2 * i + 1] = ' ';
+        if constexpr (output == Output::Text) {
             text[i * 16 + 14] = flags_[2 * i];
             text[i * 16 + 15] = flags_[2 * i + 1];
         } else if constexpr (output == Output::Triples) {

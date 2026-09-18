@@ -59,6 +59,58 @@ def test_empty_observation_is_not_a_missing_line():
     np.testing.assert_equal(actual.C1Cssi.values, [[np.nan, 7], [5, 7]])
 
 
+def _gap_indicators():
+    return compact3(
+        "> 2019 07 19 00 00 00.0000000  0  1      G01\n\n3&1000 12\n"
+        "                    1\n\n\n"
+        "                    2\n\n  3\n"
+        "                    3\n\n &4\n"
+        "                    4\n\n &&\n"
+        "                    5\n\n3&1200\n"
+    )
+
+
+def test_crinex3_indicators_survive_and_change_during_numeric_gaps():
+    encoded = _gap_indicators()
+    expanded = crx2rnx(encoded)
+    assert expanded.splitlines()[-11::2] == [
+        "G01         1.00012",
+        "G01              12",
+        "G01              13",
+        "G01               4",
+        "G01",
+        "G01         1.200",
+    ]
+    data = rp.load(StringIO(encoded), useindicators=True)
+    np.testing.assert_equal(data.C1C.values[:, 0], [1, np.nan, np.nan, np.nan, np.nan, 1.2])
+    np.testing.assert_equal(data.C1Clli.values[:, 0], [1, 1, 1, np.nan, np.nan, np.nan])
+    np.testing.assert_equal(data.C1Cssi.values[:, 0], [2, 2, 3, 4, np.nan, np.nan])
+    decimated = rp.load(StringIO(encoded), useindicators=True, interval=3)
+    np.testing.assert_equal(decimated.C1Cssi.values[:, 0], [2, 4])
+
+
+def test_crinex3_gap_indicators_match_reference_tool():
+    hatanaka = pytest.importorskip("hatanaka")
+    encoded = _gap_indicators()
+    assert hatanaka.crx2rnx(encoded) == crx2rnx(encoded)
+
+
+def test_older_wheels_cannot_hide_gap_indicators(monkeypatch):
+    class OldDecoder:
+        validated_fields = True
+        decode_values = None
+
+        def __init__(self, *args):
+            pytest.fail("old native decoder cannot preserve gap indicators")
+
+    monkeypatch.setattr(_native, "CrinexSVDecoder", OldDecoder)
+    encoded = compact3("> 2019 07 19 00 00 00.0000000  0  1      G01\n\n 07\n")
+    assert crx2rnx(encoded).splitlines()[-1] == "G01              07"
+    actual = rp.load(StringIO(encoded), useindicators=True)
+    assert np.isnan(actual.C1C.item())
+    assert actual.C1Clli.item() == 0 and actual.C1Cssi.item() == 7
+
+
 def test_repeated_epoch_and_optional_records_preserve_state():
     encoded = compact3(
         "> 2019 07 19 00 00 00.0000000  0  1      G01\n\n3&1000 &7\n"
