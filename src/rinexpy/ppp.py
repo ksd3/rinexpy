@@ -61,6 +61,7 @@ from .interp import interpolate_sp3
 from .kalman import StaticPPPFilter
 from .kalman_ztd import StaticPPPFilterZTD
 from .multifreq import F1, F2, LAMBDA_L1, LAMBDA_L2
+from .otl import ocean_tide_loading_ecef
 from .positioning import _OMEGA_EARTH, spp_solve
 from .satellite_antenna import _nominal_sat_body_axes, _satellite_grid, _SatelliteGrid
 from .sp3 import _xyz_order
@@ -545,6 +546,8 @@ def ppp_solve(
     station_id: str = "",
     apply_wind_up: bool = False,
     apply_solid_tides: bool = False,
+    ocean_loading: dict[str, Any] | None = None,
+    ocean_constituents: int = 11,
     satellite_antennas: Iterable[dict[str, Any]] | None = None,
     ssr: Any | None = None,
 ) -> dict[str, Any]:
@@ -569,7 +572,7 @@ def ppp_solve(
         Receiver position prior (m). Defaults to the observation header.
         With a missing or all-zero prior, initialize from an epoch with
         four independent clock-corrected dual-code observations. With a
-        ground receiver model (troposphere or solid tides), use the same
+        ground receiver model (troposphere or tides), use the same
         fallback for heights outside -2 to 20 km or if the initial
         redundant code measurements strongly contradict the prior. The
         consistency check needs six codes within the first 16 epochs and
@@ -700,6 +703,14 @@ def ppp_solve(
         and :func:`rinexpy.solid_earth_tides`. It excludes ocean loading
         and pole tides. Each trace row records the modelled displacement
         in ``solid_tide_ecef_m``. Default False.
+    ocean_loading:
+        Optional BLQ entry for this receiver from ``read_blq(path)[site]``.
+        Model the ocean load on the station independently of the solid
+        Earth tide. Match the loading reference frame to the orbit products.
+        Trace rows include the displacement vector in ``ocean_tide_ecef_m``.
+    ocean_constituents:
+        Use 11 direct constituents or 342 with the optional ocean extra.
+        The latter requires GPS-era UTC times.
     satellite_antennas:
         Optional ANTEX entries from ``load_antex`` for the same reference
         frame as the precise centre-of-mass orbits and clocks. Apply GPS
@@ -871,7 +882,9 @@ def ppp_solve(
         for j, sv, code1_name, code2_name in bias_keys:
             c1[:, j] -= index.osb_m(times, prn=sv, obs_code=code1_name, station=station_id)
             c2[:, j] -= index.osb_m(times, prn=sv, obs_code=code2_name, station=station_id)
-    ground = apply_tropo or apply_solid_tides
+    if ocean_loading is None and ocean_constituents != 11:
+        raise ValueError("ocean_constituents requires ocean_loading")
+    ground = apply_tropo or apply_solid_tides or ocean_loading is not None
     plausible = bool(prior.any()) and (not ground or _station_height(ecef_to_lla(*prior)[2]))
     if not plausible or (ground and max_code_residual_m is not None and n_sv >= 6):
         # The coarse pass runs without elevation masking. Once initialized,
@@ -918,15 +931,23 @@ def ppp_solve(
         satellites = _satellite_grid(satellite_antennas, times, gps_svs)
         if not satellites.indices.any():
             raise ValueError("no applicable GPS satellite antenna calibration")
-    tides = None
-    solar = None
-    if apply_solid_tides or apply_wind_up or satellites is not None:
+    solid = ocean = solar = None
+    need_sun = apply_solid_tides or apply_wind_up or satellites is not None
+    if need_sun or ocean_loading is not None:
         utc = gpst_to_utc(times)
-        sun_positions = sun_position_ecef(utc)
-        if apply_solid_tides:
-            tides = solid_earth_tides(flt.position, utc, sun_ecef_m=sun_positions)
-        if apply_wind_up or satellites is not None:
-            solar = sun_positions / np.linalg.norm(sun_positions, axis=1, keepdims=True)
+        if need_sun:
+            sun_positions = sun_position_ecef(utc)
+            if apply_solid_tides:
+                solid = solid_earth_tides(flt.position, utc, sun_ecef_m=sun_positions)
+            if apply_wind_up or satellites is not None:
+                solar = sun_positions / np.linalg.norm(sun_positions, axis=1, keepdims=True)
+        if ocean_loading is not None:
+            ocean = ocean_tide_loading_ecef(
+                ocean_loading, flt.position, utc, constituents=ocean_constituents
+            )
+    tides = solid
+    if ocean is not None:
+        tides = ocean if solid is None else solid + ocean
     mapping_days = None
     if apply_tropo and (estimate_zwd or gpt2w_grid is not None):
         mapping_days = _mapping_days(times, vienna=gpt2w_grid is not None)
@@ -1168,8 +1189,10 @@ def ppp_solve(
             }
         )
 
-        if tides is not None:
-            trace[-1]["solid_tide_ecef_m"] = tuple(tides[k])
+        if solid is not None:
+            trace[-1]["solid_tide_ecef_m"] = tuple(solid[k])
+        if ocean is not None:
+            trace[-1]["ocean_tide_ecef_m"] = tuple(ocean[k])
 
     if not trace:
         raise ValueError("no usable observations with overlapping SP3 orbit and CLK or SSR clock")

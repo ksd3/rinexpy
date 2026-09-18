@@ -624,3 +624,55 @@ def test_range_screen_can_be_changed_or_disabled():
     for bad in (0, -1, np.nan, np.inf):
         with pytest.raises(ValueError, match="max_code_residual_m"):
             ppp_solve(obs, sp3, clk, max_code_residual_m=bad)
+
+
+@pytest.mark.parametrize(("include_solid", "spectrum"), [(True, 11), (False, 11), (True, 342)])
+def test_ocean_loading_models_station_motion_separately(include_solid, spectrum):
+    from io import StringIO
+
+    import rinexpy as rp
+    from rinexpy.multifreq import LAMBDA_L1, LAMBDA_L2
+
+    from .test_otl import SAMPLE_BLQ
+
+    if spectrum == 342:
+        pytest.importorskip("pyhardisp")
+    obs, sp3, clk, truth = _synth_session(n_epochs=48)
+    entry = rp.read_blq(StringIO(SAMPLE_BLQ))["OSLO"]
+    clean = rp.ppp_solve(obs, sp3, clk)
+    assert "ocean_tide_ecef_m" not in clean["trace"][0]
+    utc = obs.time.values - np.timedelta64(18, "s")
+    ocean = rp.ocean_tide_loading_ecef(entry, truth, utc, constituents=spectrum)
+    solid = rp.solid_earth_tides(truth, utc)
+    marker = truth + ocean
+    if include_solid:
+        marker += solid
+    targets = rp.interpolate_sp3(sp3, obs.time.values).position.values
+    delta = np.linalg.norm(targets - marker[:, None], axis=-1) - np.linalg.norm(
+        targets - truth, axis=-1
+    )
+    for name, scale in (("C1C", 1), ("C2W", 1), ("L1C", LAMBDA_L1), ("L2W", LAMBDA_L2)):
+        obs[name].values[:] += delta / scale
+
+    original = obs.copy(deep=True)
+    corrected = rp.ppp_solve(
+        obs, sp3, clk, apply_solid_tides=include_solid,
+        ocean_loading=entry, ocean_constituents=spectrum, max_epochs=37,
+    )
+    baseline = rp.ppp_solve(original, sp3, clk, apply_solid_tides=include_solid, max_epochs=37)
+    expected = clean["trace"][36]["position"]
+    assert len(corrected["trace"]) == 37
+    np.testing.assert_allclose(corrected["position"], expected, atol=1e-5, rtol=0)
+    assert np.linalg.norm(np.subtract(baseline["position"], expected)) > 1e-3
+    for k, row in enumerate(corrected["trace"]):
+        np.testing.assert_allclose(row["ocean_tide_ecef_m"], ocean[k], rtol=0, atol=1e-11)
+        assert ("solid_tide_ecef_m" in row) == include_solid
+        if include_solid:
+            np.testing.assert_allclose(row["solid_tide_ecef_m"], solid[k], rtol=0, atol=1e-11)
+    assert obs.identical(original)
+
+
+def test_selecting_expanded_spectrum_requires_station():
+    obs, sp3, clk, _ = _synth_session(n_epochs=8)
+    with pytest.raises(ValueError, match="requires ocean_loading"):
+        ppp_solve(obs, sp3, clk, ocean_constituents=342)
