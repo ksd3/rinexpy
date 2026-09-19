@@ -171,6 +171,7 @@ def test_ppp_on_archive_of_matched_products(tmp_path, capsys, caplog):
     pytest.importorskip("netCDF4")
     from rinexpy.netcdf import write_dataset
 
+    from .test_otl import SAMPLE_BLQ
     from .test_ppp_driver import _synth_session
 
     obs, orbit, clk, truth = _synth_session(n_epochs=24)
@@ -189,6 +190,14 @@ def test_ppp_on_archive_of_matched_products(tmp_path, capsys, caplog):
     assert main([*args, "--no-code-screen"]) == 0
     assert main([*args, "--satellite-antenna"]) == 1
     assert "requires --antex" in caplog.text
+    stations = tmp_path / "station.blq"
+    stations.write_text(SAMPLE_BLQ)
+    assert main([*args, "--blq", str(stations), "OSLO", "--solid-tides"]) == 0
+    assert "ocean loading for OSLO with 11 constituents" in capsys.readouterr().out
+    assert main([*args, "--blq", str(stations), "ALIC"]) == 1
+    assert "missing BLQ station ALIC" in caplog.text
+    assert main([*args, "--ocean-constituents", "342"]) == 1
+    assert "requires --blq" in caplog.text
 
 
 def test_rtk_reports_float_fixed_and_failure(capsys, caplog):

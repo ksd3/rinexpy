@@ -164,6 +164,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--satellite-antenna", action="store_true", help="Apply GPS calibrations from --antex"
     )
     p_ppp.add_argument("--solid-tides", action="store_true", help="Model solid-Earth displacements")
+    p_ppp.add_argument(
+        "--blq", nargs=2, metavar=("FILE", "SITE"),
+        help="Apply ocean loading for an explicit BLQ site, e.g. --blq stations.blq ALIC",
+    )
+    p_ppp.add_argument(
+        "--ocean-constituents", type=int, choices=(11, 342),
+        help="Use 11 direct tides (default) or 342 with the ocean extra",
+    )
     p_ppp.add_argument("--wind-up", action="store_true", help="Correct carrier phase wind-up")
     p_ppp.add_argument("--estimate-zwd", action="store_true", help="Estimate zenith wet delay")
     p_ppp.add_argument("--antex", help="ANTEX calibrations for the receiver antenna")
@@ -226,7 +234,7 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_splice(ns)
         if ns.cmd == "decimate":
             return _cmd_decimate(ns)
-    except (ValueError, LookupError, OSError) as e:
+    except (ValueError, LookupError, OSError, ImportError) as e:
         log.error("%s", e)
         return 1
     return 0
@@ -383,6 +391,16 @@ def _cmd_ppp(ns: argparse.Namespace) -> int:
 
     if ns.n_epochs is not None and ns.n_epochs < 1:
         raise ValueError("--n-epochs must be positive")
+    ocean = None
+    if ns.blq:
+        from .otl import read_blq
+
+        path, site = ns.blq
+        ocean = read_blq(path).get(site)
+        if ocean is None:
+            raise ValueError(f"missing BLQ station {site} in {path}")
+    elif ns.ocean_constituents is not None:
+        raise ValueError("--ocean-constituents requires --blq FILE SITE")
     if ns.satellite_antenna and not ns.antex:
         raise ValueError("--satellite-antenna requires --antex")
     if ns.max_gf_step_m is not None and not ns.adaptive_slips:
@@ -424,10 +442,14 @@ def _cmd_ppp(ns: argparse.Namespace) -> int:
             apply_marker_offset=ns.marker,
             apply_wind_up=ns.wind_up,
             apply_solid_tides=ns.solid_tides,
+            ocean_loading=ocean,
+            ocean_constituents=ns.ocean_constituents or 11,
             satellite_antennas=calibrations if ns.satellite_antenna else None,
             slip_masks=masks,
         )
     print(f"static GPS estimate from {fix['n_epochs']} epochs")
+    if ns.blq:
+        print(f"ocean loading for {ns.blq[1]} with {ns.ocean_constituents or 11} constituents")
     excluded = sum(len(row["code_outliers"]) for row in fix["trace"])
     if excluded:
         print(f"excluded {excluded} satellite observations with gross range errors")

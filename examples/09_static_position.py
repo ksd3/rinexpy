@@ -54,12 +54,17 @@ def main() -> None:
     parser.add_argument(
         "--satellite-antenna", action="store_true", help="Use GPS calibrations from the ANTEX file"
     )
+    parser.add_argument("--blq", type=Path, help="Ocean loading table with four-letter site names")
+    parser.add_argument("--ocean-constituents", type=int, choices=(11, 342))
     parser.add_argument("--adaptive-slips", action="store_true", help="Check for unreported slips")
     parser.add_argument("--max-gf-step-m", type=float, help="Optional geometry-free step limit")
     args = parser.parse_args()
     if args.max_gf_step_m is not None and not args.adaptive_slips:
         parser.error("--max-gf-step-m requires --adaptive-slips")
 
+    if args.ocean_constituents is not None and not args.blq:
+        parser.error("--ocean-constituents requires --blq")
+    loading = rp.read_blq(args.blq) if args.blq else {}
     # Reuse orbits, clocks and calibrations for all stations.
     orbit = rp.stitch_sp3(*args.orbits, mask_missing=True)
     clocks = rp.stitch_clk(*args.clocks, use="G")
@@ -97,6 +102,8 @@ def main() -> None:
         for path in args.observations:
             obs = rp.load(path, use="G", useindicators=True)
             site = obs.attrs["marker_name"][:4].upper()
+            if args.blq and site not in loading:
+                parser.error(f"missing BLQ station {site}")
             reference = rp.sinex_position(stations, site)
             domes = stations.domes.values[stations.station.values == site][0]
             if domes and domes != obs.attrs.get("marker_number"):
@@ -130,6 +137,8 @@ def main() -> None:
                     estimate_zwd=mode == "wet",
                     apply_wind_up=args.wind_up,
                     apply_solid_tides=args.solid_tides,
+                    ocean_loading=loading.get(site),
+                    ocean_constituents=args.ocean_constituents or 11,
                     satellite_antennas=calibrations if args.satellite_antenna else None,
                     slip_masks=masks,
                 )
