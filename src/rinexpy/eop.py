@@ -20,7 +20,6 @@ that here. Source: https://hpiers.obspm.fr/iers/eop/eopc04/
 
 from __future__ import annotations
 
-from datetime import datetime
 from itertools import chain
 from typing import Any
 
@@ -29,7 +28,7 @@ import xarray as xr
 
 from ._io import opener
 from ._types import FileLike
-
+from .gpstime import LEAP_SECONDS, _datetime_ns, _transition_ns
 
 _LEGACY = ("x", "y", "ut1_utc", "lod", "dx", "dy")
 _MODERN = ("x", "y", "ut1_utc", "dx", "dy", "x_rate", "y_rate", "lod")
@@ -115,49 +114,108 @@ def load_eop(fn: FileLike) -> xr.Dataset:
     return xr.Dataset(output, coords={"time": times}, attrs=attrs)
 
 
-def interp_eop(eop: xr.Dataset, epoch: datetime | np.datetime64) -> dict[str, Any]:
-    """Linearly interpolate EOP parameters at an arbitrary epoch.
+# The GPS table starts in 1981. Nine UTC steps precede it in the C04 era.
+# Source: https://hpiers.obspm.fr/iers/bul/bulc/Leap_Second.dat
+_EARLY_STEPS = np.array(
+    ["1972-07-01", *(f"{year}-01-01" for year in range(1973, 1981))],
+    dtype="datetime64[ns]",
+).view(np.int64)
+
+
+def _leap_count(ns: np.ndarray) -> np.ndarray:
+    """Whole UTC steps since January 1972, including the boundary itself."""
+    edges, _, offsets = _transition_ns(tuple(LEAP_SECONDS))
+    late = offsets[np.searchsorted(edges, ns, side="right")] // 1_000_000_000
+    return np.searchsorted(_EARLY_STEPS, ns, side="right") + late
+
+
+def _eop_values(
+    eop: xr.Dataset,
+    ns: np.ndarray,
+    fields: tuple[str, ...],
+    max_gap: float | None = None,
+) -> dict[str, Any]:
+    """Bracket the time axis once for all requested EOP fields."""
+    src = _datetime_ns(eop.time.values, utc=True)
+    if (
+        src.ndim != 1
+        or not src.size
+        or src[0] == np.iinfo(np.int64).min
+        or np.any(src[1:] <= src[:-1])
+    ):
+        raise ValueError("expected valid strictly increasing EOP times")
+    if np.any((ns < src[0]) | (ns > src[-1])):
+        raise ValueError("epoch outside EOP range")
+    if max_gap is not None and (not np.isfinite(max_gap) or max_gap <= 0):
+        raise ValueError("max_gap must be positive and finite")
+
+    # Make exact knots self-contained even beside missing samples.
+    right = np.searchsorted(src, ns)
+    exact = src[right] == ns
+    left = right - ~exact
+    start, stop = src[left], src[right]
+    # Subtract integers before converting to seconds. Unsigned differences
+    # can also span the full datetime64[ns] range without signed overflow.
+    span = np.subtract(stop, start, dtype=np.uint64, casting="unsafe") * 1e-9
+    delta = np.subtract(ns, start, dtype=np.uint64, casting="unsafe") * 1e-9
+    if max_gap is not None and np.any(span > max_gap):
+        raise ValueError("EOP interpolation exceeds max_gap")
+
+    # A straddling interval contains an extra physical second. This also
+    # works for 12h products where the UTC step is inside the interval.
+    before = _leap_count(start)
+    steps = _leap_count(stop) - before
+    shift = _leap_count(ns) - before
+    weight = (delta + shift) / np.where(exact, 1, span + steps)
+    out: dict[str, Any] = {}
+    for name in fields:
+        if name not in eop or eop[name].dims != ("time",):
+            raise ValueError(f"expected EOP {name} along time")
+        values = eop[name].values
+        base = values[left]
+        diff = values[right] - base
+        if name == "ut1_utc":
+            # Interpolate the continuous UT1-TAI difference and restore
+            # the UTC offset actually in force at the query.
+            result = base + weight * (diff - steps) + shift
+        else:
+            result = base + weight * diff
+        out[name] = float(result) if ns.ndim == 0 else result
+    return out
+
+
+def interp_eop(eop: xr.Dataset, epoch, *, max_gap: float | None = None) -> dict[str, Any]:
+    """Interpolate Earth orientation at one or more UTC epochs.
 
     Parameters
     ----------
     eop:
-        Dataset from :func:`load_eop`.
+        Dataset from :func:`load_eop`, ordered by increasing UTC date.
     epoch:
-        Query time (``datetime`` or ``numpy.datetime64``).
+        A datetime or array of UTC dates. Naive times denote UTC.
+    max_gap:
+        Optional largest nominal sample separation in seconds for
+        interpolation. Exact samples are always retained.
 
     Returns
     -------
     dict
-        ``{"x": ..., "y": ..., "ut1_utc": ..., "lod": ..., "dx": ..., "dy": ...}``
-        with all values in their native units (arcsec or seconds).
+        Polar coordinates, UT1 minus UTC, length of day and pole offsets
+        in arcseconds or seconds. Scalars return floats. Arrays preserve
+        the query shape and order. UTC steps since 1972 are applied at
+        the boundary. Earlier data use linear interpolation.
 
     Raises
     ------
     ValueError
-        If ``epoch`` is outside the dataset's time range.
+        On an invalid time, an out-of-range query or an excessive gap.
     """
-    if isinstance(epoch, np.datetime64):
-        t_ns = epoch
-    else:
-        # np.datetime64 warns (and drops) tzinfo. EOP / IERS data is
-        # always UTC, so coerce a tz-aware datetime to its UTC-naive
-        # equivalent before the cast.
-        if getattr(epoch, "tzinfo", None) is not None:
-            from datetime import timezone as _tz
-            epoch = epoch.astimezone(_tz.utc).replace(tzinfo=None)
-        t_ns = np.datetime64(epoch, "ns")
-    times = eop.time.values.astype("datetime64[ns]")
-    if t_ns < times[0] or t_ns > times[-1]:
-        raise ValueError(
-            f"epoch {t_ns} outside EOP range [{times[0]}, {times[-1]}]"
-        )
-    # np.interp wants float x-axis.
-    t_float = t_ns.astype("int64").astype(float)
-    src = times.astype("int64").astype(float)
-    out: dict[str, Any] = {}
-    for name in ("x", "y", "ut1_utc", "lod", "dx", "dy"):
-        out[name] = float(np.interp(t_float, src, eop[name].values))
-    return out
+    try:
+        ns = _datetime_ns(epoch, utc=True, allow_iso=True)
+    except (ValueError, OverflowError) as exc:
+        raise ValueError("invalid epoch or outside EOP time range") from exc
+    pole = ("dpsi", "deps") if "dpsi" in eop else ("dx", "dy")
+    return _eop_values(eop, ns, ("x", "y", "ut1_utc", "lod", *pole), max_gap)
 
 
 __all__ = ["interp_eop", "load_eop"]

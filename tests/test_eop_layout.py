@@ -53,3 +53,55 @@ def test_equinox_offsets_keep_their_own_names():
 def test_malformed_c04(case):
     with pytest.raises(ValueError):
         rp.load_eop(StringIO(case))
+
+
+def _two_days(noon=False):
+    time = "12 57753.50" if noon else "0 57753.00"
+    data = MODERN.replace("12 57754.50", time).replace("2017 1 1", "2016 12 31")
+    other = MODERN if noon else MODERN.replace("12 57754.50", "0 57754.00")
+    return rp.load_eop(
+        StringIO(data.replace(" 0.3 ", " -0.4 ") + other.replace(" 0.3 ", " 0.598 "))
+    )
+
+
+@pytest.mark.parametrize("unit", ["D", "s", "ms", "us", "ns"])
+def test_interpolation_respects_datetime_unit_and_utc_step(unit):
+    ds = _two_days()
+    ts = np.datetime64("2017-01-01", unit)
+    assert rp.interp_eop(ds, ts)["ut1_utc"] == 0.598
+    midpoint = ts - np.timedelta64(12, "h")
+    expected = -0.4 - 0.002 * 43200 / 86401
+    assert rp.interp_eop(ds, midpoint)["ut1_utc"] == pytest.approx(expected, abs=1e-15)
+    just_before = ts - np.timedelta64(1, "ns")
+    assert rp.interp_eop(ds, just_before)["ut1_utc"] < -0.40199
+
+
+def test_noon_utc_step_with_shuffled_and_repeated_dates():
+    data = _two_days(noon=True)
+    utc = np.datetime64("2017-01-01") + np.array([[0, 12], [-12, 0]], "timedelta64[h]")
+    result = rp.interp_eop(data, utc)
+    mid = 0.6 - 0.002 * 43201 / 86401
+    np.testing.assert_allclose(result["ut1_utc"], [[mid, 0.598], [-0.4, mid]], atol=1e-14, rtol=0)
+    assert result["x"].shape == utc.shape
+
+
+def test_exact_knot_beside_missing_value_and_gap():
+    data = _two_days()
+    data["x"].values[0] = np.nan
+    assert rp.interp_eop(data, np.datetime64("2017-01-01"), max_gap=1)["x"] == 0.1
+    utc = np.datetime64("2016-12-31T12")
+    assert np.isnan(rp.interp_eop(data, utc)["x"])
+    with pytest.raises(ValueError, match="max_gap"):
+        rp.interp_eop(data, utc, max_gap=3600)
+    with pytest.raises(ValueError, match="max_gap"):
+        rp.interp_eop(data, utc, max_gap=np.nan)
+
+
+def test_single_and_empty_eop_queries():
+    data = rp.load_eop(StringIO(LEGACY))
+    assert rp.interp_eop(data, np.datetime64("2017-01-01"))["ut1_utc"] == 0.3
+    assert rp.interp_eop(data, np.array([], "datetime64[ns]"))["x"].shape == (0,)
+    with pytest.raises(ValueError, match="outside"):
+        rp.interp_eop(data, np.datetime64("NaT"))
+    with pytest.raises(ValueError, match="increasing"):
+        rp.interp_eop(_two_days().isel(time=[1, 0]), np.datetime64("2017-01-01"))
