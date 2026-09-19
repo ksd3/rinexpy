@@ -204,6 +204,7 @@
 74. **Share work when mapping atmospheric delay to satellites.** Niell and VMF1 reuse elevation sines and continued fractions. On 32 links, native Niell fell from 12.19 to 2.48 µs and VMF1 from 10.53 to 1.72 µs. Python scalar calls were about 2.6× faster. Three whole-day position runs improved by about 11% with the same trace and flags.
 75. **Reuse the daily ocean spectrum across receivers.** Within each ten-minute interval the angular advance from its midpoint is small enough for a seventh-degree Taylor expansion. A 1 Hz station-day fell from 308 to 8.22 ms. ALIC took 9.85 ms on a new day or 8.23 ms with the shared basis already cached. At 30 seconds it took 2.27 or 0.27 ms respectively. The largest numerical change in a 1 Hz synthetic check was below 3 × 10⁻¹⁷ m. Sparse requests still evaluate the direct sum.
 76. **Write fixed-site TEC series directly into the output array.** The optional native time interpolation also releases the Python lock. The 32-station, 86,400-epoch CODE sample fell from 4.66 to 1.19 ms in alternating runs. For 64 stations, output allocation dominated and the change was small, from 11.13 to 10.90 ms.
+77. **Read SP3 timestamps without building an orbit grid.** `rp.gettime` now recognizes lettered SP3 versions and `rp.sp3time` reads the epoch markers in file order. Both preserve nanosecond precision. A CODE mixed-system orbit took 1.07 ms to scan versus 19.6 ms to load fully, or 13.7 versus 37.1 ms for gzip. The scan matched 25 orbit products and fixtures.
 
 ## Correctness and interoperability
 

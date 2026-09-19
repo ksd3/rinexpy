@@ -236,3 +236,51 @@ def test_sp3b_mixed_gps_glonass_labels_and_declared_time():
     np.testing.assert_array_equal(ds.sv, ["G05", "R05"])
     np.testing.assert_array_equal(ds.position.sel(ECEF="z"), [[18800, -13500]])
     np.testing.assert_array_equal(ds.velocity.sel(ECEF="x"), [[-13, 17]])
+
+
+@pytest.mark.parametrize(
+    "sample", ["example1.sp3a.gz", "example2.sp3a", "igs19362.sp3c", "minimal.sp3d"]
+)
+def test_time_scan_uses_real_epochs_not_declared_count(sample):
+    from rinexpy import gettime, sp3time
+
+    path = fixture(sample)
+    expected = load_sp3(path).time.values
+    np.testing.assert_array_equal(sp3time(path), expected)
+    np.testing.assert_array_equal(gettime(path), expected)
+    precise = gettime(path, precise=True)
+    xr.testing.assert_identical(precise, xr.DataArray(expected, dims="time", coords={"time": expected}, name="time"))
+
+
+@pytest.mark.parametrize("size", [3, 51, 1000])
+def test_time_scan_preserves_frequency_order_and_ignores_measurements(monkeypatch, size):
+    from rinexpy import sp3
+
+    monkeypatch.setattr(sp3, "_SP3_CHUNK_SIZE", size)
+    src = StringIO(
+        "#bP1998  9 17  0  0  0.00000000       1 ORBIT ITR96 FIT TEST\n"
+        "/* An asterisk * here is not an epoch\n"
+        "*  1998  9 17  0  1  0.00000001\n"
+        "PG01  bad position and clock fields\n"
+        "*  1998  9 17  0  0  0.12345678\n"
+        "*  1998  9 17  0  0  0.12345678\n"
+        "EOF\n*  1998  9 18  0  0  0.00000000\n"
+    )
+    times = sp3.sp3time(src)
+    assert times.dtype == "datetime64[ns]"
+    expected = np.datetime64("1998-09-17") + np.array(
+        [60_000_000_010, 123_456_780, 123_456_780], "timedelta64[ns]"
+    )
+    np.testing.assert_array_equal(times, expected)
+    assert not src.closed
+
+
+def test_time_scan_rejects_bad_signature_empty_and_malformed_labels():
+    from rinexpy.sp3 import sp3time
+
+    with pytest.raises(ValueError, match="invalid SP3 header"):
+        sp3time(StringIO("#xP2010 10 10\n"))
+    with pytest.raises(ValueError, match="no SP3 epoch"):
+        sp3time(StringIO("#dP2010 10 10\nEOF\n"))
+    with pytest.raises(ValueError, match="SP3 time"):
+        sp3time(StringIO("#dP2010 10 10\n*  2010 10 10  0  0 61.12345678\n"))

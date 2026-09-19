@@ -25,7 +25,7 @@ from .nav4 import rinexnav4
 from .netcdf import check_destination, read_selected, select_product, write_dataset
 from .obs2 import rinexobs2
 from .obs3 import rinexobs3
-from .sp3 import load_sp3
+from .sp3 import load_sp3, sp3time
 
 log = logging.getLogger(__name__)
 
@@ -340,7 +340,7 @@ def gettime(fn: FileLike, *, precise: bool = False):
     Parameters
     ----------
     fn:
-        Path or open stream of a RINEX OBS, NAV or clock file.
+        Path or open stream of an OBS, NAV, CLK or SP3 file.
     precise:
         Return a time-indexed DataArray with nanosecond timestamps and,
         when supplied in RINEX 4.02 observations, a ``time_residual_ps``
@@ -350,7 +350,8 @@ def gettime(fn: FileLike, *, precise: bool = False):
     -------
     numpy.ndarray or xarray.DataArray
         By default, ``datetime64[ms]`` (NAV) or ``datetime64[us]`` (OBS or clocks).
-        Navigation times are unique. Observation epochs retain file order.
+        SP3 retains nanoseconds. Navigation times are unique. Observation
+        and SP3 epochs retain file order.
     """
     from .nav2 import navtime2
     from .nav3 import navtime3
@@ -360,8 +361,13 @@ def gettime(fn: FileLike, *, precise: bool = False):
 
     with probe_source(fn) as fn:
         info = rinexinfo(fn)
-        version = int(info["version"])
         rinex_type = info["rinextype"]
+        if rinex_type == "sp3":
+            times = sp3time(fn)
+            if precise:
+                return xr.DataArray(times, dims="time", coords={"time": times}, name="time")
+            return times
+        version = int(info["version"])
         if rinex_type == "obs":
             reader = obstime2 if version in {1, 2} else obstime3
             return reader(fn, precise=precise)

@@ -17,6 +17,7 @@ from collections.abc import Iterable, Iterator
 from datetime import date, datetime, timedelta
 from itertools import pairwise
 from pathlib import Path
+from typing import IO
 
 import numpy as np
 import xarray as xr
@@ -122,6 +123,62 @@ def _decode_orbits(rows: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray
     return position, clock, velocity, dclock
 
 
+_SP3_CHUNK_SIZE = 1 << 19
+
+
+def _sp3_start(stream: IO[str]) -> str:
+    first = first_nonblank_line(stream)
+    if not first.startswith(_SP3_PREFIXES) or first[2:3] not in {"P", "V"}:
+        raise ValueError(f"invalid SP3 header: {first[:60]!r}")
+    return first
+
+
+def _sp3_chunks(stream: IO[str]) -> Iterator[str]:
+    """Read whole lines in bounded blocks and stop at the first EOF marker."""
+    while text := stream.read(_SP3_CHUNK_SIZE):
+        if not text.endswith("\n"):
+            text += stream.readline()
+        if text.startswith("EOF"):
+            break
+        # A single-character guard skips a slower substring search in
+        # ordinary blocks consisting only of numeric P/V rows.
+        if "F" in text:
+            end = text.find("\nEOF")
+            if end >= 0:
+                yield text[: end + 1]
+                break
+        yield text
+
+
+def _epoch_offsets(text: str) -> Iterator[int]:
+    start = 0
+    while (pos := text.find("*", start)) >= 0:
+        if pos == 0 or text[pos - 1] == "\n":
+            yield pos
+        start = pos + 1
+
+
+def sp3time(fn: FileLike) -> np.ndarray:
+    """Read SP3 epochs without decoding any satellite measurements.
+
+    Returns a one-dimensional datetime64[ns] array in the file's native
+    time system and order, including duplicated timestamps. The header
+    signature and epoch markers are checked. Satellite lists and numeric
+    orbit records are not validated. Use :func:`load_sp3` to validate
+    those records as well.
+    """
+    times = []
+    with opener(fn) as stream:
+        _sp3_start(stream)
+        for text in _sp3_chunks(stream):
+            for pos in _epoch_offsets(text):
+                end = text.find("\n", pos, pos + 31)
+                times.append(_parse_sp3_ns(text[pos : end if end >= 0 else pos + 31]))
+    if not times:
+        raise ValueError("no SP3 epoch lines found")
+    return np.asarray(times, dtype="datetime64[ns]")
+
+
 def load_sp3(
     fn: FileLike,
     outfn: Path | str | None = None,
@@ -181,9 +238,7 @@ def load_sp3(
             raise ValueError(f"{outfn} already exists; pass overwrite=True to replace")
 
     with opener(fn) as f:
-        line = first_nonblank_line(f)
-        if not line.startswith(_SP3_PREFIXES) or line[2:3] not in {"P", "V"}:
-            raise ValueError(f"{fn}: invalid SP3 header")
+        line = _sp3_start(f)
         has_velocity = line[2] == "V"
         t0 = _parse_sp3_ns(line)
         attrs = {
@@ -596,4 +651,4 @@ def stitch_sp3(
     return combined
 
 
-__all__ = ["load_sp3", "stitch_sp3", "write_sp3"]
+__all__ = ["load_sp3", "sp3time", "stitch_sp3", "write_sp3"]
