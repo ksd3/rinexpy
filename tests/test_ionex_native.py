@@ -13,6 +13,9 @@ from .test_ionex_interp import T0, T1, _grid
 needs_native = pytest.mark.skipif(
     not _native.have_interpolate_ionex(), reason="wheel lacks IONEX interpolation"
 )
+needs_sites = pytest.mark.skipif(
+    _native.interpolate_ionex_sites is None, reason="wheel lacks site-series interpolation"
+)
 
 
 @needs_native
@@ -98,6 +101,64 @@ def test_missing_extension_keeps_numpy_path(monkeypatch):
     assert not _native.have_interpolate_ionex()
     ds = _grid(np.arange(8).reshape(2, 2, 2))
     np.testing.assert_array_equal(interp_tec(ds, 0, [-105, -100], [T0, T1]), [0, 5])
+
+
+@needs_sites
+def test_repeated_sites_native_and_older_wheels_agree(monkeypatch):
+    times = T0 + np.array([0, 1, 3], dtype="timedelta64[h]")
+    grid = np.arange(12.0).reshape(3, 2, 2)
+    grid[1, 1, 1] = np.nan
+    ds = _grid(grid, time=times).isel(time=slice(None, None, -1))
+    ds.attrs["interval"] = 3600
+    t = T0 + np.arange(12_000).astype("timedelta64[s]")[None, :]
+    t[0, 1] = np.datetime64("NaT", "ns")
+    y = np.array([0.0, 5.0, 1.0, np.nan])[:, None]
+    x = np.array([-105.0, -100.0, -103.0, -102.0])[:, None]
+    called = []
+    kernel = _native.interpolate_ionex_sites
+
+    def trace(epochs, table, stamps, limit):
+        called.append((table.shape, stamps.shape))
+        return kernel(epochs, table, stamps, limit)
+
+    monkeypatch.setattr(_native, "interpolate_ionex_sites", trace)
+    actual = interp_tec(ds, y, x, t)
+    assert called == [((3, 4), (12_000,))]
+    assert actual[1, 0] == 3 and actual[1, 10_800] == 11
+    assert np.isnan(actual[:, 1]).all()
+    assert np.isnan(actual[:, 3601:10_800]).all()
+    monkeypatch.setattr(_native, "interpolate_ionex_sites", None)
+    expected = interp_tec(ds, y, x, t)
+    np.testing.assert_allclose(actual, expected, rtol=2e-14, atol=2e-13)
+
+
+@needs_sites
+def test_site_kernel_strides_and_invalid_inputs():
+    kernel = _native.interpolate_ionex_sites
+    times = np.array([-2, 0, 2], dtype=np.int64)
+    table = np.array([[1, 2], [3, np.nan], [5, 6]], dtype=float)
+    stamps = np.arange(-2, 4, dtype=np.int64)[::-1]
+    for a in (table, times, stamps):
+        a.flags.writeable = False
+    result = kernel(times, table, stamps, 2.0)
+    np.testing.assert_equal(result[:, 0], [np.nan, 5, 4, 3, 2, 1])
+    np.testing.assert_equal(result[:, 1], [np.nan, 6, np.nan, np.nan, np.nan, 2])
+    assert kernel(times, table, stamps[:0], 1.0).shape == (0, 2)
+    assert np.isnan(kernel(times, table, stamps, 1.0)[[0, 2, 4]]).all()
+    unaligned = np.ndarray((3, 2), dtype=float, buffer=bytearray(49), offset=1)
+    for args in (
+        (times[::-1], table, stamps, 2),
+        (times, table[:-1], stamps, 2),
+        (times[:0], table[:0], stamps, 2),
+        (times, table[:, :0], stamps, 2),
+        (times, unaligned, stamps, 2),
+        (times, table, stamps, 0),
+        (times, table, stamps, np.nan),
+    ):
+        with pytest.raises(ValueError):
+            kernel(*args)
+    with pytest.raises(TypeError):
+        kernel(times, table.astype(np.float32), stamps, 2.0)
 
 
 @needs_native

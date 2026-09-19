@@ -685,6 +685,34 @@ interpolate_ionex_py(
         out, 1, &n, owner);
 }
 
+nb::ndarray<nb::numpy, double, nb::ndim<2>, nb::device::cpu>
+interpolate_ionex_sites_py(
+    IonexVector<std::int64_t> times,
+    nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu> table,
+    IonexVector<std::int64_t> stamps, double max_gap_ns) {
+    const std::size_t sites = table.shape(1);
+    if (!times.size() || !sites || table.shape(0) != times.size()) {
+        throw std::invalid_argument("expected one nonempty site row per IONEX epoch");
+    }
+    check_ionex_view(table);
+    const auto epochs = ionex_view(times), query = ionex_view(stamps);
+    constexpr auto max_size = std::numeric_limits<std::ptrdiff_t>::max() / sizeof(double);
+    if (stamps.size() > max_size / sites) {
+        throw std::invalid_argument("IONEX site output too large");
+    }
+    const std::size_t shape[2] = {stamps.size(), sites};
+    const std::size_t count = shape[0] * sites;
+    double* out = new double[count ? count : 1];
+    nb::capsule owner(out, [](void* p) noexcept { delete[] static_cast<double*>(p); });
+    {
+        nb::gil_scoped_release release;
+        rinexpy_native::interpolate_ionex_sites_kernel(
+            epochs, table.data(), sites, query, max_gap_ns, out);
+    }
+    return nb::ndarray<nb::numpy, double, nb::ndim<2>, nb::device::cpu>(
+        out, 2, shape, owner);
+}
+
 // Iterative SPP LSQ solver. Returns (position3, clock_bias, n_iter,
 // converged, residuals_ndarray).
 nb::tuple spp_solve_py(
@@ -1063,6 +1091,13 @@ NB_MODULE(_ext, m) {
         nb::arg("latitude").noconvert(), nb::arg("longitude").noconvert(),
         nb::arg("max_gap_ns"), nb::arg("seam"), nb::arg("rotate"),
         "Interpolate one block of IONEX queries on increasing axes. Times are UTC ns.");
+
+    m.def(
+        "interpolate_ionex_sites",
+        &interpolate_ionex_sites_py,
+        nb::arg("times").noconvert(), nb::arg("table").noconvert(),
+        nb::arg("stamps").noconvert(), nb::arg("max_gap_ns"),
+        "Interpolate sampled IONEX site rows in time. Times are UTC ns.");
 
     nb::class_<rinexpy_native::CrinexSVDecoder>(m, "CrinexSVDecoder",
         "Fused per-SV CRINEX data-line decoder. Construct with a 3-char\n"

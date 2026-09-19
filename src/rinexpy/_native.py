@@ -96,6 +96,11 @@ try:
 except ImportError:  # Older wheels retain the NumPy interpolation path.
     _interpolate_ionex = None
 
+try:
+    from rinexpy_native import interpolate_ionex_sites as interpolate_ionex_sites
+except ImportError:
+    interpolate_ionex_sites = None
+
 # GPS LNAV + BeiDou subframe decoders.
 try:
     from rinexpy_native import (  # type: ignore[attr-defined]

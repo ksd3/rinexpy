@@ -1,6 +1,7 @@
 // Bilinear spatial and linear temporal interpolation (IONEX 1.0, eqs. 2-3).
 #include "ionex_interpolation.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -146,6 +147,31 @@ void interpolate_ionex_kernel(
             continue;
         const double second = bilinear(grid, time.high, row, col);
         out[i] = first * (1. - time.weight) + second * time.weight;
+    }
+}
+
+void interpolate_ionex_sites_kernel(
+    IonexSeries<Stamp> times, const double* table, std::size_t n_sites,
+    IonexSeries<Stamp> stamps, double max_gap_ns, double* out) {
+    const Axis<Stamp> epochs(times);
+    if (epochs.start == std::numeric_limits<Stamp>::min() || !(max_gap_ns > 0.)) {
+        throw std::invalid_argument("invalid IONEX start time or gap limit");
+    }
+    for (Index i = 0; i < stamps.size; ++i, out += n_sites) {
+        Bracket t;
+        if (!epochs.locate(stamps[i], t) || span(times[t.high], times[t.low]) > max_gap_ns) {
+            std::fill_n(out, n_sites, missing);
+            continue;
+        }
+        const double* first = table + t.low * n_sites;
+        if (t.low == t.high) {
+            std::copy_n(first, n_sites, out);
+            continue;
+        }
+        const double* second = table + t.high * n_sites;
+        for (std::size_t j = 0; j < n_sites; ++j) {
+            out[j] = first[j] * (1. - t.weight) + second[j] * t.weight;
+        }
     }
 }
 

@@ -105,6 +105,13 @@ else:
     __all__.append("interpolate_ionex")
 
 try:
+    from ._ext import interpolate_ionex_sites as interpolate_ionex_sites
+except ImportError:
+    pass
+else:
+    __all__.append("interpolate_ionex_sites")
+
+try:
     from ._ext import lambda_ils_reduced as lambda_ils_reduced
 except ImportError:
     pass

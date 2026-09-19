@@ -29,4 +29,10 @@ void interpolate_ionex_kernel(
     IonexSeries<double> latitude, IonexSeries<double> longitude,
     double max_gap_ns, bool seam, bool rotate, double* out);
 
+// Rows of table are map epochs. Columns are already spatially sampled
+// sites. The output has one contiguous site row per query epoch.
+void interpolate_ionex_sites_kernel(
+    IonexSeries<std::int64_t> times, const double* table, std::size_t n_sites,
+    IonexSeries<std::int64_t> stamps, double max_gap_ns, double* out);
+
 }  // namespace rinexpy_native
