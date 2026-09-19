@@ -1,6 +1,6 @@
 """IERS Earth Orientation Parameter (EOP) C04 reader.
 
-The IERS EOP 14 / 20 C04 series gives daily values (at 0h UTC) of:
+The IERS EOP 14 / 20 C04 series gives daily values (at 0h or 12h UTC) of:
 
 - Polar motion ``x``, ``y`` in arcseconds.
 - ``UT1 - UTC`` in seconds.
@@ -21,6 +21,7 @@ that here. Source: https://hpiers.obspm.fr/iers/eop/eopc04/
 from __future__ import annotations
 
 from datetime import datetime
+from itertools import chain
 from typing import Any
 
 import numpy as np
@@ -30,82 +31,88 @@ from ._io import opener
 from ._types import FileLike
 
 
+_LEGACY = ("x", "y", "ut1_utc", "lod", "dx", "dy")
+_MODERN = ("x", "y", "ut1_utc", "dx", "dy", "x_rate", "y_rate", "lod")
+_MJD_ORIGIN = np.datetime64("1858-11-17", "D")
+
+
+def _c04_epochs(table: np.ndarray, modern: bool) -> np.ndarray:
+    """Cross-check the printed UTC calendar against its Modified Julian Date."""
+    mjd = table[:, 4 if modern else 3]
+    if np.any((mjd < 15000) | (mjd > 90000)):
+        raise ValueError("unexpected Modified Julian Date in EOP C04 file")
+    whole = np.floor(mjd).astype("timedelta64[D]")
+    dates = _MJD_ORIGIN + whole
+    months = dates.astype("datetime64[M]")
+    hours = table[:, 3] if modern else np.zeros(len(mjd))
+    if (
+        np.any(months.astype(int) // 12 + 1970 != table[:, 0])
+        or np.any(months.astype(int) % 12 + 1 != table[:, 1])
+        or np.any((dates - months).astype(int) + 1 != table[:, 2])
+        or np.any((hours < 0) | (hours >= 24) | (hours != np.rint(hours)))
+        or np.any(np.abs((mjd - np.floor(mjd)) - hours / 24) > 0.005)
+    ):
+        raise ValueError("EOP C04 calendar and Modified Julian Date disagree")
+    result = dates + hours.astype("timedelta64[h]")
+    if np.any(result[1:] <= result[:-1]):
+        raise ValueError("expected strictly increasing EOP C04 times")
+    return result.astype("datetime64[ns]")
+
+
 def load_eop(fn: FileLike) -> xr.Dataset:
-    """Read an IERS EOP C04 file into an ``xarray.Dataset``.
+    """Read an IERS EOP C04 file in either the legacy or current layout.
 
     Parameters
     ----------
     fn:
-        Path or stream to an ``eopc04*`` file (any opener-recognised
-        compression is fine).
+        Path or text stream. Compressed files and the 12h UTC series are
+        supported. The input must be in ascending time order.
 
     Returns
     -------
     xarray.Dataset
-        ``time`` (``datetime64[ns]``) coordinate plus 12 data variables:
-        ``x``, ``y`` (arcsec), ``ut1_utc`` (s), ``lod`` (s), ``dx``, ``dy``
-        (arcsec), and the matching ``_err`` formal uncertainties.
+        UTC ``time`` plus polar motion ``x`` and ``y``, ``ut1_utc``, ``lod``,
+        celestial pole offsets and matching ``_err`` uncertainties. Modern
+        files also contain ``x_rate`` and ``y_rate`` in arcseconds per day.
+        A header specifying dPsi and dEps selects ``dpsi`` and ``deps``
+        instead of the usual ``dx`` and ``dy``.
 
     Raises
     ------
     ValueError
-        If no valid data rows are found.
+        For missing data, malformed records or conflicting UTC and MJD dates.
     """
-    rows: list[tuple] = []
-    with opener(fn) as f:
-        for line in f:
-            parts = line.split()
-            if len(parts) < 14:
-                continue
-            try:
-                year = int(parts[0])
-                month = int(parts[1])
-                day = int(parts[2])
-            except ValueError:
-                continue
-            if not (1900 <= year <= 2100 and 1 <= month <= 12 and 1 <= day <= 31):
-                continue
-            try:
-                t = datetime(year, month, day)
-                # parts[3] is MJD, useful as a sanity check but we use the
-                # year/month/day for the time coord.
-                values = tuple(float(parts[i]) for i in range(4, 16))
-            except (ValueError, IndexError):
-                continue
-            rows.append((t, *values))
-
-    if not rows:
-        raise ValueError("no valid EOP rows in file")
-
-    times = np.array([r[0] for r in rows], dtype="datetime64[ns]")
-    arr = np.asarray([r[1:] for r in rows], dtype=float)
-    return xr.Dataset(
-        {
-            "x": (("time",), arr[:, 0]),
-            "y": (("time",), arr[:, 1]),
-            "ut1_utc": (("time",), arr[:, 2]),
-            "lod": (("time",), arr[:, 3]),
-            "dx": (("time",), arr[:, 4]),
-            "dy": (("time",), arr[:, 5]),
-            "x_err": (("time",), arr[:, 6]),
-            "y_err": (("time",), arr[:, 7]),
-            "ut1_utc_err": (("time",), arr[:, 8]),
-            "lod_err": (("time",), arr[:, 9]),
-            "dx_err": (("time",), arr[:, 10]),
-            "dy_err": (("time",), arr[:, 11]),
-        },
-        coords={"time": times},
-        attrs={
-            "rinextype": "eop",
-            "format": "IERS EOP C04",
-            "x_units": "arcsec",
-            "y_units": "arcsec",
-            "ut1_utc_units": "s",
-            "lod_units": "s",
-            "dx_units": "arcsec",
-            "dy_units": "arcsec",
-        },
-    )
+    nutation = False
+    with opener(fn) as stream:
+        for line in stream:
+            label = line.lstrip()
+            if label[:4].isdigit() and label[4:5].isspace():
+                # Once the table starts, require a consistent layout.
+                # Losing a field can otherwise turn LOD into a pole offset.
+                table = np.loadtxt(chain([line], stream), ndmin=2)
+                break
+            if "dpsi" in label.lower():
+                nutation = True
+        else:
+            raise ValueError("no valid EOP rows in file")
+    if table.shape[1] not in (16, 21) or not np.isfinite(table).all():
+        raise ValueError("expected 16 or 21 finite fields per EOP C04 row")
+    modern = table.shape[1] == 21
+    times = _c04_epochs(table, modern)
+    columns: tuple[str, ...] = _MODERN if modern else _LEGACY
+    if nutation:
+        columns = tuple({"dx": "dpsi", "dy": "deps"}.get(key, key) for key in columns)
+    start = 5 if modern else 4
+    attrs = {"rinextype": "eop", "format": "IERS EOP C04", "time_system": "UTC"}
+    output = {}
+    for i, key in enumerate(columns, start=start):
+        unit = "s" if key in {"ut1_utc", "lod"} else "arcsec"
+        if key.endswith("_rate"):
+            unit = "arcsec/day"
+        attrs[key + "_units"] = unit
+        output[key] = ("time", table[:, i], {"units": unit})
+        output[key + "_err"] = ("time", table[:, i + len(columns)], {"units": unit})
+    return xr.Dataset(output, coords={"time": times}, attrs=attrs)
 
 
 def interp_eop(eop: xr.Dataset, epoch: datetime | np.datetime64) -> dict[str, Any]:
