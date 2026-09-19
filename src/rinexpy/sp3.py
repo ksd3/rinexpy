@@ -1,8 +1,8 @@
-"""SP3-a / SP3-c / SP3-d ephemeris file reader.
+"""SP3-a / SP3-b / SP3-c / SP3-d ephemeris file reader.
 
 The SP3 format is a precise-orbit text format published by the IGS:
 
-- SP3-a / SP3-c / SP3-d: https://files.igs.org/pub/data/format/
+- SP3-a / SP3-b / SP3-c / SP3-d: https://files.igs.org/pub/data/format/
 
 Each epoch starts with ``*`` and contains satellite positions (``P``) and
 optional velocities (``V``). Numeric fields are decoded in bulk. Complete
@@ -23,7 +23,7 @@ import xarray as xr
 
 from ._io import opener
 from ._types import FileLike
-from ._version import first_nonblank_line
+from ._version import _SP3_PREFIXES, first_nonblank_line
 from .netcdf import check_destination, write_dataset
 
 log = logging.getLogger(__name__)
@@ -130,7 +130,7 @@ def load_sp3(
     mask_missing: bool = False,
     include_flags: bool = False,
 ) -> xr.Dataset:
-    """Read an SP3-a/c/d file into an ``xarray.Dataset``.
+    """Read an SP3-a/b/c/d file into an ``xarray.Dataset``.
 
     Parameters
     ----------
@@ -182,7 +182,7 @@ def load_sp3(
 
     with opener(fn) as f:
         line = first_nonblank_line(f)
-        if not line.startswith(("#a", "#c", "#d")) or line[2:3] not in {"P", "V"}:
+        if not line.startswith(_SP3_PREFIXES) or line[2:3] not in {"P", "V"}:
             raise ValueError(f"{fn}: invalid SP3 header")
         has_velocity = line[2] == "V"
         t0 = _parse_sp3_ns(line)

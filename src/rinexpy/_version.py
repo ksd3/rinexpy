@@ -7,7 +7,7 @@ contain the file type description, columns 40-59 contain the satellite system
 code, and columns 60-80 contain the literal ``RINEX VERSION / TYPE`` (or
 ``CRINEX VERS   / TYPE`` for Hatanaka-compressed files).
 
-SP3 files start with ``#a``, ``#c``, or ``#d`` indicating the SP3 version.
+SP3 files start with ``#a``, ``#b``, ``#c``, or ``#d`` indicating the SP3 version.
 """
 
 from __future__ import annotations
@@ -22,7 +22,8 @@ _CRINEX_TAG = "CRINEX VERS   / TYPE"
 _CRINEX_FORMAT_TAG = "COMPACT RINEX FORMAT"
 
 #: SP3 version letters we know how to read.
-_SP3_VERSIONS = frozenset({"a", "c", "d"})
+_SP3_VERSIONS = frozenset({"a", "b", "c", "d"})
+_SP3_PREFIXES = tuple(f"#{v}" for v in _SP3_VERSIONS)
 
 
 def rinex_version(line: str) -> tuple[float | str, bool]:
@@ -39,7 +40,7 @@ def rinex_version(line: str) -> tuple[float | str, bool]:
     version:
         - For RINEX/CRINEX files, the numeric version as a float (e.g. ``3.04``).
         - For SP3 files, the string ``"sp3"`` followed by the version letter
-          (one of ``"sp3a"``, ``"sp3c"``, ``"sp3d"``).
+          (one of ``"sp3a"``, ``"sp3b"``, ``"sp3c"``, ``"sp3d"``).
     is_crinex:
         ``True`` if the file is a Hatanaka-compressed RINEX (CRINEX) file,
         ``False`` otherwise (always ``False`` for SP3 files).

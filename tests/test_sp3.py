@@ -201,3 +201,38 @@ def test_existing_netcdf_requires_overwrite(tmp_path):
     expected = load_sp3(fixture("minimal.sp3c"), out, overwrite=True)
     with xr.open_dataset(out) as actual:
         xr.testing.assert_identical(actual, expected)
+
+
+def test_sp3b_mixed_gps_glonass_labels_and_declared_time():
+    import rinexpy as rp
+    from rinexpy._version import rinex_version
+
+    # IGEX-98 added a constellation letter to every satellite ID and
+    # specified the time system in the first %c line (IGEX Mail 0042).
+    source = (
+        "#bV1998  9 17  0  0  0.00000000       1 ORBIT ITR96 FIT TEST\n"
+        "##  975 345600.00000000   900.00000000 51073 0.0000000000000\n"
+        "+    2   G05R05\n"
+        "%c M  cc UTC ccc cccc cccc cccc cccc ccccc ccccc ccccc ccccc\n"
+        "*  1998  9 17  0  0  0.00000000\n"
+        + "PR05"
+        + f"{-13500:14.6f}" * 4
+        + "\n"
+        + "VR05"
+        + f"{17:14.6f}" * 4
+        + "\n"
+        + "PG05"
+        + f"{18800:14.6f}" * 4
+        + "\n"
+        + "VG05"
+        + f"{-13:14.6f}" * 4
+        + "\nEOF\n"
+    )
+    assert rinex_version(source.splitlines()[0]) == ("sp3b", False)
+    assert rp.rinexinfo(StringIO(source)) == {"version": "b", "rinextype": "sp3"}
+    ds = rp.load(StringIO(source))
+    assert ds.attrs["version"] == "b"
+    assert ds.attrs["time_system"] == "UTC"
+    np.testing.assert_array_equal(ds.sv, ["G05", "R05"])
+    np.testing.assert_array_equal(ds.position.sel(ECEF="z"), [[18800, -13500]])
+    np.testing.assert_array_equal(ds.velocity.sel(ECEF="x"), [[-13, 17]])

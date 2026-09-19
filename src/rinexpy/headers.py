@@ -29,6 +29,7 @@ from ._io import opener
 from ._time import parse_header_epoch
 from ._types import FileLike, MeasSelection
 from ._version import (
+    _SP3_PREFIXES,
     detect_filetype,
     detect_systems,
     first_nonblank_line,
@@ -83,7 +84,7 @@ def rinexinfo(fn: FileLike) -> dict[Hashable, Any]:
         raise ValueError(f"not a known/valid RINEX file: {e}") from e
 
     # SP3 short-circuit.
-    if line.startswith(("#a", "#c", "#d")):
+    if line.startswith(_SP3_PREFIXES):
         return {"version": line[1], "rinextype": "sp3"}
 
     try:
