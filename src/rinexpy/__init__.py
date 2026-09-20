@@ -59,7 +59,7 @@ from .eop import interp_eop, load_eop
 from .glonass import glonass_channels, glonass_dual_phase
 from .gnssr import reflector_heights, snr_to_sea_height
 from .gpstime import gpst_to_utc, utc_to_gpst
-from .gpt2w import gpt2w, load_gpt2w_grid
+from .gpt2w import askne_nordius_zwd, gpt2w, load_gpt2w_grid
 from .headers import (
     navheader2,
     navheader3,
@@ -116,6 +116,7 @@ __all__ = [
     "RTCM3Decoder",
     "__version__",
     "apply_antex_pcv",
+    "askne_nordius_zwd",
     "batch_convert",
     "broadcast_state",
     "code_multipath",

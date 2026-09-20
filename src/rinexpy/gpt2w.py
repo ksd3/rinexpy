@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
+from numpy.typing import ArrayLike
 
 from . import _native
 
@@ -272,4 +273,53 @@ def gpt2w(
     return dict(zip(_FIELDS, result, strict=True))
 
 
-__all__ = ["gpt2w", "load_gpt2w_grid"]
+# Refractivity constants from TU Wien's asknewet.f, in K/hPa and K²/hPa.
+_K2_PRIME = 64.79 - 77.604 * 18.0152 / 28.9644
+_K3 = 377600.0
+
+
+def _met_input(value: ArrayLike, *, lower: float = 0.0, strict: bool = False) -> float | np.ndarray:
+    """Keep invalid or missing measurements out of the adjacent samples."""
+    if isinstance(value, (float, int, np.floating, np.integer)):
+        x = float(value)
+        valid = x > lower if strict else x >= lower
+        return x if math.isfinite(x) and valid else math.nan
+    values = np.asarray(value, dtype=float)
+    if np.ma.isMaskedArray(value):
+        values = np.where(np.ma.getmaskarray(value), np.nan, values)
+    valid_array = values > lower if strict else values >= lower
+    return np.where(np.isfinite(values) & valid_array, values, np.nan)
+
+
+def askne_nordius_zwd(
+    e_hpa: ArrayLike,
+    weighted_mean_temperature_k: ArrayLike,
+    water_vapor_decrease_factor: ArrayLike,
+) -> float | np.ndarray:
+    """Model zenith wet delay in metres from vapour pressure and profile data.
+
+    Supply surface water vapour pressure in hPa, the water-vapour-weighted
+    mean temperature of the air column in kelvin and the dimensionless
+    decrease factor. The three arguments use the corresponding fields of
+    :func:`gpt2w`. Those fields give a climatological estimate. An observed
+    surface vapour pressure may also be supplied.
+
+    Scalars return a float. Arrays follow NumPy broadcasting. Missing or
+    nonfinite inputs, negative pressure, nonpositive temperature and a
+    decrease factor of -1 or less give NaN for the affected samples.
+
+    Implements Askne and Nordius (1987), Eq. 22, with the constants used
+    in https://vmf.geo.tuwien.ac.at/codes/asknewet.f.
+
+    >>> round(askne_nordius_zwd(10.9621, 273.8720, 2.8071), 4)
+    0.1176
+    """
+    e = _met_input(e_hpa)
+    tm = _met_input(weighted_mean_temperature_k, strict=True)
+    decrease = _met_input(water_vapor_decrease_factor, lower=-1.0, strict=True)
+    rd = 8.3143 / 0.028965  # specific gas constant of dry air, J/(kg K)
+    delay = 1e-6 * (_K2_PRIME + _K3 / tm) * rd / (decrease + 1.0) / 9.80665 * e
+    return delay if isinstance(delay, np.ndarray) else float(delay)
+
+
+__all__ = ["askne_nordius_zwd", "gpt2w", "load_gpt2w_grid"]
