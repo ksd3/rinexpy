@@ -168,7 +168,14 @@ except ImportError:  # pragma: no cover
     _spp_solve_native = None  # type: ignore[assignment]
 
 
-# GPT2w cell evaluator.
+# Older wheels lack the official GPT2w column layout and height reduction.
+try:
+    from rinexpy_native import gpt2w_surface as gpt2w_surface
+except ImportError:
+    gpt2w_surface = None
+
+
+# Legacy geoid-first evaluator.
 try:
     from rinexpy_native import gpt2w_eval_cell as _gpt2w_eval_cell  # type: ignore[attr-defined]
 except ImportError:  # pragma: no cover

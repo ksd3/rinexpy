@@ -133,6 +133,13 @@ else:
     __all__.append("ppp_antenna_effects")
 
 try:
+    from ._ext import gpt2w_surface as gpt2w_surface
+except ImportError:
+    pass
+else:
+    __all__.append("gpt2w_surface")
+
+try:
     from ._ext import troposphere_mapping as troposphere_mapping
 except ImportError:
     pass

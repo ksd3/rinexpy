@@ -19,6 +19,8 @@ from pathlib import Path
 
 import numpy as np
 
+from . import _native
+
 _STANDARD = "gpt2w"
 _LEGACY = "legacy"
 _J2000 = datetime(2000, 1, 1, 12)
@@ -230,10 +232,10 @@ def gpt2w(
     """
     lat, lon, height = float(lat_deg), float(lon_deg), float(altitude_m)
     days = _elapsed_days(epoch)
-    if not -90.0 <= lat <= 90.0 or not all(math.isfinite(v) for v in (lon, height, days)):
+    if not -90.0 <= lat <= 90.0 or not all(map(math.isfinite, (lon, height, days))):
         raise ValueError("GPT2w requires finite coordinates, dates and latitude in [-90, 90]")
     lat_axis, lon_axis = grid["lat"], grid["lon"]
-    data = np.asarray(grid["data"], dtype=float)
+    data = np.asarray(grid["data"])
     if (
         data.ndim != 3
         or data.shape[:2] != (len(lat_axis), len(lon_axis))
@@ -250,13 +252,24 @@ def gpt2w(
     polar = abs(lat) >= 90.0 - half_step
     i0, i1, wy = _bracket(lat_axis, lat, longitude=False, polar=polar)
     j0, j1, wx = _bracket(lon_axis, lon, longitude=True, polar=polar)
-    cells = data[[i0, i0, i1, i1], [j0, j1, j0, j1]]
-    if layout == _LEGACY:
-        cells = _legacy_rows(cells)
-    result = _surface(cells, wy, wx, days, height, seasonal)
-    if not np.isfinite(result).all() or result[0] <= 0 or result[1] <= 0:
+    if (
+        _native.gpt2w_surface is not None
+        and data.dtype == np.float64
+        and data.flags.c_contiguous
+        and data.flags.aligned
+    ):
+        result = _native.gpt2w_surface(
+            data, i0, i1, j0, j1, wy, wx, days, height, bool(seasonal), layout == _LEGACY
+        )
+    else:
+        # Cast only the four cells, even for a full single-precision grid.
+        cells = np.asarray(data[[i0, i0, i1, i1], [j0, j1, j0, j1]], dtype=float)
+        if layout == _LEGACY:
+            cells = _legacy_rows(cells)
+        result = _surface(cells, wy, wx, days, height, seasonal).tolist()
+    if not all(map(math.isfinite, result)) or result[0] <= 0 or result[1] <= 0:
         raise ValueError("invalid GPT2w result for this grid and station height")
-    return dict(zip(_FIELDS, result.tolist(), strict=True))
+    return dict(zip(_FIELDS, result, strict=True))
 
 
 __all__ = ["gpt2w", "load_gpt2w_grid"]

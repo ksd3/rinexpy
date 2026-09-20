@@ -566,20 +566,49 @@ struct CrinexChannelPy {
     }
 };
 
-// GPT2w cell evaluator. Returns a 7-element float64 ndarray
-// (pressure_hpa, temperature_k, e_hpa, a_h, a_w, T_lapse,
-// undulation_m).
+// Index the four corners without packing a separate buffer per station.
+nb::tuple gpt2w_surface_py(
+    nb::ndarray<const double, nb::ndim<3>, nb::c_contig, nb::device::cpu> grid,
+    std::size_t i0, std::size_t i1, std::size_t j0, std::size_t j1,
+    double wy, double wx, double days, double height, bool seasonal, bool legacy) {
+    const auto rows = grid.shape(0), cols = grid.shape(1), fields = grid.shape(2);
+    constexpr auto max_size = std::numeric_limits<std::ptrdiff_t>::max();
+    if ((fields != 42 && fields != 44) || i0 >= rows || i1 >= rows ||
+        j0 >= cols || j1 >= cols || rows > max_size / sizeof(double) / fields / cols ||
+        reinterpret_cast<std::uintptr_t>(grid.data()) % alignof(double)) {
+        throw std::invalid_argument("invalid GPT2w grid or corner indices");
+    }
+    if (!(0 <= wy && wy <= 1 && 0 <= wx && wx <= 1) ||
+        !std::isfinite(days) || !std::isfinite(height)) {
+        throw std::invalid_argument("invalid GPT2w weights, epoch or height");
+    }
+    const auto cell = [&](std::size_t i, std::size_t j) {
+        return grid.data() + (i * cols + j) * fields;
+    };
+    const double* cells[] = {cell(i0, j0), cell(i0, j1), cell(i1, j0), cell(i1, j1)};
+    double out[9];
+    rinexpy_native::gpt2w_surface(cells, wy, wx, days, height, seasonal, legacy, out);
+    return nb::make_tuple(out[0], out[1], out[2], out[3], out[4], out[5],
+                          out[6], out[7], out[8]);
+}
+
+// Keep the historical flat geoid-first input and seven-element output.
 nb::ndarray<nb::numpy, double, nb::ndim<1>, nb::device::cpu>
 gpt2w_eval_cell_py(
     nb::ndarray<const double, nb::ndim<1>, nb::c_contig, nb::device::cpu> cells,
     double w_lat, double w_lon, double doy, double altitude_m) {
-    if (cells.size() != 4 * 44) {
+    if (cells.size() != 4 * 44 ||
+        reinterpret_cast<std::uintptr_t>(cells.data()) % alignof(double)) {
         throw std::invalid_argument(
             "cells must be the flat 4 corners x 44 columns (176 floats)");
     }
+    const auto* data = cells.data();
+    const double* corners[] = {data, data + 44, data + 88, data + 132};
+    double values[9];
+    rinexpy_native::gpt2w_surface(
+        corners, w_lat, w_lon, doy - 1, altitude_m, true, true, values);
     double* out = new double[7];
-    rinexpy_native::gpt2w_eval_cell(
-        cells.data(), w_lat, w_lon, doy, altitude_m, out);
+    std::memcpy(out, values, sizeof(double) * 7);
     std::size_t shape[1] = { 7 };
     nb::capsule owner(out, [](void* p) noexcept {
         delete[] static_cast<double*>(p);
@@ -1168,13 +1197,21 @@ NB_MODULE(_ext, m) {
         "(3,) float64 ndarray.");
 
     m.def(
+        "gpt2w_surface", &gpt2w_surface_py, nb::arg("grid").noconvert(),
+        nb::arg("i0"), nb::arg("i1"), nb::arg("j0"), nb::arg("j1"),
+        nb::arg("wy"), nb::arg("wx"), nb::arg("days"), nb::arg("height"),
+        nb::arg("seasonal"), nb::arg("legacy") = false,
+        "Evaluate nine GPT2w fields for an ellipsoidal height in metres.\n"
+        "Supply days since MJD 51544.5 and the surrounding cell indices.");
+
+    m.def(
         "gpt2w_eval_cell",
         &gpt2w_eval_cell_py,
         nb::arg("cells"),
         nb::arg("w_lat"), nb::arg("w_lon"),
         nb::arg("doy"), nb::arg("altitude_m"),
-        "Evaluate GPT2w at one (lat, lon, doy) point. `cells` is the\n"
-        "flat 4-corner x 44-column buffer; returns 7-element output\n"
+        "Legacy geoid-first GPT2w, day of year and ellipsoidal height.\n"
+        "Takes a flat 4-corner x 44-column buffer and returns 7 fields\n"
         "(pressure, temperature, e, a_h, a_w, T_lapse, undulation).");
 
     m.def(
