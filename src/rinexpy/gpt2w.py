@@ -1,272 +1,262 @@
-"""GPT2w empirical surface-meteorology and VMF1 coefficient model.
+"""GPT2w surface meteorology and VMF1 coefficients.
 
-GPT2w (Boehm et al., 2014) provides global empirical surface pressure,
-temperature, water-vapor pressure, and the Vienna Mapping Function 1
-hydrostatic / wet ``a`` coefficients on a regular latitude/longitude
-grid. Each grid cell stores a mean plus four seasonal coefficients
-(cos/sin of annual + semi-annual) for each quantity, so the model
-can be evaluated at any day-of-year.
+Load an official ``gpt2_5w.grd`` (5°) or ``gpt2_1w.grd`` (1°) file from
+https://vmf.geo.tuwien.ac.at/codes/ once with :func:`load_gpt2w_grid`.
+The empirical model uses annual and semiannual harmonics of pressure,
+temperature, humidity and mapping coefficients. Grid heights refer to
+the geoid. Station heights refer to the ellipsoid.
 
-We do **not** ship the ~2 MB grid file. Download ``gpt2_5w.grd``
-(5x5 deg resolution) or ``gpt2_1wA.grd`` (1x1 deg) from the VMF Data Server:
-
-    https://vmf.geo.tuwien.ac.at/codes/
-
-Then load it once at startup with :func:`load_gpt2w_grid` and pass the
-returned dict to :func:`gpt2w` for each query.
-
-The output ``a_h`` / ``a_w`` coefficients feed the VMF1 mapping
-function (``rinexpy.geodesy.niell_mapping`` is a coarser substitute
-that doesn't need a grid).
+References include Böhm et al. (2015), doi:10.1007/s10291-014-0403-7,
+and TU Wien ``gpt2_1w.f`` and ``gpt2_5w.m``.
 """
 
 from __future__ import annotations
 
-from datetime import datetime
+import math
+import warnings
+from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
 
-from . import _native
+_STANDARD = "gpt2w"
+_LEGACY = "legacy"
+_J2000 = datetime(2000, 1, 1, 12)
+_FIELDS = (
+    "pressure_hpa",
+    "temperature_k",
+    "e_hpa",
+    "a_h",
+    "a_w",
+    "T_lapse",
+    "undulation_m",
+    "weighted_mean_temperature_k",
+    "water_vapor_decrease_factor",
+)
+
+
+def _layout(first: np.ndarray) -> str:
+    """Recognize older custom grids that put undulation and height first."""
+    if abs(first[0]) < 1000 and 0 < first[2] <= 2000 and 100 <= first[7] <= 500:
+        return _LEGACY
+    return _STANDARD
 
 
 def load_gpt2w_grid(path: Path | str) -> dict:
-    """Read a GPT2w ``.grd`` text file into an in-memory grid dict.
+    """Read a complete rectangular GPT2w grid.
 
-    Parameters
-    ----------
-    path:
-        Path to ``gpt2_5w.grd`` (5x5 deg) or ``gpt2_1wA.grd`` (1x1 deg).
-
-    Returns
-    -------
-    dict
-        ``{"resolution_deg": float, "lat": ndarray, "lon": ndarray,
-        "data": ndarray}`` where ``data`` has shape ``(n_lat, n_lon, 44)``
-        — the 44 columns are exactly the rows of the official format
-        (pressure mean + 4 coefs; temperature mean + 4 coefs; ... ).
-
-    Raises
-    ------
-    ValueError
-        If the file's first row doesn't have at least 23 numbers.
+    The result contains ``lat`` (north to south), ``lon`` (ascending),
+    ``resolution_deg``, ``layout`` and ``data``. The last dimension of
+    ``data`` retains the 42 raw fields after latitude and longitude.
+    The official ordering starts with pressure in Pa. Older custom grids
+    starting with undulation, reference height and pressure in hPa
+    remain readable. Duplicate or missing cells raise ValueError.
     """
-    path = Path(path).expanduser()
-    rows: list[list[float]] = []
-    with path.open() as f:
-        for line in f:
-            stripped = line.strip()
-            if not stripped or stripped.startswith("%"):
-                continue
-            parts = stripped.split()
-            try:
-                rows.append([float(x) for x in parts])
-            except ValueError:
-                continue
-    if not rows or len(rows[0]) < 23:
-        raise ValueError(f"{path}: not a recognisable GPT2w grid")
-
-    arr = np.asarray(rows)
-    # GPT2w convention: first 2 columns are lat (descending) and lon
-    # (ascending), then 42-44 numerical columns.
-    lats = np.unique(arr[:, 0])[::-1]
-    lons = np.unique(arr[:, 1])
-    res = float(np.abs(np.diff(lats)[0]))
-    n_lat = lats.size
-    n_lon = lons.size
-    data = np.zeros((n_lat, n_lon, arr.shape[1] - 2))
-    for row in arr:
-        i = int(np.argmin(np.abs(lats - row[0])))
-        j = int(np.argmin(np.abs(lons - row[1])))
-        data[i, j] = row[2:]
+    source = Path(path).expanduser()
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="loadtxt: input contained no data")
+        rows = np.loadtxt(source, comments="%", ndmin=2)
+    if not rows.size or rows.shape[1] not in (44, 46) or not np.isfinite(rows).all():
+        raise ValueError("GPT2w requires finite latitude, longitude and 42 data fields per cell")
+    layout = _layout(rows[0, 2:])
+    if layout == _STANDARD and rows.shape[1] != 44:
+        raise ValueError("official GPT2w rows require 44 columns including latitude and longitude")
+    lat, i = np.unique(rows[:, 0], return_inverse=True)
+    lon, j = np.unique(rows[:, 1], return_inverse=True)
+    if lat[0] < -90 or lat[-1] > 90 or lon[-1] - lon[0] >= 360:
+        raise ValueError("invalid GPT2w latitude or longitude coverage")
+    if lat.size * lon.size != len(rows):
+        raise ValueError("GPT2w requires a complete rectangular grid")
+    for axis in (lat, lon):
+        if axis.size > 1 and not np.allclose(np.diff(axis), axis[1] - axis[0], atol=1e-9, rtol=0):
+            raise ValueError("GPT2w requires regular grid spacing")
+    order = (lat.size - 1 - i) * lon.size + j
+    if not (np.bincount(order, minlength=len(rows)) == 1).all():
+        raise ValueError("duplicate GPT2w coordinates")
+    data = np.empty((lat.size * lon.size, 42))
+    data[order] = rows[:, 2:44]
     return {
-        "resolution_deg": res,
-        "lat": lats,
-        "lon": lons,
-        "data": data,
+        "resolution_deg": float(lat[1] - lat[0]) if lat.size > 1 else 0.0,
+        "lat": lat[::-1],
+        "lon": lon,
+        "data": data.reshape(lat.size, lon.size, 42),
+        "layout": layout,
     }
 
 
 def _seasonal(mean: float, a1: float, b1: float, a2: float, b2: float, doy: float) -> float:
-    """Combine GPT2w seasonal coefs into a single value at ``doy``.
+    """Evaluate one set of harmonics with day 1 as the phase origin."""
+    theta = (doy - 1) / 365.25 * math.tau
+    return (
+        mean
+        + a1 * math.cos(theta)
+        + b1 * math.sin(theta)
+        + a2 * math.cos(2 * theta)
+        + b2 * math.sin(2 * theta)
+    )
 
-    Used by the per-quantity expansions inside :func:`gpt2w`.
-    """
-    cosa = np.cos((doy - 1) / 365.25 * 2 * np.pi)
-    sina = np.sin((doy - 1) / 365.25 * 2 * np.pi)
-    cosb = np.cos((doy - 1) / 365.25 * 4 * np.pi)
-    sinb = np.sin((doy - 1) / 365.25 * 4 * np.pi)
-    return mean + a1 * cosa + b1 * sina + a2 * cosb + b2 * sinb
+
+def _elapsed_days(epoch: datetime | np.datetime64 | float) -> float:
+    if isinstance(epoch, datetime):
+        if epoch.tzinfo is not None:
+            epoch = epoch.astimezone(UTC).replace(tzinfo=None)
+        return (epoch - _J2000).total_seconds() / 86400.0
+    if isinstance(epoch, np.datetime64):
+        if np.isnat(epoch):
+            return math.nan
+        midnight = epoch.astype("datetime64[D]")
+        days = (midnight - np.datetime64("2000-01-01")) / np.timedelta64(1, "D")
+        return float(days - 0.5 + (epoch - midnight) / np.timedelta64(1, "D"))
+    return float(epoch) - 1.0
+
+
+def _bracket(axis: np.ndarray, coordinate: float, *, longitude: bool, polar: bool):
+    """Return two adjacent cell indices and the weight of the second."""
+    count = len(axis)
+    if count == 1:
+        return 0, 0, 0.0
+    first = float(axis[0])
+    step = float(axis[1]) - first
+    if not step or not math.isfinite(step):
+        raise ValueError("invalid GPT2w grid spacing")
+    wrap = longitude and math.isclose(abs(step) * count, 360.0)
+    if longitude and not wrap:
+        # Choose the representation closest to a regional grid.
+        center = 0.5 * (first + float(axis[-1]))
+        coordinate = center + (coordinate - center + 180.0) % 360.0 - 180.0
+    index = (coordinate - first) / step
+    if wrap:
+        index %= count
+        if index == count:  # a tiny negative index can round up in modulo
+            index = 0.0
+    else:
+        index = max(0.0, min(count - 1.0, index))
+    if polar:
+        nearest = math.floor(index + 0.5) % count
+        return nearest, nearest, 0.0
+    left = math.floor(index)
+    right = (left + 1) % count if wrap else min(left + 1, count - 1)
+    return left, right, index - left
+
+
+def _legacy_rows(cells: np.ndarray) -> np.ndarray:
+    """Convert geoid-first input to the official Pa, g/kg and per-km scales."""
+    rows = np.empty((4, 42))
+    rows[:, :5] = cells[:, 2:7] * 100
+    rows[:, 5:10] = cells[:, 7:12]
+    rows[:, 10:20] = cells[:, 12:22] * 1000
+    rows[:, 20:22] = cells[:, :2]
+    rows[:, 22:32] = cells[:, 32:42] * 1000
+    rows[:, 32:37] = cells[:, 27:32]
+    rows[:, 37:42] = cells[:, 22:27]
+    return rows
+
+
+def _surface(
+    rows: np.ndarray,
+    wy: float,
+    wx: float,
+    days: float,
+    height: float,
+    seasonal: bool,
+) -> np.ndarray:
+    """Reduce each cell to station height *before* spatial interpolation."""
+    theta = days / 365.25 * math.tau
+    if seasonal:
+        basis = np.array(
+            [1.0, math.cos(theta), math.sin(theta), math.cos(2 * theta), math.sin(2 * theta)]
+        )
+    else:
+        basis = np.array([1.0, 0.0, 0.0, 0.0, 0.0])
+    p, t, q, lapse = (rows[:, :20].reshape(4, 4, 5) @ basis).T
+    ah, aw, decrease, tm = (rows[:, 22:42].reshape(4, 4, 5) @ basis).T
+    undulation, grid_height = rows[:, 20], rows[:, 21]
+    q = q / 1000.0
+    lapse = lapse / 1000.0
+    dh = height - undulation - grid_height
+    # Pressure at the target height uses the cell's virtual temperature.
+    # The vapour pressure exponent follows Askne and Nordius (1987).
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore", under="ignore"):
+        temperature = t + lapse * dh
+        virtual = t * (1.0 + 0.6077 * q)
+        ratio = np.exp(-(9.80665 * 0.028965) / (8.3143 * virtual) * dh)
+        pressure = p * ratio / 100.0
+        vapor = q * p / (0.622 + 0.378 * q) / 100.0 * ratio ** (decrease + 1)
+        values = np.stack(
+            (
+                pressure,
+                temperature,
+                vapor,
+                ah / 1000,
+                aw / 1000,
+                lapse,
+                undulation,
+                tm,
+                decrease,
+            )
+        )
+        north = values[:, 0] * (1 - wx) + values[:, 1] * wx
+        south = values[:, 2] * (1 - wx) + values[:, 3] * wx
+        return north * (1 - wy) + south * wy
 
 
 def gpt2w(
     grid: dict,
     lat_deg: float,
     lon_deg: float,
-    epoch: datetime | float,
+    epoch: datetime | np.datetime64 | float,
     altitude_m: float = 0.0,
+    *,
+    seasonal: bool = True,
 ) -> dict:
-    """Evaluate GPT2w at ``(lat, lon, doy)``.
+    """Evaluate surface weather and VMF1 coefficients at a geodetic point.
 
-    Parameters
-    ----------
-    grid:
-        Output of :func:`load_gpt2w_grid`.
-    lat_deg:
-        Geodetic latitude in degrees.
-    lon_deg:
-        Longitude in degrees, ``[-180, 180]`` or ``[0, 360]``.
-    epoch:
-        ``datetime`` (used for day-of-year) or a float day-of-year.
-    altitude_m:
-        Receiver altitude in meters above sea level. Used for the
-        hydrostatic-pressure altitude correction.
+    ``grid`` comes from :func:`load_gpt2w_grid`. Supply latitude and
+    longitude in degrees and **ellipsoidal** station height in metres.
+    Longitude wraps on global grids. In the polar caps the nearest cell
+    supplies the model, as in TU Wien's reference implementation.
 
-    Returns
-    -------
-    dict
-        Keys: ``pressure_hpa``, ``temperature_k``, ``e_hpa`` (water
-        vapor partial pressure), ``a_h``, ``a_w`` (VMF1 mapping coefs),
-        ``T_lapse``, ``undulation_m`` (geoid - ellipsoid).
+    Prefer a datetime or numpy.datetime64 for ``epoch``. The seasonal
+    phase uses elapsed days since J2000 noon (MJD 51544.5), including the
+    fractional day. A timezone-aware value is converted to UTC. Naive
+    dates use the supplied time scale. Numeric day-of-year inputs retain
+    the legacy approximation with day 1 at phase zero. Set
+    ``seasonal=False`` for the mean field.
+
+    Returns pressure and water vapour pressure in hPa (``pressure_hpa``,
+    ``e_hpa``), ``temperature_k`` and ``weighted_mean_temperature_k`` in
+    kelvin, ``T_lapse`` in K/m, ``undulation_m`` in metres, dimensionless
+    ``a_h`` and ``a_w`` for VMF1 and ``water_vapor_decrease_factor``.
     """
-    if isinstance(epoch, datetime):
-        doy = epoch.timetuple().tm_yday
-    else:
-        doy = float(epoch)
-
-    lon = lon_deg % 360.0
-    lat = float(lat_deg)
-    lat_axis = grid["lat"]
-    lon_axis = grid["lon"]
-    data = grid["data"]
-    res = grid["resolution_deg"]
-
-    # Bilinear-interp indices.
-    i0 = int(np.clip(np.argmin(np.abs(lat_axis - lat)), 0, lat_axis.size - 1))
-    j0 = int(np.clip(np.argmin(np.abs(lon_axis - lon)), 0, lon_axis.size - 1))
-    # Use the four nearest grid cells.
-    i1 = min(i0 + 1, lat_axis.size - 1)
-    j1 = min(j0 + 1, lon_axis.size - 1)
-    if lat_axis[i0] < lat:
-        i0, i1 = max(0, i0 - 1), i0
-    if lon_axis[j0] > lon:
-        j0, j1 = max(0, j0 - 1), j0
-
-    # Bilinear weights.
-    w_lat = (
-        0.0
-        if lat_axis[i0] == lat_axis[i1]
-        else (lat - lat_axis[i0]) / (lat_axis[i1] - lat_axis[i0])
-    )
-    w_lon = (
-        0.0
-        if lon_axis[j0] == lon_axis[j1]
-        else (lon - lon_axis[j0]) / (lon_axis[j1] - lon_axis[j0])
-    )
-    _ = res  # kept for callers that want to inspect
-
-    if _native.have_gpt2w_eval():
-        # Pack the 4 corner cells into a flat 176-float buffer
-        # (4 corners x 44 columns each). Pad columns 42..43 with the
-        # neighbour's data if the grid has only 42 columns to satisfy
-        # the kernel's 44-column expectation.
-        cell_cols = data.shape[2]
-        if cell_cols >= 44:
-            buf = np.ascontiguousarray(
-                np.stack([
-                    data[i0, j0, :44], data[i0, j1, :44],
-                    data[i1, j0, :44], data[i1, j1, :44],
-                ]).ravel(),
-                dtype=float,
-            )
-        else:
-            # Pad with zeros so the layout matches; columns 42..43
-            # (water-vapour-decrease and friends) are read but only the
-            # ones the kernel uses are propagated to the output.
-            padded = np.zeros((4, 44), dtype=float)
-            padded[0, :cell_cols] = data[i0, j0]
-            padded[1, :cell_cols] = data[i0, j1]
-            padded[2, :cell_cols] = data[i1, j0]
-            padded[3, :cell_cols] = data[i1, j1]
-            buf = np.ascontiguousarray(padded.ravel(), dtype=float)
-        result = _native.gpt2w_eval_cell(
-            buf, w_lat, w_lon, doy, altitude_m,
-        )
-        return {
-            "pressure_hpa": float(result[0]),
-            "temperature_k": float(result[1]),
-            "e_hpa": float(result[2]),
-            "a_h": float(result[3]),
-            "a_w": float(result[4]),
-            "T_lapse": float(result[5]),
-            "undulation_m": float(result[6]),
-        }
-
-    def at(corner_i: int, corner_j: int) -> dict:
-        cell = data[corner_i, corner_j]
-        # Layout per the GPT2w grid file (5x5 deg, 44 numbers):
-        #  0    : undulation (m)
-        #  1    : reference altitude (m)
-        #  2- 6: P mean, a1, b1, a2, b2
-        #  7-11: T mean, a1, b1, a2, b2
-        # 12-16: q (specific humidity) mean, ...
-        # 17-21: dT (T lapse) mean, ...
-        # 22-26: Tm (mean temp) mean, ...
-        # 27-31: lambda (water vapor decrease factor) mean, ...
-        # 32-36: a_h mean, ...
-        # 37-41: a_w mean, ...
-        return {
-            "undu": cell[0],
-            "ref_h": cell[1],
-            "p": _seasonal(*cell[2:7], doy),
-            "t": _seasonal(*cell[7:12], doy),
-            "q": _seasonal(*cell[12:17], doy),
-            "dt": _seasonal(*cell[17:22], doy),
-            "tm": _seasonal(*cell[22:27], doy),
-            "lam": _seasonal(*cell[27:32], doy),
-            "a_h": _seasonal(*cell[32:37], doy),
-            "a_w": _seasonal(*cell[37:42], doy),
-        }
-
-    c00 = at(i0, j0)
-    c01 = at(i0, j1)
-    c10 = at(i1, j0)
-    c11 = at(i1, j1)
-
-    def interp(key: str) -> float:
-        v00, v01, v10, v11 = c00[key], c01[key], c10[key], c11[key]
-        v0 = v00 * (1 - w_lon) + v01 * w_lon
-        v1 = v10 * (1 - w_lon) + v11 * w_lon
-        return float(v0 * (1 - w_lat) + v1 * w_lat)
-
-    p0 = interp("p")
-    t0 = interp("t")
-    dt = interp("dt")
-    q = interp("q")
-    lam = interp("lam")
-    a_h = interp("a_h")
-    a_w = interp("a_w")
-    undu = interp("undu")
-    ref_h = interp("ref_h")
-
-    # Altitude reduction (Boehm 2007 §3): adjust pressure using lapse and
-    # virtual temperature at the reference altitude.
-    dh = altitude_m - ref_h
-    t_h = t0 + dt * dh
-    e0 = q * p0 / (0.622 + 0.378 * q)
-    p_h = p0 * (1 - 0.0000226 * dh) ** 5.225
-    # Approximate water vapor decrease.
-    e_h = e0 * (p_h / p0) ** (lam + 1.0)
-
-    return {
-        "pressure_hpa": float(p_h),
-        "temperature_k": float(t_h),
-        "e_hpa": float(e_h),
-        "a_h": float(a_h),
-        "a_w": float(a_w),
-        "T_lapse": float(dt),
-        "undulation_m": float(undu),
-    }
+    lat, lon, height = float(lat_deg), float(lon_deg), float(altitude_m)
+    days = _elapsed_days(epoch)
+    if not -90.0 <= lat <= 90.0 or not all(math.isfinite(v) for v in (lon, height, days)):
+        raise ValueError("GPT2w requires finite coordinates, dates and latitude in [-90, 90]")
+    lat_axis, lon_axis = grid["lat"], grid["lon"]
+    data = np.asarray(grid["data"], dtype=float)
+    if (
+        data.ndim != 3
+        or data.shape[:2] != (len(lat_axis), len(lon_axis))
+        or not data.size
+        or data.shape[2] not in (42, 44)
+    ):
+        raise ValueError("GPT2w cell dimensions do not match the coordinate axes")
+    layout = grid.get("layout")
+    if layout is None:
+        layout = _layout(data[0, 0])
+    if layout not in (_STANDARD, _LEGACY):
+        raise ValueError("unknown GPT2w grid layout")
+    half_step = abs(float(lat_axis[1]) - float(lat_axis[0])) / 2 if len(lat_axis) > 1 else 0.0
+    polar = abs(lat) >= 90.0 - half_step
+    i0, i1, wy = _bracket(lat_axis, lat, longitude=False, polar=polar)
+    j0, j1, wx = _bracket(lon_axis, lon, longitude=True, polar=polar)
+    cells = data[[i0, i0, i1, i1], [j0, j1, j0, j1]]
+    if layout == _LEGACY:
+        cells = _legacy_rows(cells)
+    result = _surface(cells, wy, wx, days, height, seasonal)
+    if not np.isfinite(result).all() or result[0] <= 0 or result[1] <= 0:
+        raise ValueError("invalid GPT2w result for this grid and station height")
+    return dict(zip(_FIELDS, result.tolist(), strict=True))
 
 
 __all__ = ["gpt2w", "load_gpt2w_grid"]

@@ -1,9 +1,4 @@
-"""Tests for the GPT2w grid loader and evaluator.
-
-The full grid file is ~2 MB and not shipped; we synthesise a tiny
-3x3-cell grid in the proper format and verify the parser, the
-seasonal expansion, and the bilinear interpolation.
-"""
+"""Compatibility checks for custom GPT2w grids with geoid height first."""
 
 from __future__ import annotations
 
