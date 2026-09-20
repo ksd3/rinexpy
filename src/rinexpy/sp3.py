@@ -15,7 +15,6 @@ from __future__ import annotations
 import logging
 from collections.abc import Iterable, Iterator
 from datetime import date, datetime, timedelta
-from itertools import pairwise
 from pathlib import Path
 from typing import IO
 
@@ -80,22 +79,32 @@ def _order_records(
     # A missing middle record must not move the remaining values to
     # the wrong satellites. Some abbreviated SP3-a samples omit whole
     # ranges of PRNs, and a truncated product can end partway through.
+    # Decode each distinct tag once. Integer comparison of the same four
+    # bytes avoids sorting fixed-width strings for every orbit sample.
+    codes, inverse = np.unique(rows["tag"].view("u4"), return_inverse=True)
+    labels = [code.decode("ascii") for code in codes.view("S4")]
+    nkind = 2 if has_velocity or any(code.startswith("V") for code in labels) else 1
+    stride = n_sv * nkind
     index = {sv: j for j, sv in enumerate(svs)}
-    has_velocity = has_velocity or any(tag.startswith(b"V") for tag in rows["tag"])
-    ordered = np.zeros((n_time, n_sv, 2 if has_velocity else 1), dtype=rows.dtype)
+    slots = np.empty(len(labels), dtype=np.intp)
+    for i, tag in enumerate(labels):
+        sv = tag[1:].replace(" ", "")
+        if sv not in index:
+            raise ValueError(f"SP3 record for undeclared satellite {sv!r}")
+        slots[i] = nkind * index[sv] + int(tag[0] == "V")
+
+    epoch = np.repeat(np.arange(n_time), np.diff(offsets))
+    dest = epoch * stride + slots[inverse]
+    ordered_indices = np.sort(dest)
+    duplicates = np.flatnonzero(ordered_indices[1:] == ordered_indices[:-1])
+    if duplicates.size:
+        bad = ordered_indices[duplicates[0]]
+        tag = labels[inverse[np.argmax(dest == bad)]]
+        raise ValueError(f"duplicate SP3 record {tag!r} at epoch {bad // stride}")
+
+    ordered = np.zeros((n_time, n_sv, nkind), dtype=rows.dtype)
     ordered["fields"].fill(b"nan")
-    for t, (start, stop) in enumerate(pairwise(offsets)):
-        seen: set[tuple[int, int]] = set()
-        for i in range(start, stop):
-            tag = rows["tag"][i].decode("ascii")
-            sv = tag[1:].replace(" ", "")
-            if sv not in index:
-                raise ValueError(f"SP3 record for undeclared satellite {sv!r}")
-            j, k = index[sv], int(tag[0] == "V")
-            if (j, k) in seen:
-                raise ValueError(f"duplicate SP3 record {tag!r} at epoch {t}")
-            seen.add((j, k))
-            ordered[t, j, k] = rows[i]
+    ordered.reshape(-1)[dest] = rows
     return ordered
 
 

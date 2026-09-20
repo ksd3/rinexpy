@@ -284,3 +284,30 @@ def test_time_scan_rejects_bad_signature_empty_and_malformed_labels():
         sp3time(StringIO("#dP2010 10 10\nEOF\n"))
     with pytest.raises(ValueError, match="SP3 time"):
         sp3time(StringIO("#dP2010 10 10\n*  2010 10 10  0  0 61.12345678\n"))
+
+
+def test_sparse_epoch_positions_velocities_and_flags_share_identifiers():
+    def row(tag, value, suffix=""):
+        return tag + f"{value:14.6f}" * 4 + suffix + "\n"
+
+    # The header declares positions only, but includes selected velocities.
+    source = (
+        "#cP2024  1  1  0  0  0.00000000       3 ORBIT IGS20 FIT TEST\n"
+        "## 2295  86400.00000000   900.00000000 60310 0.0000000000000\n"
+        "+    2   R05G05\n"
+        "*  2024  1  1  0  0  0.00000000\n"
+        + row("VG05", 3)
+        + row("PR05", 4)
+        + "*  2024  1  1  0 15  0.00000000\n"
+        + "*  2024  1  1  0 30  0.00000000\n"
+        + row("PG05", 1, " " * 14 + "EP  MP")
+        + row("VR05", 2)
+    )
+    ds = load_sp3(StringIO(source), include_flags=True)
+    np.testing.assert_array_equal(ds.clock, [[4, np.nan], [np.nan, np.nan], [np.nan, 1]])
+    np.testing.assert_array_equal(ds.dclock, [[np.nan, 3], [np.nan, np.nan], [2, np.nan]])
+    np.testing.assert_array_equal(
+        ds.orbit_predicted, [[False, False], [False, False], [False, True]]
+    )
+    with pytest.raises(ValueError, match="duplicate SP3 record 'VR05' at epoch 2"):
+        load_sp3(StringIO(source + row("VR05", 5)))
