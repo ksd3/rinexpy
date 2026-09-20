@@ -676,3 +676,46 @@ def test_selecting_expanded_spectrum_requires_station():
     obs, sp3, clk, _ = _synth_session(n_epochs=8)
     with pytest.raises(ValueError, match="requires ocean_loading"):
         ppp_solve(obs, sp3, clk, ocean_constituents=342)
+
+
+@pytest.mark.parametrize("ocean", [True, False])
+def test_pole_displacements_follow_system_time_and_keep_separate_traces(ocean):
+    import xarray as xr
+
+    import rinexpy as rp
+    from rinexpy.multifreq import LAMBDA_L1, LAMBDA_L2
+
+    from .test_polar_motion import _pole_file
+
+    obs, sp3, clk, truth = _synth_session(n_epochs=30)
+    clean = ppp_solve(obs, sp3, clk)
+    utc = obs.time.values - np.timedelta64(18, "s")
+    eop = xr.Dataset(
+        {"x": ("time", [0.4, 0.2]), "y": ("time", [0.35, 0.58])},
+        coords={"time": utc[[0, -1]]},
+    )
+    grid = rp.load_ocean_pole_grid(_pole_file()) if ocean else None
+    solid = rp.pole_tide_displacement(truth, eop, utc, convention="2018")
+    marker = truth + solid
+    if ocean:
+        loading = rp.ocean_pole_tide_displacement(truth, eop, utc, grid=grid, convention="2018")
+        marker += loading
+    targets = rp.interpolate_sp3(sp3, obs.time.values).position.values
+    delta = np.linalg.norm(targets - marker[:, None], axis=-1)
+    delta -= np.linalg.norm(targets - truth, axis=-1)
+    for key, scale in (("C1C", 1), ("C2W", 1), ("L1C", LAMBDA_L1), ("L2W", LAMBDA_L2)):
+        obs[key].values[:] += delta / scale
+    corrected = ppp_solve(obs, sp3, clk, pole_eop=eop, ocean_pole_grid=grid)
+    np.testing.assert_allclose(corrected["position"], clean["position"], atol=1e-5, rtol=0)
+    for k, row in enumerate(corrected["trace"]):
+        np.testing.assert_allclose(row["pole_tide_ecef_m"], solid[k], rtol=0, atol=1e-11)
+        assert ("ocean_pole_ecef_m" in row) == ocean
+        if ocean:
+            np.testing.assert_allclose(row["ocean_pole_ecef_m"], loading[k], rtol=0, atol=1e-11)
+        assert "ocean_tide_ecef_m" not in row and "solid_tide_ecef_m" not in row
+
+    if ocean:
+        with pytest.raises(ValueError, match="requires pole_eop"):
+            ppp_solve(obs, sp3, clk, ocean_pole_grid=grid)
+    with pytest.raises(ValueError, match="requires Earth orientation in UTC"):
+        ppp_solve(obs, sp3, clk, pole_eop=eop.assign_attrs(time_system="GPS"))
