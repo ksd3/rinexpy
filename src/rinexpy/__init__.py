@@ -77,6 +77,7 @@ from .ionex import (
     pierce_point_ecef,
     slant_tec,
 )
+from .ionex_bias import read_ionex_dcb
 from .ionosphere import roti
 from .keplerian import keplerian2ecef
 from .lambda_ar import lambda_resolve
@@ -177,6 +178,7 @@ __all__ = [
     "ppp_solve",
     "read_blq",
     "read_bsx",
+    "read_ionex_dcb",
     "receiver_antenna",
     "receiver_offset_enu",
     "reflector_heights",
