@@ -209,6 +209,7 @@
 77. **Read SP3 timestamps without building an orbit grid.** `rp.gettime` now recognizes lettered SP3 versions and `rp.sp3time` reads the epoch markers in file order. Both preserve nanosecond precision. A CODE mixed-system orbit took 1.07 ms to scan versus 19.6 ms to load fully, or 13.7 versus 37.1 ms for gzip. The scan matched 25 orbit products and fixtures.
 78. **Decode sparse SP3 satellite IDs once.** A missing or re-ordered orbit row need not force a Python loop over every sample. Removing one satellite per epoch and reversing the other records on CODE MGX took 24.81 ms to parse, down from 53.08 ms. The test checked every retained flag and all 289 missing cells. Peak traced memory rose from 6.15 to 6.69 MB. Already ordered inputs were essentially unchanged.
 79. **Evaluate weather and delay parameters at one station in a single pass.** The native GPT2w lookup reads the four surrounding grid cells, reuses the seasonal terms and applies the height reduction. On a one-degree grid it took 2.32 µs versus 22.22 µs for corrected NumPy. All 3,021 comparisons against TU Wien retained the same accuracy.
+80. **Filter SP3 orbits before numeric conversion.** The `use` and `tlim` options now reduce the work done by `load`, `load_sp3` and `stitch_sp3`. Reading a GPS hour of a mixed CODE product fell from 20.86 to 3.95 ms for plain text and from 38.44 to 21.20 ms for gzip. Tests compared 108 selections with filtering the full dataset. Unselected numeric fields are skipped, so load the full file when checking every value.
 
 ## Correctness and interoperability
 

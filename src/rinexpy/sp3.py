@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Iterable, Iterator
 from datetime import date, datetime, timedelta
+from itertools import chain
 from pathlib import Path
 from typing import IO
 
@@ -22,7 +23,8 @@ import numpy as np
 import xarray as xr
 
 from ._io import opener
-from ._types import FileLike
+from ._time import normalize_tlim, observation_bounds
+from ._types import FileLike, SystemSelection, TimeLimit
 from ._version import _SP3_PREFIXES, first_nonblank_line
 from .netcdf import check_destination, write_dataset
 
@@ -44,17 +46,27 @@ _TICKS_PER_SECOND = 100_000_000  # SP3 F11.8 timestamps
 _MISSING_CLOCK = 999999.999999
 
 
-def _orbit_records(stream: Iterable[str], times: list[int], offsets: list[int]) -> Iterator[str]:
+def _orbit_records(
+    stream: Iterable[str],
+    times: list[int],
+    offsets: list[int],
+    bounds: tuple[int, int] | None,
+) -> Iterator[str]:
     """Yield P/V records, tracking the start of each epoch in the packed array."""
     count = 0
+    selected = False
     for line in stream:
         head = line[0]
         if head in ("P", "V"):
-            count += 1
-            yield line
+            if selected:
+                count += 1
+                yield line
         elif head == "*":
-            times.append(_parse_sp3_ns(line))
-            offsets.append(count)
+            stamp = _parse_sp3_ns(line)
+            selected = bounds is None or bounds[0] <= stamp <= bounds[1]
+            if selected:
+                times.append(stamp)
+                offsets.append(count)
         elif line.startswith("EOF"):
             break
         elif not line.startswith(("EP", "EV", "   *")) and line.strip():
@@ -195,6 +207,8 @@ def load_sp3(
     overwrite: bool = False,
     mask_missing: bool = False,
     include_flags: bool = False,
+    use: SystemSelection = None,
+    tlim: TimeLimit = None,
 ) -> xr.Dataset:
     """Read an SP3-a/b/c/d file into an ``xarray.Dataset``.
 
@@ -217,6 +231,13 @@ def load_sp3(
         ``orbit_maneuver`` and ``orbit_predicted`` arrays of shape
         ``(time, sv)``. True marks an explicit flag on the P record.
         False includes blank flags and missing records.
+    use:
+        Constellation letters to keep. SP3-a numeric identifiers count as GPS.
+    tlim:
+        Inclusive bounds in the product's native time system. Selection
+        preserves the epoch order and the original header values of
+        ``t0`` and ``Nepoch``. Numeric fields outside the selection are
+        not decoded or validated.
 
     Returns
     -------
@@ -237,6 +258,7 @@ def load_sp3(
         block is missing, the file is otherwise badly malformed, or the
         NetCDF output already exists and ``overwrite=False``.
     """
+    bounds = observation_bounds(normalize_tlim(tlim), resolution_ps=1000)
     if isinstance(fn, (str, Path)):
         fn = Path(fn).expanduser()
 
@@ -289,14 +311,19 @@ def load_sp3(
 
         # The header count can be wrong (igs19362.sp3c declares 2 epochs
         # but contains 96). Grow one packed array from the actual records.
-        times = [_parse_sp3_ns(line)]
-        offsets = [0]
+        times: list[int] = []
+        offsets: list[int] = []
         record = _FLAGGED_RECORD if include_flags else _RECORD
-        rows = np.fromiter(_orbit_records(f, times, offsets), dtype=f"S{record.itemsize}").view(
-            record
-        )
+        rows = np.fromiter(
+            _orbit_records(chain((line,), f), times, offsets, bounds), dtype=f"S{record.itemsize}"
+        ).view(record)
 
     rows = _order_records(rows, offsets, svs, has_velocity)
+    labels = np.asarray(svs)
+    if use:
+        systems = set(use)
+        selected = [(sv.isdigit() and "G" in systems) or sv[:1] in systems for sv in svs]
+        rows, labels = rows[:, selected], labels[selected]
     position, clock, velocity, dclock = _decode_orbits(rows)
     if mask_missing:
         # A single zero coordinate is valid, for example at an equator
@@ -309,7 +336,7 @@ def load_sp3(
     ds = xr.Dataset(
         coords={
             "time": np.asarray(times, dtype="datetime64[ns]"),
-            "sv": svs,
+            "sv": labels,
             "ECEF": ["x", "y", "z"],
         },
         data_vars={
@@ -581,7 +608,11 @@ def write_sp3(ds: xr.Dataset, outpath: Path | str, *, version: str = "c") -> Pat
 
 
 def stitch_sp3(
-    *paths: FileLike, mask_missing: bool = False, include_flags: bool = False
+    *paths: FileLike,
+    mask_missing: bool = False,
+    include_flags: bool = False,
+    use: SystemSelection = None,
+    tlim: TimeLimit = None,
 ) -> xr.Dataset:
     """Load and concatenate consecutive daily SP3 files along time.
 
@@ -595,8 +626,9 @@ def stitch_sp3(
     ----------
     *paths:
         One or more SP3 files, in order of precedence for overlaps.
-    mask_missing, include_flags:
-        Forwarded to :func:`load_sp3` for each product.
+    mask_missing, include_flags, use, tlim:
+        Forwarded to :func:`load_sp3` for each product. The stitched
+        ``t0`` is the first retained epoch or NaT for an empty window.
 
     Returns
     -------
@@ -612,7 +644,10 @@ def stitch_sp3(
     """
     if not paths:
         raise ValueError("stitch_sp3 needs at least one path")
-    parts = [load_sp3(p, mask_missing=mask_missing, include_flags=include_flags) for p in paths]
+    parts = [
+        load_sp3(p, mask_missing=mask_missing, include_flags=include_flags, use=use, tlim=tlim)
+        for p in paths
+    ]
     for key in ("time_system", "coord_sys"):
         labels = {part.attrs.get(key, "").strip() for part in parts} - {""}
         if len(labels) > 1:
@@ -655,7 +690,7 @@ def stitch_sp3(
                         values[dest, missing] = values[i, missing]
         combined = combined.isel(time=first)
 
-    combined["t0"] = combined.time.values[0]
+    combined["t0"] = combined.time.values[0] if times.size else np.datetime64("NaT", "ns")
     combined.attrs["Nepoch"] = combined.sizes["time"]
     return combined
 

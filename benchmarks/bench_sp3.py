@@ -82,6 +82,7 @@ def main() -> None:
     parser.add_argument("inputs", nargs="+", type=Path)
     parser.add_argument("--repeat", type=int, default=10)
     parser.add_argument("--sparse", action="store_true", help="Also omit and reorder P records")
+    parser.add_argument("--window", action="store_true", help="Also read the first hour of GPS")
     args = parser.parse_args()
     if args.repeat < 1:
         parser.error("--repeat must be positive")
@@ -91,6 +92,20 @@ def main() -> None:
         full = _measure("full", path, load_sp3, args.repeat)
         np.testing.assert_array_equal(times, full.time.values)
         print(f"  checked {times.size:,} timestamps for {full.sv.size} satellites")
+        if args.window:
+            start = times[0]
+            end = start + np.timedelta64(1, "h")
+            one = _measure(
+                "GPS hour",
+                path,
+                load_sp3,
+                args.repeat,
+                use="G",
+                tlim=(start, end - np.timedelta64(1, "ns")),
+            )
+            gps = [str(sv).isdigit() or str(sv).startswith("G") for sv in full.sv.values]
+            expected = full.isel(time=(times >= start) & (times < end), sv=gps)
+            xr.testing.assert_identical(one, expected)
         if args.sparse:
             with tempfile.TemporaryDirectory() as tmp:
                 plain, sparse = Path(tmp) / "plain.sp3", Path(tmp) / "sparse.sp3"

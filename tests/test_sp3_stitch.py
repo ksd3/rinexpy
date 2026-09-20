@@ -84,3 +84,17 @@ def test_stitch_rejects_incompatible_products(tmp_path, key, value):
     other_path = write_sp3(other, tmp_path / "other.sp3")
     with pytest.raises(ValueError, match=key):
         stitch_sp3(path, other_path)
+
+
+def test_stitch_selected_and_empty_windows():
+    path = "tests/data/igs19362.sp3c"
+    all_epochs = rp.load_sp3(path)
+    day = all_epochs.time.values
+    ds = stitch_sp3(path, path, tlim=(day[8], day[9]), use="G")
+    assert ds.attrs["Nepoch"] == 2
+    np.testing.assert_array_equal(ds.position, all_epochs.position[8:10])
+    assert ds.t0.values == day[8]
+    empty = stitch_sp3(path, path, tlim=("2099-01-01",) * 2)
+    assert empty.attrs["Nepoch"] == 0
+    assert np.isnat(empty.t0.values)
+    assert empty.position.shape == (0, all_epochs.sv.size, 3)

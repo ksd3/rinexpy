@@ -22,7 +22,7 @@ from .headers import rinexinfo
 from .nav2 import rinexnav2
 from .nav3 import rinexnav3
 from .nav4 import rinexnav4
-from .netcdf import check_destination, read_selected, select_product, write_dataset
+from .netcdf import check_destination, read_selected, write_dataset
 from .obs2 import rinexobs2
 from .obs3 import rinexobs3
 from .sp3 import load_sp3, sp3time
@@ -140,7 +140,7 @@ def load(
         elif rinex_type == "clk":
             data = load_clk(rinexfn, use=use, tlim=tlim)
         elif rinex_type == "sp3":
-            data = select_product(load_sp3(rinexfn), "sp3", use=_normalize_use(use), tlim=tlim)
+            data = load_sp3(rinexfn, use=_normalize_use(use), tlim=tlim)
             if outfn is not None:
                 write_dataset(data, outfn, group=None, overwrite=overwrite)
             return data

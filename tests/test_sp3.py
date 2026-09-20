@@ -311,3 +311,49 @@ def test_sparse_epoch_positions_velocities_and_flags_share_identifiers():
     )
     with pytest.raises(ValueError, match="duplicate SP3 record 'VR05' at epoch 2"):
         load_sp3(StringIO(source + row("VR05", 5)))
+
+
+def test_sp3_filters_preserve_file_axes_header_and_flags_before_conversion():
+    def epoch(second, g, r):
+        return (
+            f"*  2024  1  1  0  0 {second:11.8f}\n"
+            + "PR03"
+            + f"{r:>14}" * 4
+            + "\n"
+            + "PG03"
+            + f"{g:>14}" * 4
+            + " " * 14
+            + "EP  MP\n"
+        )
+
+    source = (
+        "#dP2024  1  1  0  0  0.00000000       3 ORBIT IGS20 FIT TEST\n"
+        "## 2295  86400.00000000   900.00000000 60310 0.0000000000000\n"
+        "+    2   G03R03\n"
+        + epoch(0, "excluded", 0)
+        + epoch(0.00000002, 2, "excluded")
+        + epoch(0.00000001, 1, "excluded")
+    )
+    bounds = ("2023-12-31T19:00:00.000000000001-05:00", "2024-01-01T00:00:00.000000020000Z")
+    ds = load_sp3(StringIO(source), use={"G"}, tlim=bounds, include_flags=True)
+    np.testing.assert_array_equal(ds.clock, [[2], [1]])
+    np.testing.assert_array_equal(ds.sv, ["G03"])
+    assert ds.orbit_predicted.all()
+    assert ds.attrs["Nepoch"] == 3
+    assert ds.t0.values == np.datetime64("2024-01-01")
+    with pytest.raises(ValueError, match="float"):
+        load_sp3(StringIO(source))
+    with pytest.raises(ValueError, match="stop time"):
+        load_sp3(StringIO(source), tlim=bounds[::-1])
+
+
+def test_sp3a_numeric_gps_ids_and_empty_filters():
+    path = fixture("example2.sp3a")
+    full = load_sp3(path, include_flags=True)
+    xr.testing.assert_identical(load_sp3(path, use="G", include_flags=True), full)
+    xr.testing.assert_identical(
+        load_sp3(path, use="ER", include_flags=True), full.isel(sv=slice(0))
+    )
+    xr.testing.assert_identical(
+        load_sp3(path, tlim=("2099-01-01",) * 2, include_flags=True), full.isel(time=slice(0))
+    )
