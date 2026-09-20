@@ -34,6 +34,7 @@ from datetime import UTC, datetime
 import numpy as np
 from numpy.typing import ArrayLike
 
+from ._pole import pole_tide_displacement
 from .gpstime import _datetime_ns, leap_seconds_at, utc_to_gpst
 
 #: Gravitational parameters (m^3 / s^2) and Earth radius (m), WGS-84-ish.
@@ -603,77 +604,6 @@ def solid_earth_tides(
             body = np.broadcast_to(body, result.shape)
         result += _body_tide(station, body, mass_ratio)
     return result
-
-
-def pole_tide_displacement(
-    station_ecef: np.ndarray,
-    eop,
-    epoch,
-) -> np.ndarray:
-    """Solid-earth pole tide displacement (IERS 2010 section 7.1.4).
-
-    The pole tide is the elastic crustal response to the centrifugal
-    bulge that wobbles with the Earth's polar motion. The displacement
-    at the station is
-
-        delta_radial = -33 mm * sin(2*phi) * (m1*cos(lon) + m2*sin(lon))
-        delta_north  = -9  mm * cos(2*phi) * (m1*cos(lon) + m2*sin(lon))
-        delta_east   = +9  mm *  cos(phi)  * (m1*sin(lon) - m2*cos(lon))
-
-    where ``m1 = x_p - x_mean`` and ``m2 = -(y_p - y_mean)`` are the
-    polar-motion deviations from the long-term mean pole position (in
-    arcseconds), ``x_p`` / ``y_p`` come from the EOP series, and
-    ``x_mean`` / ``y_mean`` follow the IERS 2010 linear-drift mean-pole
-    model. Peak amplitude ~5 mm at mid-latitudes; required for sub-cm
-    PPP.
-
-    Parameters
-    ----------
-    station_ecef:
-        ``(3,)`` ECEF station position in meters.
-    eop:
-        EOP dataset from :func:`rinexpy.eop.load_eop`.
-    epoch:
-        Observation epoch.
-
-    Returns
-    -------
-    ndarray
-        ``(3,)`` ECEF displacement in meters.
-    """
-    from .eop import interp_eop
-    from .geodesy import ecef_to_lla, enu_to_ecef
-    station = np.asarray(station_ecef, dtype=float)
-    lat_deg, lon_deg, _ = ecef_to_lla(*station)
-    phi = math.radians(lat_deg)
-    lam = math.radians(lon_deg)
-    e = interp_eop(eop, epoch)
-    # Linear-drift mean-pole model (IERS 2010 section 7.1.4, table 7.7).
-    # t in years from 2000.0; for epochs before 2010 the pre-2010
-    # coefficients apply, after 2010 the post-2010 set.
-    if isinstance(epoch, np.datetime64):
-        epoch_py = epoch.astype("datetime64[us]").tolist()
-    else:
-        epoch_py = epoch
-    t_years = (epoch_py.year + epoch_py.month / 12.0) - 2000.0
-    if t_years < 10.0:
-        x_mean = 0.055 + 1.677e-3 * t_years
-        y_mean = 0.3205 + 3.460e-3 * t_years
-    else:
-        x_mean = 0.0230 + 7.6e-3 * t_years
-        y_mean = 0.3543 - 0.6e-3 * t_years
-    m1 = e["x"] - x_mean    # arcseconds
-    m2 = -(e["y"] - y_mean)
-    s2p = math.sin(2.0 * phi)
-    c2p = math.cos(2.0 * phi)
-    cp = math.cos(phi)
-    sl = math.sin(lam)
-    cl = math.cos(lam)
-    d_up = -33e-3 * s2p * (m1 * cl + m2 * sl)
-    d_north = -9e-3 * c2p * (m1 * cl + m2 * sl)
-    d_east = 9e-3 * cp * (m1 * sl - m2 * cl)
-    enu = np.array([d_east, d_north, d_up])
-    return enu_to_ecef(enu, station) - station
 
 
 def ocean_pole_tide_displacement(
