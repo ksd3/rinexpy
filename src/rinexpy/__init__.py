@@ -99,7 +99,12 @@ from .sinex import load_sinex, sinex_position
 from .sp3 import load_sp3, sp3time, stitch_sp3, write_sp3
 from .spp import gps_transmit_states, spp_from_rinex
 from .streaming import iter_obs3_epochs, iter_obs_chunks
-from .tides import pole_tide_displacement, solid_earth_tides
+from .tides import (
+    load_ocean_pole_grid,
+    ocean_pole_tide_displacement,
+    pole_tide_displacement,
+    solid_earth_tides,
+)
 from .tro import load_tro
 from .writer import to_rinex_obs
 
@@ -147,6 +152,7 @@ __all__ = [
     "load_ionex",
     "load_met",
     "load_nav4",
+    "load_ocean_pole_grid",
     "load_receiver_clocks",
     "load_sinex",
     "load_sp3",
@@ -160,6 +166,7 @@ __all__ = [
     "obsheader3",
     "obstime2",
     "obstime3",
+    "ocean_pole_tide_displacement",
     "ocean_tide_loading_displacement",
     "ocean_tide_loading_ecef",
     "opener",
