@@ -2,6 +2,7 @@
 
     uv run python benchmarks/check_ppp_network.py --download --week
     uv run python benchmarks/check_ppp_network.py --week --no-phase-screen
+    uv run python benchmarks/check_ppp_network.py --week --pole-eop eopc04.1962-now
     uv run python benchmarks/check_ppp_network.py --day 203 --site YELL --compare-screen
 
 Default day 200 (July 19, 2018). Use --week for July 16-22 at twelve sites.
@@ -36,6 +37,7 @@ def _check(
     args: argparse.Namespace,
     day: int,
     calibrations: list[dict],
+    pole_models: dict,
 ) -> list[tuple[float, int, list[float], int, int, float]]:
     def file(name: str) -> Path:
         return product(args.folder, name, args.download)
@@ -77,6 +79,7 @@ def _check(
             satellite_antennas=calibrations,
             slip_masks=masks,
             max_phase_residual_m=None if args.no_phase_screen else 0.25,
+            **pole_models,
         )
 
         samples = []
@@ -124,17 +127,29 @@ def main() -> None:
     parser.add_argument(
         "--no-phase-screen", action="store_true", help="disable the phase innovation check"
     )
+    parser.add_argument("--pole-eop", type=Path, help="Station pole tide using IERS C04 data")
+    parser.add_argument("--ocean-pole-grid", type=Path, help="Desai grid of ocean pole coefficients")
+    parser.add_argument("--pole-convention", choices=["2010", "2018"], default="2018")
     parser.add_argument("--repeat", type=int, default=1)
     args = parser.parse_args()
     if args.repeat < 1:
         parser.error("--repeat must be positive")
     if args.site and len(set(args.site)) != len(args.site):
         parser.error("use each station only once")
+    if args.ocean_pole_grid and not args.pole_eop:
+        parser.error("--ocean-pole-grid requires --pole-eop")
+    pole_models = {}
+    if args.pole_eop:
+        pole_models["pole_eop"] = rp.load_eop(args.pole_eop)
+        pole_models["pole_convention"] = args.pole_convention
+        if args.ocean_pole_grid:
+            pole_models["ocean_pole_grid"] = rp.load_ocean_pole_grid(args.ocean_pole_grid)
+        print(f"Pole model {args.pole_convention}, ocean pole load {bool(args.ocean_pole_grid)}")
     calibrations = rp.load_antex(product(args.folder, "igs14.atx", args.download))
     print("Day  Site  Updates    Code   Phase     3D mm  Solve s")
     rows = []
     for day in DAYS if args.week else (args.day,):
-        rows.extend(_check(args, day, calibrations))
+        rows.extend(_check(args, day, calibrations, pole_models))
     errors, counts, ztd, flagged, restarted, elapsed = zip(*rows, strict=True)
     print(
         f"{len(rows)} station-days, {sum(counts)} updates, {sum(flagged)} rejected code links, "

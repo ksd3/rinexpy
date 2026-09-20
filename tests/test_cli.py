@@ -172,6 +172,7 @@ def test_ppp_on_archive_of_matched_products(tmp_path, capsys, caplog):
     from rinexpy.netcdf import write_dataset
 
     from .test_otl import SAMPLE_BLQ
+    from .test_polar_motion import _pole_file
     from .test_ppp_driver import _synth_session
 
     obs, orbit, clk, truth = _synth_session(n_epochs=24)
@@ -198,6 +199,17 @@ def test_ppp_on_archive_of_matched_products(tmp_path, capsys, caplog):
     assert "missing BLQ station ALIC" in caplog.text
     assert main([*args, "--ocean-constituents", "342"]) == 1
     assert "requires --blq" in caplog.text
+    eop = tmp_path / "eop.txt"
+    grid = tmp_path / "pole.txt"
+    grid.write_text(_pole_file().read())
+    suffix = " 0.15 0.39 0.1 0.0001 0.002 0.001 0 0 0 0 0 0"
+    eop.write_text(
+        f"2023 12 31 60309{suffix}\n2024 1 1 60310{suffix}\n2024 1 2 60311{suffix}\n"
+    )
+    assert main([*args, "--ocean-pole-grid", str(grid)]) == 1
+    assert "requires --pole-eop" in caplog.text
+    assert main([*args, "--pole-eop", str(eop), "--ocean-pole-grid", str(grid)]) == 0
+    assert "IERS 2018 pole tide and ocean pole load" in capsys.readouterr().out
 
 
 def test_rtk_reports_float_fixed_and_failure(capsys, caplog):

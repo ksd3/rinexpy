@@ -172,6 +172,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--ocean-constituents", type=int, choices=(11, 342),
         help="Use 11 direct tides (default) or 342 with the ocean extra",
     )
+    p_ppp.add_argument("--pole-eop", help="Apply solid pole tide from an IERS C04 file")
+    p_ppp.add_argument("--ocean-pole-grid", help="Add Desai ocean pole loading using --pole-eop")
+    p_ppp.add_argument("--pole-convention", choices=("2010", "2018"), default="2018")
     p_ppp.add_argument("--wind-up", action="store_true", help="Correct carrier phase wind-up")
     p_ppp.add_argument("--estimate-zwd", action="store_true", help="Estimate zenith wet delay")
     p_ppp.add_argument("--antex", help="ANTEX calibrations for the receiver antenna")
@@ -384,10 +387,12 @@ def _cmd_ppp(ns: argparse.Namespace) -> int:
 
     from .antex import load_antex, receiver_antenna
     from .clk import load_clk
+    from .eop import load_eop
     from .netcdf import open_product
     from .ppp import ppp_solve
     from .qc import detect_slips
     from .sp3 import load_sp3
+    from .tides import load_ocean_pole_grid
 
     if ns.n_epochs is not None and ns.n_epochs < 1:
         raise ValueError("--n-epochs must be positive")
@@ -401,6 +406,8 @@ def _cmd_ppp(ns: argparse.Namespace) -> int:
             raise ValueError(f"missing BLQ station {site} in {path}")
     elif ns.ocean_constituents is not None:
         raise ValueError("--ocean-constituents requires --blq FILE SITE")
+    if ns.ocean_pole_grid and not ns.pole_eop:
+        raise ValueError("--ocean-pole-grid requires --pole-eop")
     if ns.satellite_antenna and not ns.antex:
         raise ValueError("--satellite-antenna requires --antex")
     if ns.max_gf_step_m is not None and not ns.adaptive_slips:
@@ -444,12 +451,18 @@ def _cmd_ppp(ns: argparse.Namespace) -> int:
             apply_solid_tides=ns.solid_tides,
             ocean_loading=ocean,
             ocean_constituents=ns.ocean_constituents or 11,
+            pole_eop=load_eop(ns.pole_eop) if ns.pole_eop else None,
+            ocean_pole_grid=load_ocean_pole_grid(ns.ocean_pole_grid) if ns.ocean_pole_grid else None,
+            pole_convention=ns.pole_convention,
             satellite_antennas=calibrations if ns.satellite_antenna else None,
             slip_masks=masks,
         )
     print(f"static GPS estimate from {fix['n_epochs']} epochs")
     if ns.blq:
         print(f"ocean loading for {ns.blq[1]} with {ns.ocean_constituents or 11} constituents")
+    if ns.pole_eop:
+        loading = " and ocean pole load" if ns.ocean_pole_grid else ""
+        print(f"IERS {ns.pole_convention} pole tide{loading}")
     excluded = sum(len(row["code_outliers"]) for row in fix["trace"])
     if excluded:
         print(f"excluded {excluded} satellite observations with gross range errors")
