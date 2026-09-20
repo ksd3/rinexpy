@@ -16,6 +16,7 @@ import math
 import warnings
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 from numpy.typing import ArrayLike
@@ -322,4 +323,45 @@ def askne_nordius_zwd(
     return delay if isinstance(delay, np.ndarray) else float(delay)
 
 
-__all__ = ["askne_nordius_zwd", "gpt2w", "load_gpt2w_grid"]
+def precipitable_water_vapor(
+    zwd_m: ArrayLike,
+    weighted_mean_temperature_k: ArrayLike,
+    *,
+    refractivity: Literal["tu_wien", "bevis"] = "tu_wien",
+) -> float | np.ndarray:
+    """Convert GNSS zenith wet delay in metres to precipitable water in mm.
+
+    Supply the full wet component, for example ``zwd_m`` from
+    ``ppp_solve(..., estimate_zwd=True)``. A total delay includes dry air
+    and must have its hydrostatic component removed first. The second
+    input is the vapour-weighted temperature of the atmospheric column
+    in kelvin. A measured profile is preferable when available.
+    :func:`gpt2w` provides a climatological approximation.
+
+    The result is the equivalent liquid water depth in millimetres,
+    numerically equal to integrated water vapour in kg/m² for a liquid
+    density of 1000 kg/m³. The water vapour gas constant is 461.5 J/(kg K).
+    The default refractivity constants match :func:`askne_nordius_zwd`.
+    Choose ``refractivity="bevis"`` for 22.1 K/hPa and 373900 K²/hPa
+    as used by Sun et al. (2021), doi:10.5194/amt-14-2529-2021, Eqs. 1 and 2.
+
+    Arrays broadcast. Missing or nonfinite inputs, negative delays and
+    nonpositive temperatures produce NaN at the affected samples.
+
+    >>> round(precipitable_water_vapor(0.117595, 273.872), 2)
+    18.26
+    """
+    if refractivity == "tu_wien":
+        k2p, k3 = _K2_PRIME, _K3
+    elif refractivity == "bevis":
+        k2p, k3 = 22.1, 373900.0
+    else:
+        raise ValueError("refractivity must be 'tu_wien' or 'bevis'")
+    delay = _met_input(zwd_m)
+    tm = _met_input(weighted_mean_temperature_k, strict=True)
+    # 10^6 for refractivity and 100 Pa/hPa for the empirical constants.
+    water = 1e8 * delay / (461.5 * (k2p + k3 / tm))
+    return water if isinstance(water, np.ndarray) else float(water)
+
+
+__all__ = ["askne_nordius_zwd", "gpt2w", "load_gpt2w_grid", "precipitable_water_vapor"]
