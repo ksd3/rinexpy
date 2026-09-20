@@ -357,3 +357,38 @@ def test_sp3a_numeric_gps_ids_and_empty_filters():
     xr.testing.assert_identical(
         load_sp3(path, tlim=("2099-01-01",) * 2, include_flags=True), full.isel(time=slice(0))
     )
+
+
+@pytest.mark.parametrize("sample", ["example2.sp3a", "igs19362.sp3c", "minimal.sp3d"])
+@pytest.mark.parametrize("size", [7, 8192])
+def test_sp3_block_boundaries_do_not_split_or_shift_an_epoch(sample, size, monkeypatch):
+    from rinexpy import sp3
+
+    expected = load_sp3(fixture(sample), include_flags=True, mask_missing=True)
+
+    class LimitedText(StringIO):
+        def read(self, n=-1):
+            assert 0 < n <= size
+            return super().read(n)
+
+    stream = LimitedText(fixture(sample).read_text())
+    monkeypatch.setattr(sp3, "_SP3_CHUNK_SIZE", size)
+    actual = load_sp3(stream, include_flags=True, mask_missing=True)
+    xr.testing.assert_identical(actual, expected)
+    assert not stream.closed
+    np.testing.assert_array_equal(sp3.sp3time(stream), expected.time.values)
+
+
+def test_sp3_handles_fixed_width_blank_clock_and_unterminated_last_row():
+    preamble = (
+        "#cP2024  1  1  0  0  0.00000000       1 ORBIT IGS20 FIT TEST\n"
+        "## 2295  86400.00000000   900.00000000 60310 0.0000000000000\n"
+        "+    2   G01R01\n"
+        "*  2024  1  1  0  0  0.00000000\n"
+    )
+    first = "PG01" + f"{12:14.6f}" * 3 + " " * 14 + "\n"
+    last = "PR01" + f"{-8:14.6f}" * 4
+    for eol in ["\n", ""]:
+        ds = load_sp3(StringIO(preamble + first + last + eol))
+        np.testing.assert_array_equal(ds.clock, [[np.nan, -8]])
+        np.testing.assert_array_equal(ds.position[0, 0], [12, 12, 12])

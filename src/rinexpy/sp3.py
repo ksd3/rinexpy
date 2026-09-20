@@ -13,9 +13,8 @@ the record identifiers place each measurement on its own satellite.
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterator
 from datetime import date, datetime, timedelta
-from itertools import chain
 from pathlib import Path
 from typing import IO
 
@@ -46,36 +45,55 @@ _TICKS_PER_SECOND = 100_000_000  # SP3 F11.8 timestamps
 _MISSING_CLOCK = 999999.999999
 
 
-def _orbit_records(
-    stream: Iterable[str],
-    times: list[int],
-    offsets: list[int],
-    bounds: tuple[int, int] | None,
-) -> Iterator[str]:
-    """Yield P/V records, tracking the start of each epoch in the packed array."""
-    count = 0
-    selected = False
-    for line in stream:
-        head = line[0]
-        if head in ("P", "V"):
-            if selected:
-                count += 1
-                yield line
-        elif head == "*":
-            stamp = _parse_sp3_ns(line)
-            selected = bounds is None or bounds[0] <= stamp <= bounds[1]
-            if selected:
-                times.append(stamp)
-                offsets.append(count)
-        elif line.startswith("EOF"):
-            break
-        elif not line.startswith(("EP", "EV", "   *")) and line.strip():
-            log.info("unknown SP3 line: %r", line[:80])
-    offsets.append(count)
+def _irregular_records(bodies: list[str], record: np.dtype) -> tuple[np.ndarray, list[int]]:
+    """Collect mixed-width and annotated epochs, retaining empty epochs."""
+    lines: list[str] = []
+    offsets = [0]
+    for text in bodies:
+        lines.extend(text.splitlines())
+        offsets.append(len(lines))
+    packed = np.asarray(lines, dtype=f"S{record.itemsize}")
+    head = packed.view("u1").reshape(-1, record.itemsize)[:, 0]
+    orbit = (head == ord("P")) | (head == ord("V"))
+    if not orbit.all():
+        for i in np.flatnonzero(~orbit):
+            line = lines[i]
+            if not line.startswith(("EP", "EV", "   *")) and line.strip():
+                log.info("unknown SP3 line: %r", line[:80])
+        offsets = np.r_[0, np.cumsum(orbit)][offsets].tolist()
+        packed = packed[orbit]
+    return packed.view(record), offsets
+
+
+def _packed_records(
+    bodies: list[str], record: np.dtype, svs: list[str], has_velocity: bool, base: int
+) -> np.ndarray:
+    """View fixed-size records directly in the byte buffer where possible."""
+    width = bodies[0].find("\n") + 1 if bodies else 0
+    if width >= 61 and all(len(b) % width == 0 for b in bodies):
+        raw = "".join(bodies).encode("ascii")
+        # Rows may end after the clock or include flags through column
+        # 80. Verify every boundary before viewing the fixed fields.
+        chars = np.frombuffer(raw, "u1").reshape(-1, width)
+        if (
+            np.all(chars[:, -1] == 10)
+            and np.count_nonzero(chars == 10) == len(chars)
+            and np.all((chars[:, 0] == ord("P")) | (chars[:, 0] == ord("V")))
+        ):
+            if width >= record.itemsize:
+                rows = np.ndarray(len(chars), record, buffer=raw, strides=(width,))
+            else:
+                # A short P row has no flags and is padded with zero bytes.
+                rows = np.frombuffer(raw, f"S{width}").astype(f"S{record.itemsize}").view(record)
+            offsets = np.cumsum([0, *(len(b) // width for b in bodies)]).tolist()
+            return _order_records(rows, offsets, svs, has_velocity, base)
+
+    rows, offsets = _irregular_records(bodies, record)
+    return _order_records(rows, offsets, svs, has_velocity, base)
 
 
 def _order_records(
-    rows: np.ndarray, offsets: list[int], svs: list[str], has_velocity: bool
+    rows: np.ndarray, offsets: list[int], svs: list[str], has_velocity: bool, base: int
 ) -> np.ndarray:
     """Assign position and velocity records by ID, including the flag columns."""
     n_time, n_sv = len(offsets) - 1, len(svs)
@@ -112,7 +130,7 @@ def _order_records(
     if duplicates.size:
         bad = ordered_indices[duplicates[0]]
         tag = labels[inverse[np.argmax(dest == bad)]]
-        raise ValueError(f"duplicate SP3 record {tag!r} at epoch {bad // stride}")
+        raise ValueError(f"duplicate SP3 record {tag!r} at epoch {base + bad // stride}")
 
     ordered = np.zeros((n_time, n_sv, nkind), dtype=rows.dtype)
     ordered["fields"].fill(b"nan")
@@ -120,14 +138,14 @@ def _order_records(
     return ordered
 
 
-def _decode_orbits(rows: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+def _decode_orbits(rows: np.ndarray, include_flags: bool) -> dict[str, np.ndarray]:
     """Decode the four F14.6 columns of each record."""
     try:
         values = rows["fields"].astype(float)
     except ValueError:
         # A short record may end at the Z coordinate, leaving a blank clock.
         # Keep malformed nonblank numbers as errors.
-        fields = rows["fields"]
+        fields = rows["fields"].copy()
         fields[np.char.strip(fields) == b""] = b"nan"
         values = fields.astype(float)
 
@@ -141,7 +159,12 @@ def _decode_orbits(rows: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray
     else:
         velocity = np.full_like(position, np.nan)
         dclock = np.full_like(clock, np.nan)
-    return position, clock, velocity, dclock
+    block = {"position": position, "clock": clock, "velocity": velocity, "dclock": dclock}
+    if include_flags:
+        flags = rows["flags"][:, :, 0]
+        for name, (offset, marker) in _FLAGS.items():
+            block[name] = flags[:, :, offset] == marker
+    return block
 
 
 _SP3_CHUNK_SIZE = 1 << 19
@@ -154,9 +177,12 @@ def _sp3_start(stream: IO[str]) -> str:
     return first
 
 
-def _sp3_chunks(stream: IO[str]) -> Iterator[str]:
+def _sp3_chunks(stream: IO[str], *, scanning: bool = False) -> Iterator[str]:
     """Read whole lines in bounded blocks and stop at the first EOF marker."""
-    while text := stream.read(_SP3_CHUNK_SIZE):
+    # Selective reads and time scans retain little orbit data. Keep the
+    # temporary input buffers small for these workloads.
+    size = min(1 << 17, _SP3_CHUNK_SIZE) if scanning else _SP3_CHUNK_SIZE
+    while text := stream.read(size):
         if not text.endswith("\n"):
             text += stream.readline()
         if text.startswith("EOF"):
@@ -179,6 +205,49 @@ def _epoch_offsets(text: str) -> Iterator[int]:
         start = pos + 1
 
 
+def _orbit_bodies(
+    first: str, stream: IO[str], bounds: tuple[int, int] | None
+) -> Iterator[tuple[int, str]]:
+    """Collect the selected records between consecutive epoch markers."""
+    epoch = _parse_sp3_ns(first)
+    keep = bounds is None or bounds[0] <= epoch <= bounds[1]
+    carry: list[str] = []
+    for text in _sp3_chunks(stream, scanning=bounds is not None):
+        start = 0
+        for pos in _epoch_offsets(text):
+            if keep:
+                carry.append(text[start:pos])
+                yield epoch, "".join(carry)
+                carry.clear()
+            end = text.find("\n", pos)
+            start = len(text) if end < 0 else end + 1
+            epoch = _parse_sp3_ns(text[pos:start])
+            keep = bounds is None or bounds[0] <= epoch <= bounds[1]
+        if keep and start < len(text):
+            carry.append(text[start:])
+    if keep:
+        yield epoch, "".join(carry)
+
+
+def _orbit_batches(
+    first: str, stream: IO[str], times: list[int], bounds: tuple[int, int] | None
+) -> Iterator[list[str]]:
+    # The header count can be wrong (igs19362.sp3c declares 2 epochs
+    # but contains 96). Size each batch from the records actually seen.
+    bodies: list[str] = []
+    size = 0
+    for epoch, text in _orbit_bodies(first, stream, bounds):
+        times.append(epoch)
+        bodies.append(text)
+        size += len(text)
+        if size >= _SP3_CHUNK_SIZE or len(bodies) >= 1024:
+            yield bodies
+            size = 0
+            bodies = []
+    if bodies or not times:
+        yield bodies
+
+
 def sp3time(fn: FileLike) -> np.ndarray:
     """Read SP3 epochs without decoding any satellite measurements.
 
@@ -191,7 +260,7 @@ def sp3time(fn: FileLike) -> np.ndarray:
     times = []
     with opener(fn) as stream:
         _sp3_start(stream)
-        for text in _sp3_chunks(stream):
+        for text in _sp3_chunks(stream, scanning=True):
             for pos in _epoch_offsets(text):
                 end = text.find("\n", pos, pos + 31)
                 times.append(_parse_sp3_ns(text[pos : end if end >= 0 else pos + 31]))
@@ -309,22 +378,33 @@ def load_sp3(
         else:
             raise ValueError(f"{fn}: no epoch lines found")
 
-        # The header count can be wrong (igs19362.sp3c declares 2 epochs
-        # but contains 96). Grow one packed array from the actual records.
-        times: list[int] = []
-        offsets: list[int] = []
-        record = _FLAGGED_RECORD if include_flags else _RECORD
-        rows = np.fromiter(
-            _orbit_records(chain((line,), f), times, offsets, bounds), dtype=f"S{record.itemsize}"
-        ).view(record)
+        labels = np.asarray(svs)
+        selected = None
+        if use:
+            systems = set(use)
+            selected = np.array(
+                [(sv.isdigit() and "G" in systems) or sv[:1] in systems for sv in svs]
+            )
+            labels = labels[selected]
 
-    rows = _order_records(rows, offsets, svs, has_velocity)
-    labels = np.asarray(svs)
-    if use:
-        systems = set(use)
-        selected = [(sv.isdigit() and "G" in systems) or sv[:1] in systems for sv in svs]
-        rows, labels = rows[:, selected], labels[selected]
-    position, clock, velocity, dclock = _decode_orbits(rows)
+        times: list[int] = []
+        record = _FLAGGED_RECORD if include_flags else _RECORD
+        blocks: list[dict[str, np.ndarray]] = []
+        for bodies in _orbit_batches(line, f, times, bounds):
+            rows = _packed_records(bodies, record, svs, has_velocity, len(times) - len(bodies))
+            if selected is not None:
+                rows = rows[:, selected]
+            blocks.append(_decode_orbits(rows, include_flags))
+
+    # Join one field at a time so a second complete product never coexists
+    # with the decoded blocks.
+    arrays = (
+        blocks[0]
+        if len(blocks) == 1
+        else {name: np.concatenate([part.pop(name) for part in blocks]) for name in list(blocks[0])}
+    )
+    position, clock = arrays["position"], arrays["clock"]
+    velocity, dclock = arrays["velocity"], arrays["dclock"]
     if mask_missing:
         # A single zero coordinate is valid, for example at an equator
         # crossing. SP3-d, pp. 16-18, uses the zero vector for missing data.
@@ -349,9 +429,8 @@ def load_sp3(
         attrs=attrs,
     )
     if include_flags:
-        flags = rows["flags"][:, :, 0]
-        for name, (offset, marker) in _FLAGS.items():
-            ds[name] = (("time", "sv"), flags[:, :, offset] == marker)
+        for name in _FLAGS:
+            ds[name] = (("time", "sv"), arrays[name])
 
     if outfn is not None:
         write_dataset(ds, outfn, group=None, overwrite=overwrite)
