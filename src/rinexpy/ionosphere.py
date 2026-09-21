@@ -9,7 +9,14 @@ from numbers import Integral, Real
 import numpy as np
 import xarray as xr
 
-from ._signals import epoch_steps, phase_arcs, select_signals, signal_values, validated_slip_masks
+from ._signals import (
+    epoch_steps,
+    phase_arcs,
+    select_signals,
+    signal_dataset,
+    signal_values,
+    validated_slip_masks,
+)
 
 _C = 299_792_458.0
 _IONO = 40.3e16  # first-order dispersive delay in metres per TECU, before dividing by f²
@@ -200,24 +207,11 @@ def roti(
         counts[:, j] = end - np.maximum(left, after_break)
         second[:, j] = _window_std(rate, counts[:, j], min_samples, ddof)
 
-    result = xr.Dataset(
-        coords={"time": obs.time.variable, "sv": np.array([p.sv for p in pairs], dtype=str)}
-    )
-    for key in ("time_residual_ps", "epoch_flag", "receiver_clock_offset"):
-        if key in obs and obs[key].dims == ("time",):
-            result.coords[key] = obs[key].variable
-    for key in ("l1", "l2"):
-        result.coords[key] = ("sv", np.array([getattr(p, key) or "" for p in pairs], dtype=str))
-    for key in ("f1_hz", "f2_hz"):
-        freq = np.array([getattr(p, key) for p in pairs], dtype=float)
-        result.coords[key] = ("sv", freq, {"units": "Hz"})
+    result = signal_dataset(obs, pairs)
     dims = ("time", "sv")
     result["rot"] = (dims, first, {"units": "TECU/min", "long_name": "Rate of slant TEC"})
     result["roti"] = (dims, second, {"units": "TECU/min", "long_name": "Rate of TEC index"})
     result["n_samples"] = (dims, counts)
     result["arc_start"] = (dims, arcs.start)
     result.attrs.update(window_s=float(window_s), min_samples=int(min_samples), ddof=int(ddof))
-    for key in ("marker_name", "time_system", "interval", "filename"):
-        if key in obs.attrs:
-            result.attrs[key] = obs.attrs[key]
     return result

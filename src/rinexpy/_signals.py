@@ -389,6 +389,27 @@ def signal_values(obs: xr.Dataset, pairs: Sequence[SignalPair], role: str) -> np
     return out
 
 
+def signal_dataset(
+    obs: xr.Dataset, pairs: Sequence[SignalPair], *, include_code: bool = False
+) -> xr.Dataset:
+    """Build result coordinates for phase or code-and-phase diagnostics."""
+    result = xr.Dataset(
+        coords={"time": obs.time.variable, "sv": np.array([p.sv for p in pairs], dtype=str)}
+    )
+    for key in ("time_residual_ps", "epoch_flag", "receiver_clock_offset"):
+        if key in obs and obs[key].dims == ("time",):
+            result.coords[key] = obs[key].variable
+    for key in ("l1", "l2", "p1", "p2") if include_code else ("l1", "l2"):
+        result.coords[key] = ("sv", np.array([getattr(p, key) or "" for p in pairs], dtype=str))
+    for key in ("f1_hz", "f2_hz"):
+        freq = np.array([getattr(p, key) for p in pairs], dtype=float)
+        result.coords[key] = ("sv", freq, {"units": "Hz"})
+    for key in ("marker_name", "time_system", "interval", "filename"):
+        if key in obs.attrs:
+            result.attrs[key] = obs.attrs[key]
+    return result
+
+
 def epoch_steps(obs: xr.Dataset) -> np.ndarray:
     """Return positive adjacent time differences in seconds, including OBS4 picoseconds."""
     if "time" not in obs.dims or obs.time.dims != ("time",):

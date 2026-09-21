@@ -100,6 +100,7 @@ from .sinex import load_sinex, sinex_position
 from .sp3 import load_sp3, sp3time, stitch_sp3, write_sp3
 from .spp import gps_transmit_states, spp_from_rinex
 from .streaming import iter_obs3_epochs, iter_obs_chunks
+from .tec import code_leveled_tec
 from .tides import (
     load_ocean_pole_grid,
     ocean_pole_tide_displacement,
@@ -119,6 +120,7 @@ __all__ = [
     "askne_nordius_zwd",
     "batch_convert",
     "broadcast_state",
+    "code_leveled_tec",
     "code_multipath",
     "detect_slips",
     "find_antenna",
