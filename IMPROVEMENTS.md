@@ -404,3 +404,7 @@ For 98 mixed-station days in 2018 plus 32 station-days in May 2024, I ran `bench
 | Pre-expanded text | 120 / 130 | 26.36 ms | 142.54 ms | 5.38× | 4.30–6.52× |
 
 Nine tables omitted only empty signal columns. TSK2 left its first-epoch time system blank and the two readers differed by 19 seconds on all 68,443 rows. Applying that shift for diagnosis aligned the populated values. rinexpy preserves the recorded timestamps. Nine Swiss compact archives contained Unix compress bytes under a gzip suffix. PyGNSS-TEC reported input errors on those archives and read their expanded text. All these exceptions are excluded from the affected ratios.
+
+### Compact archive integrity
+
+I used the Japanese Geospatial Information Authority’s [RNXCMP](https://terras.gsi.go.jp/ja/crx2rnx.html) CRX2RNX 4.2.0 as an independent decoder on those 130 mixed files and six older RINEX 2 archives. The native run at `9b82094` with ISA-L matched 2,614,967,082 expanded bytes exactly. The files contained 390,057 epochs, 190 events, 12,671,534 satellite records and 178,411,948 observation slots. Checks covered numeric fields, blank masks, the two trailing indicator positions and timestamps. The public reader retained all 148,763,759 measurements, 27,066,356 first digits and 69,107,392 signal-strength digits. Reading the reference text as plain files, gzip or in-memory text produced the same data. Early testing found 418,254 digits after non-phase measurements that the old public schema discarded. These now survive an indicator read without being interpreted as phase slips.
