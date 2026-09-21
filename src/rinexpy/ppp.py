@@ -35,7 +35,7 @@ import math
 import re
 from collections.abc import Iterable, Iterator, Mapping
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import xarray as xr
@@ -56,7 +56,7 @@ from .geodesy import (
     vmf1,
 )
 from .gpstime import GPS_EPOCH, _require_gps_time, gps_seconds_to_datetime, gpst_to_utc
-from .gpt2w import gpt2w
+from .gpt2w import askne_nordius_zwd, gpt2w
 from .interp import interpolate_sp3
 from .kalman import StaticPPPFilter
 from .kalman_ztd import StaticPPPFilterZTD
@@ -547,6 +547,7 @@ def ppp_solve(
     antenna: dict[str, Any] | None = None,
     apply_marker_offset: bool = False,
     gpt2w_grid: dict[str, Any] | None = None,
+    gpt2w_wet_model: Literal["saastamoinen", "askne_nordius"] = "saastamoinen",
     dcb_records: list[dict[str, Any]] | BiasIndex | None = None,
     station_id: str = "",
     apply_wind_up: bool = False,
@@ -687,8 +688,14 @@ def ppp_solve(
         applied. Defaults to False to preserve existing PCV-only usage.
     gpt2w_grid:
         Optional GPT2w grid (from :func:`rinexpy.load_gpt2w_grid`). When
-        supplied, the tropospheric slant delay uses VMF1 mapping over a
-        GPT2w-derived (ZHD, ZWD) split instead of plain Saastamoinen.
+        supplied, the tropospheric slant delay uses VMF1 mapping and
+        GPT2w pressure for the hydrostatic component.
+    gpt2w_wet_model:
+        For a modelled wet component, ``"saastamoinen"`` (default) uses
+        local temperature and vapour pressure. Choose ``"askne_nordius"``
+        for the TU Wien climatological wet delay based on the column
+        temperature and vapour decrease factor. The latter requires
+        ``gpt2w_grid``, ``apply_tropo=True`` and ``estimate_zwd=False``.
     dcb_records:
         Optional list of Bias-SINEX records or a reusable
         :class:`rinexpy.BiasIndex` in GPS time. Satellite OSB and optional
@@ -779,6 +786,14 @@ def ppp_solve(
         estimates and excursions beyond 100 km from the initial estimate.
         Untagged times are assumed to be GPS time.
     """
+    if gpt2w_wet_model not in ("saastamoinen", "askne_nordius"):
+        raise ValueError("gpt2w_wet_model must be 'saastamoinen' or 'askne_nordius'")
+    if gpt2w_wet_model == "askne_nordius" and (
+        gpt2w_grid is None or not apply_tropo or estimate_zwd
+    ):
+        raise ValueError(
+            "askne_nordius requires gpt2w_grid, apply_tropo=True and estimate_zwd=False"
+        )
     if max_code_residual_m is not None and (
         not np.isfinite(max_code_residual_m) or max_code_residual_m <= 0
     ):
@@ -1089,7 +1104,18 @@ def ppp_solve(
             if gpt2w_grid is not None:
                 w = gpt2w(gpt2w_grid, lat, lon, epoch, altitude_m=alt)
                 pressure = w["pressure_hpa"]
-                model_zwd = 0.002277 * (1255.0 / w["temperature_k"] + 0.05) * w["e_hpa"]
+                if gpt2w_wet_model == "askne_nordius":
+                    model_zwd = float(
+                        askne_nordius_zwd(
+                            w["e_hpa"],
+                            w["weighted_mean_temperature_k"],
+                            w["water_vapor_decrease_factor"],
+                        )
+                    )
+                    if not math.isfinite(model_zwd):
+                        raise ValueError(f"invalid GPT2w wet delay profile at {epoch}")
+                elif not estimate_zwd:
+                    model_zwd = 0.002277 * (1255.0 / w["temperature_k"] + 0.05) * w["e_hpa"]
                 m_h, wet_mapping = vmf1(w["a_h"], w["a_w"], elev_deg, lat, alt, doy)
             else:
                 pressure = standard_atmosphere(alt)[1]
