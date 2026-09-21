@@ -56,7 +56,7 @@ from .geodesy import (
     vmf1,
 )
 from .gpstime import GPS_EPOCH, _require_gps_time, gps_seconds_to_datetime, gpst_to_utc
-from .gpt2w import askne_nordius_zwd, gpt2w
+from .gpt2w import askne_nordius_zwd, gpt2w, precipitable_water_vapor
 from .interp import interpolate_sp3
 from .kalman import StaticPPPFilter
 from .kalman_ztd import StaticPPPFilterZTD
@@ -773,7 +773,13 @@ def ppp_solve(
         With ``estimate_zwd=True``, the final result and each trace
         entry include ``zhd_m``, ``zwd_m``, ``ztd_m`` (hydrostatic, wet
         and total zenith delay) and ``zwd_sigma_m`` (formal wet delay
-        standard deviation), all in metres.
+        standard deviation), all in metres. With a GPT2w grid, both
+        also include ``weighted_mean_temperature_k`` and ``pwv_mm``,
+        the precipitable water inferred from the estimated wet delay
+        and the modelled atmospheric column temperature. Early epochs
+        may be biased while the filter converges. Negative wet delays
+        or invalid temperatures give NaN for ``pwv_mm``. For field work,
+        check pressure and temperature against local meteorology.
 
     Raises
     ------
@@ -1097,6 +1103,7 @@ def ppp_solve(
         # Estimate the full wet delay, never a duplicate of the wet
         # component already included in an a priori slant correction.
         wet_mapping = None
+        column_temperature = None
         zhd = 0.0
         if mapping_days is not None:
             doy = float(mapping_days[k])
@@ -1104,7 +1111,9 @@ def ppp_solve(
             if gpt2w_grid is not None:
                 w = gpt2w(gpt2w_grid, lat, lon, epoch, altitude_m=alt)
                 pressure = w["pressure_hpa"]
-                if gpt2w_wet_model == "askne_nordius":
+                if estimate_zwd:
+                    column_temperature = w.get("weighted_mean_temperature_k")
+                elif gpt2w_wet_model == "askne_nordius":
                     model_zwd = float(
                         askne_nordius_zwd(
                             w["e_hpa"],
@@ -1114,7 +1123,7 @@ def ppp_solve(
                     )
                     if not math.isfinite(model_zwd):
                         raise ValueError(f"invalid GPT2w wet delay profile at {epoch}")
-                elif not estimate_zwd:
+                else:
                     model_zwd = 0.002277 * (1255.0 / w["temperature_k"] + 0.05) * w["e_hpa"]
                 m_h, wet_mapping = vmf1(w["a_h"], w["a_w"], elev_deg, lat, alt, doy)
             else:
@@ -1227,6 +1236,9 @@ def ppp_solve(
                 "ztd_m": zhd + flt.zwd_m,
                 "zwd_sigma_m": flt.zwd_sigma_m,
             }
+            if column_temperature is not None:
+                delays["weighted_mean_temperature_k"] = column_temperature
+                delays["pwv_mm"] = float(precipitable_water_vapor(flt.zwd_m, column_temperature))
         else:
             flt.update(range_targets, sat_clock_s, pr_if, ph_if, tropo_m=tropo_m)
 

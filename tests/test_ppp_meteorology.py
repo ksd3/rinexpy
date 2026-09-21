@@ -74,3 +74,44 @@ def test_bad_wet_profile_and_conflicting_options():
     ]:
         with pytest.raises(ValueError, match="askne_nordius requires"):
             ppp_solve(obs, orbit, clocks, gpt2w_wet_model="askne_nordius", **options)
+
+
+def test_water_column_uses_estimated_wet_delay():
+    # The injected wet component is over twice that of the meteorological
+    # model. The entire wet term is estimated by PPP, even with a grid.
+    obs, orbit, clocks, truth = _wet_session(0.267)
+    result = ppp_solve(
+        obs,
+        orbit,
+        clocks,
+        gpt2w_grid=_grid(),
+        estimate_zwd=True,
+        sigma_zwd_rate_m_per_sqrt_hr=0.0,
+        sigma_code=0.05,
+        sigma_phase=0.001,
+    )
+    assert result["zwd_m"] == pytest.approx(0.267, abs=0.0001)
+    assert result["pwv_mm"] == pytest.approx(41.46501376839, abs=0.02)
+    assert result["weighted_mean_temperature_k"] == _TM
+    for key in ("weighted_mean_temperature_k", "pwv_mm"):
+        assert result[key] == result["trace"][-1][key]
+    for row in result["trace"]:
+        assert row["weighted_mean_temperature_k"] == _TM
+        if row["zwd_m"] >= 0:
+            assert row["pwv_mm"] == pytest.approx(row["zwd_m"] * 41.46501376839 / 0.267)
+        else:
+            assert np.isnan(row["pwv_mm"])
+    np.testing.assert_allclose(result["position"], truth, atol=0.0003, rtol=0)
+
+
+def test_no_water_inference_without_column_temperature_or_wet_state():
+    obs, orbit, clocks, _ = _synth_session(n_epochs=5)
+    for kwargs in ({"estimate_zwd": True}, {"gpt2w_grid": _grid()}):
+        result = ppp_solve(obs, orbit, clocks, **kwargs)
+        assert "pwv_mm" not in result
+        assert all("pwv_mm" not in row for row in result["trace"])
+    grid = _grid()
+    grid["data"][0, 0, 37] = 0
+    result = ppp_solve(obs, orbit, clocks, gpt2w_grid=grid, estimate_zwd=True)
+    assert np.isfinite(result["zwd_m"])
+    assert np.isnan(result["pwv_mm"])
