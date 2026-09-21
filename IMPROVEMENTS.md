@@ -393,3 +393,14 @@ Use `benchmarks/bench_readers.py --reader georinex --repeat 3 --files …` (CPyt
 **Excluded cases.** ABMF declares eight unused BeiDou signals. Both other readers omit those empty columns. The 754,510 shared measurements matched GeoRinex. ZIMM’s file has a gzip suffix but contains Unix compress data, which both other readers rejected. GeoRinex also raised an indexing error on the RINEX 2 ABMF file. No ratios were calculated for those cases.
 
 **Effect of phase screening.** I repeated the weekly check on `6504d65` with three timed solves per station-day and the updated native filters. Run `uv run python benchmarks/check_ppp_network.py --download --week --repeat 3 --compare-screen` and then use `--no-phase-screen` in place of `--compare-screen`. Both runs rejected 18 bad code observations. With the phase check, 99 carrier arcs also restarted. The 84 daily 3D differences had a median of **10.35 mm**, a 95th percentile of **18.50 mm** and a maximum of **22.88 mm**. Absolute zenith delay differences were **6.04, 26.71 and 85.53 mm** on 921 comparisons. Without the phase check, the respective values were 10.54, 20.01 and 22.89 mm for position and 6.20, 27.23 and 125.43 mm for delay. Median solver time was 304 ms with the phase check and 299 ms without it.
+
+### A larger comparison with the Rust reader
+
+For 98 mixed-station days in 2018 plus 32 station-days in May 2024, I ran `benchmarks/bench_readers.py --reader pygnss-tec --systems CEGIJR --repeat 5 --files ...` on revision `a9ad21c` and repeated it with `--expanded`. CPU 4, one thread, warm files, Python 3.13.5, NumPy 2.4.4, xarray 2026.4.0, PyGNSS-TEC 0.5.0 and Polars 2.2.0. Both readers had to materialize their outputs, a dense xarray dataset for rinexpy with the native extension and ISA-L, and a sparse Polars table for PyGNSS-TEC. SBAS was excluded from both. Each row reports medians across matching files only, with the ratio computed per file.
+
+| Input | Matched / attempted | rinexpy | PyGNSS-TEC | Median speedup | Range |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Compact archive | 111 / 130 | 71.74 ms | 838.24 ms | 11.77× | 9.91–13.53× |
+| Pre-expanded text | 120 / 130 | 26.36 ms | 142.54 ms | 5.38× | 4.30–6.52× |
+
+Nine tables omitted only empty signal columns. TSK2 left its first-epoch time system blank and the two readers differed by 19 seconds on all 68,443 rows. Applying that shift for diagnosis aligned the populated values. rinexpy preserves the recorded timestamps. Nine Swiss compact archives contained Unix compress bytes under a gzip suffix. PyGNSS-TEC reported input errors on those archives and read their expanded text. All these exceptions are excluded from the affected ratios.
