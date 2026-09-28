@@ -5,6 +5,15 @@
     uv run python benchmarks/check_ppp_network.py --week --pole-eop eopc04.1962-now
     uv run python benchmarks/check_ppp_network.py --day 203 --site YELL --compare-screen
 
+For a wet delay and precipitable water comparison to TU Wien VMF3_OP, run
+
+    uv run python benchmarks/check_gpt2w.py --download
+    uv run python benchmarks/check_ppp_network.py --download --week --compare-vmf3 --gpt2w-grid ~/.cache/rinexpy/gpt2w/gpt2_1w.grd
+
+The optional user-supplied grid determines GPT2w pressure, VMF1 mapping and
+the shared column temperature. VMF3 station products provide the comparison
+wet delays. Both water columns use the same conversion and temperature.
+
 Default day 200 (July 19, 2018). Use --week for July 16-22 at twelve sites.
 Downloads are optional and verified against igs_2018.sha256. Re-running
 offline uses the same files. Detailed epoch traces can be generated with
@@ -29,8 +38,10 @@ import rinexpy as rp
 
 if __package__:
     from .igs_2018 import DAYS, DEFAULT_FOLDER, STATIONS, gps_day, product, station_file
+    from .vmf3_2018 import WaterCheck, wet_delays
 else:
     from igs_2018 import DAYS, DEFAULT_FOLDER, STATIONS, gps_day, product, station_file
+    from vmf3_2018 import WaterCheck, wet_delays
 
 
 def _check(
@@ -38,6 +49,9 @@ def _check(
     day: int,
     calibrations: list[dict],
     pole_models: dict,
+    *,
+    grid: dict | None = None,
+    water: WaterCheck | None = None,
 ) -> list[tuple[float, int, list[float], int, int, float]]:
     def file(name: str) -> Path:
         return product(args.folder, name, args.download)
@@ -47,6 +61,7 @@ def _check(
     clock = rp.stitch_clk(*(file(f"igs{i}.clk.Z") for i in span), use="G")
     reference = rp.load_sinex(file(f"igs18p{span[1]}.ssc.Z"))
     delays = rp.load_tro(file(f"cod{span[1]}.tro.Z"))
+    vmf3 = wet_delays(file(f"2018{day}.vmf3_g")) if water is not None else {}
     if delays.attrs.get("time_system", "GPS") not in ("G", "GPS"):
         raise ValueError("expected GPS time on the reference delays")
 
@@ -74,6 +89,7 @@ def _check(
             antenna=antenna,
             apply_marker_offset=True,
             estimate_zwd=True,
+            gpt2w_grid=grid,
             apply_wind_up=True,
             apply_solid_tides=True,
             satellite_antennas=calibrations,
@@ -92,6 +108,8 @@ def _check(
         error = float(np.linalg.norm(xyz - fix["position"])) * 1000
         if not np.isfinite(error) or not trace:
             raise ValueError(f"no solution at {site} on {day}")
+        if water is not None:
+            water.compare(trace, vmf3[site])
         flagged = sum(len(row["code_outliers"]) for row in trace)
         restarted = sum(len(row["phase_outliers"]) for row in trace)
         residuals = []
@@ -124,6 +142,12 @@ def main() -> None:
     period.add_argument("--week", action="store_true")
     parser.add_argument("--site", action="append", choices=STATIONS)
     parser.add_argument("--compare-screen", action="store_true", help="also disable range checks")
+    parser.add_argument("--gpt2w-grid", type=Path, help="use a local GPT2w grid with VMF1 mapping")
+    parser.add_argument(
+        "--compare-vmf3",
+        action="store_true",
+        help="compare wet delay and water to VMF3_OP at 06, 12 and 18 UTC",
+    )
     parser.add_argument(
         "--no-phase-screen", action="store_true", help="disable the phase innovation check"
     )
@@ -138,6 +162,12 @@ def main() -> None:
         parser.error("use each station only once")
     if args.ocean_pole_grid and not args.pole_eop:
         parser.error("--ocean-pole-grid requires --pole-eop")
+    if args.compare_vmf3 and not args.gpt2w_grid:
+        parser.error("--compare-vmf3 requires --gpt2w-grid")
+    grid = rp.load_gpt2w_grid(args.gpt2w_grid) if args.gpt2w_grid else None
+    water = WaterCheck() if args.compare_vmf3 else None
+    if grid is not None:
+        print(f"GPT2w {grid['resolution_deg']:g}° and VMF1 mapping")
     pole_models = {}
     if args.pole_eop:
         pole_models["pole_eop"] = rp.load_eop(args.pole_eop)
@@ -149,7 +179,7 @@ def main() -> None:
     print("Day  Site  Updates    Code   Phase     3D mm  Solve s")
     rows = []
     for day in DAYS if args.week else (args.day,):
-        rows.extend(_check(args, day, calibrations, pole_models))
+        rows.extend(_check(args, day, calibrations, pole_models, grid=grid, water=water))
     errors, counts, ztd, flagged, restarted, elapsed = zip(*rows, strict=True)
     print(
         f"{len(rows)} station-days, {sum(counts)} updates, {sum(flagged)} rejected code links, "
@@ -163,6 +193,8 @@ def main() -> None:
         if values:
             med, p95, worst = np.percentile(values, [50, 95, 100])
             print(f"{name} ({len(values)})  {med:.3f}  {p95:.3f}  {worst:.3f}")
+    if water is not None:
+        water.report()
 
 
 if __name__ == "__main__":

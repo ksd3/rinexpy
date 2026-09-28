@@ -44,6 +44,10 @@ def gps_day(day: int) -> str:
 
 
 def _download(name: str) -> bytes:
+    if name.endswith(".vmf3_g"):
+        source = "https://vmf.geo.tuwien.ac.at/trop_products/GNSS/VMF3/VMF3_OP/daily/2018/"
+        with urlopen(source + name, timeout=90) as response:
+            return response.read()
     if name == "igs14.atx":
         with urlopen("https://files.igs.org/pub/station/general/" + name, timeout=90) as response:
             return response.read()
