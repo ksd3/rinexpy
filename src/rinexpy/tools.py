@@ -11,12 +11,14 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterable
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import xarray as xr
 
+from ._types import MeasSelection, SystemSelection, TimeLimit
 from .api import load
 from .headers import rinexheader, rinexinfo
 
@@ -150,6 +152,10 @@ def concat_files(
     strict: bool = False,
     useindicators: bool = False,
     product: str | None = None,
+    use: SystemSelection = None,
+    meas: MeasSelection = None,
+    tlim: TimeLimit = None,
+    interval: float | int | timedelta | None = None,
 ) -> xr.Dataset:
     """Concatenate multiple parsed RINEX files along ``dim``.
 
@@ -167,6 +173,9 @@ def concat_files(
         Keep tracking indicators when reading RINEX observations.
     product:
         Select a product such as ``"obs"`` from multi-product archives.
+    use, meas, tlim, interval:
+        Apply the same selectors as :func:`rinexpy.load` to each input before
+        joining. The observation decimation interval restarts for each file.
 
     Returns
     -------
@@ -184,7 +193,9 @@ def concat_files(
         product = product.lower()
     for f in files:
         try:
-            loaded = load(f, useindicators=useindicators)
+            loaded = load(
+                f, use=use, meas=meas, tlim=tlim, interval=interval, useindicators=useindicators
+            )
             try:
                 if isinstance(loaded, dict):
                     if product is None or product not in loaded:
@@ -204,6 +215,11 @@ def concat_files(
             if strict:
                 raise
             log.warning("%s: %s", f, e)
+    return _combine_products(parts, dim=dim, strict=strict)
+
+
+def _combine_products(parts: list[xr.Dataset], *, dim: str, strict: bool) -> xr.Dataset:
+    """Join eager or deferred products with identical metadata and duplicate rules."""
     if not parts:
         raise ValueError("no parseable files to concatenate")
 

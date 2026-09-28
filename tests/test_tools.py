@@ -185,3 +185,17 @@ def test_validate_nav_groups_satellites_and_epochs_separately():
 def test_validate_sp3_accepts_letter_version():
     report = validate_file(fixture("example1.sp3a"))
     assert report["ok"] and report["n_epochs"] == 3
+
+
+@pytest.mark.parametrize("fn", ["demo.10o", "minimal3.10o"])
+def test_concat_filters_each_input_before_alignment(fn):
+    path = fixture(fn)
+    original = rp.load(path)
+    window = (original.time.values[0], original.time.values[-1])
+    options = {"use": "G", "meas": "L1", "interval": 60, "useindicators": True, "tlim": window}
+    expected = rp.load(path, **options)
+    joined = concat_files([path, path], **options)
+    assert joined.identical(expected)
+    assert joined.sizes["time"] > 0
+    assert all(str(sv).startswith("G") for sv in joined.sv.values)
+    assert all(name.startswith("L1") for name in joined.data_vars)

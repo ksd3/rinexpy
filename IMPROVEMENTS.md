@@ -135,6 +135,7 @@
 122. **Use observed meteorology and GPT2w consistently.** With a GPT2w grid and no estimated wet state, `ppp_solve(gpt2w_wet_model="askne_nordius", ...)` applies the refractivity model that uses water-vapour temperature and lapse rate. Users reproducing older analyses keep the Saastamoinen default. A synthetic recovery test checks the choice reaches station geometry.
 123. **Water vapour from a PPP session.** With an estimated wet delay and a GPT2w grid, each PPP trace row and the final result include `weighted_mean_temperature_k` and `pwv_mm`. This lets weather studies use the same clock, elevation and station corrections as positioning. Negative wet estimates give a missing water value.
 124. **Continuous slant electron content.** `code_leveled_tec` fits a separate code offset to each uninterrupted dual-frequency phase arc, including GLONASS. Power interruptions, slips and long gaps restart the fit. The sample count and raw code estimate help diagnose short or noisy arcs. Supply signed differential code biases in metres to remove known hardware offsets. The [leveling equations](https://link.springer.com/article/10.1186/s40645-022-00533-z) alone leave those biases in the result.
+125. **Select before joining daily files.** `rinexpy.tools.concat_files` now passes constellation, measurement prefix, time bounds and sample spacing to each reader. Small analyses can skip unused signals before allocating the combined dataset. Each input starts its own sampling interval.
 
 ## Speedups and optimizations
 
