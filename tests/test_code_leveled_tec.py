@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from io import StringIO
 from itertools import pairwise
 
 import numpy as np
 import pytest
 import xarray as xr
 
+from rinexpy.dcb import BiasIndex
+from rinexpy.ionex_bias import read_ionex_dcb
 from rinexpy.tec import code_leveled_tec
 
 _GPS = (1575.42e6, 1227.60e6)
@@ -208,3 +211,127 @@ def test_all_blank_or_empty_observations():
     assert code_leveled_tec(obs.isel(sv=[])).stec.shape == (3, 0)
     with pytest.raises(ValueError, match="unique"):
         code_leveled_tec(xr.concat([obs, obs], dim="sv"))
+
+
+def _record(value, **changes):
+    row = {"prn": "G07", "value": value, "unit": "m", "obs1": "C1W", "obs2": "C2W"}
+    return {**row, **changes}
+
+
+def _dated(tec, **kwargs):
+    obs = _observations(tec, **kwargs)
+    obs["time"] = np.datetime64("2018-07-19T00:00:00", "ns") + np.arange(len(tec)).astype("m8[s]")
+    return obs
+
+
+def test_real_ionex_signal_pair_sign_and_utc_lower_bound():
+    def line(text, label):
+        return f"{text:<60}{label}\n"
+
+    # CODE 2018 day 200, as in test_ionex_bias.py.
+    header = (
+        line("  2018     7    19     0     0     0", "EPOCH OF FIRST MAP")
+        + line("  2018     7    20     0     0     0", "EPOCH OF LAST MAP")
+        + line("DIFFERENTIAL CODE BIASES", "START OF AUX DATA")
+        + line("Reference observables for GPS    : C1W-C2W", "COMMENT")
+        + line("   G01    -7.882     0.009", "PRN / BIAS / RMS")
+        + line("Reference observables for ALGO 40104M002 (G): C1W-C2W", "COMMENT")
+        + line("   G  ALGO 40104M002           1.796     0.039", "STATION / BIAS / RMS")
+        + line("DIFFERENTIAL CODE BIASES", "END OF AUX DATA")
+        + line("", "END OF HEADER")
+    )
+    rows = read_ionex_dcb(StringIO(header))
+    tec = np.arange(29) + 15
+    delay = (-7.882 + 1.796) * 0.299792458
+    obs = _dated(tec, sv="G01", bias=delay)
+    obs.attrs["time_system"] = "GPS"
+    obs["C1C"] = obs.C1W + 2
+    result = code_leveled_tec(obs, codes=_CODES, biases=rows, station="algo")
+    assert result.attrs["bias_correction"] == "DSB"
+    assert result.attrs["bias_station"] == "ALGO"
+    assert result.attrs["bias_time_system"] == "UTC"
+    assert np.isnan(result.dcb_m[:18]).all()
+    np.testing.assert_allclose(result.dcb_m.values[18:], delay)
+    np.testing.assert_array_equal(np.flatnonzero(result.arc_start), [18])
+    assert np.isnan(result.stec[:18]).all()
+    np.testing.assert_allclose(result.stec[18:, 0], tec[18:], atol=1e-7)
+    wrong_pair = code_leveled_tec(obs, biases=BiasIndex(rows), station="ALGO")
+    assert wrong_pair.p1.item() == "C1C"
+    assert np.isnan(wrong_pair.dcb_m).all() and np.isnan(wrong_pair.stec).all()
+
+
+@pytest.mark.parametrize(
+    ("observations", "product", "offset"),
+    [
+        ("GPS", "UTC", -18),
+        ("GLO", "G", 18),
+        ("UTC", "R", 0),
+        ("UTC", "E", 18),
+        ("GAL", "TAI", 19),
+        ("GPS", "C", -14),
+        ("BDT", "GPS", 14),
+        ("BDT", "UTC", -4),
+        ("GLO", "", 0),
+    ],
+)
+def test_nominal_bias_clocks(observations, product, offset):
+    obs = _dated([30, 32, 29, 27, 26, 21], bias=1.3)
+    obs.attrs["time_system"] = observations
+    times = obs.time.values + np.timedelta64(offset, "s")
+    rows = [
+        _record(1.1, time_system=product, start=times[1], end=times[4]),
+        _record(0.2, time_system=product, prn="G", station="TEST"),
+    ]
+    result = code_leveled_tec(obs, biases=BiasIndex(rows), station="TEST")
+    np.testing.assert_allclose(result.stec[:, 0], [np.nan, 32, 29, 27, 26, np.nan], atol=1e-7)
+
+
+def test_bias_prn_priority_exact_pairs_and_no_missing_component_substitution():
+    tec = np.arange(9) + 11
+    obs = _dated(tec, bias=np.array([1, 1, 1, 5, 5, 5, 5, 1, 1]))
+    times = obs.time.values
+    sat = _record(0.3)
+    rx = _record(0.7, station="TEST", prn="G")
+    link = _record(4.7, station="TEST", start=times[3], end=times[6])
+    result = code_leveled_tec(obs, station="TEST", biases=[sat, rx, link])
+    np.testing.assert_allclose(result.stec[:, 0], tec, atol=1e-7)
+    np.testing.assert_array_equal(result.dcb_m[:, 0], [1, 1, 1, 5, 5, 5, 5, 1, 1])
+    for rows in (
+        [sat],
+        [rx],
+        [sat, {**rx, "station": "ABCD"}],
+        [sat, {**rx, "prn": "R"}],
+        [sat, {**rx, "prn": "G08"}],
+        [sat, {**rx, "obs1": "C2W", "obs2": "C1W"}],
+        [sat, {**rx, "obs1": "C1C"}],
+        [rx, {**sat, "obs2": ""}],
+    ):
+        result = code_leveled_tec(obs, station="TEST", biases=rows)
+        assert np.isnan(result.stec).all()
+        assert np.isnan(result.dcb_m).all()
+        assert not result.arc_start.any()
+
+
+def test_unrepresentable_utc_leap_second_breaks_tracking():
+    obs = _dated([4, 5, 7, 3, 8, 12, 15])
+    obs["time"] = np.datetime64("2017-01-01T00:00:14") + np.arange(7).astype("m8[s]")
+    rows = [_record(0, time_system="UTC"), _record(0, station="TEST", prn="G")]
+    result = code_leveled_tec(obs, biases=rows, station="TEST")
+    np.testing.assert_allclose(result.stec[:, 0], [4, 5, 7, np.nan, 8, 12, 15], atol=1e-7)
+    np.testing.assert_array_equal(np.flatnonzero(result.arc_start), [0, 4])
+
+
+def test_indexed_bias_options_and_time_validation():
+    obs = _dated([1, 3, 7])
+    with pytest.raises(ValueError, match="station"):
+        code_leveled_tec(obs, biases=[])
+    with pytest.raises(ValueError, match="station"):
+        code_leveled_tec(obs, station="TEST")
+    with pytest.raises(ValueError, match="only one"):
+        code_leveled_tec(obs, station="TEST", biases=[], dcb_m=obs.C1W)
+    with pytest.raises(ValueError, match="datetime64"):
+        code_leveled_tec(_observations([4, 2, 5]), station="TEST", biases=[])
+    with pytest.raises(ValueError, match="PRNs"):
+        code_leveled_tec(obs.isel(sv=0, drop=True), station="TEST", biases=[])
+    with pytest.raises(ValueError, match="time system"):
+        code_leveled_tec(obs, station="TEST", biases=[_record(0, time_system="X")])

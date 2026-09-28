@@ -3,19 +3,23 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from numbers import Integral
+from typing import Any
 
 import numpy as np
 import xarray as xr
 
 from ._signals import (
+    SignalPair,
     phase_arcs,
     select_signals,
     signal_dataset,
     signal_values,
     validated_slip_masks,
 )
+from .dcb import BiasIndex
+from .gpstime import _nominal_gpst, gpst_to_utc
 from .ionosphere import _C, _IONO
 
 
@@ -84,6 +88,60 @@ def _aligned_dcb(
     )
 
 
+def _bias_times(obs: xr.Dataset, scale: str) -> np.ndarray:
+    """Use nominal whole-second clock relations for bias interval selection."""
+    times = obs.time.values
+    if times.dtype.kind != "M":
+        raise ValueError("indexed biases require datetime64 observation times")
+    if not scale:
+        return times
+    # Bias-SINEX 1.00 section 4.6 permits UTC, TAI or a GNSS system flag.
+    gpst = _nominal_gpst(times, obs.attrs.get("time_system"))
+    if scale in ("UTC", "GLO", "R"):
+        return np.asarray(gpst_to_utc(gpst, leap_second="nat"))
+    if scale in ("G", "GPS", "GPST", "E", "GAL", "J", "QZS", "I", "IRN", "S"):
+        return gpst
+    if scale not in ("C", "BDT", "TAI"):
+        raise ValueError(f"unsupported bias time system {scale!r}")
+    # RINEX 4.02 section 4.1, BIPM Time Annual Report 2020 page 48.
+    delta = 19 if scale == "TAI" else -14
+    shifted = gpst + np.timedelta64(delta, "s")
+    if np.isnat(shifted).any() or np.any(shifted < gpst if delta > 0 else shifted > gpst):
+        raise ValueError("bias times outside datetime64[ns] range")
+    return shifted
+
+
+def _indexed_dcb(
+    obs: xr.Dataset, pairs: list[SignalPair], index: BiasIndex, station: str
+) -> np.ndarray:
+    """Require a matching satellite and receiver DSB at every calibrated epoch."""
+    times = _bias_times(obs, index.time_system)
+    out = np.full((times.size, len(pairs)), np.nan, order="F")
+    receivers: dict[tuple[str, str, str], np.ndarray] = {}
+    for j, pair in enumerate(pairs):
+        if not pair.p1 or not pair.p2:
+            continue
+        if not re.fullmatch("[A-Z][0-9]{2}", pair.sv):
+            raise ValueError("indexed biases require satellite PRNs")
+        sat = index.values(times, prn=pair.sv, obs1=pair.p1, obs2=pair.p2)
+        if not np.isfinite(sat).any():
+            continue
+        rx = index.values(times, prn=pair.sv, station=station, obs1=pair.p1, obs2=pair.p2)
+        # Some products report a separate receiver bias for each satellite.
+        # Use the station/constellation estimate only where that is absent.
+        missing = np.isnan(rx)
+        if missing.any():
+            system = pair.sv[0]
+            key = (system, pair.p1, pair.p2)
+            if key not in receivers:
+                receivers[key] = index.values(
+                    times, system=system, station=station, obs1=pair.p1, obs2=pair.p2
+                )
+            rx[missing] = receivers[key][missing]
+        out[:, j] = sat + rx
+    return out
+
+
 def _level(
     first: np.ndarray,
     second: np.ndarray,
@@ -130,6 +188,8 @@ def code_leveled_tec(
     nav: xr.Dataset | None = None,
     bands: tuple[int, int] | None = None,
     codes: tuple[str, str] | None = None,
+    biases: BiasIndex | Iterable[dict[str, Any]] | None = None,
+    station: str | None = None,
     dcb_m: xr.DataArray | None = None,
     min_samples: int = 3,
     max_gap_s: float | None = None,
@@ -157,11 +217,23 @@ def code_leveled_tec(
         Require two specific pseudoranges such as ``("C1W", "C2W")``.
         Their order defines the band order. Phases on the same frequencies
         may have different tracking codes.
+    biases : BiasIndex or iterable of records, optional
+        Signed DSBs from ``read_ionex_dcb`` or Bias-SINEX. Use ``codes`` to
+        select the exact ordered pair in both satellite and receiver records.
+        A station/PRN bias takes priority over its station/constellation
+        counterpart. Missing or mismatched biases yield NaN, including
+        gaps in validity. No reversal or tracking-code substitution is made.
+        Bias lookup uses nanosecond observation timestamps converted to
+        the product's declared clock. Unlabelled observations assume GPS.
+        Unlabelled bias products use observation clock labels unchanged.
+    station : str, optional
+        Explicit station identifier in the product. Required with ``biases``.
     dcb_m : xarray.DataArray, optional
         Signed satellite plus receiver bias of the first code minus the
         second, in metres. Supply matching sv or (time, sv) labels and
         either ``codes`` or ``p1(sv)``, ``p2(sv)`` coordinates. NaN marks
-        missing calibration and breaks the arc. Omit for uncalibrated TEC.
+        missing calibration and breaks the arc. Mutually exclusive with
+        ``biases``. Omit both for uncalibrated TEC.
     min_samples : int, default 3
         Minimum simultaneous code and phase samples for a level. Phase
         tracking may continue through gaps in the pseudoranges.
@@ -188,9 +260,25 @@ def code_leveled_tec(
     is (L + mean_arc(P - L)) / (40.3e16 * (1/f2² - 1/f1²)) for Hz
     frequencies. See equations 3-6 in https://doi.org/10.1186/s40645-022-00533-z
     and the bias sign convention in IONEX 1.0 Appendix B.
+
+    Examples
+    --------
+    Use the exact satellite and receiver codes declared by CODE for ALGO
+    on day 200 of 2018. Verify that the observations are uncorrected.
+
+    >>> import rinexpy as rp
+    >>> rows = rp.read_ionex_dcb("CODG2000.18I.Z")  # doctest: +SKIP
+    >>> data = rp.code_leveled_tec(obs, codes=("C1W", "C2W"), biases=rows, station="ALGO")  # doctest: +SKIP
     """
     if isinstance(min_samples, bool) or not isinstance(min_samples, Integral) or min_samples < 1:
         raise ValueError("min_samples must be a positive integer")
+    if biases is not None:
+        if dcb_m is not None:
+            raise ValueError("provide only one of biases and dcb_m")
+        if not isinstance(station, str) or not station.strip():
+            raise ValueError("biases require an explicit station identifier")
+    elif station is not None:
+        raise ValueError("station requires biases")
     if codes is not None:
         obs, bands = _code_selection(obs, codes, bands)
     masks = validated_slip_masks(obs, slip_masks)
@@ -207,8 +295,16 @@ def code_leveled_tec(
     code = signal_values(obs, pairs, "p2")
     code -= signal_values(obs, pairs, "p1")
     dims = ("time", "sv")
-    if dcb_m is not None:
+    correction = None
+    if biases is not None and station is not None:
+        index = biases if isinstance(biases, BiasIndex) else BiasIndex(biases)
+        correction = _indexed_dcb(obs, pairs, index, station.strip().upper())
+        result.attrs.update(
+            bias_station=station.strip().upper(), bias_time_system=index.time_system
+        )
+    elif dcb_m is not None:
         correction = _aligned_dcb(dcb_m, result, codes)
+    if correction is not None:
         code += correction
         arcs.valid[:] &= np.isfinite(correction)
         arcs.start[:] &= arcs.valid
@@ -235,7 +331,6 @@ def code_leveled_tec(
     result["code_tec"] = (dims, code, {"units": "TECU", "long_name": "Code slant TEC"})
     result["n_samples"] = (dims, counts)
     result["arc_start"] = (dims, arcs.start)
-    result.attrs.update(
-        min_samples=int(min_samples), bias_correction="none" if dcb_m is None else "dcb_m"
-    )
+    mode = "DSB" if biases is not None else "dcb_m" if dcb_m is not None else "none"
+    result.attrs.update(min_samples=int(min_samples), bias_correction=mode)
     return result
