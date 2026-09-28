@@ -105,3 +105,70 @@ def test_joined_header_accuracy_tracks_each_record_source():
     np.testing.assert_array_equal(both.orbit_accuracy, [[0.016, 0.256], [0.064, 0.256]])
     np.testing.assert_allclose(both.position_sigma[:, 0, 0], [1.25e-3, 1.25**2 * 1e-3])
     assert both.orbit_accuracy.units == "m"
+
+
+def _detail(kind, xyzc, coefficients):
+    x, y, z, c = xyzc
+    text = f"{kind}  {x:4} {y:4} {z:4} {c:7}"
+    return text + "".join(f" {coef:8}" for coef in coefficients) + "\n"
+
+
+@pytest.mark.parametrize("size", [32, 512 * 1024])
+def test_detailed_sigmas_and_correlations_follow_the_previous_satellite(monkeypatch, size):
+    from rinexpy import sp3
+
+    monkeypatch.setattr(sp3, "_SP3_CHUNK_SIZE", size)
+    source = _header(["G01", "E02"], [4, 4]) + _EPOCH
+    source += _row("PE02", (1, 1, 1, 1), flags="EP  MP")
+    source += _detail("EP", (8, "", 22, 451), [2500000, -123756, 700, -51, 0, -9999999])
+    source += _row("VE02", (2, 2, 2, 2))
+    source += _detail("EV", (14, 16, 19, 21), [0, "", -100])
+    source += _row("PG01", (3, 3, 3, 3))
+    source += _EPOCH.replace("  1  1", "  1  2") + _row("PG01", (4, 4, 4, 4))
+    ds = load_sp3(StringIO(source), include_accuracy=True, include_flags=True)
+    sat = ds.sel(sv="E02").isel(time=0)
+    np.testing.assert_allclose(sat.position_sigma, [8e-3, 1.25e-3, 22e-3])
+    np.testing.assert_allclose(sat.velocity_sigma, [14e-7, 16e-7, 19e-7])
+    assert sat.clock_sigma.item() == pytest.approx(451e-12, abs=1e-25)
+    assert sat.dclock_sigma.item() == pytest.approx(21e-16, abs=1e-27)
+    assert sat.clock_event.item() and sat.orbit_predicted.item()
+    assert sat.position_clock_correlation.units == "1"
+    np.testing.assert_array_equal(sat.correlation_pair, ["xy", "xz", "xc", "yz", "yc", "zc"])
+    np.testing.assert_allclose(
+        sat.position_clock_correlation, [0.25, -0.0123756, 0.00007, -0.0000051, 0, -0.9999999]
+    )
+    np.testing.assert_allclose(
+        sat.velocity_dclock_correlation, [0, np.nan, -1e-5, np.nan, np.nan, np.nan]
+    )
+    assert ds.sel(sv="G01").position_clock_correlation.isnull().all()
+    assert ds.isel(time=1).position_clock_correlation.isnull().all()
+    xr.testing.assert_identical(
+        load_sp3(StringIO(source), use="E", include_flags=True, include_accuracy=True),
+        ds.sel(sv=["E02"]),
+    )
+
+
+def test_detailed_saturation_and_missing_clock_pair_masks():
+    source = _header(["G01"], [1]) + _EPOCH
+    source += _row("PG01", (0, 0, 0, 0))
+    source += _detail("EP", (9999, 7, "", 9999999), [99999999, 0, 17])
+    source += _row("VG01", (2, 2, 2, 2))[:46] + " 999999.999999\n"
+    source += _detail("EV", (14, 16, 19, 21), [1, 2, 3, 4, 5, 6])
+    ds = load_sp3(StringIO(source), include_accuracy=True, mask_missing=True)
+    np.testing.assert_allclose(ds.position_sigma[0, 0], [np.nan, 0.007, 0.001])
+    assert np.isnan(ds.clock_sigma.item())
+    assert np.isnan(ds.dclock_sigma.item())
+    np.testing.assert_allclose(
+        ds.position_clock_correlation[0, 0], [np.nan, 0, 17e-7, np.nan, np.nan, np.nan]
+    )
+    np.testing.assert_allclose(
+        ds.velocity_dclock_correlation[0, 0], [1e-7, 2e-7, np.nan, 4e-7, np.nan, np.nan]
+    )
+
+
+@pytest.mark.parametrize("tail", ["EV\n", "EP\nEP\n", _EPOCH + "EP\n"])
+def test_orphan_detailed_record_cannot_be_attached_to_another_epoch_or_type(tail):
+    source = _header(["R02"], [4]) + _EPOCH + _row("PR02", (2, 3, 4, 5)) + tail
+    assert "position_clock_correlation" not in load_sp3(StringIO(source))
+    with pytest.raises(ValueError, match="orphan SP3"):
+        load_sp3(StringIO(source), include_accuracy=True)

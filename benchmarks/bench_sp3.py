@@ -83,6 +83,9 @@ def main() -> None:
     parser.add_argument("--repeat", type=int, default=10)
     parser.add_argument("--sparse", action="store_true", help="Also omit and reorder P records")
     parser.add_argument("--window", action="store_true", help="Also read the first hour of GPS")
+    parser.add_argument(
+        "--accuracy", action="store_true", help="Read header, epoch and EP/EV uncertainties"
+    )
     args = parser.parse_args()
     if args.repeat < 1:
         parser.error("--repeat must be positive")
@@ -92,6 +95,13 @@ def main() -> None:
         full = _measure("full", path, load_sp3, args.repeat)
         np.testing.assert_array_equal(times, full.time.values)
         print(f"  checked {times.size:,} timestamps for {full.sv.size} satellites")
+        if args.accuracy:
+            accuracy = _measure("accuracy", path, load_sp3, args.repeat, include_accuracy=True)
+            xr.testing.assert_identical(accuracy[list(full.data_vars)], full)
+            count = int(accuracy.position_sigma.count())
+            corr = int(accuracy.position_clock_correlation.count())
+            rates = int(accuracy.velocity_dclock_correlation.count())
+            print(f"  {count:,} position sigmas, {corr:,} EP and {rates:,} EV coefficients")
         if args.window:
             start = times[0]
             end = start + np.timedelta64(1, "h")

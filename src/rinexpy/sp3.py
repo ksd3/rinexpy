@@ -32,6 +32,7 @@ log = logging.getLogger(__name__)
 # Keeping the tag lets us check satellite order even when data are missing.
 _RECORD = np.dtype([("tag", "S4"), ("fields", "S14", 4)])
 _FLAGGED_RECORD = np.dtype([*_RECORD.descr, ("accuracy", "S14"), ("flags", "S1", 6)])
+_DETAILED_RECORD = np.dtype([*_FLAGGED_RECORD.descr, ("detail", "S80")])
 # Positions relative to column 75 in the six-byte flag suffix (IGS SP3-d, p. 16).
 _FLAGS = {
     "clock_event": (0, b"E"),
@@ -53,6 +54,17 @@ _EXPONENTS = np.dtype(
         "formats": ["S2", "S2", "S2", "S3"],
         "offsets": [1, 4, 7, 10],
         "itemsize": 14,
+    }
+)
+# EP and EV have no satellite identifiers. Their parent P/V record
+# establishes the satellite, epoch and scale (IGS SP3-d, pp. 12-13).
+_PAIRS = ("xy", "xz", "xc", "yz", "yc", "zc")
+_DETAILS = np.dtype(
+    {
+        "names": ["x", "y", "z", "clock", *_PAIRS],
+        "formats": ["S4", "S4", "S4", "S7", *(["S8"] * 6)],
+        "offsets": [4, 9, 14, 19, 27, 36, 45, 54, 63, 72],
+        "itemsize": 80,
     }
 )
 _SIGMA_UNITS = {"position": "m", "velocity": "m/s", "clock": "s", "dclock": "s/s"}
@@ -113,6 +125,22 @@ def _decode_accuracy(rows: np.ndarray, bases: tuple[float, float] | None) -> dic
                 np.power(base, exponent, out=sigma[..., axis], where=valid)
         sigma[~np.isfinite(sigma)] = np.nan
 
+    correlation = np.full((*rows.shape, len(_PAIRS)), np.nan)
+    if rows.dtype == _DETAILED_RECORD:
+        fields = rows["detail"].view(_DETAILS)
+        for axis, key in enumerate(("x", "y", "z", "clock")):
+            exact = _optional_integers(fields[key])
+            reported = np.isfinite(exact)
+            saturation = 9_999_999 if axis == 3 else 9_999
+            exact[(exact < 0) | (exact >= saturation)] = np.nan
+            # An omitted value leaves the P/V estimate available. An
+            # explicit overflow cannot be treated as a small uncertainty.
+            sigma[..., axis][reported] = exact[reported]
+        for i, pair in enumerate(_PAIRS):
+            code = _optional_integers(fields[pair])
+            code[np.abs(code) >= 10_000_000] = np.nan
+            correlation[..., i] = code / 10_000_000
+
     # P has units mm and ps. V uses 10^-4 mm/s and 10^-4 ps/s.
     sigma[..., :3] *= 1e-3
     sigma[..., 3] *= 1e-12
@@ -129,10 +157,18 @@ def _decode_accuracy(rows: np.ndarray, bases: tuple[float, float] | None) -> dic
         "clock_sigma": clock,
         "velocity_sigma": velocity,
         "dclock_sigma": dclock,
+        "position_clock_correlation": np.ascontiguousarray(correlation[:, :, 0]),
+        "velocity_dclock_correlation": (
+            np.ascontiguousarray(correlation[:, :, 1])
+            if rows.shape[2] == 2
+            else np.full_like(correlation[:, :, 0], np.nan)
+        ),
     }
 
 
-def _irregular_records(bodies: list[str], record: np.dtype) -> tuple[np.ndarray, list[int]]:
+def _irregular_records(
+    bodies: list[str], record: np.dtype, details: bool
+) -> tuple[np.ndarray, list[int]]:
     """Collect mixed-width and annotated epochs, retaining empty epochs."""
     lines: list[str] = []
     offsets = [0]
@@ -143,17 +179,37 @@ def _irregular_records(bodies: list[str], record: np.dtype) -> tuple[np.ndarray,
     head = packed.view("u1").reshape(-1, record.itemsize)[:, 0]
     orbit = (head == ord("P")) | (head == ord("V"))
     if not orbit.all():
+        starts = set(offsets)
+        extra = []
         for i in np.flatnonzero(~orbit):
             line = lines[i]
-            if not line.startswith(("EP", "EV", "   *")) and line.strip():
+            if line.startswith(("EP", "EV")):
+                if details:
+                    if i in starts or not lines[i - 1].startswith(line[1]):
+                        raise ValueError(f"orphan SP3 {line[:2]} correlation record")
+                    extra.append(i)
+            elif not line.startswith("   *") and line.strip():
                 log.info("unknown SP3 line: %r", line[:80])
-        offsets = np.r_[0, np.cumsum(orbit)][offsets].tolist()
+        prefix = np.r_[0, np.cumsum(orbit)]
+        offsets = prefix[offsets].tolist()
+        if extra:
+            # Pair before reordering or selecting satellites. Only
+            # annotated blocks pay for the extra 80 columns.
+            rows = np.zeros(offsets[-1], _DETAILED_RECORD)
+            rows.view("S80").reshape(-1, 2)[:, 0] = packed[orbit]
+            rows["detail"][prefix[extra] - 1] = packed[extra]
+            return rows, offsets
         packed = packed[orbit]
     return packed.view(record), offsets
 
 
 def _packed_records(
-    bodies: list[str], record: np.dtype, svs: list[str], has_velocity: bool, base: int
+    bodies: list[str],
+    record: np.dtype,
+    svs: list[str],
+    has_velocity: bool,
+    base: int,
+    details: bool,
 ) -> np.ndarray:
     """View fixed-size records directly in the byte buffer where possible."""
     width = bodies[0].find("\n") + 1 if bodies else 0
@@ -175,7 +231,7 @@ def _packed_records(
             offsets = np.cumsum([0, *(len(b) // width for b in bodies)]).tolist()
             return _order_records(rows, offsets, svs, has_velocity, base)
 
-    rows, offsets = _irregular_records(bodies, record)
+    rows, offsets = _irregular_records(bodies, record, details)
     return _order_records(rows, offsets, svs, has_velocity, base)
 
 
@@ -396,6 +452,14 @@ def load_sp3(
         the raw position and clock fields. Unreported, unreadable and
         saturated fields remain NaN. A file-wide estimate is never
         substituted for a missing per-epoch value.
+
+        EP/EV standard deviations take precedence over P/V exponents
+        where supplied. The dimensionless ``position_clock_correlation``
+        and ``velocity_dclock_correlation`` arrays use the coordinate
+        ``correlation_pair`` in the order xy, xz, xc, yz, yc, zc. The
+        letter c refers to the clock correction or its rate, respectively.
+        A correlation record without its matching preceding P or V in the
+        same epoch raises ValueError when this option is enabled.
     use:
         Constellation letters to keep. SP3-a numeric identifiers count as GPS.
     tlim:
@@ -494,7 +558,9 @@ def load_sp3(
         record = _FLAGGED_RECORD if include_flags or include_accuracy else _RECORD
         blocks: list[dict[str, np.ndarray]] = []
         for bodies in _orbit_batches(line, f, times, bounds):
-            rows = _packed_records(bodies, record, svs, has_velocity, len(times) - len(bodies))
+            rows = _packed_records(
+                bodies, record, svs, has_velocity, len(times) - len(bodies), include_accuracy
+            )
             if selected is not None:
                 rows = rows[:, selected]
             block = _decode_orbits(rows, include_flags)
@@ -547,6 +613,15 @@ def load_sp3(
             if mask_missing:
                 arrays[name][~np.isfinite(arrays[source])] = np.nan
             ds[name] = (ds[source].dims, arrays[name], {"units": units})
+        ds.coords["correlation_pair"] = list(_PAIRS)
+        for vector_name, scalar_name in (("position", "clock"), ("velocity", "dclock")):
+            key = f"{vector_name}_{scalar_name}_correlation"
+            if mask_missing:
+                valid = np.isfinite(np.dstack((arrays[vector_name], arrays[scalar_name])))
+                for i, pair in enumerate(_PAIRS):
+                    a, b = map("xyzc".index, pair)
+                    arrays[key][..., i][~valid[..., a] | ~valid[..., b]] = np.nan
+            ds[key] = (("time", "sv", "correlation_pair"), arrays[key], {"units": "1"})
 
     if outfn is not None:
         write_dataset(ds, outfn, group=None, overwrite=overwrite)
