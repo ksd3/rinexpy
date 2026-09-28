@@ -81,6 +81,7 @@ from .ionex_bias import read_ionex_dcb
 from .ionosphere import roti
 from .keplerian import keplerian2ecef
 from .lambda_ar import lambda_resolve
+from .lazy import load_lazy
 from .met import load_met
 from .multifreq import lambda_dual_freq
 from .nav2 import navtime2, rinexnav2
@@ -154,6 +155,7 @@ __all__ = [
     "load_eop",
     "load_gpt2w_grid",
     "load_ionex",
+    "load_lazy",
     "load_met",
     "load_nav4",
     "load_ocean_pole_grid",

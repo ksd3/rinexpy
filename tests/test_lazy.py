@@ -1,0 +1,145 @@
+"""Check that building and slicing a deferred dataset leaves other days off workers."""
+
+from __future__ import annotations
+
+import sys
+
+import numpy as np
+import pytest
+import xarray as xr
+
+import rinexpy as rp
+from rinexpy import lazy
+from rinexpy.tools import concat_files
+
+from .conftest import fixture
+
+
+def test_no_dask_keeps_filters_and_warns(monkeypatch, caplog):
+    monkeypatch.setitem(sys.modules, "dask.array", None)
+    paths = [fixture("demo.10o")]
+    ds = rp.load_lazy(iter(paths), use="G", meas="L1")
+    xr.testing.assert_identical(ds, concat_files(paths, use="G", meas="L1"))
+    assert "eager" in caplog.text
+
+
+@pytest.fixture
+def synchronous():
+    array = pytest.importorskip("dask.array")
+    import dask.config
+
+    with dask.config.set(scheduler="synchronous"):
+        yield array
+
+
+def _days(tmp_path):
+    first = tmp_path / "1.rnx"
+    second = tmp_path / "2.rnx"
+    text = fixture("minimal3.10o").read_text()
+    first.write_text(text)
+    second.write_text(
+        text.replace("> 2010 03 05", "> 2010 03 06")
+        .replace("G13", "G12")
+        .replace("30.0000000  0 8", "30.0000000  1 8")
+    )
+    return first, second
+
+
+def test_slice_reads_one_day_once_for_multiple_signals(tmp_path, synchronous, monkeypatch):
+    first, second = _days(tmp_path)
+    requests = []
+
+    def tracked_load(path, **options):
+        requests.append(path)
+        return rp.load(path, **options)
+
+    monkeypatch.setattr(lazy, "load", tracked_load)
+    ds = rp.load_lazy([first, second], chunk_size=1000)
+    assert isinstance(ds.C1C.data, synchronous.Array)
+    assert ds.C1C.chunks[0] == (1, 1)
+    np.testing.assert_array_equal(ds.epoch_flag, [0, 1])
+    assert not requests
+    first.unlink()
+    actual = ds[["C1C", "L1C"]].isel(time=1).compute()
+    assert requests == [second]
+    expected = rp.load(second)[["C1C", "L1C"]].isel(time=0).reindex(sv=ds.sv)
+    xr.testing.assert_equal(actual, expected)
+
+
+def test_file_changed_after_indexing_is_rejected(tmp_path, synchronous):
+    paths = _days(tmp_path)
+    ds = rp.load_lazy(paths)
+    paths[1].write_text(paths[0].read_text())
+    with pytest.raises(RuntimeError, match="changed after indexing"):
+        ds.compute()
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "demo.10o",
+        "minimal3.10o",
+        "obs3.05gage.19o",
+        "blank.10o",
+        "blank3.10o",
+        "P43300USA_R_20190012056_17M_15S_MO.crx",
+    ],
+)
+@pytest.mark.parametrize("useindicators", [False, True])
+def test_same_data_and_metadata_as_regular_concat(name, useindicators, synchronous):
+    paths = [fixture(name)] * 2
+    options = {"strict": True, "useindicators": useindicators, "use": "G", "meas": ("C", "L")}
+    ds = rp.load_lazy(iter(paths), chunk_size={"time": 7, "sv": 2}, **options)
+    xr.testing.assert_identical(ds.compute(), concat_files(paths, **options))
+
+
+def test_unsorted_days_indicators_and_overlap(tmp_path, synchronous):
+    first, second = _days(tmp_path)
+    repeated = tmp_path / "new.rnx"
+    repeated.write_text(first.read_text().replace("130321269.801", "130321269.901"))
+    paths = [second, first, repeated]
+    ds = rp.load_lazy(paths, useindicators=True)
+    assert ds.sizes["time"] == 2
+    xr.testing.assert_identical(ds.compute(), concat_files(paths, useindicators=True))
+
+
+def test_invalid_file_and_non_observation_compatibility(tmp_path, synchronous):
+    path = tmp_path / "missing.10o"
+    with pytest.raises(FileNotFoundError):
+        rp.load_lazy([path], strict=True)
+    with pytest.raises(ValueError, match="no parseable"):
+        rp.load_lazy([path])
+    nav = fixture("demo.10n")
+    xr.testing.assert_identical(rp.load_lazy([path, nav]).compute(), rp.load(nav))
+
+
+def test_extra_picoseconds_are_not_duplicates(tmp_path, synchronous):
+    path = tmp_path / "small.rnx"
+    text = fixture("minimal3.10o").read_text().replace("3.01", "4.02", 1)
+    header, body = text.split(">", 1)
+    stamp, body = body.split("\n", 1)
+    epochs = [(">" + stamp).ljust(57) + digits + "\n" + body for digits in ("00009", "00002")]
+    path.write_text(header + "".join(epochs))
+    ds = rp.load_lazy([path], chunk_size=1, strict=True)
+    np.testing.assert_array_equal(ds.time_residual_ps, [2, 9])
+    xr.testing.assert_identical(ds.compute(), concat_files([path]))
+
+
+def test_chunked_scan_keeps_metadata_from_later_blocks(tmp_path, synchronous):
+    path = tmp_path / "variable.rnx"
+    header, body = fixture("minimal3.10o").read_text().split(">", 1)
+    stamp, body = body.split("\n", 1)
+    first = (">" + stamp + "\n" + body) * 256
+    later = (">" + stamp.replace("00 00 30", "00 01 30")).ljust(41) + " 0.000120000000\n"
+    path.write_text(header + first + later + body.replace("24799319.672 9", "24799319.67249"))
+    ds = rp.load_lazy([path], useindicators=True)
+    assert ds.sizes["time"] == 2
+    assert "C1Plli" in ds
+    xr.testing.assert_identical(ds.compute(), concat_files([path], useindicators=True))
+
+
+def test_mixed_product_conflict_still_raises(synchronous):
+    with pytest.raises(ValueError, match="rinextype"):
+        rp.load_lazy([fixture("demo.10o"), fixture("demo.10n")])
+    with pytest.raises(ValueError, match="chunk size"):
+        rp.load_lazy([fixture("demo.10o")], chunk_size=0)

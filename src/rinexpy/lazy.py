@@ -1,63 +1,228 @@
-"""Dask-backed lazy multi-file reader.
-
-For multi-day RINEX archives, ``dask.array``-backed datasets let you
-slice and aggregate without loading everything into RAM. This module
-loads each file into a regular ``xarray.Dataset`` and then chunks it
-along the time axis.
-
-If ``dask`` is not installed, ``load_lazy`` falls back to the eager
-:func:`rinexpy.tools.concat_files` and emits a warning.
-"""
+"""Defer RINEX observation files to Dask without retaining the measurements."""
 
 from __future__ import annotations
 
 import logging
 from collections.abc import Iterable
+from datetime import timedelta
 from pathlib import Path
+from typing import Any
 
+import numpy as np
 import xarray as xr
 
-from .tools import concat_files
+from ._obs import attach_epoch_coords
+from ._types import MeasSelection, SystemSelection, TimeLimit
+from .api import load
+from .headers import obsheader2, obsheader3, rinexinfo
+from .obs2 import _iter_obs2_chunks
+from .streaming import _iter_obs3_chunks
+from .tools import _combine_products, concat_files
 
 log = logging.getLogger(__name__)
+
+_Stamp = tuple[int, int, int, int]
+_Schema = dict[str, dict[str, Any]]
+
+
+def _stamp(path: Path) -> _Stamp:
+    """Identify a version of a path without shipping open files to workers."""
+    stat = path.stat()
+    return stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def _check(path: Path, stamp: _Stamp) -> None:
+    if _stamp(path) != stamp:
+        raise RuntimeError(f"{path} changed after indexing, rebuild the dataset with load_lazy")
+
+
+def _read_checked(path: Path, stamp: _Stamp, options: dict[str, Any]) -> xr.Dataset:
+    _check(path, stamp)
+    day = load(path, **options)
+    _check(path, stamp)
+    return day
+
+
+def _column(day: xr.Dataset, name: str) -> np.ndarray:
+    return day.variables[name].values
+
+
+def _scan_chunks(path: Path, version: int, options: dict[str, Any]) -> tuple[xr.Dataset, _Schema]:
+    """Index selected epochs in bounded batches, retaining no signal arrays.
+
+    OBS2 removes all-empty rows and columns. Indicator columns in either
+    format can also depend on the last satellite of the last epoch.
+    """
+    reader = _iter_obs2_chunks if version < 3 else _iter_obs3_chunks
+    svs: set[str] = set()
+    schema: _Schema = {}
+    times: list[np.ndarray] = []
+    offsets: list[np.ndarray] = []
+    flags: list[np.ndarray] = []
+    residuals: list[np.ndarray] = []
+    present = False
+    attrs: dict[str, Any] = {}
+    for block in reader(path, chunk_size=256, **options):
+        if not times:
+            attrs = block.attrs.copy()
+            attrs.pop("time_offset", None)
+        svs.update(block.sv.values.tolist())
+        for name, variable in block.data_vars.items():
+            schema.setdefault(str(name), variable.attrs.copy())
+        n = block.sizes["time"]
+        times.append(block.time.values)
+        offsets.append(
+            block.receiver_clock_offset.values
+            if "receiver_clock_offset" in block.coords
+            else np.full(n, np.nan)
+        )
+        flags.append(block.epoch_flag.values if "epoch_flag" in block.coords else np.zeros(n, "i1"))
+        if version >= 4:
+            present |= "time_residual_ps" in block.coords
+            residuals.append(
+                block.time_residual_ps.values
+                if "time_residual_ps" in block.coords
+                else np.zeros(n, "i2")
+            )
+    if not times:
+        # Preserve the bulk reader's empty schema, which differs between versions.
+        empty = load(path, **options)
+        return empty.drop_vars(list(empty.data_vars)), {
+            str(k): v.attrs.copy() for k, v in empty.data_vars.items()
+        }
+    ds = xr.Dataset(coords={"time": np.concatenate(times), "sv": sorted(svs)}, attrs=attrs)
+    if len(times) > 1:
+        # A missing INTERVAL header is inferred from the complete selected
+        # time axis. The first block alone can have a different cadence.
+        header = obsheader2(path) if version < 3 else obsheader3(path)
+        if "interval" not in header:
+            ds.attrs["interval"] = float(
+                np.median(np.diff(ds.time.values) / np.timedelta64(1, "s"))
+            )
+    attach_epoch_coords(ds, np.concatenate(offsets), np.concatenate(flags))
+    if present:
+        ds.coords["time_residual_ps"] = ("time", np.concatenate(residuals), {"units": "ps"})
+    return ds, schema
+
+
+def _deferred(
+    path: Path, version: int, options: dict[str, Any], chunks: dict[str, int]
+) -> xr.Dataset:
+    import dask.array as da
+    from dask import delayed
+
+    stamp = _stamp(path)
+    index, schema = _scan_chunks(path, version, options)
+    _check(path, stamp)
+    # All fields depend on one key. A multi-signal computation reads each
+    # selected file once. Chunk *inside* each file to avoid crossing midnight.
+    day = delayed(_read_checked, pure=True)(path, stamp, options)
+    dims = ("time", "sv")
+    shape = (index.sizes["time"], index.sizes["sv"])
+    fields = {}
+    for name, attrs in schema.items():
+        values = delayed(_column, pure=True)(day, name)
+        fields[name] = (dims, da.from_delayed(values, shape=shape, dtype=np.float64), attrs)
+    data = xr.Dataset(fields, coords=index.coords, attrs=index.attrs)
+    # Only rechunk measurements. Eager receiver metadata is needed for
+    # deduplication, including equal nanosecond labels in RINEX 4.02.
+    if chunks:
+        data = data.chunk(chunks).assign_coords(index.coords)
+    return data
 
 
 def load_lazy(
     files: Iterable[Path | str],
     *,
-    chunk_size: int | dict | None = None,
+    chunk_size: int | dict[str, int] | None = None,
+    use: SystemSelection = None,
+    meas: MeasSelection = None,
+    tlim: TimeLimit = None,
+    interval: float | int | timedelta | None = None,
+    useindicators: bool = False,
+    strict: bool = False,
 ) -> xr.Dataset:
-    """Load multiple files into a chunked, dask-backed ``xarray.Dataset``.
+    """Index observation files and defer their measurement arrays to Dask.
 
     Parameters
     ----------
     files:
-        Iterable of file paths.
+        RINEX paths visible to every worker under the same absolute names.
+        Keep the files unchanged until computation finishes.
     chunk_size:
-        Either an int (chunk size along the time axis) or a dict
-        (passed straight to :meth:`xarray.Dataset.chunk`). Default
-        ``{"time": 1000}``.
+        Time chunk length or a dimension mapping, default 1000 epochs.
+        Chunk boundaries restart per file. Each active worker still decodes
+        a whole selected file. Use :func:`rinexpy.iter_obs_chunks` when a
+        single file exceeds memory.
+    use, meas, tlim, interval, useindicators:
+        Select observations as in :func:`rinexpy.load`. Decimation starts
+        separately in each file. Supply signal prefixes here to avoid
+        decoding unwanted fields on workers.
+    strict:
+        Raise on unreadable files or conflicting station identifiers. By
+        default indexing errors are logged and those inputs are skipped.
+        Changes or read errors at compute time always raise.
 
     Returns
     -------
     xarray.Dataset
-        Either a dask-backed dataset (if dask is installed) or a regular
-        in-memory one.
+        Time-sorted and deduplicated, keeping the first input at exact ties.
+        Indexing scans the input, including compact differences, in bounded
+        batches. A later time slice can skip unrelated files. Non-observation
+        inputs retain eager loading followed by chunking. Without the
+        ``lazy`` extra the result is a regular eager dataset.
+
+    Examples
+    --------
+    >>> import rinexpy as rp
+    >>> data = rp.load_lazy(["tests/data/demo.10o"], use="G", meas="C1")
+    >>> data.C1.isel(time=0).compute().size > 0
+    True
     """
+    options: dict[str, Any] = {
+        "use": tuple(sorted(use)) if use is not None and not isinstance(use, str) else use,
+        "meas": tuple(meas) if isinstance(meas, list) else meas,
+        "tlim": tlim,
+        "interval": interval,
+        "useindicators": useindicators,
+    }
     try:
-        import dask  # noqa: F401
+        import dask.array  # noqa: F401
     except ImportError:
         log.warning("dask not installed; load_lazy returns eager dataset")
-        return concat_files(files)
+        return concat_files(files, strict=strict, **options)
 
-    eager = concat_files(files)
     if chunk_size is None:
-        chunks: dict[str, int] = {"time": 1000}
+        chunks = {"time": 1000}
     elif isinstance(chunk_size, int):
         chunks = {"time": chunk_size}
     else:
         chunks = chunk_size
-    return eager.chunk(chunks)
+    if "time" in chunks and (isinstance(chunks["time"], bool) or chunks["time"] == 0):
+        raise ValueError("time chunk size must be positive or -1")
+    paths = [Path(file).expanduser().absolute() for file in files]
+    inputs = []
+    for path in paths:
+        try:
+            info = None if path.suffix.lower() == ".nc" else rinexinfo(path)
+        except (ValueError, LookupError, OSError) as exc:
+            if strict:
+                raise
+            log.warning("%s: %s", path, exc)
+            continue
+        if info is None or info["rinextype"] != "obs":
+            return concat_files(paths, strict=strict, **options).chunk(chunks)
+        inputs.append((path, int(info["version"])))
+
+    parts: list[xr.Dataset] = []
+    for path, version in inputs:
+        try:
+            parts.append(_deferred(path, version, options, chunks))
+        except (ValueError, LookupError, OSError) as exc:
+            if strict:
+                raise
+            log.warning("%s: %s", path, exc)
+    return _combine_products(parts, dim="time", strict=strict)
 
 
 __all__ = ["load_lazy"]
