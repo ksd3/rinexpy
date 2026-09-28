@@ -408,3 +408,16 @@ Nine tables omitted only empty signal columns. TSK2 left its first-epoch time sy
 ### Compact archive integrity
 
 I used the Japanese Geospatial Information Authority’s [RNXCMP](https://terras.gsi.go.jp/ja/crx2rnx.html) CRX2RNX 4.2.0 as an independent decoder on those 130 mixed files and six older RINEX 2 archives. The native run at `9b82094` with ISA-L matched 2,614,967,082 expanded bytes exactly. The files contained 390,057 epochs, 190 events, 12,671,534 satellite records and 178,411,948 observation slots. Checks covered numeric fields, blank masks, the two trailing indicator positions and timestamps. The public reader retained all 148,763,759 measurements, 27,066,356 first digits and 69,107,392 signal-strength digits. Reading the reference text as plain files, gzip or in-memory text produced the same data. Early testing found 418,254 digits after non-phase measurements that the old public schema discarded. These now survive an indicator read without being interpreted as phase slips.
+
+### Checking station motion and short baselines
+
+With `benchmarks/check_ppp_network.py --week --repeat 3`, 84 station-days gave 240,297 updates, 18 rejected code links and 99 phase restarts in each run. The median, 95th percentile and worst 3D distances to the station reference were 10.36 / 18.50 / 22.88 mm without pole corrections, 10.80 / 19.26 / 24.09 mm with the 2018 solid pole correction and 10.87 / 19.32 / 23.90 mm with the ocean term too. Both terms under the 2010 convention gave 10.15 / 17.75 / 23.99 mm. The median solver time ranged from 269 to 273 ms. The preferred convention depends on the processing of the reference products. Pole corrections remain opt-in.
+
+With the same 2018 cache, `benchmarks/check_rtk_baselines.py --folder CACHE --antex --repeat 3` compared fixed solutions with station reference vectors. Each pair has 2,880 epochs. The error columns exclude epochs without a fix, which matters when judging availability.
+
+| Pair | Length | Fixed epochs | Median / 95th / worst 3D error | Median solve |
+| --- | ---: | ---: | ---: | ---: |
+| WTZZ–WTZR | 1.60 m | 2,830 | 5.9 / 12.3 / 23.3 mm | 1.015 s |
+| ZIM2–ZIM3 | 0.00 m | 2,737 | 2.9 / 6.4 / 14.9 mm | 0.957 s |
+| WAB2–ZIMM | 5,198.68 m | 2,559 | 22.3 / 40.3 / 62.7 mm | 0.950 s |
+| STR1–STR2 | 70.31 m | 2,783 | 11.8 / 23.1 / 49.4 mm | 1.033 s |
