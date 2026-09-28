@@ -99,6 +99,27 @@ def _verify_receivers(path: Path, ds: xr.Dataset) -> None:
     print(f"  checked {i:,} receiver records from {len(ds.attrs['stations']):,} stations")
 
 
+def _scan(path: Path, full: xr.Dataset, repeat: int) -> None:
+    from rinexpy.clk import clktime
+
+    np.testing.assert_array_equal(clktime(path), full.time.values)
+    samples = []
+    for _ in range(repeat):
+        start = time.perf_counter()
+        clktime(path)
+        samples.append(time.perf_counter() - start)
+    tracemalloc.start()
+    try:
+        times = clktime(path)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    print(
+        f"  scan     {statistics.median(samples) * 1000:9.2f} ms  "
+        f"{times.size:>12,}  {times.nbytes:12,d} B arrays  {peak:12,d} B peak"
+    )
+
+
 def _measure(path: Path, repeat: int, *, receivers=False, **kwargs) -> xr.Dataset:
     if receivers:
         from rinexpy.clk import load_receiver_clocks
@@ -139,6 +160,7 @@ def main() -> None:
         "--auxiliary", action="store_true", help="Also load uncertainties and derivatives"
     )
     parser.add_argument("--receivers", action="store_true", help="Also load all station records")
+    parser.add_argument("--scan", action="store_true", help="Check timestamp-only reads")
     args = parser.parse_args()
     options = {"include_auxiliary": True} if args.auxiliary else {}
     if args.repeat < 1:
@@ -147,6 +169,8 @@ def main() -> None:
     for path in args.inputs:
         print(path.name)
         full = _measure(path, args.repeat, **options)
+        if args.scan:
+            _scan(path, full, args.repeat)
         if args.verify:
             _verify(path, full)
         if args.receivers:

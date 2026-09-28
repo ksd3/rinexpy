@@ -224,6 +224,7 @@
 79. **Evaluate weather and delay parameters at one station in a single pass.** The native GPT2w lookup reads the four surrounding grid cells, reuses the seasonal terms and applies the height reduction. On a one-degree grid it took 2.32 µs versus 22.22 µs for corrected NumPy. All 3,021 comparisons against TU Wien retained the same accuracy.
 80. **Filter SP3 orbits before numeric conversion.** The `use` and `tlim` options now reduce the work done by `load`, `load_sp3` and `stitch_sp3`. Reading a GPS hour of a mixed CODE product fell from 20.86 to 3.95 ms for plain text and from 38.44 to 21.20 ms for gzip. Tests compared 108 selections with filtering the full dataset. Unselected numeric fields are skipped, so load the full file when checking every value.
 81. **Bound memory while reading SP3 orbits.** Parsing complete groups of rows from a reusable input block reduced the mixed CODE orbit load from 20.95 to 17.38 ms and peak traced memory from 5.46 to 4.32 MB. A one-hour GPS request took 1.90 ms. Its peak rose from 139 to 507 kB because the input block can be larger than the selected result.
+82. **Scan clock times without building a satellite grid.** `rp.clktime` and `rp.gettime` retain only epochs with a valid satellite bias. For a 5-second CODE product, five-run median plain-text time fell from 397 to 194 ms and traced peak memory from 26.45 to 1.76 MB. Standard gzip fell from 798 to 592 ms. LZW still decompresses the whole payload first.
 
 ## Correctness and interoperability
 

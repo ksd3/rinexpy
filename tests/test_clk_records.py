@@ -272,3 +272,57 @@ def test_receiver_time_system_and_reference_intervals_survive_netcdf(tmp_path):
     path = write_dataset(ds, tmp_path / "stations.nc", group="CLK")
     with open_products(path) as loaded:
         xr.testing.assert_identical(loaded, ds)
+
+
+@pytest.mark.parametrize("chunk", [19, 512 * 1024])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_clock_time_scans_check_representatives_and_recover_sibling_values(
+    monkeypatch, chunk, legacy
+):
+    from functools import partial
+
+    monkeypatch.setattr(clk, "_CLOCK_CHUNK_SIZE", chunk)
+    row = partial(_row, legacy=legacy)
+    body = row("WAB2", 0, 8e-6, kind="AR")
+    body += row("G01", 20, -4e-5)
+    body += row("E01", 5, np.nan)
+    body += row("G01", 5, 9e-5)
+    body += row("G01", 10, np.inf)
+    body += row("G01", 15, 7e-5).replace("2024", "2500")
+    body += row("E01", 25, 2e-5)
+    body += row("G01", 20, 9e-5)
+    source = _product(body)
+    day = np.datetime64("2024-04-09")
+    expected = day + np.array([5, 20, 25], "timedelta64[s]")
+    np.testing.assert_array_equal(clk.clktime(source), expected)
+    for systems in [None, "G", {"E"}, "J"]:
+        scan = clk.clktime(source, use=systems)
+        assert scan.dtype == "datetime64[ns]"
+        np.testing.assert_array_equal(scan, load_clk(source, use=systems).time.values)
+    exact = ("2024-04-09T00:00:20.000000000001Z", "2024-04-09T00:00:25Z")
+    np.testing.assert_array_equal(clk.clktime(source, tlim=exact), expected[-1:])
+    assert clk.clktime(source, tlim=exact, use="G").size == 0
+    assert not source.closed
+
+
+def test_clock_time_scan_does_not_build_a_grid(monkeypatch):
+    def fail(*_):
+        pytest.fail("a timestamp scan must not allocate the dense satellite grid")
+
+    monkeypatch.setattr(clk, "_clock_grid", fail)
+    body = _row("G01", 5, 9e-5) + _row("E01", 5, 1e-4) + _row("G01", 10, 1e-4)
+    assert clk.clktime(_product(body)).size == 2
+    assert clk.clktime(_product(_row("WSRT", 0, 1e-3, kind="AR"))).size == 0
+
+
+def test_general_clock_time_scan_uses_no_dense_loader(monkeypatch):
+    import rinexpy as rp
+    from rinexpy import api
+
+    source = _product(_row("G01", 0, 1e-3) + _row("E07", 1, 1e-4))
+    expected = rp.clktime(source)
+    monkeypatch.setattr(api, "load_clk", lambda *_args: pytest.fail("loaded entire clock grid"))
+    precise = rp.gettime(source, precise=True)
+    np.testing.assert_array_equal(precise.time, expected)
+    assert precise.dtype == np.dtype("datetime64[ns]")
+    assert rp.gettime(source).dtype == np.dtype("datetime64[us]")

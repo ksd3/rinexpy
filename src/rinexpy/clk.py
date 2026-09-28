@@ -92,6 +92,7 @@ class _ClockQuery(NamedTuple):
     systems: set[str] | None = None
     receiver_types: set[str] | None = None
     sites: set[str] | None = None
+    time_only: bool = False
 
 
 class _ClockBatch(NamedTuple):
@@ -181,7 +182,7 @@ def _fixed_clocks(
     if query.receiver_types is None:
         # The satellite product describes receiver labels across the
         # entire file, even under time and constellation filters.
-        if not sat.all():
+        if not query.time_only and not sat.all():
             names = field(3, start - 3)[~sat].tolist()
             stations.update(name.decode().split()[0] for name in names if name.strip())
         selected = sat
@@ -210,8 +211,17 @@ def _fixed_clocks(
         keep = (bounds[0] <= epochs) & (epochs <= bounds[1])
         if not keep.any():
             return None
-        selected[selected] = np.repeat(keep, counts)
+        if query.time_only:
+            starts = starts[keep]
+        else:
+            selected[selected] = np.repeat(keep, counts)
         epochs, counts = epochs[keep], counts[keep]
+
+    if query.time_only:
+        # One finite AS value proves the epoch exists. A bad first value
+        # triggers the tolerant parser, which checks the other satellites.
+        selected = np.flatnonzero(selected)[starts]
+        counts = np.ones_like(counts)
 
     # Postpone numeric decoding until after both filters.
     bias = _clock_numbers(field(start + 32, 19)[selected])
@@ -299,6 +309,8 @@ def _loose_clocks(
             pending = 0
         kind = line[:2]
         if query.receiver_types is None and kind in {"AR", "CR"}:
+            if query.time_only:
+                continue
             fields = line.split(None, 2)
             if len(fields) == 3:
                 stations.add(fields[1])
@@ -393,18 +405,42 @@ def _clock_grid(batches: list[_ClockBatch], auxiliary: bool) -> xr.Dataset:
     )
 
 
+def _clock_batches(
+    stream: IO[str], query: _ClockQuery, stations: set[str]
+) -> Iterator[_ClockBatch]:
+    for text in _clock_chunks(stream, query.auxiliary):
+        try:
+            batch = _fixed_clocks(text, query, stations)
+        except (OverflowError, ValueError):
+            batch = _loose_clocks(text, query, stations)
+        if batch is not None:
+            yield batch
+
+
+def clktime(fn: FileLike, *, use: SystemSelection = None, tlim: TimeLimit = None) -> np.ndarray:
+    """Read sorted, unique epochs with a valid satellite clock bias.
+
+    Return a datetime64[ns] array identical to ``load_clk(fn, use=use,
+    tlim=tlim).time.values`` without building a satellite grid. Receiver
+    records, out-of-range timestamps and epochs without a finite AS bias
+    do not contribute. Inclusive bounds use the clock file's time system.
+    """
+    bounds = observation_bounds(normalize_tlim(tlim), resolution_ps=1000)
+    systems = set(use) if use else None
+    query = _ClockQuery(bounds, auxiliary=False, systems=systems, time_only=True)
+    with opener(fn) as f:
+        _clock_header(f)
+        times = [batch.epochs for batch in _clock_batches(f, query, set())]
+    if not times:
+        return np.empty(0, "datetime64[ns]")
+    return np.unique(np.concatenate(times)).view("datetime64[ns]")
+
+
 def _collect_clocks(fn: FileLike, query: _ClockQuery) -> tuple[dict[str, Any], list[_ClockBatch]]:
     stations: set[str] = set()
-    batches = []
     with opener(fn) as f:
         header = _clock_header(f, references=query.receiver_types is not None)
-        for text in _clock_chunks(f, query.auxiliary):
-            try:
-                batch = _fixed_clocks(text, query, stations)
-            except (OverflowError, ValueError):
-                batch = _loose_clocks(text, query, stations)
-            if batch is not None:
-                batches.append(batch)
+        batches = list(_clock_batches(f, query, stations))
     if query.receiver_types is None:
         header["stations"] = sorted(stations)
     if isinstance(fn, (str, Path)):
@@ -797,6 +833,7 @@ def interpolate_clocks(
 
 
 __all__ = [
+    "clktime",
     "interpolate_clk",
     "interpolate_clocks",
     "load_clk",

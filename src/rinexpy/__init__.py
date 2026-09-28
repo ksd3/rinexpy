@@ -53,7 +53,14 @@ from .antex import (
 )
 from .api import batch_convert, gettime, load, rinexnav, rinexobs
 from .broadcast import BroadcastEphemeris, GlonassEphemeris, broadcast_state, glonass_state
-from .clk import interpolate_clk, interpolate_clocks, load_clk, load_receiver_clocks, stitch_clk
+from .clk import (
+    clktime,
+    interpolate_clk,
+    interpolate_clocks,
+    load_clk,
+    load_receiver_clocks,
+    stitch_clk,
+)
 from .dcb import BiasIndex, get_bias, read_bsx
 from .eop import interp_eop, load_eop
 from .glonass import glonass_channels, glonass_dual_phase
@@ -121,6 +128,7 @@ __all__ = [
     "askne_nordius_zwd",
     "batch_convert",
     "broadcast_state",
+    "clktime",
     "code_leveled_tec",
     "code_multipath",
     "detect_slips",

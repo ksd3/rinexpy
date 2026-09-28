@@ -17,7 +17,7 @@ import xarray as xr
 from ._io import opener, probe_source  # noqa: F401  (re-exported for advanced users)
 from ._time import normalize_tlim
 from ._types import FileLike, MeasSelection, SystemSelection, TimeLimit
-from .clk import load_clk
+from .clk import clktime, load_clk
 from .headers import rinexinfo
 from .nav2 import rinexnav2
 from .nav3 import rinexnav3
@@ -372,8 +372,10 @@ def gettime(fn: FileLike, *, precise: bool = False):
             reader = obstime2 if version in {1, 2} else obstime3
             return reader(fn, precise=precise)
         if rinex_type == "clk":
-            clock_times = load_clk(fn).time
-            return clock_times if precise else clock_times.values.astype("datetime64[us]")
+            times = clktime(fn)
+            if precise:
+                return xr.DataArray(times, dims="time", coords={"time": times}, name="time")
+            return times.astype("datetime64[us]")
         if rinex_type == "nav":
             times = {1: navtime2, 2: navtime2, 3: navtime3, 4: navtime4}[version](fn)
             if precise:
