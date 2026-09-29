@@ -335,3 +335,25 @@ def test_indexed_bias_options_and_time_validation():
         code_leveled_tec(obs.isel(sv=0, drop=True), station="TEST", biases=[])
     with pytest.raises(ValueError, match="time system"):
         code_leveled_tec(obs, station="TEST", biases=[_record(0, time_system="X")])
+
+
+def test_preapplied_dcb_guard_considers_only_selected_and_corrected_systems():
+    obs = _dated([4, 5, 6])
+    obs.attrs["dcbs_applied"] = "E COD               reference\nG TEST              source"
+    obs.attrs["pcvs_applied"] = "G PAGES             igs05.atx"
+    raw = code_leveled_tec(obs)
+    assert raw.attrs["dcbs_applied"] == obs.attrs["dcbs_applied"]
+    assert raw.attrs["pcvs_applied"] == obs.attrs["pcvs_applied"]
+    rows = [_record(1), _record(2, station="TEST", prn="G")]
+    with pytest.raises(ValueError, match=r"SYS / DCBS APPLIED.*G07"):
+        code_leveled_tec(obs, station="TEST", biases=rows)
+    correction = xr.DataArray([3.0], coords={"sv": obs.sv})
+    with pytest.raises(ValueError, match=r"SYS / DCBS APPLIED.*G07"):
+        code_leveled_tec(obs, codes=_CODES, dcb_m=correction)
+    uncalibrated = code_leveled_tec(obs, codes=_CODES, dcb_m=correction * np.nan)
+    assert np.isnan(uncalibrated.stec).all()
+    obs.attrs["dcbs_applied"] = "E COD               reference\nG"
+    np.testing.assert_allclose(
+        code_leveled_tec(obs, station="TEST", biases=rows).stec[:, 0],
+        np.array([4, 5, 6]) + 3 / _METRES_PER_TECU,
+    )

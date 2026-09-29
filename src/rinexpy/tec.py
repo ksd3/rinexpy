@@ -10,6 +10,7 @@ from typing import Any
 import numpy as np
 import xarray as xr
 
+from ._obs import applied_corrections
 from ._signals import (
     SignalPair,
     phase_arcs,
@@ -200,6 +201,9 @@ def code_leveled_tec(
 
     This is an offline, first-order estimate. Without both satellite and
     receiver bias corrections it includes an unknown offset for each link.
+    Supplying a correction for observations already marked with
+    ``SYS / DCBS APPLIED`` raises ValueError. The header identifies the
+    corrected constellation and cannot disambiguate individual signals.
     Multipath, unflagged cycle slips and phase wind-up can affect the result.
     No elevation screening or outlier rejection is applied.
 
@@ -305,6 +309,18 @@ def code_leveled_tec(
     elif dcb_m is not None:
         correction = _aligned_dcb(dcb_m, result, codes)
     if correction is not None:
+        if "dcbs_applied" in obs.attrs:
+            records = applied_corrections(obs.attrs["dcbs_applied"], "SYS / DCBS APPLIED")
+            systems = {line[0] for line in records}
+            for j, pair in enumerate(pairs):
+                if pair.sv[:1] not in systems and not (records and pair.sv == "<single>"):
+                    continue
+                if np.any(
+                    arcs.valid[:, j] & np.isfinite(code[:, j]) & np.isfinite(correction[:, j])
+                ):
+                    raise ValueError(
+                        f"SYS / DCBS APPLIED already reports a code correction for {pair.sv}"
+                    )
         code += correction
         arcs.valid[:] &= np.isfinite(correction)
         arcs.start[:] &= arcs.valid

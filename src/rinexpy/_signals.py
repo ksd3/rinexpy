@@ -404,7 +404,14 @@ def signal_dataset(
     for key in ("f1_hz", "f2_hz"):
         freq = np.array([getattr(p, key) for p in pairs], dtype=float)
         result.coords[key] = ("sv", freq, {"units": "Hz"})
-    for key in ("marker_name", "time_system", "interval", "filename"):
+    for key in (
+        "marker_name",
+        "time_system",
+        "interval",
+        "filename",
+        "dcbs_applied",
+        "pcvs_applied",
+    ):
         if key in obs.attrs:
             result.attrs[key] = obs.attrs[key]
     return result
