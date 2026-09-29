@@ -11,7 +11,7 @@ import math
 from collections.abc import Iterator
 from datetime import datetime
 from functools import lru_cache
-from typing import IO
+from typing import IO, Any
 
 import numpy as np
 import xarray as xr
@@ -19,6 +19,51 @@ import xarray as xr
 from ._io import opener
 from ._time import datetime_to_ns
 from ._types import FileLike
+
+_QUANTITIES = {
+    "PR": ("Barometric pressure", "hPa"),
+    "TD": ("Dry-bulb air temperature", "degC"),
+    "HR": ("Relative humidity", "%"),
+    "ZW": ("Zenith wet delay", "mm"),
+    "ZD": ("Zenith hydrostatic delay", "mm"),
+    "ZT": ("Zenith total delay", "mm"),
+    "WD": ("Wind direction from which the wind blows", "degree"),
+    "WS": ("Wind speed", "m/s"),
+    "RI": ("Rain accumulation since the previous observation", "0.1 mm"),
+    "HI": ("Hail detected since the previous observation", "1"),
+}
+
+
+def _number(text: str) -> float | None:
+    try:
+        value = float(text)
+    except ValueError:
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _sensor(head: str, label: str, sensors: dict[str, dict[str, Any]]) -> None:
+    """Associate each sensor with the observable named in columns 58 and 59."""
+    code = head[57:59].strip()
+    if not code:
+        return
+    metadata = sensors.setdefault(code, {})
+    if label == "SENSOR MOD/TYPE/ACC":
+        if model := head[:20].strip():
+            metadata["sensor_model"] = model
+        if instrument := head[20:40].strip():
+            metadata["sensor_type"] = instrument
+        accuracy = _number(head[46:53])
+        if accuracy is not None:
+            metadata["sensor_accuracy"] = accuracy
+    else:
+        xyz = tuple(_number(head[i : i + 14]) for i in (0, 14, 28))
+        # The format permits blanks and a zero vector for unknown positions.
+        if None not in xyz and any(xyz):
+            metadata["sensor_position_ecef_m"] = xyz
+        height = _number(head[42:56])
+        if height is not None:
+            metadata["sensor_height_m"] = height
 
 
 def _parse_header(stream: IO[str]) -> dict:
@@ -28,6 +73,8 @@ def _parse_header(stream: IO[str]) -> dict:
     interval = None
     declared = None
     codes: list[str] = []
+    sensors: dict[str, dict[str, Any]] = {}
+    provenance: dict[str, str] = {}
     for line in stream:
         label = line[60:80].strip()
         if label == "END OF HEADER":
@@ -41,11 +88,17 @@ def _parse_header(stream: IO[str]) -> dict:
             marker_name = head.strip()
         elif label == "MARKER NUMBER":
             marker_number = head.strip()
+        elif label == "PGM / RUN BY / DATE":
+            provenance["program"] = head[:20].strip()
+            provenance["agency"] = head[20:40].strip()
+            provenance["creation_date"] = head[40:60].strip()
+        elif label in ("DOI", "LICENSE OF USE", "STATION INFORMATION"):
+            key = label.lower().replace(" ", "_")
+            provenance[key] = (provenance.get(key, "") + "\n" + head.strip()).strip()
+        elif label in ("SENSOR MOD/TYPE/ACC", "SENSOR POS XYZ/H"):
+            _sensor(head, label, sensors)
         elif label == "INTERVAL":
-            try:
-                interval = float(head[:10])
-            except ValueError:
-                pass
+            interval = _number(head[:10])
         elif label == "# / TYPES OF OBSERV":
             if declared is None:
                 declared = int(head[:6])
@@ -63,6 +116,8 @@ def _parse_header(stream: IO[str]) -> dict:
         "marker_number": marker_number,
         "interval_s": interval,
         "time_system": "GPS",
+        "sensors": sensors,
+        **provenance,
     }
 
 
@@ -128,6 +183,13 @@ def load_met(fn: FileLike, *, mask_missing: bool = True) -> xr.Dataset:
     missing sensor readings. Set ``mask_missing=False`` to keep those
     numeric flags. Zero measurements are preserved.
 
+    Each variable carries its units and available sensor metadata.
+    ``sensor_accuracy`` uses the measurement units. Rain increments retain
+    the file's tenths of a millimetre. Sensor coordinates are ECEF metres,
+    and ``sensor_height_m`` is the reported height. RINEX specifies an
+    ellipsoidal height, but stations may report an instrument offset.
+    Check the station log before applying a height correction.
+
     Invalid timestamps, incomplete headers and missing continuation
     records raise ValueError.
     """
@@ -148,12 +210,16 @@ def load_met(fn: FileLike, *, mask_missing: bool = True) -> xr.Dataset:
                 column.append(value)
 
     time = np.asarray(times, dtype=np.int64).view("datetime64[ns]")
+    sensors = header.pop("sensors")
     variables = {}
     for code, column in columns.items():
         values = np.asarray(column, dtype=float)
         if mask_missing:
             values[(values == -999.9) | (values == -9999.9)] = np.nan
-        variables[code] = ("time", values)
+        metadata = sensors.get(code, {})
+        if code in _QUANTITIES:
+            metadata["long_name"], metadata["units"] = _QUANTITIES[code]
+        variables[code] = ("time", values, metadata)
     attrs = {key: value for key, value in header.items() if value is not None}
     attrs.update(rinex_version=header["version"], rinextype="met", filetype="met")
     return xr.Dataset(variables, coords={"time": time}, attrs=attrs)

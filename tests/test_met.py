@@ -111,3 +111,63 @@ def test_header_and_data_continuations(version):
 def test_malformed_records_do_not_silently_disappear(text, why):
     with pytest.raises(ValueError, match=why):
         load_met(io.StringIO(text))
+
+
+def _extra(content, label):
+    return f"{content:60}{label}\n"
+
+
+def test_weather_units_and_sensor_positions_follow_codes():
+    extra = _extra(f"{'Humidity Co':20}{'Model H':20}{'':6}{2.0:7.1f}    HR", "SENSOR MOD/TYPE/ACC")
+    extra += _extra(
+        f"{'Barometer Co':20}{'Model P':20}{'':6}{0.1:7.1f}    PR", "SENSOR MOD/TYPE/ACC"
+    )
+    xyz = (-4052051.767, 4212836.215, -2545106.027)
+    extra += _extra("".join(f"{v:14.4f}" for v in (*xyz, 2.4)) + " PR", "SENSOR POS XYZ/H")
+    extra += _extra(f"{0.0:14.4f}" * 3 + f"{655.5:14.4f} HR", "SENSOR POS XYZ/H")
+    extra += _extra(f"{'':42}{0.0:14.4f} TD", "SENSOR POS XYZ/H")
+    text = _header(4.02, _ALL, extra)
+    text += " 2024 02 29 12 00 00" + _fields(981, 27, 62, 270, 2212, 2482, 190, 4) + "\n"
+    text += "    " + _fields(3, 0)
+    data = load_met(io.StringIO(text))
+    assert data.PR.attrs["sensor_model"] == "Barometer Co"
+    assert data.PR.attrs["sensor_type"] == "Model P"
+    assert data.PR.attrs["sensor_accuracy"] == 0.1
+    assert data.PR.attrs["sensor_position_ecef_m"] == pytest.approx(xyz)
+    assert data.PR.attrs["sensor_height_m"] == 2.4
+    assert data.TD.attrs["sensor_height_m"] == 0
+    assert "sensor_position_ecef_m" not in data.TD.attrs
+    assert data.HR.attrs["sensor_accuracy"] == 2.0
+    assert data.HR.attrs["sensor_height_m"] == 655.5
+    assert "sensor_position_ecef_m" not in data.HR.attrs
+    assert [data[k].attrs["units"] for k in _ALL] == [
+        "hPa",
+        "degC",
+        "%",
+        "mm",
+        "mm",
+        "mm",
+        "degree",
+        "m/s",
+        "0.1 mm",
+        "1",
+    ]
+    assert data.RI.item() == 3  # three tenths of a millimetre
+
+
+def test_metadata_provenance_and_sensor_without_accuracy():
+    extra = _extra(f"{'PROGRAM':20}{'AGENCY':20}20240301 115959 UTC", "PGM / RUN BY / DATE")
+    extra += _extra("https://doi.org/10.example/station", "DOI")
+    extra += _extra("First line", "LICENSE OF USE")
+    extra += _extra("Second line", "LICENSE OF USE")
+    extra += _extra("https://example.com/log", "STATION INFORMATION")
+    extra += _extra(f"{'Sensor':20}{'No accuracy':20}{'':17}TD", "SENSOR MOD/TYPE/ACC")
+    data = load_met(io.StringIO(_header(4.02, extra=extra)))
+    assert data.attrs["program"] == "PROGRAM"
+    assert data.attrs["agency"] == "AGENCY"
+    assert data.attrs["creation_date"] == "20240301 115959 UTC"
+    assert data.attrs["doi"] == "https://doi.org/10.example/station"
+    assert data.attrs["license_of_use"] == "First line\nSecond line"
+    assert data.attrs["station_information"] == "https://example.com/log"
+    assert "sensor_accuracy" not in data.TD.attrs
+    assert data.TD.attrs["sensor_type"] == "No accuracy"
