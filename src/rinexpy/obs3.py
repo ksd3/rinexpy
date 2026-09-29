@@ -233,6 +233,8 @@ def _iter_obs3_epochs(
     event as a measurement (RINEX 3.05, Table A3).
     """
     fields = hdr["fields"]
+    if compact is not None:
+        compact.index_only = index_only
     has_ps = hdr["version"] >= 4.02
     bounds = observation_bounds(tlim, resolution_ps=1)
     spacing = (interval // timedelta(microseconds=1)) * 1_000_000 if interval else 0

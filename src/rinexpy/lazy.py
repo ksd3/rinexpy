@@ -242,9 +242,10 @@ def load_lazy(
     -------
     xarray.Dataset
         Time-sorted and deduplicated, keeping the first input at exact ties.
-        OBS3/4 indexing scans epochs, satellite IDs and compact differences.
-        Older formats and indicator selections need bounded measurement
-        batches to discover empty columns. Time slices can skip other files. Non-observation
+        OBS3/4 indexing scans epochs and satellite IDs. Compact signals are
+        decoded and validated at compute time. Older formats and indicator
+        selections need bounded measurement batches to discover empty
+        columns. Time slices can skip other files. Non-observation
         inputs retain eager loading followed by chunking. Without the
         ``lazy`` extra the result is a regular eager dataset.
 

@@ -243,6 +243,7 @@ class _CompactRows:
     def __init__(self, stream: IO[str]) -> None:
         self.systems: Container[str] | None = None
         self.indicators = False
+        self.index_only = False
         self.pending = False
         self._readline = stream.readline
         self._svs: list[str] = []
@@ -269,8 +270,8 @@ class _CompactRows:
     def labels(self) -> list[str]:
         """Borrow the current satellite list without allocating numeric rows.
 
-        Leaving this epoch pending advances the differences on the next
-        header read, exactly as when the time filter rejects an epoch.
+        The next header read consumes pending records, including those
+        in epochs rejected by a time filter.
         """
         if not self.pending:
             raise ValueError("no pending CRINEX observations")
@@ -296,9 +297,18 @@ class _CompactRows:
         return self._svs, rows
 
     def skip(self) -> None:
-        """Validate differences and update state without emitting a row."""
+        """Advance pending records without emitting measurement rows."""
         self.pending = False
         readline = self._readline
+        if self.index_only:
+            # Indexing never resumes numeric decoding on this stream. Epochs
+            # and receiver clocks have independent differential state. Keep
+            # record boundary checks here and validate signals on the worker.
+            for _ in self._advance:
+                line = readline(_LINE_LIMIT + 1)
+                if not line or len(line) > _LINE_LIMIT:
+                    _checked(line, "observation")
+            return
         for advance in self._advance:
             advance(readline(_LINE_LIMIT + 1))
 

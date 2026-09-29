@@ -171,3 +171,30 @@ def test_different_satellite_sets_and_signal_layouts(tmp_path, synchronous):
     assert isinstance(lazy_ds.S2P.data, synchronous.Array)
     assert lazy_ds.sizes["sv"] == 9
     xr.testing.assert_identical(lazy_ds.compute(), expected)
+
+
+def test_compact_index_keeps_clock_differences_and_defers_signal_checks(tmp_path, synchronous):
+    from .test_crinex_records import compact3
+
+    path = tmp_path / "sample.crx"
+    path.write_text(
+        compact3(
+            "> 2019 07 19 00 00 00.0000000  0  1      G01\n3&-2\n3&1000\n"
+            "                    1\n3\n100\n"
+            "                    2\n2\ninvalid\n"
+        )
+    )
+    ds = rp.load_lazy([path], strict=True, interval=2)
+    np.testing.assert_equal(ds.receiver_clock_offset.values, [-2e-12, 6e-12])
+    with pytest.raises(ValueError, match="integer"):
+        ds.compute()
+
+
+@pytest.mark.parametrize("last_line", ["", "1" * 32769 + "\n"])
+def test_compact_index_still_checks_record_boundaries(tmp_path, synchronous, last_line):
+    from .test_crinex_records import compact3
+
+    path = tmp_path / "sample.crx"
+    path.write_text(compact3("> 2019 07 19 00 00 00.0000000  0  1      G01\n\n" + last_line))
+    with pytest.raises(ValueError, match=r"truncated|overlong"):
+        rp.load_lazy([path], strict=True)
