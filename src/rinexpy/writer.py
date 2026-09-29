@@ -23,7 +23,7 @@ import numpy as np
 import xarray as xr
 
 from . import _native
-from ._obs import _STATION_FIELDS
+from ._obs import _APPLIED_FIELDS, _STATION_FIELDS, applied_corrections
 from .glonass import _parse_slot_freq
 
 _BLANK = " " * 16
@@ -191,6 +191,13 @@ def _header(
         )
     if "receiver_clock_offset_applied" in attrs:
         yield _record("RCV CLOCK OFFS APPL", f"{int(attrs['receiver_clock_offset_applied']):6d}")
+    for label, key in _APPLIED_FIELDS.items():
+        if key in attrs:
+            for payload in applied_corrections(attrs[key], label):
+                if version == 2:
+                    raise ValueError(f"RINEX 2 cannot represent {label}")
+                if payload[0] in fields:
+                    yield _record(label, payload)
     if "glonass_slot_freq" in attrs:
         slots = _parse_slot_freq(attrs["glonass_slot_freq"])
         entries = [f" {sv} {channel:2d}" for sv, channel in slots.items()]
@@ -474,6 +481,9 @@ def to_rinex_obs(
         Raw digits supplied in non-phase ``lli`` columns are also written.
         Drop those variables to restrict LLI output to carrier phases.
         Epochs without observations in the selected systems are omitted.
+        RINEX 3 and 4 preserve the ``dcbs_applied`` and ``pcvs_applied``
+        attributes for the declared systems. Each line stores the
+        corresponding 60-column header payload without trailing spaces.
     fn:
         Destination path. A ``.gz``, ``.bz2`` or ``.zip`` suffix streams
         the output through the corresponding compressor. ZIP archives

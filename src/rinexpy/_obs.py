@@ -27,6 +27,34 @@ _STATION_FIELDS = {
     "ANT # / TYPE": "antenna",
     "ANTENNA: DELTA H/E/N": "antenna_delta_hen",
 }
+_APPLIED_FIELDS = {
+    "SYS / DCBS APPLIED": "dcbs_applied",
+    "SYS / PCVS APPLIED": "pcvs_applied",
+}
+
+
+def applied_corrections(value: object, label: str) -> list[str]:
+    """Validate one or more A1,1X,A17,1X,A40 correction records.
+
+    RINEX 4.02 Table A2 permits blank program and source fields when
+    no corrections were applied. Preserve internal spaces in each source.
+    """
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must contain text records")
+    records = []
+    for line in value.split("\n"):
+        if not line.strip():
+            continue
+        if (
+            len(line) > 60
+            or not line.isprintable()
+            or not "A" <= line[0] <= "Z"
+            or (len(line) > 1 and line[1] != " ")
+        ):
+            raise ValueError(f"invalid {label} record")
+        if line[1:].strip():
+            records.append(line.rstrip())
+    return records
 
 
 def attach_station_attrs(data: xr.Dataset, header: Mapping[Hashable, Any]) -> None:
@@ -35,6 +63,9 @@ def attach_station_attrs(data: xr.Dataset, header: Mapping[Hashable, Any]) -> No
         value = header.get(label, "")[:60].rstrip()
         if value:
             data.attrs[key] = value
+    for key in _APPLIED_FIELDS.values():
+        if key in header:
+            data.attrs[key] = header[key]
     if "glonass_channels" in header:
         # A single normalized string survives NetCDF and Zarr round trips.
         slots = header["glonass_channels"]

@@ -22,6 +22,7 @@ from ._common import determine_time_system
 from ._crinex_io import numeric_rows
 from ._io import opener
 from ._obs import (
+    _APPLIED_FIELDS,
     ObservationRows,
     assemble_observations,
     attach_epoch_coords,
@@ -123,14 +124,17 @@ def rinexobs3(
         Measurements are divided by declared ``SYS / SCALE FACTOR``
         divisors. A variable's optional ``scale_factors`` attribute records
         non-unit storage factors by constellation, e.g. ``G=10 R=100``.
+        The optional ``dcbs_applied`` and ``pcvs_applied`` attributes identify
+        prior code-bias and antenna phase-center corrections. Each line
+        holds a constellation, program and source as in the RINEX header.
 
     Raises
     ------
     TypeError
         If ``tlim`` contains an unsupported type.
     ValueError
-        If a special event redefines the observation columns or
-        GLONASS frequency table mid-file,
+        If a special event redefines the observation columns,
+        corrections or GLONASS frequency table mid-file,
         or if a RINEX 4.02 timestamp extension is malformed.
     """
     interval = normalize_interval(interval)
@@ -262,6 +266,8 @@ def _iter_obs3_epochs(
                         raise ValueError("mid-file changes to SYS / # / OBS TYPES are unsupported")
                     if "SYS / SCALE FACTOR" in record[60:80]:
                         raise ValueError("mid-file changes to SYS / SCALE FACTOR are unsupported")
+                    if (label := record[60:80].strip()) in _APPLIED_FIELDS:
+                        raise ValueError(f"mid-file changes to {label} are unsupported")
                     if "GLONASS SLOT / FRQ #" in record[60:80]:
                         raise ValueError("mid-file changes to GLONASS SLOT / FRQ # are unsupported")
             continue

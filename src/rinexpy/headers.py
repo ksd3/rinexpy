@@ -26,6 +26,7 @@ import numpy as np
 
 from ._common import fortran_float
 from ._io import opener
+from ._obs import _APPLIED_FIELDS, applied_corrections
 from ._time import parse_header_epoch
 from ._types import FileLike, MeasSelection
 from ._version import (
@@ -351,6 +352,8 @@ def obsheader3(
         and ``glonass_channels`` mapping satellite labels to FDMA channels.
         When present, ``scale_factors[system]`` maps signal codes to
         non-unit divisors before any measurement selection.
+        ``dcbs_applied`` and ``pcvs_applied`` preserve correction records
+        for the selected systems, one fixed-width payload per line.
     """
     if isinstance(f, (str, Path)):
         with opener(f, header=True) as h:
@@ -363,6 +366,7 @@ def obsheader3(
 
     fields: dict[str, list[str]] = {}
     scale_records: list[str] = []
+    corrections: dict[str, list[str]] = {}
     f_max = 0
 
     hdr = rinexinfo(f)
@@ -397,6 +401,10 @@ def obsheader3(
         key = label.strip()
         if key == "SYS / SCALE FACTOR":
             scale_records.append(content)
+        elif key in _APPLIED_FIELDS:
+            corrections.setdefault(_APPLIED_FIELDS[key], []).extend(
+                applied_corrections(content, key)
+            )
         if key not in hdr:
             hdr[key] = content
         else:
@@ -430,6 +438,11 @@ def obsheader3(
         if not set(fields) & set(use):
             raise KeyError(f"system type {use} not found in RINEX file")
         fields = {k: fields[k] for k in use if k in fields}
+
+    for attr, records in corrections.items():
+        selected = [line for line in records if line[0] in fields]
+        if selected:
+            hdr[attr] = "\n".join(selected)
 
     sys_ind: dict[str, Any] = {}
     if isinstance(meas, (tuple, list, np.ndarray)):
