@@ -6,7 +6,7 @@ import logging
 from collections.abc import Iterable
 from datetime import timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 import xarray as xr
@@ -47,8 +47,22 @@ def _read_checked(path: Path, stamp: _Stamp, options: dict[str, Any]) -> xr.Data
     return day
 
 
-def _column(day: xr.Dataset, name: str) -> np.ndarray:
-    return day.variables[name].values
+def _column(day: xr.Dataset, name: str, count: int, positions: np.ndarray | None) -> np.ndarray:
+    values = day.variables[name].values
+    if positions is None:
+        return values
+    # Align only requested columns and avoid materializing a full grid
+    # of lookup masks and where() tasks on every file during indexing.
+    result = np.full((values.shape[0], count), np.nan)
+    result[:, positions] = values
+    return result
+
+
+class _FileIndex(NamedTuple):
+    path: Path
+    stamp: _Stamp
+    coordinates: xr.Dataset
+    schema: _Schema
 
 
 def _scan_modern(path: Path, options: dict[str, Any]) -> tuple[xr.Dataset, _Schema]:
@@ -154,18 +168,27 @@ def _scan_chunks(path: Path, version: int, options: dict[str, Any]) -> tuple[xr.
     return ds, schema
 
 
-def _deferred(
-    path: Path, version: int, options: dict[str, Any], chunks: dict[str, int]
-) -> xr.Dataset:
-    import dask.array as da
-    from dask import delayed
-
+def _file_index(path: Path, version: int, options: dict[str, Any]) -> _FileIndex:
     stamp = _stamp(path)
     if version in (3, 4) and not options["useindicators"]:
         index, schema = _scan_modern(path, options)
     else:
         index, schema = _scan_chunks(path, version, options)
     _check(path, stamp)
+    return _FileIndex(path, stamp, index, schema)
+
+
+def _deferred(
+    source: _FileIndex, satellites: np.ndarray, options: dict[str, Any], chunks: dict[str, int]
+) -> xr.Dataset:
+    import dask.array as da
+    from dask import delayed
+
+    path, stamp, index, schema = source
+    positions = None
+    if not np.array_equal(index.sv.values, satellites):
+        positions = np.searchsorted(satellites, index.sv.values)
+        index = index.assign_coords(sv=satellites)
     # All fields depend on one key. A multi-signal computation reads each
     # selected file once. Chunk *inside* each file to avoid crossing midnight.
     day = delayed(_read_checked, pure=True)(path, stamp, options)
@@ -173,7 +196,7 @@ def _deferred(
     shape = (index.sizes["time"], index.sizes["sv"])
     fields = {}
     for name, attrs in schema.items():
-        values = delayed(_column, pure=True)(day, name)
+        values = delayed(_column, pure=True)(day, name, len(satellites), positions)
         fields[name] = (dims, da.from_delayed(values, shape=shape, dtype=np.float64), attrs)
     data = xr.Dataset(fields, coords=index.coords, attrs=index.attrs)
     # Only rechunk measurements. Eager receiver metadata is needed for
@@ -267,14 +290,18 @@ def load_lazy(
             return concat_files(paths, strict=strict, **options).chunk(chunks)
         inputs.append((path, int(info["version"])))
 
-    parts: list[xr.Dataset] = []
+    sources: list[_FileIndex] = []
     for path, version in inputs:
         try:
-            parts.append(_deferred(path, version, options, chunks))
+            sources.append(_file_index(path, version, options))
         except (ValueError, LookupError, OSError) as exc:
             if strict:
                 raise
             log.warning("%s: %s", path, exc)
+    satellites = np.asarray(
+        sorted({sv for src in sources for sv in src.coordinates.sv.values.tolist()})
+    )
+    parts = [_deferred(src, satellites, options, chunks) for src in sources]
     return _combine_products(parts, dim="time", strict=strict)
 
 

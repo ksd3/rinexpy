@@ -160,3 +160,14 @@ def test_modern_index_never_builds_dense_measurements(synchronous, monkeypatch, 
         patch.setattr(obs3, "_assemble_obs3", lambda *a, **k: pytest.fail("created arrays"))
         ds = rp.load_lazy([path], strict=True, **options)
     xr.testing.assert_identical(ds.compute(), expected)
+
+
+def test_different_satellite_sets_and_signal_layouts(tmp_path, synchronous):
+    first, second = _days(tmp_path)
+    second.write_text(second.read_text().replace("S2P", "S2W"))
+    lazy_ds = rp.load_lazy([first, second], chunk_size={"sv": 3})
+    expected = concat_files([first, second])
+    assert isinstance(lazy_ds.S2W.data, synchronous.Array)
+    assert isinstance(lazy_ds.S2P.data, synchronous.Array)
+    assert lazy_ds.sizes["sv"] == 9
+    xr.testing.assert_identical(lazy_ds.compute(), expected)
