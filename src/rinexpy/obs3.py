@@ -224,6 +224,7 @@ def _iter_obs3_epochs(
     verbose: bool = False,
     compact: _CompactRows | None = None,
     buffered: bool = False,
+    index_only: bool = False,
 ) -> Iterator[_Epoch]:
     """Yield the observation records shared by the bulk and streaming readers.
 
@@ -306,8 +307,11 @@ def _iter_obs3_epochs(
         offset = receiver_offset(line[40:56])
 
         if compact is not None:
-            labels, values = compact.read()
-            yield t_ns, labels, values, offset, residual, int(flag)
+            if index_only:
+                yield t_ns, compact.labels(), (), offset, residual, int(flag)
+            else:
+                labels, values = compact.read()
+                yield t_ns, labels, values, offset, residual, int(flag)
             continue
         if blocks is not None:
             rows = BlockRows(blocks.block, blocks.position, count)
@@ -324,7 +328,8 @@ def _iter_obs3_epochs(
                 break
             if row[0] in fields and len(row) >= 3:
                 svs.append(row[:3].replace(" ", "0"))
-                raws.append(row[3:])
+                if not index_only:
+                    raws.append(row[3:])
         yield t_ns, svs, raws, offset, residual, int(flag)
 
 

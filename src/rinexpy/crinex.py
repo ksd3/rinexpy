@@ -266,6 +266,16 @@ class _CompactRows:
             else:
                 self._decoders.append(None)
 
+    def labels(self) -> list[str]:
+        """Borrow the current satellite list without allocating numeric rows.
+
+        Leaving this epoch pending advances the differences on the next
+        header read, exactly as when the time filter rejects an epoch.
+        """
+        if not self.pending:
+            raise ValueError("no pending CRINEX observations")
+        return self._svs
+
     def read(self) -> tuple[list[str], list[bytes]]:
         """Consume one selected block, advancing any unwanted satellites."""
         if not self.pending:

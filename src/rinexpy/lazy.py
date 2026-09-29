@@ -11,11 +11,15 @@ from typing import Any
 import numpy as np
 import xarray as xr
 
+from ._crinex_io import numeric_rows
+from ._io import opener
 from ._obs import attach_epoch_coords
+from ._time import normalize_interval, normalize_tlim
 from ._types import MeasSelection, SystemSelection, TimeLimit
 from .api import load
 from .headers import obsheader2, obsheader3, rinexinfo
 from .obs2 import _iter_obs2_chunks
+from .obs3 import _add_residuals, _attach_obs3_attrs, _iter_obs3_epochs
 from .streaming import _iter_obs3_chunks
 from .tools import _combine_products, concat_files
 
@@ -45,6 +49,51 @@ def _read_checked(path: Path, stamp: _Stamp, options: dict[str, Any]) -> xr.Data
 
 def _column(day: xr.Dataset, name: str) -> np.ndarray:
     return day.variables[name].values
+
+
+def _scan_modern(path: Path, options: dict[str, Any]) -> tuple[xr.Dataset, _Schema]:
+    """Scan epoch headers and satellite IDs for value-only OBS3/4 reads."""
+    use = options["use"]
+    systems = {use} if isinstance(use, str) else set(use) if use is not None else None
+    svs: set[str] = set()
+    times = []
+    offsets = []
+    residuals = []
+    flags = []
+    with opener(path) as stream:
+        header = obsheader3(stream, use=systems, meas=options["meas"])
+        compact = numeric_rows(stream, path, header["fields"], False)
+        epochs = _iter_obs3_epochs(
+            stream,
+            header,
+            tlim=normalize_tlim(options["tlim"]),
+            interval=normalize_interval(options["interval"]),
+            compact=compact,
+            index_only=True,
+        )
+        for time_ns, labels, _, offset, remainder, flag in epochs:
+            times.append(time_ns)
+            svs.update(labels)
+            offsets.append(offset)
+            residuals.append(remainder)
+            flags.append(flag)
+
+    # Use scalar placeholders so the bulk attribute helper can annotate
+    # shared and scaled signals without allocating a time-by-SV array.
+    declared: dict[str, str] = {}
+    if svs:
+        for system, codes in sorted(header["fields"].items()):
+            for code in dict.fromkeys(codes):
+                declared[code] = declared.get(code, "") + system
+    ds = xr.Dataset(
+        {key: ((), np.nan, {"systems": value}) for key, value in declared.items()},
+        coords={"sv": sorted(svs), "time": np.asarray(times, dtype="datetime64[ns]")},
+    )
+    attach_epoch_coords(ds, offsets, flags)
+    _add_residuals(ds, residuals)
+    _attach_obs3_attrs(ds, header, fn=path)
+    schema = {key: ds.variables[key].attrs for key in declared}
+    return ds.drop_vars(list(declared)), schema
 
 
 def _scan_chunks(path: Path, version: int, options: dict[str, Any]) -> tuple[xr.Dataset, _Schema]:
@@ -112,7 +161,10 @@ def _deferred(
     from dask import delayed
 
     stamp = _stamp(path)
-    index, schema = _scan_chunks(path, version, options)
+    if version in (3, 4) and not options["useindicators"]:
+        index, schema = _scan_modern(path, options)
+    else:
+        index, schema = _scan_chunks(path, version, options)
     _check(path, stamp)
     # All fields depend on one key. A multi-signal computation reads each
     # selected file once. Chunk *inside* each file to avoid crossing midnight.
@@ -167,8 +219,9 @@ def load_lazy(
     -------
     xarray.Dataset
         Time-sorted and deduplicated, keeping the first input at exact ties.
-        Indexing scans the input, including compact differences, in bounded
-        batches. A later time slice can skip unrelated files. Non-observation
+        OBS3/4 indexing scans epochs, satellite IDs and compact differences.
+        Older formats and indicator selections need bounded measurement
+        batches to discover empty columns. Time slices can skip other files. Non-observation
         inputs retain eager loading followed by chunking. Without the
         ``lazy`` extra the result is a regular eager dataset.
 

@@ -143,3 +143,20 @@ def test_mixed_product_conflict_still_raises(synchronous):
         rp.load_lazy([fixture("demo.10o"), fixture("demo.10n")])
     with pytest.raises(ValueError, match="chunk size"):
         rp.load_lazy([fixture("demo.10o")], chunk_size=0)
+
+
+@pytest.mark.parametrize("name", ["minimal3.10o", "P43300USA_R_20190012056_17M_15S_MO.crx"])
+@pytest.mark.parametrize(
+    "options",
+    [{"interval": 117}, {"meas": "L9"}, {"use": "G", "tlim": ("2001-01-01", "2001-01-02")}],
+)
+def test_modern_index_never_builds_dense_measurements(synchronous, monkeypatch, name, options):
+    from rinexpy import obs3
+
+    path = fixture(name)
+    expected = concat_files([path], **options)
+    with monkeypatch.context() as patch:
+        patch.setattr(lazy, "_scan_chunks", lambda *a: pytest.fail("scanned entire data"))
+        patch.setattr(obs3, "_assemble_obs3", lambda *a, **k: pytest.fail("created arrays"))
+        ds = rp.load_lazy([path], strict=True, **options)
+    xr.testing.assert_identical(ds.compute(), expected)
