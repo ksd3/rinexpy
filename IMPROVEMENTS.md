@@ -436,3 +436,14 @@ With the same 2018 cache, `benchmarks/check_rtk_baselines.py --folder CACHE --an
 | ZIM2–ZIM3 | 0.00 m | 2,737 | 2.9 / 6.4 / 14.9 mm | 0.957 s |
 | WAB2–ZIMM | 5,198.68 m | 2,559 | 22.3 / 40.3 / 62.7 mm | 0.950 s |
 | STR1–STR2 | 70.31 m | 2,783 | 11.8 / 23.1 / 49.4 mm | 1.033 s |
+
+### A single-day query over a week of observations
+
+Run `uv run --extra lazy --extra native --extra gzip --extra lzw python benchmarks/bench_lazy.py eager --station BRUX --repeat 5 --download`, then repeat with `lazy` in place of the reader name. For each of 12 stations I opened seven compact files for July 16–22, 2018, selected C1C and L1C for July 19 and verified both arrays against the direct read. Separate one-core processes ran Dask 2026.11.0 synchronously with Python 3.13.5, native decoding and ISA-L. Imports and checksum verification precede timing. Peak resident memory includes the Python environment.
+
+| Reader | Median time through first selection | Median peak memory |
+| --- | ---: | ---: |
+| Eager | 830 ms | 1,670 MiB |
+| Deferred | 357 ms | 232 MiB |
+
+The median per-site speedup was 2.42× with a range of 1.13–2.75×. The median per-site reduction in peak memory was a factor of 7.17. These are selective queries. Reading every sample incurs a second pass, and a direct read of a known single file still avoids the weekly scan. A separate two-process cluster check compared both one-day and full-week results with eager data including metadata.
