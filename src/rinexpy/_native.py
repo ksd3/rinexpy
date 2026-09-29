@@ -35,6 +35,11 @@ except ImportError:  # pragma: no cover
     _decode_obs_values = None
 
 try:
+    from rinexpy_native import decode_sp3_fields as decode_sp3_fields
+except ImportError:
+    decode_sp3_fields = None
+
+try:
     from rinexpy_native import format_obs_rows as format_obs_rows
 except ImportError:
     format_obs_rows = None

@@ -7,6 +7,7 @@
 #include "crinex_diff.hpp"
 #include "crinex_sv_decoder.hpp"
 #include "decode_obs_batch.hpp"
+#include "decode_sp3.hpp"
 #include "format_obs_rows.hpp"
 #include "pack_obs3.hpp"
 #include "gpt2w_eval.hpp"
@@ -36,6 +37,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
@@ -48,6 +50,39 @@ using BytesArray = nb::ndarray<const std::uint8_t,
                                nb::ndim<1>,
                                nb::c_contig,
                                nb::device::cpu>;
+
+nb::ndarray<nb::numpy, double, nb::ndim<2>, nb::device::cpu>
+decode_sp3_fields_py(
+    nb::ndarray<const std::uint8_t, nb::ndim<2>, nb::device::cpu> fields) {
+    const auto n = fields.shape(0);
+    const auto stride = fields.stride(0);
+    constexpr std::size_t width = 56;
+    constexpr auto limit = std::numeric_limits<std::ptrdiff_t>::max();
+    if (fields.shape(1) != width || (n && fields.stride(1) != 1) ||
+        (n > 1 && stride < static_cast<std::ptrdiff_t>(width))) {
+        throw std::invalid_argument("expected non-overlapping rows of 56 contiguous bytes");
+    }
+    if (n > limit / (4 * sizeof(double)) ||
+        (n > 1 && static_cast<std::size_t>(stride) > (limit - width) / (n - 1))) {
+        throw std::invalid_argument("SP3 field array too large");
+    }
+    std::unique_ptr<double[]> output(new double[n ? n * 4 : 1]);
+    bool valid;
+    {
+        nb::gil_scoped_release release;
+        valid = rinexpy_native::decode_sp3_fields(
+            fields.data(), n, static_cast<std::size_t>(stride), output.get());
+    }
+    if (!valid) {
+        throw std::invalid_argument("expected four F14.6 SP3 fields");
+    }
+    nb::capsule owner(output.get(), [](void* p) noexcept {
+        delete[] static_cast<double*>(p);
+    });
+    const std::size_t shape[2] = {n, 4};
+    return nb::ndarray<nb::numpy, double, nb::ndim<2>, nb::device::cpu>(
+        output.release(), 2, shape, owner);
+}
 
 template <bool Indicators>
 nb::ndarray<nb::numpy, double, nb::ndim<2>, nb::device::cpu>
@@ -962,6 +997,12 @@ NB_MODULE(_ext, m) {
         nb::arg("n_lines"),
         nb::arg("n_obs"),
         "Decode fixed-width observation values into a (N, n_obs) float64 array.");
+
+    m.def(
+        "decode_sp3_fields",
+        &decode_sp3_fields_py,
+        nb::arg("fields").noconvert(),
+        "Decode rows of four F14.6 orbit fields from a uint8 array of shape (N, 56).");
 
     m.def(
         "pack_obs3_rows",

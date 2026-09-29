@@ -42,6 +42,7 @@ nanobind_add_module(
     NOMINSIZE                         # Keep the release optimizer for the numerical kernels
     STABLE_ABI                        # build against Python 3.12 stable ABI
     src/decode_obs_batch.cpp
+    src/decode_sp3.cpp
     src/crc24q.cpp
     src/crinex_diff.cpp
     src/crinex_sv_decoder.cpp

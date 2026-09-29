@@ -4,6 +4,7 @@ The compiled extension currently exposes:
 
 - :func:`decode_obs_batch` — fixed-width values with LLI and SSI.
 - :func:`decode_obs_values` — fixed-width values only.
+- :func:`decode_sp3_fields` — four SP3 position or velocity fields per record.
 - :func:`format_obs_rows` — fixed-width observation output with optional indicators.
 - :func:`crc24q` — the RTCM3 CRC-24Q checksum.
 - :func:`read_bits` — MSB-first bit-cursor extraction (RTCM3 / SSR / MSM).
@@ -82,6 +83,13 @@ except ImportError:
     pass
 else:
     __all__.append("decode_obs_values")
+
+try:
+    from ._ext import decode_sp3_fields as decode_sp3_fields
+except ImportError:
+    pass
+else:
+    __all__.append("decode_sp3_fields")
 
 try:
     from ._ext import format_obs_rows as format_obs_rows

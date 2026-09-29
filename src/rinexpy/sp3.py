@@ -21,6 +21,7 @@ from typing import IO
 import numpy as np
 import xarray as xr
 
+from . import _native
 from ._io import opener
 from ._time import normalize_tlim, observation_bounds
 from ._types import FileLike, SystemSelection, TimeLimit
@@ -281,16 +282,29 @@ def _order_records(
     return ordered
 
 
-def _decode_orbits(rows: np.ndarray, include_flags: bool) -> dict[str, np.ndarray]:
-    """Decode the four F14.6 columns of each record."""
+def _orbit_numbers(fields: np.ndarray) -> np.ndarray:
+    """Decode regular records natively when installed, with NumPy fallback."""
+    if _native.decode_sp3_fields is not None and fields.size:
+        raw = fields.view("u1").reshape(-1, 56)
+        try:
+            return _native.decode_sp3_fields(raw).reshape(fields.shape)
+        except ValueError:
+            # Short fields, unusual precision and scientific notation still
+            # follow the portable parser's validation and error semantics.
+            pass
     try:
-        values = rows["fields"].astype(float)
+        return fields.astype(float)
     except ValueError:
         # A short record may end at the Z coordinate, leaving a blank clock.
         # Keep malformed nonblank numbers as errors.
-        fields = rows["fields"].copy()
-        fields[np.char.strip(fields) == b""] = b"nan"
-        values = fields.astype(float)
+        padded = fields.copy()
+        padded[np.char.strip(fields) == b""] = b"nan"
+        return padded.astype(float)
+
+
+def _decode_orbits(rows: np.ndarray, include_flags: bool) -> dict[str, np.ndarray]:
+    """Decode the four F14.6 columns of each record."""
+    values = _orbit_numbers(rows["fields"])
 
     # Keep the interpolation input contiguous even though the clock is
     # interleaved on disk.
@@ -428,7 +442,8 @@ def load_sp3(
     Parameters
     ----------
     fn:
-        Path or open text stream of an SP3 file.
+        Path or open text stream of an SP3 file. When installed, the
+        optional native decoder accelerates standard F14.6 fields.
     outfn:
         Optional output path; if provided the dataset is also written to disk
         as NetCDF4 with light zlib compression.
