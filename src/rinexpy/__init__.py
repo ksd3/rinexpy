@@ -115,6 +115,7 @@ from .tides import (
     pole_tide_displacement,
     solid_earth_tides,
 )
+from .time_transfer import receiver_clock_difference
 from .tro import load_tro
 from .writer import to_rinex_obs
 
@@ -194,6 +195,7 @@ __all__ = [
     "read_bsx",
     "read_ionex_dcb",
     "receiver_antenna",
+    "receiver_clock_difference",
     "receiver_offset_enu",
     "reflector_heights",
     "rinexheader",

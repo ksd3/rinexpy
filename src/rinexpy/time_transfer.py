@@ -14,14 +14,15 @@ pseudoranges with the standard
 with f1 = 1575.42 MHz, f2 = 1227.60 MHz for GPS. The output P3 carries
 the geometric range + clocks + non-iono atmospheric delays.
 
-Both routines work on epoch-aligned pseudorange observations across the
-two stations; the caller is responsible for matching SVs and times
-beforehand.
+The low-level routines expect epoch-aligned pseudoranges.
+For processed RINEX clocks, receiver_clock_difference pairs the two
+stations at common timestamps and flags reported discontinuities.
 """
 
 from __future__ import annotations
 
 import numpy as np
+import xarray as xr
 
 _C = 299_792_458.0
 _F1_GPS = 1575.42e6
@@ -53,8 +54,8 @@ def p3_combination(
     p2 = np.asarray(p2_m, dtype=float)
     if p1.shape != p2.shape:
         raise ValueError(f"P1 and P2 shape mismatch: {p1.shape} vs {p2.shape}")
-    alpha = f1 ** 2 / (f1 ** 2 - f2 ** 2)
-    beta = f2 ** 2 / (f1 ** 2 - f2 ** 2)
+    alpha = f1**2 / (f1**2 - f2**2)
+    beta = f2**2 / (f1**2 - f2**2)
     return alpha * p1 - beta * p2
 
 
@@ -121,8 +122,11 @@ def estimate_clock_difference_s(
     Wraps :func:`common_view_difference` and aggregates over SVs.
     """
     per_sv = common_view_difference(
-        pr_station_a_m, pr_station_b_m, sv_ecef,
-        station_a_ecef, station_b_ecef,
+        pr_station_a_m,
+        pr_station_b_m,
+        sv_ecef,
+        station_a_ecef,
+        station_b_ecef,
     )
     finite = per_sv[np.isfinite(per_sv)]
     if finite.size == 0:
@@ -136,8 +140,105 @@ def estimate_clock_difference_s(
     return m / _C
 
 
+def receiver_clock_difference(
+    clocks: xr.Dataset, station_a: str, station_b: str, *, max_step_s: float | None = None
+) -> xr.DataArray:
+    """Subtract receiver analysis clocks on exact common epochs.
+
+    Parameters
+    ----------
+    clocks:
+        Output of :func:`rinexpy.load_receiver_clocks` for one analysis
+        product with a common clock reference. Include AR and DR records.
+    station_a, station_b:
+        Distinct, exact receiver IDs. Four- and nine-character names can
+        identify different solutions.
+    max_step_s:
+        Optional positive threshold in seconds. A larger change in the
+        difference between consecutive paired samples starts a new arc.
+        This is an absolute change, including drift during a gap.
+
+    Returns
+    -------
+    xarray.DataArray
+        A minus B in seconds in increasing time order, with no interpolation.
+        Repeated AR records and explicit DR epochs are ambiguous and yield
+        NaN. A ``clock_break`` coordinate marks a break *before* the first
+        common epoch at or after each discontinuity, including events
+        between paired epochs. Calibration records are ignored.
+
+    Raises
+    ------
+    ValueError
+        For a missing receiver, invalid dimensions or units, identical IDs
+        or a non-positive or non-finite step limit.
+
+    Notes
+    -----
+    See RINEX Clock 3.04 section 2 on discontinuities. A product may also
+    jump without a DR record or duplicate epoch. No threshold is applied by
+    default. Hardware delays and any differential processing errors remain.
+    The receiver uncertainties can share a clock reference and are not
+    combined under an independence assumption.
+    """
+    if not station_a or not station_b or station_a == station_b:
+        raise ValueError("choose two distinct receiver IDs")
+    if max_step_s is not None and (not np.isfinite(max_step_s) or max_step_s <= 0):
+        raise ValueError("max_step_s must be positive and finite")
+    fields = ("station", "time", "clock_type", "bias")
+    if any(key not in clocks or clocks[key].dims != ("record",) for key in fields):
+        raise ValueError("expected receiver clock records from load_receiver_clocks")
+    if clocks.bias.attrs.get("units", "s") != "s":
+        raise ValueError("receiver clock biases must be in seconds")
+    times = clocks.time.values
+    if times.dtype.kind != "M" or np.isnat(times).any():
+        raise ValueError("clock epochs must be valid datetimes")
+    stations = clocks.station.values
+    types = clocks.clock_type.values
+    biases = clocks.bias.values
+    events: list[np.ndarray] = []
+
+    def series(station: str) -> tuple[np.ndarray, np.ndarray]:
+        match = stations == station
+        rows = np.flatnonzero(match & (types == "AR"))
+        if not rows.size:
+            raise ValueError(f"missing AR records for receiver {station!r}")
+        t, first, counts = np.unique(times[rows], return_index=True, return_counts=True)
+        events.extend((t[counts > 1], times[match & (types == "DR")]))
+        if "repeated_epoch" in clocks.coords:
+            # A caller may have dropped one side of an original jump.
+            events.append(times[rows[clocks.repeated_epoch.values[rows].astype(bool)]])
+        return t, biases[rows[first]]
+
+    ta, a = series(station_a)
+    tb, b = series(station_b)
+    common, ia, ib = np.intersect1d(ta, tb, assume_unique=True, return_indices=True)
+    difference = a[ia].astype(float) - b[ib]
+    breaks = np.zeros(common.size, dtype=bool)
+    discontinuities = np.unique(np.concatenate(events))
+    positions = np.searchsorted(common, discontinuities)
+    keep = positions < common.size
+    indices = positions[keep]
+    breaks[indices] = True
+    difference[indices[common[indices] == discontinuities[keep]]] = np.nan
+    if max_step_s is not None:
+        breaks[1:] |= np.abs(np.diff(difference)) > max_step_s
+
+    attrs = {"units": "s", "station_a": station_a, "station_b": station_b}
+    if "time_system" in clocks.attrs:
+        attrs["time_system"] = clocks.attrs["time_system"]
+    return xr.DataArray(
+        difference,
+        dims="time",
+        coords={"time": common, "clock_break": ("time", breaks)},
+        name="clock_difference",
+        attrs=attrs,
+    )
+
+
 __all__ = [
     "common_view_difference",
     "estimate_clock_difference_s",
     "p3_combination",
+    "receiver_clock_difference",
 ]

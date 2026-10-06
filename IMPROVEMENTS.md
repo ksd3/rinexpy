@@ -8,6 +8,9 @@
 6. A RINEX header gives an approximate station position. On two real stations those positions differed from the published daily solutions by 0.21 m and 0.71 m. That can hide or exaggerate a positioning error.
 7. A large phase change during a geomagnetic storm can be a real change in the atmosphere, an interruption at the receiver or both. To compare sites, researchers need to know which satellites, angles and uninterrupted measurements contributed.
 8. On July 22, 2018 a station in Yellowknife, Canada reported one GPS satellite more than 63,000 km away for 17 consecutive samples. Other satellites continued to agree. Just a few minutes of bad ranges spoiled the whole day’s position and the estimate of water vapour in the atmosphere.
+9. A clock file labeled “5 seconds” contained 288 daily samples for most receivers and 17,281 for one reference clock. Comparing rows by position pairs different moments. A millisecond reset can also dominate the much smaller timing noise.
+10. Some weather logs use four digits for the year. The original reader skipped all 19,007 modern samples checked. A one-column shift in older files could wipe out a whole day of humidity readings.
+11. A researcher may want one day from a week of files. The old lazy reader first loaded the entire week into memory. At one Spanish station that operation took over two GiB, even when the final query requested only two signals.
 
 ## New features
 
@@ -145,6 +148,7 @@
 132. **Keep weather sensor provenance.** MET variables now carry the reported units, sensor model and accuracy, position where supplied and height H. The reader also preserves station and product provenance. IISC reports H of 843.8 m and Alice Springs reports 2.4 m. The latter appears local, so the reader makes no automatic height adjustment.
 133. **Preserve orbit accuracy when exporting part of a constellation.** SP3 output matches the file-level estimate to the new satellite order, including SP3-d files with more than 85 satellites. If a merged product has different estimates across days, the writer rejects the ambiguous header before touching the output. All 1,567 known estimates in 28 cases survived.
 134. **Select local weather observations for a positioning window.** `load_met` accepts measurement prefixes, inclusive time bounds and sampling intervals. Requesting pressure every five minutes for a two-hour window at Bautzen retained the expected 24 records and reduced a read from 10.48 to 5.43 ms.
+135. **Compare receiver clocks on shared timestamps.** `rp.receiver_clock_difference(clocks, station_a, station_b)` subtracts two AR series from one solution. Repeated records and explicit discontinuities are treated conservatively under [RINEX Clock 3.04](https://files.igs.org/pub/data/format/rinex_clock304.txt). On CODE day 100 in 2024, WSRT had 17,281 samples and PTBB had 288. Exact alignment yielded 288 pairs. With an explicit 0.5 ms threshold, the POTS–PTBB series flagged four otherwise unreported jumps. Hardware delays remain.
 
 ## Speedups and optimizations
 
