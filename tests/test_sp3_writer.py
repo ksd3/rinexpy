@@ -127,3 +127,42 @@ def test_write_flags_on_position_records_only(tmp_path):
         np.testing.assert_array_equal(actual[key], ds[key])
     with pytest.raises(ValueError, match="boolean"):
         write_sp3(ds.assign(clock_event=ds["clock"]), out)
+
+
+def test_write_header_accuracy_follows_the_selected_satellites(tmp_path):
+    ds = load_sp3(fixture("igs19362.sp3c"), include_accuracy=True)
+    ds = ds.isel(sv=[15, 7, 3, 24, 0], time=slice(2))
+    path = write_sp3(ds, tmp_path / "accuracy.sp3")
+    line = next(s for s in path.read_text().splitlines() if s.startswith("++"))
+    assert line == "++         3  1  0  2  2" + "  0" * 12
+    actual = load_sp3(path, include_accuracy=True)
+    np.testing.assert_array_equal(actual.orbit_accuracy, ds.orbit_accuracy)
+
+
+def test_write_sp3d_accuracy_in_later_header_lines(tmp_path):
+    ds = load_sp3(fixture("minimal.sp3d")).isel(time=[0, 0])
+    ds = ds.assign_coords(time=ds.time + np.arange(2) * np.timedelta64(1, "s"))
+    codes = np.arange(ds.sv.size) - 30
+    codes[-3:] = [-99, 999, 0]
+    values = np.where(codes == 0, np.nan, np.exp2(codes) * 1e-3)
+    ds["orbit_accuracy"] = ("sv", values, {"units": "m"})
+    ds["orbit_accuracy"] = (
+        ds.orbit_accuracy.broadcast_like(ds.clock).transpose("sv", "time").copy(deep=True)
+    )
+    path = write_sp3(ds, tmp_path / "accuracy.sp3", version="d")
+    actual = load_sp3(path, include_accuracy=True)
+    np.testing.assert_array_equal(actual.orbit_accuracy, values)
+    ds.orbit_accuracy.values[0, 0] = 0.5
+    with pytest.raises(ValueError, match="one orbit_accuracy"):
+        write_sp3(ds, path, version="d")
+    np.testing.assert_array_equal(load_sp3(path, include_accuracy=True).orbit_accuracy, values)
+
+
+@pytest.mark.parametrize("value", [0, -0.032, np.inf, 0.001, 0.003, 2**-100 * 1e-3, 2**1000 * 1e-3])
+def test_write_rejects_unrepresentable_orbit_accuracy(tmp_path, value):
+    ds = load_sp3(fixture("minimal.sp3c")).isel(sv=[0])
+    ds["orbit_accuracy"] = ("sv", [value])
+    path = tmp_path / "accuracy.sp3"
+    with pytest.raises(ValueError, match="orbit_accuracy"):
+        write_sp3(ds, path)
+    assert not path.exists()

@@ -700,6 +700,42 @@ def _satellite_id(label: str) -> str:
     return sv[0].upper() + sv[1:].zfill(2)
 
 
+def _accuracy_values(field: xr.DataArray, units: str, *dims: str) -> np.ndarray:
+    """Check optional uncertainty units before converting to file codes."""
+    if field.attrs.get("units", units) != units or field.dtype.kind not in "fiu":
+        raise ValueError(f"SP3 {field.name} requires numeric values in {units}")
+    return np.asarray(field.transpose(*dims).values, dtype=float)
+
+
+def _accuracy_header(ds: xr.Dataset, n_lines: int) -> list[str]:
+    """Encode one base-two accuracy exponent per satellite, zero if unknown."""
+    if "orbit_accuracy" not in ds:
+        return ["++       " + "  0" * 17 + "\n"] * n_lines
+    field = ds.orbit_accuracy
+    if "time" in field.dims:
+        values = _accuracy_values(field, "m", "time", "sv")
+        if not np.array_equal(values, np.broadcast_to(values[0], values.shape), equal_nan=True):
+            raise ValueError(
+                "SP3 has one orbit_accuracy per satellite. Split the product or "
+                "drop time-varying orbit_accuracy before export."
+            )
+        values = values[0]
+    else:
+        values = _accuracy_values(field, "m", "sv")
+    known = ~np.isnan(values)
+    with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
+        codes = np.rint(np.log2(values[known] * 1000))
+        if not np.all((codes >= -99) & (codes <= 999) & (codes != 0)) or not np.allclose(
+            np.exp2(codes) * 1e-3, values[known], rtol=1e-12, atol=0
+        ):
+            raise ValueError("SP3 orbit_accuracy must equal 2**n mm for a nonzero I3 exponent")
+    padded = np.zeros(n_lines * 17, dtype=int)
+    padded[np.flatnonzero(known)] = codes
+    return [
+        "++       " + "".join(f"{code:3d}" for code in row) + "\n" for row in padded.reshape(-1, 17)
+    ]
+
+
 def _format_header(
     ds: xr.Dataset, version: str, mode: str, svs: list[str], ticks: list[int]
 ) -> str:
@@ -743,7 +779,7 @@ def _format_header(
     for start in range(0, len(padded), 17):
         prefix = f"+  {len(svs):3d}   " if start == 0 else "+        "
         lines.append(prefix + "".join(padded[start : start + 17]) + "\n")
-    lines.extend(["++       " + "  0" * 17 + "\n"] * n_lines)
+    lines.extend(_accuracy_header(ds, n_lines))
     lines.extend(
         [
             f"%c {system}  cc {time_system} ccc cccc cccc cccc cccc ccccc ccccc ccccc ccccc\n",
@@ -824,7 +860,11 @@ def write_sp3(ds: xr.Dataset, outpath: Path | str, *, version: str = "c") -> Pat
         microseconds/s. Missing vectors are encoded as all zeroes and
         missing clocks or rates as 999999.999999.
         Boolean event and prediction flags from ``include_flags=True``
-        are preserved when present.
+        are preserved when present. File-wide ``orbit_accuracy`` in
+        meters is written in the header. Each known value must equal
+        ``2**n`` mm with a nonzero three-column integer exponent. For
+        stitched files this estimate must be constant over time for each
+        satellite. Split the product or drop that variable otherwise.
         Time tags are rounded to the nearest 10 ns. Numeric SP3-a labels
         are written with the GPS prefix. The header preserves the frame,
         orbit type, agency and time system (GPS when unspecified).
@@ -842,7 +882,8 @@ def write_sp3(ds: xr.Dataset, outpath: Path | str, *, version: str = "c") -> Pat
     ------
     ValueError
         For invalid or duplicate identifiers, unsupported versions,
-        non-increasing times or values too large for the SP3 fields.
+        non-increasing times or values that cannot be represented by
+        the SP3 fields.
     """
     if version not in {"c", "d"}:
         raise ValueError(f"unsupported SP3 version {version!r}")
