@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gzip
 import io
+from datetime import timedelta
 
 import numpy as np
 import pytest
@@ -171,3 +172,44 @@ def test_metadata_provenance_and_sensor_without_accuracy():
     assert data.attrs["station_information"] == "https://example.com/log"
     assert "sensor_accuracy" not in data.TD.attrs
     assert data.TD.attrs["sensor_type"] == "No accuracy"
+
+
+def _sequence():
+    rows = []
+    for second in (0, 5, 10, 20, 30, 50):
+        rows.append(
+            f" 2024 02 29 12 00 {second:02d}"
+            + _fields(980, -2, 15 + second, 90, 2100, 2190, 240, 4)
+        )
+        rows.append("    " + _fields(second, 0))
+    return _header(4.02, _ALL) + "\n".join(rows)
+
+
+def test_select_window_columns_and_interval_without_losing_continuations():
+    window = ("2024-02-29T12:00:00.000000000001", "2024-02-29T13:00:30+01:00")
+    ds = load_met(io.StringIO(_sequence()), tlim=window, meas=["RI", "H"], interval=10)
+    assert ds.attrs["obs_codes"] == ["HR", "RI", "HI"]
+    assert list(ds.data_vars) == ["HR", "RI", "HI"]
+    np.testing.assert_array_equal(ds.RI.values, [5, 20, 30])
+    np.testing.assert_array_equal(ds.HR.values, [20, 35, 45])
+    assert ds.sizes["time"] == 3
+    single = load_met(io.StringIO(_sequence()), tlim=(window[1], window[1]), meas="PR")
+    assert single.PR.item() == 980
+
+
+def test_unmatched_measurements_and_empty_time_axis():
+    ds = load_met(io.StringIO(_sequence()), meas="XX")
+    assert not ds.data_vars and ds.attrs["obs_codes"] == [] and ds.sizes["time"] == 6
+    ds = load_met(io.StringIO(_sequence()), tlim=("2024-03-01", "2024-03-02"), meas="PR")
+    assert list(ds.data_vars) == ["PR"] and ds.PR.size == 0
+
+
+def test_met_timedelta_and_invalid_options():
+    text = _sequence()
+    data = load_met(io.StringIO(text), interval=timedelta(seconds=15))
+    np.testing.assert_array_equal(data.RI.values, [0, 20, 50])
+    for step in (-1, timedelta(seconds=-1)):
+        with pytest.raises(ValueError, match="non-negative"):
+            load_met(io.StringIO(text), interval=step)
+    with pytest.raises(ValueError, match="stop time"):
+        load_met(io.StringIO(text), tlim=("2024-02-02", "2024-01-01"))

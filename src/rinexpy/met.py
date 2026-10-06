@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterator
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import lru_cache
 from typing import IO, Any
 
@@ -17,8 +17,8 @@ import numpy as np
 import xarray as xr
 
 from ._io import opener
-from ._time import datetime_to_ns
-from ._types import FileLike
+from ._time import datetime_to_ns, normalize_interval, normalize_tlim, observation_bounds
+from ._types import FileLike, MeasSelection, TimeLimit
 
 _QUANTITIES = {
     "PR": ("Barometric pressure", "hPa"),
@@ -173,7 +173,14 @@ def _records(stream: IO[str], width: int, count: int) -> Iterator[tuple[int, str
         yield epoch, line
 
 
-def load_met(fn: FileLike, *, mask_missing: bool = True) -> xr.Dataset:
+def load_met(
+    fn: FileLike,
+    *,
+    tlim: TimeLimit = None,
+    meas: MeasSelection = None,
+    interval: float | int | timedelta | None = None,
+    mask_missing: bool = True,
+) -> xr.Dataset:
     """Read a RINEX 2, 3 or 4 meteorological file into a time-indexed Dataset.
 
     Pass a path or an open text stream. Compressed files are supported.
@@ -182,6 +189,15 @@ def load_met(fn: FileLike, *, mask_missing: bool = True) -> xr.Dataset:
     measurements become NaN. Some stations use -999.9 or -9999.9 for
     missing sensor readings. Set ``mask_missing=False`` to keep those
     numeric flags. Zero measurements are preserved.
+
+    Select measurement prefixes with ``meas``, for example ``"PR"`` for
+    pressure or ``["TD", "HR"]`` for temperature and humidity. The two
+    ``tlim`` bounds are inclusive in the file's time system. As in the
+    observation readers, explicit offsets are normalized to UTC clock
+    readings without applying a leap second adjustment. ``interval``
+    is the minimum spacing in seconds or a timedelta, starting at the
+    first retained epoch. This selects individual samples. Rain increments
+    still refer to the preceding measurement in the source file.
 
     Each variable carries its units and available sensor metadata.
     ``sensor_accuracy`` uses the measurement units. Rain increments retain
@@ -193,14 +209,32 @@ def load_met(fn: FileLike, *, mask_missing: bool = True) -> xr.Dataset:
     Invalid timestamps, incomplete headers and missing continuation
     records raise ValueError.
     """
+    bounds = observation_bounds(normalize_tlim(tlim), resolution_ps=1000)
+    spacing = normalize_interval(interval)
+    if spacing is not None and spacing < timedelta(0):
+        raise ValueError("time interval must be non-negative")
+    step_ns = (spacing // timedelta(microseconds=1)) * 1000 if spacing else 0
+    prefixes = (meas,) if isinstance(meas, str) else tuple(meas or ())
+    if prefixes and not prefixes[0].strip():
+        prefixes = ()
     with opener(fn) as stream:
         header = _parse_header(stream)
         codes = header["obs_codes"]
         width = 18 if header["version"] < 3 else 20
         times: list[int] = []
-        columns: dict[str, list[float]] = {code: [] for code in codes}
-        fields = [(width + i * 7, columns[code]) for i, code in enumerate(codes)]
+        columns: dict[str, list[float]] = {
+            code: [] for code in codes if not prefixes or code.startswith(prefixes)
+        }
+        fields = [(width + i * 7, columns[code]) for i, code in enumerate(codes) if code in columns]
+        header["obs_codes"] = list(columns)
+        next_ns = None
         for epoch, line in _records(stream, width, len(codes)):
+            if bounds and not bounds[0] <= epoch <= bounds[1]:
+                continue
+            if next_ns is not None and epoch < next_ns:
+                continue
+            if step_ns:
+                next_ns = epoch + step_ns
             times.append(epoch)
             for start, column in fields:
                 try:
