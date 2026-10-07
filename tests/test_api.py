@@ -238,3 +238,42 @@ def test_batch_single_archive_serializes_workers(tmp_path):
     path = tmp_path / "out" / "day.nc"
     assert rp.batch_convert(root, "*", path, workers=2) == [path, path]
     assert set(rp.rinexinfo(path)["rinextype"]) == {"nav", "obs"}
+
+
+def test_batch_workers_after_background_threads(tmp_path):
+    import multiprocessing as mp
+    from concurrent.futures import ThreadPoolExecutor
+
+    from rinexpy.api import _worker_context
+
+    pytest.importorskip("netCDF4")
+    directory = tmp_path / "data"
+    directory.mkdir()
+    for number in range(2):
+        (directory / f"{number}.10o").write_bytes(fixture("demo.10o").read_bytes())
+    default = mp.get_start_method()
+    with ThreadPoolExecutor(max_workers=1) as threads:
+        assert threads.submit(lambda: True).result()
+        assert _worker_context(None).get_start_method() in ("forkserver", "spawn")
+        written = rp.batch_convert(directory, "*.10o", tmp_path / "out", workers=2)
+    assert mp.get_start_method() == default
+    assert [path.name for path in written] == ["0.10o.nc", "1.10o.nc"]
+    for path in written:
+        with rp.load(path) as result:
+            assert result.sizes["time"] == 2
+
+
+def test_batch_worker_context_override_is_local(monkeypatch):
+    import multiprocessing as mp
+
+    import __main__
+    from rinexpy.api import _worker_context
+
+    chosen = mp.get_context("spawn")
+    assert _worker_context(chosen) is chosen
+    assert _worker_context("spawn") is chosen
+    with pytest.raises(ValueError):
+        _worker_context("not-a-context")
+    monkeypatch.setattr(__main__, "__file__", "<stdin>", raising=False)
+    monkeypatch.setattr(mp, "get_context", lambda: chosen)
+    assert _worker_context(None) is None

@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Iterable
 from datetime import timedelta
+from multiprocessing.context import BaseContext
 from pathlib import Path
 
 import xarray as xr
@@ -400,6 +401,7 @@ def batch_convert(
     verbose: bool = False,
     fast: bool = True,
     workers: int | None = None,
+    mp_context: BaseContext | str | None = None,
     raise_on_error: bool = False,
 ) -> list[Path]:
     """Convert every file in ``path`` matching ``glob`` to NetCDF in ``out``.
@@ -422,8 +424,14 @@ def batch_convert(
         Forwarded to :func:`load`.
     workers:
         Number of worker processes. ``None`` (default) or ``1`` runs serially
-        in this process. ``> 1`` spawns a ``multiprocessing.Pool`` and
-        converts files concurrently. ``0`` or negative means "use all CPUs".
+        in this process. Larger values process files concurrently. Zero
+        or negative uses the CPUs available to the process.
+    mp_context:
+        Multiprocessing context or start method name. By default, avoid
+        forking a multithreaded interpreter when possible. Guard scripts
+        with ``if __name__ == "__main__":`` when using multiple workers.
+        A non-importable script such as piped input falls back to serial
+        conversion if the workers need to re-import it.
     raise_on_error:
         Raise ValueError after processing if any files failed or none matched.
         The default logs individual failures and returns successful paths.
@@ -434,8 +442,8 @@ def batch_convert(
         Paths that were written, in input order. Files that errored are
         omitted (and the error is logged).
     """
-    import multiprocessing as mp
     import os
+    from concurrent.futures import ProcessPoolExecutor
     from functools import partial
 
     path = Path(path).expanduser()
@@ -478,16 +486,50 @@ def batch_convert(
     if workers is None or archive:
         workers = 1
     if workers <= 0:
-        workers = os.cpu_count() or 1
-    if workers == 1 or len(jobs) == 1:
+        cpu_count = getattr(os, "process_cpu_count", os.cpu_count)
+        workers = cpu_count() or 1
+        if hasattr(os, "sched_getaffinity"):
+            workers = min(workers, len(os.sched_getaffinity(0)))
+    workers = min(workers, len(jobs))
+    if os.name == "nt":
+        # ProcessPoolExecutor reserves Windows wait handles for its queues.
+        workers = min(workers, 61)
+    context = _worker_context(mp_context) if workers > 1 else None
+    if context is None:
         results = list(map(convert, jobs))
     else:
-        with mp.Pool(processes=min(workers, len(jobs))) as pool:
-            results = list(pool.imap(convert, jobs))
+        # A worker exiting unexpectedly must propagate an error instead of
+        # leaving a pool waiting for a result that will never arrive.
+        with ProcessPoolExecutor(max_workers=workers, mp_context=context) as pool:
+            results = list(pool.map(convert, jobs))
     written = [f for f in results if f is not None]
     if raise_on_error and len(written) != len(files):
         raise ValueError(f"converted {len(written)} of {len(files)} inputs successfully")
     return written
+
+
+def _worker_context(preference: BaseContext | str | None) -> BaseContext | None:
+    """Keep user-selected start methods local to this pool."""
+    import multiprocessing as mp
+    import threading
+
+    import __main__
+
+    if isinstance(preference, BaseContext):
+        return preference
+    if preference is not None:
+        return mp.get_context(preference)
+    context: BaseContext = mp.get_context()
+    if context.get_start_method() == "fork" and threading.active_count() > 1:
+        # Dask and async I/O may own locks on other threads. Inheriting
+        # that state can hang a forked worker inside the NetCDF library.
+        method = "forkserver" if "forkserver" in mp.get_all_start_methods() else "spawn"
+        context = mp.get_context(method)
+    main_file = getattr(__main__, "__file__", None)
+    if context.get_start_method() != "fork" and main_file and not Path(main_file).is_file():
+        log.warning("worker processes cannot import %s, converting serially", main_file)
+        return None
+    return context
 
 
 def _convert_one(
