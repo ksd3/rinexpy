@@ -963,6 +963,37 @@ def pierce_point_ecef(
         return _pierce_angles(latitude, longitude, visible)
 
 
+def mslm_mapping(elevation_deg: ArrayLike) -> float | np.ndarray:
+    """Return the CODE modified single-layer model factor for ground stations.
+
+    Multiply vertical TEC at the pierce point by this dimensionless factor
+    to obtain slant TEC along the observed ray. Divide by it for the inverse.
+    Input is geodetic elevation in degrees. Values at or below the horizon,
+    above 90 degrees or nonfinite yield NaN. The published fit uses zenith
+    distances up to 80 degrees, so elevations below 10 degrees extrapolate.
+
+    Bernese GNSS Software 5.2 section 13.3, equation 13.8 uses a mean
+    Earth radius of 6371 km, effective height 506.7 km and zenith angle
+    multiplier 0.9782. CODE computes the actual pierce point at 450 km.
+    Use that separate height in :func:`pierce_point_ecef`.
+
+    https://www.bernese.unibe.ch/docs/DOCU52.pdf#page=349
+    """
+    ratio = 6371.0 / (6371.0 + 506.7)
+    scale = math.radians(0.9782)
+    if isinstance(elevation_deg, Real):
+        if not 0 < elevation_deg <= 90:
+            return math.nan
+        sine = ratio * math.sin((90.0 - float(elevation_deg)) * scale)
+        return 1.0 / math.sqrt(1.0 - sine * sine)
+    elevation = np.asarray(elevation_deg, dtype=float)
+    valid = (elevation > 0) & (elevation <= 90)
+    zenith = np.where(valid, 90.0 - elevation, np.nan)
+    sine = ratio * np.sin(zenith * scale)
+    factor = 1.0 / np.sqrt(1.0 - sine * sine)
+    return float(factor) if factor.ndim == 0 else factor
+
+
 def slant_tec(
     vertical_tec_tecu: ArrayLike,
     el_deg: ArrayLike,
@@ -981,6 +1012,7 @@ def slant_tec(
     The legacy 350 km shell and 6371 km Earth radius remain the defaults.
     Use parameters appropriate for the map product. The geometry does
     not include analysis-center-specific empirical mapping corrections.
+    For CODE's modified mapping multiply VTEC by :func:`mslm_mapping`.
 
     Scalar inputs return a float. Arrays broadcast to a common shape.
     Elevations at or below the horizon retain the legacy infinite result.
@@ -1035,6 +1067,7 @@ __all__ = [
     "interp_tec",
     "ionospheric_delay",
     "load_ionex",
+    "mslm_mapping",
     "pierce_point",
     "pierce_point_ecef",
     "slant_tec",

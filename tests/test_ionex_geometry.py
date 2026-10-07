@@ -7,9 +7,34 @@ from datetime import datetime
 import numpy as np
 import pytest
 
-from rinexpy.ionex import interp_tec, ionospheric_delay, pierce_point, pierce_point_ecef, slant_tec
+from rinexpy.ionex import (
+    interp_tec,
+    ionospheric_delay,
+    mslm_mapping,
+    pierce_point,
+    pierce_point_ecef,
+    slant_tec,
+)
 
 from .test_ionex_grid import _fields, _header, _map, _read, _record, _row
+
+
+def test_code_modified_mapping_at_geodetic_elevations():
+    # Equation 13.8 evaluated independently using a high-precision sine series.
+    elevation = np.array([[5, 10, 20, 30], [45, 60, 80, 90]])
+    expected = [
+        [2.547117192822005, 2.373784797679485, 1.970872756624634, 1.636004311447199],
+        [1.306717413381837, 1.122317348490086, 1.012619613378766, 1.0],
+    ]
+    np.testing.assert_allclose(mslm_mapping(elevation), expected, atol=3e-15, rtol=0)
+    for angle, factor in zip(elevation.flat, np.ravel(expected), strict=True):
+        assert mslm_mapping(angle) == pytest.approx(factor, abs=3e-15)
+    assert mslm_mapping(np.asarray(90)) == 1.0
+    assert mslm_mapping(20) < slant_tec(1, 20, height_km=450)
+    invalid = [-90, 0, 91, np.inf, -np.inf, np.nan]
+    with np.errstate(invalid="raise"):
+        assert np.isnan(mslm_mapping(invalid)).all()
+        assert all(np.isnan(mslm_mapping(angle)) for angle in invalid)
 
 
 def test_zenith_keeps_exact_coordinates_for_interpolation_at_grid_nodes():

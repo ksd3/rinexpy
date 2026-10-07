@@ -17,10 +17,10 @@ station days. Station identity comes from the marker header. Flip columns
 deliberately apply incorrect signs as a diagnostic.
 
 The map and DCBs share data with these receivers, so agreement is a
-consistency check. The example uses rotated IONEX interpolation and a
-spherical shell. CODE's own elevation mapping includes an empirical
-modification. Use high elevations to reduce this difference. Unreported
-slips, multipath and variations in hardware bias also affect the comparison.
+consistency check. The example uses rotated IONEX interpolation and
+CODE's modified single-layer mapping. Use --mapping slm to compare a
+spherical shell. Unreported slips, multipath and variations in hardware
+bias also affect the comparison.
 """
 
 from __future__ import annotations
@@ -35,6 +35,7 @@ import xarray as xr
 
 import rinexpy as rp
 from rinexpy.dcb import read_code_dcb
+from rinexpy.ionex import mslm_mapping
 
 _P1_P2 = ("C1W", "C2W")
 _C1_P2 = ("C1C", "C2W")
@@ -76,6 +77,7 @@ def compare(
     elevation: float,
     minimum: int,
     check_signs: bool,
+    mapping: str,
 ) -> dict[str, np.ndarray]:
     """Select high-elevation tracks and compare the same epochs in each method."""
     receiver = obs.attrs["position"]
@@ -104,7 +106,10 @@ def compare(
     )
     el = states.elevation_deg.values[i, j]
     vtec = rp.interp_tec(maps, lat, lon, utc[i], rotate=True)
-    reference = rp.slant_tec(vtec, el, height_km=height, earth_radius_km=radius)
+    if mapping == "mslm":
+        reference = vtec * mslm_mapping(el)
+    else:
+        reference = rp.slant_tec(vtec, el, height_km=height, earth_radius_km=radius)
     measurements = {
         "raw_level": raw.stec.values[i, j],
         "code": result.code_tec.values[i, j],
@@ -141,6 +146,7 @@ def main() -> None:
     parser.add_argument("--p1c1", type=Path, help="Optional monthly CODE P1-C1 satellite DCB file")
     parser.add_argument("--elevation", type=float, default=45, help="Minimum elevation in degrees")
     parser.add_argument("--min-samples", type=int, default=10, help="Code samples per arc")
+    parser.add_argument("--mapping", choices=("mslm", "slm"), default="mslm")
     parser.add_argument("--check-signs", action="store_true", help="Run reversed-sign controls")
     parser.add_argument("--csv", type=Path, help="Write matched links with TEC in TECU")
     args = parser.parse_args()
@@ -198,6 +204,7 @@ def main() -> None:
                 elevation=args.elevation,
                 minimum=args.min_samples,
                 check_signs=args.check_signs,
+                mapping=args.mapping,
             )
             if not links["sv"].size:
                 print(f"{station} skipped, no common samples")
