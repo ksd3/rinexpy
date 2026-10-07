@@ -107,6 +107,7 @@ from .satellite_antenna import gps_antenna_corrections
 from .sinex import load_sinex, sinex_position
 from .sp3 import load_sp3, sp3time, stitch_sp3, write_sp3
 from .spp import gps_transmit_states, spp_from_rinex
+from .stability import clock_stability
 from .streaming import iter_obs3_epochs, iter_obs_chunks
 from .tec import code_leveled_tec
 from .tides import (
@@ -130,6 +131,7 @@ __all__ = [
     "batch_convert",
     "broadcast_state",
     "clktime",
+    "clock_stability",
     "code_leveled_tec",
     "code_multipath",
     "detect_slips",
