@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 import xarray as xr
 
-from rinexpy.sp3 import load_sp3, stitch_sp3
+from rinexpy.sp3 import load_sp3, stitch_sp3, write_sp3
 
 from .conftest import fixture
 
@@ -172,3 +172,112 @@ def test_orphan_detailed_record_cannot_be_attached_to_another_epoch_or_type(tail
     assert "position_clock_correlation" not in load_sp3(StringIO(source))
     with pytest.raises(ValueError, match="orphan SP3"):
         load_sp3(StringIO(source), include_accuracy=True)
+
+
+def test_write_preserves_igs_sigmas_and_flags(tmp_path):
+    kwargs = {"include_accuracy": True, "include_flags": True, "mask_missing": True}
+    ds = load_sp3(fixture("igs19362.sp3c"), **kwargs)
+    path = write_sp3(ds, tmp_path / "igs.sp3")
+    assert "\nEP" not in path.read_text()
+    actual = load_sp3(path, **kwargs)
+    for key in ds.data_vars:
+        xr.testing.assert_identical(ds[key], actual[key])
+
+
+def test_write_nonstandard_bases_and_extreme_exponents(tmp_path):
+    text = _header(["E01"], [4], bases=(1.1, 1.006)) + _EPOCH
+    text += _row("PE01", (-9, 98, 0, 998), flags="EP  MP")
+    text += _row("VE01", (2, "", 3, -99))
+    opts = {"include_accuracy": True, "include_flags": True}
+    source = load_sp3(StringIO(text), **opts)
+    assert source.velocity_sigma.sp3_exponent_base == 1.1
+    assert source.clock_sigma.sp3_exponent_base == 1.006
+    path = write_sp3(source, tmp_path / "other.sp3")
+    rows = path.read_text().splitlines()
+    assert rows[14][:26] == "%f  1.1000000  1.006000000"
+    assert rows[23][60:] == " -9 98  0 998 EP  MP"
+    assert rows[24][60:] == "  2     3 -99"
+    actual = load_sp3(path, **opts)
+    for key in source.data_vars:
+        xr.testing.assert_identical(source[key], actual[key])
+
+
+def test_write_detailed_records_in_satellite_order_and_keep_flags(tmp_path):
+    source = _header(["G01", "C01"], [3, 4]) + _EPOCH
+    source += _row("PC01", (4, 5, 6, 7), flags="EP  MP")
+    source += _detail("EP", (55, 55, 55, 222), [1234567, -1234567, 5999999, -30, 21, -1230000])
+    source += _row("VC01", (14, 14, 14, 191))
+    source += _detail("EV", (22, 22, 22, 111), [0, -9999999, 9999999, 2, -5, ""])
+    source += _row("PG01", ("", 1, 2, 3))
+    source += _detail("EP", ("", "", 9998, 9999998), [])
+    source += _row("VG01", (1, 2, 3, 4))
+    kwargs = {"include_accuracy": True, "include_flags": True}
+    ds = load_sp3(StringIO(source), **kwargs)
+    original = ds.copy(deep=True)
+    changed = ds.sel(ECEF=["z", "x", "y"]).isel(correlation_pair=[5, 0, 1, 2, 3, 4]).transpose()
+    path = write_sp3(changed, tmp_path / "detail.sp3", version="d")
+    lines = path.read_text().splitlines()
+    assert [s[:2] for s in lines[23:-1]] == ["PG", "EP", "VG", "PC", "EP", "VC", "EV"]
+    assert lines[26][60:] == " 18 18 18 219 EP  MP"
+    assert (
+        lines[27]
+        == "EP    55   55   55     222  1234567 -1234567  5999999      -30       21 -1230000"
+    )
+    assert lines[28][60:] == " 14 14 14 191"
+    assert lines[29][4:26] == "  22   22   22     111"
+    actual = load_sp3(path, **kwargs)
+    for key in ds.data_vars:
+        xr.testing.assert_identical(actual[key], original[key])
+    xr.testing.assert_identical(ds, original)
+
+
+def test_write_correlation_subset_without_per_axis_sigmas(tmp_path):
+    ds = load_sp3(fixture("minimal.sp3c")).isel(sv=[0])
+    ds.coords["correlation_pair"] = ["zc", "xy"]
+    ds["position_clock_correlation"] = (("time", "sv", "correlation_pair"), [[[-0.75, 0.0]]])
+    path = write_sp3(ds, tmp_path / "correlation.sp3")
+    actual = load_sp3(path, include_accuracy=True)
+    np.testing.assert_array_equal(
+        actual.position_clock_correlation[0, 0], [0.0, np.nan, np.nan, np.nan, np.nan, -0.75]
+    )
+    assert actual.position_sigma.isnull().all()
+    assert actual.clock_sigma.isnull().all()
+    with pytest.raises(ValueError, match="correlation_pair"):
+        write_sp3(ds.assign_coords(correlation_pair=["xy", "xy"]), path)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("position_sigma", -0.004),
+        ("position_sigma", np.inf),
+        ("position_sigma", 0.0034567),
+        ("position_sigma", 9.999),
+        ("clock_sigma", 9_999_999e-12),
+        ("position_clock_correlation", 1.0),
+        ("position_clock_correlation", -0.12345678),
+        ("dclock_sigma", 1e-16),
+        ("velocity_dclock_correlation", 0.1),
+    ],
+)
+def test_write_rejects_invalid_uncertainties_before_replacing_file(tmp_path, field, value):
+    ds = load_sp3(fixture("minimal.sp3c"), include_accuracy=True)
+    ds[field].values.flat[0] = value
+    path = tmp_path / "old.sp3"
+    path.write_text("keep me")
+    with pytest.raises(ValueError, match=field):
+        write_sp3(ds, path)
+    assert path.read_text() == "keep me"
+
+
+@pytest.mark.parametrize("base", [0, np.inf, 100, 1.23456789])
+def test_invalid_header_bases_and_units(tmp_path, base):
+    ds = load_sp3(fixture("minimal.sp3c"), include_accuracy=True)
+    path = tmp_path / "bad.sp3"
+    ds.position_sigma.attrs["sp3_exponent_base"] = base
+    with pytest.raises(ValueError, match="exponent base"):
+        write_sp3(ds, path)
+    ds.position_sigma.attrs = {"units": "km"}
+    with pytest.raises(ValueError, match="position_sigma"):
+        write_sp3(ds, path)
+    assert not path.exists()

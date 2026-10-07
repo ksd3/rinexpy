@@ -21,7 +21,7 @@ from typing import IO
 import numpy as np
 import xarray as xr
 
-from . import _native
+from . import _native, _sp3_accuracy
 from ._io import opener
 from ._time import normalize_tlim, observation_bounds
 from ._types import FileLike, SystemSelection, TimeLimit
@@ -45,126 +45,6 @@ _UNIX_DAY = date(1970, 1, 1).toordinal()
 _GPS_DAY = date(1980, 1, 6).toordinal() - _UNIX_DAY
 _TICKS_PER_SECOND = 100_000_000  # SP3 F11.8 timestamps
 _MISSING_CLOCK = 999999.999999
-
-
-# P/V columns 62-73, relative to the start of the 14-byte accuracy
-# suffix. A blank exponent and zero have different meanings here.
-_EXPONENTS = np.dtype(
-    {
-        "names": ["x", "y", "z", "clock"],
-        "formats": ["S2", "S2", "S2", "S3"],
-        "offsets": [1, 4, 7, 10],
-        "itemsize": 14,
-    }
-)
-# EP and EV have no satellite identifiers. Their parent P/V record
-# establishes the satellite, epoch and scale (IGS SP3-d, pp. 12-13).
-_PAIRS = ("xy", "xz", "xc", "yz", "yc", "zc")
-_DETAILS = np.dtype(
-    {
-        "names": ["x", "y", "z", "clock", *_PAIRS],
-        "formats": ["S4", "S4", "S4", "S7", *(["S8"] * 6)],
-        "offsets": [4, 9, 14, 19, 27, 36, 45, 54, 63, 72],
-        "itemsize": 80,
-    }
-)
-_SIGMA_UNITS = {"position": "m", "velocity": "m/s", "clock": "s", "dclock": "s/s"}
-
-
-def _accuracy_base(token: str) -> float:
-    """Missing or invalid bases cannot define per-epoch uncertainties."""
-    try:
-        base = float(token)
-    except ValueError:
-        return np.nan
-    return base if np.isfinite(base) and base > 0 else np.nan
-
-
-def _header_accuracy(lines: list[str], n: int) -> np.ndarray:
-    """Decode header ++ fields, whose exponents use base two in mm."""
-    accuracy = np.full(n, np.nan)
-    for i in range(min(17 * len(lines), n)):
-        start = 9 + 3 * (i % 17)
-        try:
-            exponent = int(lines[i // 17][start : start + 3])
-        except ValueError:
-            continue
-        if exponent:
-            accuracy[i] = (2.0**exponent) * 1e-3
-    return accuracy
-
-
-def _optional_integers(fields: np.ndarray) -> np.ndarray:
-    """Decode present integer fields independently of damaged neighbours."""
-    out = np.full(fields.shape, np.nan)
-    present = (fields != b"") & (fields != b" " * fields.itemsize)
-    if present.any():
-        try:
-            out[present] = fields[present].astype(np.int64)
-        except ValueError:
-            for i in np.flatnonzero(present):
-                try:
-                    out.flat[i] = int(fields.flat[i])
-                except ValueError:
-                    continue
-    return out
-
-
-def _decode_accuracy(rows: np.ndarray, bases: tuple[float, float] | None) -> dict[str, np.ndarray]:
-    """Convert SP3 per-axis standard deviations to SI units."""
-    sigma = np.full((*rows.shape, 4), np.nan)
-    if bases is not None:
-        fields = rows["accuracy"].view(_EXPONENTS)
-        for axis, key in enumerate(("x", "y", "z", "clock")):
-            base = bases[1 if axis == 3 else 0]
-            if not np.isfinite(base):
-                continue
-            exponent = _optional_integers(fields[key])
-            saturation = 999 if axis == 3 else 99
-            valid = np.isfinite(exponent) & (exponent != saturation)
-            with np.errstate(over="ignore", invalid="ignore"):
-                np.power(base, exponent, out=sigma[..., axis], where=valid)
-        sigma[~np.isfinite(sigma)] = np.nan
-
-    correlation = np.full((*rows.shape, len(_PAIRS)), np.nan)
-    if rows.dtype == _DETAILED_RECORD:
-        fields = rows["detail"].view(_DETAILS)
-        for axis, key in enumerate(("x", "y", "z", "clock")):
-            exact = _optional_integers(fields[key])
-            reported = np.isfinite(exact)
-            saturation = 9_999_999 if axis == 3 else 9_999
-            exact[(exact < 0) | (exact >= saturation)] = np.nan
-            # An omitted value leaves the P/V estimate available. An
-            # explicit overflow cannot be treated as a small uncertainty.
-            sigma[..., axis][reported] = exact[reported]
-        for i, pair in enumerate(_PAIRS):
-            code = _optional_integers(fields[pair])
-            code[np.abs(code) >= 10_000_000] = np.nan
-            correlation[..., i] = code / 10_000_000
-
-    # P has units mm and ps. V uses 10^-4 mm/s and 10^-4 ps/s.
-    sigma[..., :3] *= 1e-3
-    sigma[..., 3] *= 1e-12
-    position = np.ascontiguousarray(sigma[:, :, 0, :3])
-    clock = np.ascontiguousarray(sigma[:, :, 0, 3])
-    if rows.shape[2] == 2:
-        velocity = np.ascontiguousarray(sigma[:, :, 1, :3] * 1e-4)
-        dclock = np.ascontiguousarray(sigma[:, :, 1, 3] * 1e-4)
-    else:
-        velocity = np.full_like(position, np.nan)
-        dclock = np.full_like(clock, np.nan)
-    return {
-        "position_sigma": position,
-        "clock_sigma": clock,
-        "velocity_sigma": velocity,
-        "dclock_sigma": dclock,
-        "position_clock_correlation": np.ascontiguousarray(correlation[:, :, 0]),
-        "velocity_dclock_correlation": (
-            np.ascontiguousarray(correlation[:, :, 1])
-            if rows.shape[2] == 2
-            else np.full_like(correlation[:, :, 0], np.nan)
-        ),
-    }
 
 
 def _irregular_records(
@@ -466,7 +346,9 @@ def load_sp3(
         standard deviations are in SI units (m, s, m/s and s/s), unlike
         the raw position and clock fields. Unreported, unreadable and
         saturated fields remain NaN. A file-wide estimate is never
-        substituted for a missing per-epoch value.
+        substituted for a missing per-epoch value. A valid exponent base
+        from the ``%f`` header is recorded as ``sp3_exponent_base`` on each
+        corresponding sigma variable for re-export.
 
         EP/EV standard deviations take precedence over P/V exponents
         where supplied. The dimensionless ``position_clock_correlation``
@@ -552,7 +434,10 @@ def load_sp3(
                 if line.startswith("++"):
                     accuracy_lines.append(line)
                 elif line.startswith("%f") and bases is None:
-                    bases = _accuracy_base(line[3:13]), _accuracy_base(line[14:26])
+                    bases = (
+                        _sp3_accuracy.parse_base(line[3:13]),
+                        _sp3_accuracy.parse_base(line[14:26]),
+                    )
             if line.startswith("%c") and "time_system" not in attrs:
                 time_system = line[9:12].strip()
                 if time_system and time_system.lower() != "ccc":
@@ -580,7 +465,7 @@ def load_sp3(
                 rows = rows[:, selected]
             block = _decode_orbits(rows, include_flags)
             if include_accuracy:
-                block.update(_decode_accuracy(rows, bases))
+                block.update(_sp3_accuracy.decode_samples(rows, bases))
             blocks.append(block)
 
     # Join one field at a time so a second complete product never coexists
@@ -619,21 +504,25 @@ def load_sp3(
         for name in _FLAGS:
             ds[name] = (("time", "sv"), arrays[name])
     if include_accuracy:
-        accuracy = _header_accuracy(accuracy_lines, n_sv)
+        accuracy = _sp3_accuracy.decode_header(accuracy_lines, n_sv)
         if selected is not None:
             accuracy = accuracy[selected]
         ds["orbit_accuracy"] = ("sv", accuracy, {"units": "m"})
-        for source, units in _SIGMA_UNITS.items():
+        for source, units in _sp3_accuracy.SIGMA_UNITS.items():
             name = source + "_sigma"
             if mask_missing:
                 arrays[name][~np.isfinite(arrays[source])] = np.nan
             ds[name] = (ds[source].dims, arrays[name], {"units": units})
-        ds.coords["correlation_pair"] = list(_PAIRS)
+            if bases is not None:
+                base = bases[1 if source in {"clock", "dclock"} else 0]
+                if np.isfinite(base):
+                    ds[name].attrs["sp3_exponent_base"] = base
+        ds.coords["correlation_pair"] = list(_sp3_accuracy.PAIRS)
         for vector_name, scalar_name in (("position", "clock"), ("velocity", "dclock")):
             key = f"{vector_name}_{scalar_name}_correlation"
             if mask_missing:
                 valid = np.isfinite(np.dstack((arrays[vector_name], arrays[scalar_name])))
-                for i, pair in enumerate(_PAIRS):
+                for i, pair in enumerate(_sp3_accuracy.PAIRS):
                     a, b = map("xyzc".index, pair)
                     arrays[key][..., i][~valid[..., a] | ~valid[..., b]] = np.nan
             ds[key] = (("time", "sv", "correlation_pair"), arrays[key], {"units": "1"})
@@ -700,44 +589,13 @@ def _satellite_id(label: str) -> str:
     return sv[0].upper() + sv[1:].zfill(2)
 
 
-def _accuracy_values(field: xr.DataArray, units: str, *dims: str) -> np.ndarray:
-    """Check optional uncertainty units before converting to file codes."""
-    if field.attrs.get("units", units) != units or field.dtype.kind not in "fiu":
-        raise ValueError(f"SP3 {field.name} requires numeric values in {units}")
-    return np.asarray(field.transpose(*dims).values, dtype=float)
-
-
-def _accuracy_header(ds: xr.Dataset, n_lines: int) -> list[str]:
-    """Encode one base-two accuracy exponent per satellite, zero if unknown."""
-    if "orbit_accuracy" not in ds:
-        return ["++       " + "  0" * 17 + "\n"] * n_lines
-    field = ds.orbit_accuracy
-    if "time" in field.dims:
-        values = _accuracy_values(field, "m", "time", "sv")
-        if not np.array_equal(values, np.broadcast_to(values[0], values.shape), equal_nan=True):
-            raise ValueError(
-                "SP3 has one orbit_accuracy per satellite. Split the product or "
-                "drop time-varying orbit_accuracy before export."
-            )
-        values = values[0]
-    else:
-        values = _accuracy_values(field, "m", "sv")
-    known = ~np.isnan(values)
-    with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
-        codes = np.rint(np.log2(values[known] * 1000))
-        if not np.all((codes >= -99) & (codes <= 999) & (codes != 0)) or not np.allclose(
-            np.exp2(codes) * 1e-3, values[known], rtol=1e-12, atol=0
-        ):
-            raise ValueError("SP3 orbit_accuracy must equal 2**n mm for a nonzero I3 exponent")
-    padded = np.zeros(n_lines * 17, dtype=int)
-    padded[np.flatnonzero(known)] = codes
-    return [
-        "++       " + "".join(f"{code:3d}" for code in row) + "\n" for row in padded.reshape(-1, 17)
-    ]
-
-
 def _format_header(
-    ds: xr.Dataset, version: str, mode: str, svs: list[str], ticks: list[int]
+    ds: xr.Dataset,
+    version: str,
+    mode: str,
+    svs: list[str],
+    ticks: list[int],
+    bases: tuple[float, float],
 ) -> str:
     """Build the SP3-c/d header from the actual output axes."""
     # Compute the Gregorian date, week and MJD in the same time system.
@@ -779,12 +637,12 @@ def _format_header(
     for start in range(0, len(padded), 17):
         prefix = f"+  {len(svs):3d}   " if start == 0 else "+        "
         lines.append(prefix + "".join(padded[start : start + 17]) + "\n")
-    lines.extend(_accuracy_header(ds, n_lines))
+    lines.extend(_sp3_accuracy.encode_header(ds, n_lines))
     lines.extend(
         [
             f"%c {system}  cc {time_system} ccc cccc cccc cccc cccc ccccc ccccc ccccc ccccc\n",
             "%c cc cc ccc ccc cccc cccc cccc cccc ccccc ccccc ccccc ccccc\n",
-            "%f  1.2500000  1.025000000  0.00000000000  0.000000000000000\n",
+            f"%f {bases[0]:10.7f} {bases[1]:12.9f}  0.00000000000  0.000000000000000\n",
             "%f  0.0000000  0.000000000  0.00000000000  0.000000000000000\n",
             "%i    0    0    0    0      0      0      0      0         0\n" * 2,
             "/* Generated by rinexpy\n",
@@ -807,7 +665,6 @@ def _xyz_order(ds: xr.Dataset) -> xr.Dataset:
 
 def _pack_records(ds: xr.Dataset) -> np.ndarray:
     """Pack P and optional V records in satellite-major order."""
-    ds = _xyz_order(ds)
     pairs = [("position", "clock")]
     if any(
         name in ds
@@ -865,6 +722,15 @@ def write_sp3(ds: xr.Dataset, outpath: Path | str, *, version: str = "c") -> Pat
         ``2**n`` mm with a nonzero three-column integer exponent. For
         stitched files this estimate must be constant over time for each
         satellite. Split the product or drop that variable otherwise.
+
+        Per-epoch uncertainties and correlations from
+        ``include_accuracy=True`` are preserved in P/V exponents and
+        optional EP/EV records. Standard deviations use the SI units of
+        :func:`load_sp3` and must be representable by an exponent or
+        by an integer detailed field. NaN denotes an unknown value.
+        Correlations require seven-decimal resolution and magnitude
+        below one. Drop unwanted uncertainty variables before export.
+
         Time tags are rounded to the nearest 10 ns. Numeric SP3-a labels
         are written with the GPS prefix. The header preserves the frame,
         orbit type, agency and time system (GPS when unspecified).
@@ -908,10 +774,13 @@ def write_sp3(ds: xr.Dataset, outpath: Path | str, *, version: str = "c") -> Pat
     if np.any(np.diff(ticks) <= 0):
         raise ValueError("SP3 epochs must be strictly increasing at 10 ns precision")
     tick_list = ticks.tolist()
+    ds = _xyz_order(ds)
     records = _pack_records(ds)
     flags = _pack_flags(ds)
     kinds = "PV" if records.shape[2] == 2 else "P"
-    header = _format_header(ds, version, kinds[-1], svs, tick_list)
+    bases = _sp3_accuracy.output_bases(ds)
+    header = _format_header(ds, version, kinds[-1], svs, tick_list, bases)
+    suffix, detail = _sp3_accuracy.encode_samples(ds, len(kinds), bases)
 
     # Format and write one epoch at a time. All IDs have been validated.
     pattern = "".join(f"{kind}{sv}" + "%14.6f" * 4 + "\n" for sv in svs for kind in kinds)
@@ -921,13 +790,23 @@ def write_sp3(ds: xr.Dataset, outpath: Path | str, *, version: str = "c") -> Pat
         for i, (tick, block) in enumerate(zip(tick_list, records)):
             f.write(f"*  {_format_time(tick)}\n")
             text = pattern % tuple(block.ravel().tolist())
-            if flags is not None:
-                flagged = np.flatnonzero(flags[i] != b"      ")
-                if flagged.size:
-                    lines = text.splitlines()
-                    for j in flagged:
-                        lines[len(kinds) * j] += " " * 14 + flags[i, j].decode("ascii")
-                    text = "\n".join(lines) + "\n"
+            flagged = np.flatnonzero(flags[i] != b"      ") if flags is not None else None
+            if suffix is not None or detail is not None or (flagged is not None and flagged.size):
+                lines = text.splitlines()
+                if suffix is not None:
+                    for j, fields in enumerate(suffix[i].ravel().tolist()):
+                        if fields != b" " * 14:
+                            lines[j] += fields[:13].decode("ascii")
+                if flags is not None and flagged is not None:
+                    for sv_index in flagged:
+                        row = len(kinds) * sv_index
+                        lines[row] = lines[row].ljust(74) + flags[i, sv_index].decode("ascii")
+                if detail is not None:
+                    for j, fields in enumerate(detail[i].ravel().tolist()):
+                        if fields != b" " * 80:
+                            tag = "E" + kinds[j % len(kinds)]
+                            lines[j] += "\n" + tag + fields[2:].decode("ascii")
+                text = "\n".join(lines) + "\n"
             f.write(text)
         f.write("EOF\n")
     return out
