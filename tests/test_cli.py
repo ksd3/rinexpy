@@ -240,3 +240,29 @@ def test_rtk_reports_float_fixed_and_failure(capsys, caplog):
         assert "position ECEF" not in capsys.readouterr().out
     assert "insufficient_satellites" in caplog.text
     assert rp.rtk_from_rinex(obs, obs, nav, epoch=0).status.item() == "float"
+
+
+def test_clock_stability_csv_keeps_counts_and_blank_estimates(capsys, tmp_path):
+    import csv
+
+    path = tmp_path / "pair.clk"
+    header = f"{'3.04                 C                    M':65}RINEX VERSION / TYPE\n"
+    header += f"{'   GPS':65}TIME SYSTEM ID\n{'':65}END OF HEADER\n"
+    path.write_text(
+        header
+        + "".join(
+            f"AR {name} 2024 04 09 00 00 {t:09.6f} 1 {bias:.14E}\n"
+            for t in range(6)
+            for name, bias in [("ST01", (t // 3) * 1e-3), ("ST02", 0)]
+        )
+    )
+    cmd = ["stability", str(path), "ST01", "ST02", "--tau", "1", "2"]
+    assert main([*cmd, "--max-step", "0.0005"]) == 0
+    first, second = csv.DictReader(capsys.readouterr().out.splitlines())
+    assert first["n_oadev"] == first["n_mdev"] == "2"
+    assert first["n_ohdev"] == "0" and first["ohdev"] == ""
+    assert second["tdev_s"] == "" and second["n_mdev"] == "0"
+    assert main(cmd) == 0
+    first = next(csv.DictReader(capsys.readouterr().out.splitlines()))
+    assert first["n_oadev"] == "4" and float(first["oadev"]) > 0
+    assert main(["stability", str(path), "ST01", "UNKNOWN"]) == 1

@@ -6,6 +6,7 @@ Subcommands:
 - ``times``   — print just the epoch timestamps.
 - ``info``    — print the parsed header.
 - ``convert`` — batch-convert a directory to NetCDF.
+- ``stability`` — compare two receivers in a RINEX clock product.
 - ``ppp``     — estimate a static GPS position from SP3 and CLK products.
 - ``rtk``     — solve a short GPS L1 baseline from a pair of stations.
 - ``spp``     — solve a GPS fix from observations and broadcast navigation.
@@ -72,6 +73,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_read.add_argument(
         "--interval", type=float, help="decimate to this many seconds between epochs"
     )
+
+    stability = sub.add_parser("stability", help="compare two receiver clocks as a CSV table")
+    stability.add_argument("file", help="RINEX CLK analysis file")
+    stability.add_argument("station_a", help="exact first station ID (A minus B)")
+    stability.add_argument("station_b", help="exact second station ID")
+    stability.add_argument("--tau", nargs="+", type=float, help="averaging times in seconds")
+    stability.add_argument("--interval", type=float, help="nominal sample interval in seconds")
+    stability.add_argument("--max-step", type=float, help="split on changes larger than N seconds")
 
     p_times = sub.add_parser("times", help="print just the epoch timestamps")
     p_times.add_argument("file")
@@ -221,6 +230,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if ns.cmd == "read":
             return _cmd_read(ns)
+        if ns.cmd == "stability":
+            return _cmd_stability(ns)
         if ns.cmd == "times":
             return _cmd_times(ns)
         if ns.cmd == "info":
@@ -261,6 +272,34 @@ def _cmd_read(ns: argparse.Namespace) -> int:
     finally:
         for ds in data.values() if isinstance(data, dict) else [data]:
             ds.close()
+    return 0
+
+
+def _cmd_stability(ns: argparse.Namespace) -> int:
+    """Write a machine-readable stability table, leaving unsupported windows blank."""
+    import csv
+
+    from .clk import load_receiver_clocks
+    from .stability import clock_stability
+    from .time_transfer import receiver_clock_difference
+
+    data = load_receiver_clocks(ns.file, stations=[ns.station_a, ns.station_b], types=["AR", "DR"])
+    difference = receiver_clock_difference(data, ns.station_a, ns.station_b, max_step_s=ns.max_step)
+    result = clock_stability(difference, ns.tau, sample_interval_s=ns.interval)
+    if ns.verbose:
+        log.info(
+            "%s minus %s, %d shared epochs, %d breaks, %.9g s nominal interval",
+            ns.station_a,
+            ns.station_b,
+            difference.size,
+            difference.clock_break.values.sum(),
+            result.attrs["sample_interval_s"],
+        )
+    writer = csv.writer(sys.stdout, lineterminator="\n")
+    names = ["oadev", "mdev", "tdev", "ohdev", "n_oadev", "n_mdev", "n_ohdev"]
+    writer.writerow(["tau_s", *("tdev_s" if k == "tdev" else k for k in names)])
+    for row in zip(result.tau.values, *(result[k].values for k in names), strict=True):
+        writer.writerow([value if math.isfinite(value) else "" for value in row])
     return 0
 
 
