@@ -107,7 +107,7 @@ def detect_filetype(line: str, version: float | str) -> str:
     Returns
     -------
     str
-        One of ``"obs"``, ``"nav"``, ``"clk"``, ``"sp3"`` or — if the column-20 letter is
+        One of ``"obs"``, ``"nav"``, ``"met"``, ``"clk"``, ``"sp3"`` or — if the column-20 letter is
         not recognised — the raw character from column 20 of the header.
 
     Notes
@@ -127,6 +127,8 @@ def detect_filetype(line: str, version: float | str) -> str:
         return "obs"
     if flag == "N" or "NAV" in line[20:40]:
         return "nav"
+    if flag == "M":
+        return "met"
     return flag
 
 

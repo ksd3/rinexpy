@@ -32,13 +32,16 @@ log = logging.getLogger(__name__)
 ENC = {"zlib": True, "complevel": 1, "fletcher32": True}
 
 
-_GROUPS = ("OBS", "NAV", "SP3", "CLK", "SINEX", "TRO")
+_GROUPS = ("OBS", "NAV", "SP3", "CLK", "SINEX", "TRO", "MET")
 
 
-def _restore_clock_header(attrs: dict) -> None:
-    """Restore only the clock attributes encoded by write_dataset."""
+def _restore_header(attrs: dict) -> None:
+    """Restore structured clock attributes and list-valued MET labels."""
     if attrs.get("rinextype") == "clk" and "rinexpy_clock_metadata" in attrs:
         attrs.update(json.loads(attrs.pop("rinexpy_clock_metadata")))
+    elif attrs.get("rinextype") == "met" and "obs_codes" in attrs:
+        codes = attrs["obs_codes"]
+        attrs["obs_codes"] = [codes] if isinstance(codes, str) else list(codes)
 
 
 def _catalog(path: Path) -> dict[str, tuple[str | None, dict]]:
@@ -78,7 +81,7 @@ def netcdf_info(path: Path) -> dict:
     entries = _catalog(path)
     attrs = {}
     for _, metadata in entries.values():
-        _restore_clock_header(metadata)
+        _restore_header(metadata)
         attrs.update(metadata)
     attrs["rinextype"] = list(entries)
     return attrs
@@ -98,7 +101,7 @@ def _open_by_kind(path: Path) -> dict[str, xr.Dataset]:
     try:
         for kind, (group, _) in entries.items():
             opened[kind] = xr.open_dataset(path, group=group)
-            _restore_clock_header(opened[kind].attrs)
+            _restore_header(opened[kind].attrs)
     except BaseException:
         for dataset in opened.values():
             dataset.close()
@@ -170,13 +173,15 @@ def select_product(
         labels = ds.sv.values.astype(str)
         mask = [(s.isdigit() and "G" in use) or s[:1] in use for s in labels]
         ds = ds.isel({ds.sv.dims[0]: np.flatnonzero(mask)})
-    spacing = normalize_interval(interval) if kind == "obs" else None
+    spacing = normalize_interval(interval) if kind in ("obs", "met") else None
+    if kind == "met" and spacing is not None and spacing < timedelta(0):
+        raise ValueError("time interval must be non-negative")
     if (tlim or spacing) and "time" in ds.coords and ds.time.ndim == 1:
         indices = _time_indices(ds, tlim, spacing)
         ds = ds.isel({ds.time.dims[0]: indices})
         if "time_offset" in ds.attrs and "receiver_clock_offset" in ds.coords:
             ds = ds.assign_attrs(time_offset=ds.receiver_clock_offset.values.tolist())
-    if kind == "obs":
+    if kind in ("obs", "met"):
         prefixes = (meas,) if isinstance(meas, str) else tuple(meas or ())
         if prefixes and not prefixes[0].strip():
             prefixes = ()
@@ -189,6 +194,8 @@ def select_product(
                 drop.append(name)
         if drop:
             ds = ds.drop_vars(drop)
+            if kind == "met":
+                ds = ds.assign_attrs(obs_codes=list(ds.data_vars))
     return ds
 
 

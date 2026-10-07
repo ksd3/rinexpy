@@ -173,6 +173,16 @@ def _records(stream: IO[str], width: int, count: int) -> Iterator[tuple[int, str
         yield epoch, line
 
 
+def _mettime(fn: FileLike) -> np.ndarray:
+    """Read MET timestamps without converting any sensor values."""
+    with opener(fn) as stream:
+        header = _parse_header(stream)
+        width = 18 if header["version"] < 3 else 20
+        rows = _records(stream, width, len(header["obs_codes"]))
+        ticks = np.fromiter((epoch for epoch, _ in rows), dtype=np.int64)
+    return ticks.view("datetime64[ns]")
+
+
 def load_met(
     fn: FileLike,
     *,

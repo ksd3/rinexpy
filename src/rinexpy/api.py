@@ -19,6 +19,7 @@ from ._time import normalize_tlim
 from ._types import FileLike, MeasSelection, SystemSelection, TimeLimit
 from .clk import clktime, load_clk
 from .headers import rinexinfo
+from .met import _mettime, load_met
 from .nav2 import rinexnav2
 from .nav3 import rinexnav3
 from .nav4 import rinexnav4
@@ -47,13 +48,13 @@ def load(
 ):
     """Auto-detect the type of ``rinexfn`` and dispatch to the right reader.
 
-    Supports RINEX 2/3/4 NAV and OBS, RINEX clocks, SP3-a/c/d, and pre-converted ``.nc``
+    Supports RINEX 2/3/4 NAV, OBS and MET, RINEX clocks, SP3-a/c/d, and pre-converted ``.nc``
     files. NetCDF products may occupy an identified root dataset or
-    named OBS, NAV, SP3 and CLK groups. Multiple products are returned
+    named OBS, NAV, MET, SP3 and CLK groups. Multiple products are returned
     as a dict keyed by lower-case product name. Close each NetCDF
     dataset when finished, or use a context manager for a single product.
     NetCDF subsets preserve stored indicators, apply observation prefixes
-    and decimation to OBS, and select time and satellites where available.
+    and decimation to OBS and MET, and select time and satellites where available.
     A NetCDF output contains the resulting named product groups.
 
     Parameters
@@ -137,6 +138,8 @@ def load(
                 records=records,
                 message_types=message_types,
             )
+        elif rinex_type == "met":
+            data = load_met(rinexfn, tlim=tlim, meas=meas, interval=interval)
         elif rinex_type == "clk":
             data = load_clk(rinexfn, use=use, tlim=tlim)
         elif rinex_type == "sp3":
@@ -340,7 +343,7 @@ def gettime(fn: FileLike, *, precise: bool = False):
     Parameters
     ----------
     fn:
-        Path or open stream of an OBS, NAV, CLK or SP3 file.
+        Path or open stream of an OBS, NAV, MET, CLK or SP3 file.
     precise:
         Return a time-indexed DataArray with nanosecond timestamps and,
         when supplied in RINEX 4.02 observations, a ``time_residual_ps``
@@ -349,7 +352,7 @@ def gettime(fn: FileLike, *, precise: bool = False):
     Returns
     -------
     numpy.ndarray or xarray.DataArray
-        By default, ``datetime64[ms]`` (NAV) or ``datetime64[us]`` (OBS or clocks).
+        By default, ``datetime64[ms]`` (NAV) or ``datetime64[us]`` (OBS, MET or clocks).
         SP3 retains nanoseconds. Navigation times are unique. Observation
         and SP3 epochs retain file order.
     """
@@ -371,8 +374,8 @@ def gettime(fn: FileLike, *, precise: bool = False):
         if rinex_type == "obs":
             reader = obstime2 if version in {1, 2} else obstime3
             return reader(fn, precise=precise)
-        if rinex_type == "clk":
-            times = clktime(fn)
+        if rinex_type in ("clk", "met"):
+            times = clktime(fn) if rinex_type == "clk" else _mettime(fn)
             if precise:
                 return xr.DataArray(times, dims="time", coords={"time": times}, name="time")
             return times.astype("datetime64[us]")

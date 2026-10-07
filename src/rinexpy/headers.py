@@ -38,6 +38,7 @@ from ._version import (
 )
 from .clk import _clock_header
 from .glonass import _parse_slot_freq
+from .met import _parse_header as _met_header
 from .netcdf import netcdf_info
 
 log = logging.getLogger(__name__)
@@ -59,7 +60,7 @@ def rinexinfo(fn: FileLike) -> dict[Hashable, Any]:
     Returns
     -------
     dict
-        Always contains ``rinextype`` (one of ``"obs"``, ``"nav"``, ``"clk"``, ``"sp3"``,
+        Always contains ``rinextype`` (one of ``"obs"``, ``"nav"``, ``"met"``, ``"clk"``, ``"sp3"``,
         or — for ``.nc`` inputs — a list of types found). For RINEX/CRINEX/SP3
         also contains ``version``, ``filetype``, and ``systems``.
 
@@ -100,7 +101,7 @@ def rinexinfo(fn: FileLike) -> dict[Hashable, Any]:
         "version": version,
         "filetype": "C" if kind == "clk" else line[20],
         "rinextype": kind,
-        "systems": detect_systems(line, version),
+        "systems": "" if kind == "met" else detect_systems(line, version),
     }
 
 
@@ -553,9 +554,9 @@ def rinexheader(fn: FileLike) -> dict[Hashable, Any]:
 
 def _read_header(fn: IO[str]) -> dict[Hashable, Any]:
     info = rinexinfo(fn)
-    if info["rinextype"] == "clk":
+    if info["rinextype"] in ("clk", "met"):
         fn.seek(0)
-        info.update(_clock_header(fn))
+        info.update(_clock_header(fn) if info["rinextype"] == "clk" else _met_header(fn))
         return info
     version = int(info["version"])
     rinex_type = info["rinextype"]
