@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Hashable, Mapping, Sequence
 from typing import Any, cast
 
@@ -55,6 +56,23 @@ def applied_corrections(value: object, label: str) -> list[str]:
         if line[1:].strip():
             records.append(line.rstrip())
     return records
+
+
+def storage_factors(raw: object, code: str) -> dict[str, int]:
+    """Validate the per-signal storage divisors retained on a data variable."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"invalid scale_factors for {code}")
+    factors = {}
+    for item in raw.split():
+        match = re.fullmatch(r"([A-Z*])=([0-9]{1,6})", item)
+        if not match:
+            raise ValueError(f"invalid scale_factors for {code}")
+        system, factor = match[1], int(match[2])
+        valid = factor > 0 if system == "*" else factor in (1, 10, 100, 1000)
+        if not valid or system in factors:
+            raise ValueError(f"invalid scale_factors for {code} in system {system}")
+        factors[system] = factor
+    return factors
 
 
 def attach_station_attrs(data: xr.Dataset, header: Mapping[Hashable, Any]) -> None:

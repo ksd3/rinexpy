@@ -10,6 +10,7 @@ Three helpers, each backed by a CLI subcommand:
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Iterable
 from datetime import timedelta
 from pathlib import Path
@@ -18,6 +19,7 @@ from typing import Any
 import numpy as np
 import xarray as xr
 
+from ._obs import storage_factors
 from ._types import MeasSelection, SystemSelection, TimeLimit
 from .api import load
 from .headers import rinexheader, rinexinfo
@@ -182,6 +184,8 @@ def concat_files(
     xarray.Dataset
         Concatenated dataset, sorted along ``dim`` and with duplicate-
         coordinate entries deduplicated (first occurrence kept).
+        For observations, a time join retains the union of each signal's
+        declared systems and a common storage divisor for lossless export.
 
     Raises
     ------
@@ -216,6 +220,39 @@ def concat_files(
                 raise
             log.warning("%s: %s", f, e)
     return _combine_products(parts, dim=dim, strict=strict)
+
+
+def _merge_signals(combined: xr.Dataset, parts: list[xr.Dataset]) -> None:
+    """Reconcile signal declarations without reading any deferred measurements."""
+    variables = [part.variables for part in parts]
+    for name, variable in combined.data_vars.items():
+        attrs = [source[name].attrs for source in variables if name in source]
+        if len(attrs) < 2:
+            continue
+        systems = {s for meta in attrs for s in meta.get("systems", "")}
+        if systems:
+            # An older external archive may not label its variables. In
+            # that case the signal could belong to any SV in that file.
+            if any("systems" not in meta for meta in attrs):
+                for source in variables:
+                    if name in source and "systems" not in source[name].attrs and "sv" in source:
+                        systems.update(str(sv)[0] for sv in source["sv"].values)
+            variable.attrs["systems"] = "".join(sorted(systems))
+        factors: dict[str, int] = {}
+        for meta in attrs:
+            if "scale_factors" not in meta:
+                continue
+            for system, factor in storage_factors(meta["scale_factors"], str(name)).items():
+                # Modern divisors are powers of ten. OBS2 also permits
+                # arbitrary positive I6 factors such as 2 and 3.
+                common = math.lcm(factors.get(system, 1), factor)
+                if common > 999_999:
+                    raise ValueError(f"common OBS SCALE FACTOR for {name} exceeds six digits")
+                factors[system] = common
+        if factors:
+            variable.attrs["scale_factors"] = " ".join(
+                f"{s}={factor}" for s, factor in sorted(factors.items())
+            )
 
 
 def _combine_products(parts: list[xr.Dataset], *, dim: str, strict: bool) -> xr.Dataset:
@@ -269,6 +306,8 @@ def _combine_products(parts: list[xr.Dataset], *, dim: str, strict: bool) -> xr.
             combined = combined.isel({dim: idx})
     if dim == "time" and "receiver_clock_offset" in combined.coords:
         combined.attrs["time_offset"] = combined.receiver_clock_offset.values.tolist()
+    if dim == "time" and len(parts) > 1 and combined.attrs.get("rinextype") == "obs":
+        _merge_signals(combined, parts)
     return combined
 
 

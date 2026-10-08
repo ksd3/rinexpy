@@ -23,7 +23,7 @@ import numpy as np
 import xarray as xr
 
 from . import _native
-from ._obs import _APPLIED_FIELDS, _STATION_FIELDS, applied_corrections
+from ._obs import _APPLIED_FIELDS, _STATION_FIELDS, applied_corrections, storage_factors
 from .glonass import _parse_slot_freq
 
 _BLANK = " " * 16
@@ -93,22 +93,10 @@ def _storage_factors(
         attrs = variables[code].attrs
         if "scale_factors" not in attrs:
             continue
-        raw = attrs["scale_factors"]
-        if not isinstance(raw, str) or not raw.strip():
-            raise ValueError(f"invalid scale_factors for {code}")
-        assigned = set()
-        for item in raw.split():
-            match = re.fullmatch(r"([A-Z*])=([0-9]{1,6})", item)
-            if not match:
-                raise ValueError(f"invalid scale_factors for {code}")
-            system, factor = match[1], int(match[2])
-            if version == 2:
-                valid = system == "*" and factor > 0
-            else:
-                valid = code in fields.get(system, []) and factor in (1, 10, 100, 1000)
-            if not valid or system in assigned:
+        for system, factor in storage_factors(attrs["scale_factors"], code).items():
+            valid = system == "*" if version == 2 else code in fields.get(system, [])
+            if not valid:
                 raise ValueError(f"invalid scale_factors for {code} in system {system}")
-            assigned.add(system)
             if factor != 1:
                 factors.setdefault(system, {})[code] = factor
     return factors
