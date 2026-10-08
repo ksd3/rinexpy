@@ -120,6 +120,7 @@ from .tides import (
 from .time_transfer import receiver_clock_difference
 from .tro import load_tro
 from .writer import to_rinex_obs
+from .zarr_io import to_zarr
 
 __all__ = [
     "BiasIndex",
@@ -225,6 +226,7 @@ __all__ = [
     "stitch_sp3",
     "to_datetime",
     "to_rinex_obs",
+    "to_zarr",
     "utc_to_gpst",
     "write_nav3",
     "write_sp3",

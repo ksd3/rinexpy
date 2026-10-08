@@ -1,0 +1,47 @@
+"""Verify archives with and without Dask, including legacy xarray."""
+
+from __future__ import annotations
+
+import warnings
+
+import numpy as np
+import pytest
+import xarray as xr
+
+import rinexpy as rp
+
+from .conftest import fixture
+
+zarr = pytest.importorskip("zarr")
+
+
+def test_default_writes_consolidated_v2_and_preserves_epoch_precision(tmp_path):
+    src = rp.load(fixture("demo.10o"), useindicators=True)
+    precise = src.time.values.copy()
+    precise[1] = precise[0] + np.timedelta64(1, "ns")
+    src = src.assign_coords(time=precise, time_residual_ps=("time", [9, 701]))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        path = rp.to_zarr(src, str(tmp_path / "week.zarr"))
+        assert (path / ".zgroup").is_file()
+        assert (path / ".zmetadata").is_file()
+        with xr.open_zarr(path, consolidated=True, chunks=None) as actual:
+            xr.testing.assert_identical(actual, src)
+    with pytest.raises((ValueError, FileExistsError, zarr.errors.ContainsGroupError)):
+        rp.to_zarr(src, path, mode="w-")
+    with pytest.raises(ValueError, match="zarr_format"):
+        rp.to_zarr(src, path, zarr_format=4)
+    with xr.open_zarr(path, consolidated=True, chunks=None) as saved:
+        xr.testing.assert_identical(saved, src)
+
+
+@pytest.mark.skipif(int(zarr.__version__.split(".")[0]) < 3, reason="requires Zarr 3")
+def test_explicit_v3_without_consolidation(tmp_path):
+    ds = xr.Dataset(
+        {"bias": ("time", [3e-9, 4e-9])},
+        coords={"time": np.array(["2010-01-01", "2010-01-02"], dtype="datetime64[ns]")},
+    )
+    path = rp.to_zarr(ds, tmp_path / "clocks.zarr", zarr_format=3)
+    assert (path / "zarr.json").is_file()
+    with xr.open_zarr(path, consolidated=False, chunks=None) as actual:
+        xr.testing.assert_identical(actual, ds)
