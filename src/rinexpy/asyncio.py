@@ -15,22 +15,43 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 from .api import load
-from .gpstime import GPS_EPOCH
 
-_ = GPS_EPOCH  # silence unused-import warnings if anyone reformats
+# The first submission starts this thread. Keep open, read and close in
+# the same worker, even when clients use separate asyncio event loops.
+# https://unidata.github.io/netcdf4-python/#module-netCDF4
+_NETCDF_IO = ThreadPoolExecutor(max_workers=1, thread_name_prefix="rinexpy-netcdf")
+
+
+def _netcdf_load(fn: Path | str, options: dict[str, Any]):
+    products = load(fn, **options)
+    datasets = list(products.values()) if isinstance(products, dict) else [products]
+    try:
+        for ds in datasets:
+            ds.load()
+    finally:
+        for ds in datasets:
+            ds.close()
+    return products
 
 
 async def aload(fn: Path | str, **kwargs: Any):
     """Async wrapper around :func:`rinexpy.load`.
 
-    Runs in the default executor (a ``concurrent.futures.ThreadPoolExecutor``).
+    Reads ordinary text and compressed files in the default executor.
+    NetCDF input and output share a dedicated worker because the native
+    NetCDF library does not support concurrent access. That worker eagerly
+    loads and closes every selected group before returning it. Avoid
+    concurrent direct NetCDF calls outside this module.
     """
-    loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(None, lambda: load(fn, **kwargs))
+    if Path(fn).suffix.lower() == ".nc" or kwargs.get("out") is not None:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(_NETCDF_IO, _netcdf_load, fn, kwargs)
+    return await asyncio.to_thread(load, fn, **kwargs)
 
 
 async def aload_many(files: Iterable[Path | str], **kwargs: Any) -> list:
