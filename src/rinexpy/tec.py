@@ -1,4 +1,4 @@
-"""Dual-frequency slant electron content using carrier-to-code leveling."""
+"""Code-leveled slant electron content and map-based receiver code biases."""
 
 from __future__ import annotations
 
@@ -13,6 +13,8 @@ import xarray as xr
 from ._obs import applied_corrections
 from ._signals import (
     SignalPair,
+    _frequencies,
+    epoch_steps,
     phase_arcs,
     select_signals,
     signal_dataset,
@@ -50,20 +52,19 @@ def _code_selection(
     return obs.drop_vars(other), order if bands is None else bands
 
 
-def _aligned_dcb(
-    data: xr.DataArray, result: xr.Dataset, codes: tuple[str, str] | None
+def _aligned_array(
+    data: xr.DataArray, result: xr.Dataset, label: str, units: str, *, static: bool = False
 ) -> np.ndarray:
-    if not isinstance(data, xr.DataArray) or data.dims not in (
-        ("sv",),
-        ("time", "sv"),
-        ("sv", "time"),
+    if not isinstance(data, xr.DataArray) or (
+        data.dims not in (("time", "sv"), ("sv", "time")) and not (static and data.dims == ("sv",))
     ):
-        raise ValueError("dcb_m must be a DataArray on sv or on time and sv")
-    if data.attrs.get("units", "m") != "m":
-        raise ValueError("dcb_m units must be m")
+        dims = "sv or on time and sv" if static else "time and sv"
+        raise ValueError(f"{label} must be a DataArray on {dims}")
+    if data.attrs.get("units", units) != units:
+        raise ValueError(f"{label} units must be {units}")
     for dim in data.dims:
         if dim not in data.coords or not np.array_equal(data[dim].values, result[dim].values):
-            raise ValueError(f"dcb_m must match the {dim} coordinate")
+            raise ValueError(f"{label} must match the {dim} coordinate")
     if "time" in data.dims:
         if "time_residual_ps" in data.coords or "time_residual_ps" in result.coords:
             zeros = np.zeros(data.sizes["time"], dtype=np.int16)
@@ -72,8 +73,20 @@ def _aligned_dcb(
             if (actual is not None and actual.dims != ("time",)) or not np.array_equal(
                 zeros if actual is None else actual.values, expected
             ):
-                raise ValueError("dcb_m must match time_residual_ps")
+                raise ValueError(f"{label} must match time_residual_ps")
         data = data.transpose("time", "sv")
+    values = data.values
+    if values.dtype.kind not in "iuf" or np.isinf(values).any():
+        raise ValueError(f"{label} must contain finite values or NaN")
+    return np.broadcast_to(
+        np.asarray(values, dtype=float), (result.sizes["time"], result.sizes["sv"])
+    )
+
+
+def _aligned_dcb(
+    data: xr.DataArray, result: xr.Dataset, codes: tuple[str, str] | None, label: str = "dcb_m"
+) -> np.ndarray:
+    values = _aligned_array(data, result, label, "m", static=True)
     for name in ("p1", "p2"):
         if name not in data.coords:
             if codes is None:
@@ -81,12 +94,18 @@ def _aligned_dcb(
             continue
         target = result[name].values
         if data[name].dims != ("sv",) or np.any((target != "") & (data[name].values != target)):
-            raise ValueError(f"dcb_m must match selected {name} observables")
-    if data.dtype.kind not in "iuf" or np.isinf(data.values).any():
-        raise ValueError("dcb_m must contain finite values or NaN")
-    return np.broadcast_to(
-        np.asarray(data.values, dtype=float), (result.sizes["time"], result.sizes["sv"])
-    )
+            raise ValueError(f"{label} must match selected {name} observables")
+    return values
+
+
+def _guard_preapplied(obs: xr.Dataset, pairs: list[SignalPair], usable: np.ndarray) -> None:
+    records = applied_corrections(obs.attrs["dcbs_applied"], "SYS / DCBS APPLIED")
+    systems = {line[0] for line in records}
+    for j, pair in enumerate(pairs):
+        if pair.sv[:1] not in systems and not (records and pair.sv == "<single>"):
+            continue
+        if usable[:, j].any():
+            raise ValueError(f"SYS / DCBS APPLIED already reports a code correction for {pair.sv}")
 
 
 def _bias_times(obs: xr.Dataset, scale: str) -> np.ndarray:
@@ -113,9 +132,9 @@ def _bias_times(obs: xr.Dataset, scale: str) -> np.ndarray:
 
 
 def _indexed_dcb(
-    obs: xr.Dataset, pairs: list[SignalPair], index: BiasIndex, station: str
+    obs: xr.Dataset, pairs: list[SignalPair], index: BiasIndex, station: str | None
 ) -> np.ndarray:
-    """Require a matching satellite and receiver DSB at every calibrated epoch."""
+    """Require each requested DSB. A missing station argument means satellite only."""
     times = _bias_times(obs, index.time_system)
     out = np.full((times.size, len(pairs)), np.nan, order="F")
     receivers: dict[tuple[str, str, str], np.ndarray] = {}
@@ -125,6 +144,9 @@ def _indexed_dcb(
         if not re.fullmatch("[A-Z][0-9]{2}", pair.sv):
             raise ValueError("indexed biases require satellite PRNs")
         sat = index.values(times, prn=pair.sv, obs1=pair.p1, obs2=pair.p2)
+        if station is None:
+            out[:, j] = sat
+            continue
         if not np.isfinite(sat).any():
             continue
         rx = index.values(times, prn=pair.sv, station=station, obs1=pair.p1, obs2=pair.p2)
@@ -310,17 +332,7 @@ def code_leveled_tec(
         correction = _aligned_dcb(dcb_m, result, codes)
     if correction is not None:
         if "dcbs_applied" in obs.attrs:
-            records = applied_corrections(obs.attrs["dcbs_applied"], "SYS / DCBS APPLIED")
-            systems = {line[0] for line in records}
-            for j, pair in enumerate(pairs):
-                if pair.sv[:1] not in systems and not (records and pair.sv == "<single>"):
-                    continue
-                if np.any(
-                    arcs.valid[:, j] & np.isfinite(code[:, j]) & np.isfinite(correction[:, j])
-                ):
-                    raise ValueError(
-                        f"SYS / DCBS APPLIED already reports a code correction for {pair.sv}"
-                    )
+            _guard_preapplied(obs, pairs, arcs.valid & np.isfinite(code) & np.isfinite(correction))
         code += correction
         arcs.valid[:] &= np.isfinite(correction)
         arcs.start[:] &= arcs.valid
@@ -349,4 +361,135 @@ def code_leveled_tec(
     result["arc_start"] = (dims, arcs.start)
     mode = "DSB" if biases is not None else "dcb_m" if dcb_m is not None else "none"
     result.attrs.update(min_samples=int(min_samples), bias_correction=mode)
+    return result
+
+
+def estimate_receiver_dcb(
+    obs: xr.Dataset,
+    reference_stec: xr.DataArray,
+    *,
+    codes: tuple[str, str],
+    biases: BiasIndex | Iterable[dict[str, Any]] | None = None,
+    satellite_dcb_m: xr.DataArray | None = None,
+    min_samples: int = 30,
+    min_satellites: int = 3,
+) -> xr.Dataset:
+    """Estimate one receiver's differential code bias from external slant TEC.
+
+    Use one stable hardware interval, one constellation, and two uncorrected
+    pseudoranges in metres on distinct fixed frequencies. A single receiver
+    estimate across GLONASS FDMA channels is unsupported. No phases are needed.
+
+    Parameters
+    ----------
+    obs : xarray.Dataset
+        RINEX code observations with increasing time and unique PRNs.
+    reference_stec : xarray.DataArray
+        External slant TEC in TECU with matching time and sv coordinates.
+        For a global map, sample VTEC at each pierce point and multiply by
+        the product's mapping factor. Use NaN to exclude low elevations,
+        poor observations, or missing reference values.
+    codes : tuple of str
+        Ordered pair of code names, for example ``("C1W", "C2W")``.
+    biases : BiasIndex or iterable of records, optional
+        Use only exact satellite DSBs for the supplied pair. Receiver
+        records are ignored. Clock alignment follows :func:`code_leveled_tec`.
+    satellite_dcb_m : xarray.DataArray, optional
+        Alternative signed satellite-only DCB in metres on sv or
+        (time, sv). Supply exactly one of this argument and ``biases``.
+    min_samples : int, default 30
+        Minimum valid observations for a satellite to participate.
+    min_satellites : int, default 3
+        Minimum number of qualifying satellites for a receiver estimate.
+
+    Returns
+    -------
+    xarray.Dataset
+        Signed ``receiver_dcb_m`` and ``receiver_dcb_ns``, or NaN with too
+        few satellites. For each PRN, ``receiver_by_sv_m`` is its receiver
+        estimate, ``residual_std_m`` is sample scatter around that mean,
+        ``n_samples`` counts matched epochs and ``eligible`` marks qualifying
+        satellites. ``satellite_scatter_m`` is the sample standard deviation
+        across qualifying estimates. Neither scatter is a formal uncertainty.
+
+    Notes
+    -----
+    Following Montenbruck et al. (2014), equations 6-8, average
+    P1 - P2 + 40.3e16 * (1/f2² - 1/f1²) * STEC - satellite_DCB per PRN.
+    Here satellite biases are known. Give each qualifying PRN equal weight
+    in the final mean. Map error, receiver changes, multipath and outliers
+    can bias this estimate. Check the per-satellite diagnostics.
+
+    https://elib.dlr.de/87753/1/IONITM_14A55.pdf#page=4
+    """
+    for name, value in (("min_samples", min_samples), ("min_satellites", min_satellites)):
+        if isinstance(value, bool) or not isinstance(value, Integral) or value < 1:
+            raise ValueError(f"{name} must be a positive integer")
+    if (biases is None) == (satellite_dcb_m is None):
+        raise ValueError("provide exactly one of biases and satellite_dcb_m")
+    obs, _ = _code_selection(obs, codes, None)
+    epoch_steps(obs)
+    if "sv" not in obs.coords or obs.sv.dims != ("sv",):
+        raise ValueError("receiver DCB estimation requires an sv axis with PRNs")
+    svs = obs.sv.values.astype(str).tolist()
+    if len(set(svs)) != len(svs) or not all(re.fullmatch("[A-Z][0-9]{2}", sv) for sv in svs):
+        raise ValueError("receiver DCB estimation requires unique satellite PRNs")
+    if len({sv[0] for sv in svs}) != 1:
+        raise ValueError("estimate receiver DCB for a single constellation at a time")
+    system = svs[0][0]
+    freq = _frequencies(system, float(obs.attrs.get("version", 3)), None)
+    f1, f2 = freq.get(codes[0][1]), freq.get(codes[1][1])
+    if f1 is None or f2 is None or f1 == f2:
+        raise ValueError("receiver DCB estimation requires two distinct fixed frequencies")
+    for code in codes:
+        if system not in obs[code].attrs.get("systems", system):
+            raise ValueError(f"{code} is not declared for {system}")
+    reference = _aligned_array(reference_stec, obs, "reference_stec", "TECU")
+    pairs = [SignalPair(sv, p1=codes[0], p2=codes[1]) for sv in svs]
+    if satellite_dcb_m is not None:
+        layout = signal_dataset(obs, pairs, include_code=True)
+        sat = _aligned_dcb(satellite_dcb_m, layout, codes, "satellite_dcb_m")
+    else:
+        assert biases is not None
+        index = biases if isinstance(biases, BiasIndex) else BiasIndex(biases)
+        sat = _indexed_dcb(obs, pairs, index, station=None)
+
+    values = signal_values(obs, pairs, "p1")
+    values -= signal_values(obs, pairs, "p2")
+    values += (_IONO * (1 / f2**2 - 1 / f1**2)) * reference
+    values -= sat
+    valid = np.isfinite(values)
+    if "dcbs_applied" in obs.attrs:
+        _guard_preapplied(obs, pairs, valid)
+    count = valid.sum(axis=0)
+    means = np.full(len(svs), np.nan)
+    np.divide(values.sum(axis=0, where=valid), count, out=means, where=count > 0)
+    values -= means
+    np.square(values, out=values)
+    variance = np.full(len(svs), np.nan)
+    np.divide(values.sum(axis=0, where=valid), count - 1, out=variance, where=count > 1)
+    eligible = count >= min_samples
+    selected = means[eligible]
+    estimate = float(selected.mean()) if selected.size >= min_satellites else np.nan
+    scatter = float(selected.std(ddof=1)) if selected.size >= 2 else np.nan
+    result = xr.Dataset(coords={"sv": obs.sv.variable})
+    result["receiver_dcb_m"] = ((), estimate, {"units": "m"})
+    result["receiver_dcb_ns"] = ((), estimate / (_C * 1e-9), {"units": "ns"})
+    result["satellite_scatter_m"] = ((), scatter, {"units": "m"})
+    result["receiver_by_sv_m"] = ("sv", means, {"units": "m"})
+    result["residual_std_m"] = ("sv", np.sqrt(variance), {"units": "m"})
+    result["n_samples"] = ("sv", count)
+    result["eligible"] = ("sv", eligible)
+    result.attrs.update(
+        system=system,
+        obs1=codes[0],
+        obs2=codes[1],
+        f1_hz=f1,
+        f2_hz=f2,
+        min_samples=int(min_samples),
+        min_satellites=int(min_satellites),
+    )
+    for key in ("marker_name", "marker_number", "filename"):
+        if key in obs.attrs:
+            result.attrs[key] = obs.attrs[key]
     return result

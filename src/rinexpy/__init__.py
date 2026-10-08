@@ -110,7 +110,7 @@ from .sp3 import load_sp3, sp3time, stitch_sp3, write_sp3
 from .spp import gps_transmit_states, spp_from_rinex
 from .stability import clock_stability
 from .streaming import iter_obs3_epochs, iter_obs_chunks
-from .tec import code_leveled_tec
+from .tec import code_leveled_tec, estimate_receiver_dcb
 from .tides import (
     load_ocean_pole_grid,
     ocean_pole_tide_displacement,
@@ -136,6 +136,7 @@ __all__ = [
     "code_leveled_tec",
     "code_multipath",
     "detect_slips",
+    "estimate_receiver_dcb",
     "find_antenna",
     "get_bias",
     "gettime",
