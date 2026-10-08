@@ -55,7 +55,8 @@ def to_zarr(
     consolidated: bool | None = None,
     zarr_format: Literal[2, 3] | None = None,
     chunks: Mapping[str, int] | None = None,
-) -> Path:
+    storage_options: Mapping[str, Any] | None = None,
+) -> Path | str:
     """Write a parsed RINEX dataset to a Zarr store.
 
     Parameters
@@ -63,7 +64,8 @@ def to_zarr(
     ds:
         Dataset to write.
     store:
-        Filesystem path for the store.
+        Filesystem path or URL supported by the installed Zarr and
+        fsspec backends, for example ``"memory://staging/obs.zarr"``.
     mode:
         ``"w"`` replaces the store, ``"w-"`` fails on an existing path,
         and ``"a"`` adds or replaces variables. Default ``"w"``.
@@ -81,11 +83,14 @@ def to_zarr(
         ``{"time": 2880}`` for days of 30-second measurements. Irregular
         Dask chunks at file boundaries are automatically made uniform.
         Eager arrays need no Dask dependency.
+    storage_options:
+        Filesystem options passed to xarray for URL stores. The matching
+        filesystem driver must be installed separately.
 
     Returns
     -------
-    pathlib.Path
-        Path of the store after home directory expansion.
+    pathlib.Path or str
+        Local path after home directory expansion or the original URL.
     """
     if zarr_format is not None and zarr_format not in (2, 3):
         raise ValueError("zarr_format must be 2 or 3")
@@ -102,7 +107,15 @@ def to_zarr(
     if "time" in ds.coords and ds.time.dtype != "datetime64[ns]":
         ds = ds.assign_coords(time=ds.time.astype("datetime64[ns]"))
     ds = _chunked(ds, chunks)
-    path = Path(store).expanduser()
+    path: Path | str
+    if isinstance(store, str) and "://" in store:
+        path = store
+        if storage_options:
+            kwargs["storage_options"] = dict(storage_options)
+    else:
+        if storage_options:
+            raise ValueError("storage_options require a URL store")
+        path = Path(store).expanduser()
     ds.to_zarr(path, mode=mode, consolidated=consolidated, **kwargs)
     return path
 

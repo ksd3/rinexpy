@@ -81,3 +81,18 @@ def test_write_uneven_lazy_days_and_stale_chunk_encoding(tmp_path, requested, ex
         xr.testing.assert_identical(actual, original)
     assert lazy.C1C.encoding["chunks"] == (5, 4)
     assert lazy.C1C.chunks[0] == (2, 1, 2, 1)
+
+
+def test_memory_url_never_becomes_a_local_directory(tmp_path, monkeypatch):
+    from uuid import uuid4
+
+    pytest.importorskip("fsspec")
+    monkeypatch.chdir(tmp_path)
+    url = f"memory://rinexpy-{uuid4().hex}/day.zarr"
+    ds = rp.load(fixture("demo.10o"))
+    assert rp.to_zarr(ds, url, storage_options={}) == url
+    with xr.open_zarr(url, consolidated=True, chunks=None) as restored:
+        xr.testing.assert_identical(ds, restored)
+    assert not list(tmp_path.iterdir())
+    with pytest.raises(ValueError, match="URL"):
+        rp.to_zarr(ds, tmp_path / "day.zarr", storage_options={"some_option": True})
