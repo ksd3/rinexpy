@@ -144,7 +144,7 @@ def _fixed_clocks(
     query: _ClockQuery,
     stations: set[str],
 ) -> _ClockBatch | None:
-    """Decode equal-width AS/AR/CR blocks from 2.00 to 3.04 (Table A16)."""
+    """Decode equal-width AS/AR/CR/DR blocks from 2.00 to 3.04 (Table A16)."""
     # The epoch shifts by five columns with the longer station identifier.
     # Check the actual layout, since some centres use legacy data columns
     # with a newer header. Any irregular block uses the tolerant parser.
@@ -163,40 +163,66 @@ def _fixed_clocks(
         or np.count_nonzero(np.frombuffer(raw, "u1") == 10) != n
     ):
         raise ValueError("misaligned CLK rows")
-    kinds = field(0, 3)
-    sat = kinds == b"AS "
-    if not np.all(sat | (kinds == b"AR ") | (kinds == b"CR ")):
-        raise ValueError("unsupported fixed CLK record")
-    if (
-        not np.all(field(start - 1) == b" ")
-        or not np.all(field(6, start - 6)[sat] == b" " * (start - 6))
-        or not np.all(~sat | ((field(3) > b" ") & (field(4) > b" ") & (field(5) > b" ")))
-    ):
-        raise ValueError("nonstandard CLK satellite columns")
     count = field(start + 26, 6)
-    if not np.all((count == b"  1   ") | (count == b"  2   ")):
-        raise ValueError("shifted CLK fields or continuation record")
-    if not np.all(field(start + 51) <= b" "):
-        raise ValueError("shifted CLK bias")
-
+    check_rows: slice | np.ndarray = slice(None)
+    names: list[bytes] = []
     if query.receiver_types is None:
+        kinds = field(0, 3)
+        sat = kinds == b"AS "
+        if not np.all(sat | (kinds == b"AR ") | (kinds == b"CR ")):
+            raise ValueError("unsupported fixed CLK record")
+        if (
+            not np.all(field(start - 1) == b" ")
+            or not np.all(field(6, start - 6)[sat] == b" " * (start - 6))
+            or not np.all(~sat | ((field(3) > b" ") & (field(4) > b" ") & (field(5) > b" ")))
+        ):
+            raise ValueError("nonstandard CLK satellite columns")
         # The satellite product describes receiver labels across the
         # entire file, even under time and constellation filters.
         if not query.time_only and not sat.all():
             names = field(3, start - 3)[~sat].tolist()
-            stations.update(name.decode().split()[0] for name in names if name.strip())
-        selected = sat
         if query.systems is not None:
-            selected &= np.isin(field(3), [s.encode() for s in query.systems])
+            sat &= np.isin(field(3), [s.encode() for s in query.systems])
+        selected = np.flatnonzero(sat)
     else:
-        selected = ~sat
-        if not {"AR", "CR"} <= query.receiver_types:
-            selected &= np.isin(field(0, 2), [s.encode() for s in query.receiver_types])
+        # High-rate AS records can outnumber station measurements by
+        # thousands to one. Compare only possible AR, CR and DR rows.
+        if not query.receiver_types:
+            return None
+        selected = np.flatnonzero(field(1) == b"R")
+        if not selected.size:
+            return None
+        kinds = field(0, 2)[selected]
+        selected = selected[np.isin(kinds, [s.encode() for s in query.receiver_types])]
+        if not selected.size:
+            return None
+        if (
+            np.any(field(2)[selected] != b" ")
+            or np.any(field(3)[selected] <= b" ")
+            or np.any(field(start - 1)[selected] != b" ")
+        ):
+            raise ValueError("nonstandard CLK station columns")
         if query.sites is not None:
             width_name = start - 4
-            choices = [s.encode().ljust(width_name) for s in query.sites]
-            selected &= np.isin(field(3, width_name), choices)
-    if not selected.any():
+            choices = [
+                s.encode().ljust(width_name)
+                for s in query.sites
+                if 0 < len(s) <= width_name and s.strip() == s
+            ]
+            if not choices:
+                return None
+            selected = selected[np.isin(field(3, width_name)[selected], choices)]
+        check_rows = selected
+    # On station queries validate only the remaining primary rows.
+    # A selected continuation or a shifted field takes the tolerant path.
+    counts_field = count[check_rows]
+    if not np.all((counts_field == b"  1   ") | (counts_field == b"  2   ")):
+        raise ValueError("shifted CLK fields or continuation record")
+    if np.any(field(start + 51)[check_rows] > b" "):
+        raise ValueError("shifted CLK bias")
+    if names:
+        stations.update(name.decode().split()[0] for name in names if name.strip())
+    if not selected.size:
         return None
     bounds = query.bounds
     stamps = field(start, 26)[selected]
@@ -214,13 +240,13 @@ def _fixed_clocks(
         if query.time_only:
             starts = starts[keep]
         else:
-            selected[selected] = np.repeat(keep, counts)
+            selected = selected[np.repeat(keep, counts)]
         epochs, counts = epochs[keep], counts[keep]
 
     if query.time_only:
         # One finite AS value proves the epoch exists. A bad first value
         # triggers the tolerant parser, which checks the other satellites.
-        selected = np.flatnonzero(selected)[starts]
+        selected = selected[starts]
         counts = np.ones_like(counts)
 
     # Postpone numeric decoding until after both filters.
@@ -231,7 +257,7 @@ def _fixed_clocks(
     if query.auxiliary:
         present = count[selected] == b"  2   "
         if present.any():
-            if width < start + 73 or not np.all(field(start + 52) <= b" "):
+            if width < start + 73 or not np.all(field(start + 52)[check_rows] <= b" "):
                 raise ValueError("shifted CLK sigma")
             sigma = np.full_like(bias, np.nan)
             sigma[present] = _clock_numbers(field(start + 53, 19)[selected][present])

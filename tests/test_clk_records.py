@@ -358,3 +358,37 @@ def test_equal_satellite_counts_do_not_guarantee_matching_labels(second_name):
     assert ds.bias.sel(sv=second_name).values[1] == 4
     assert np.isnan(ds.bias.sel(sv="G03").values[1])
     assert np.isnan(ds.bias_sigma.sel(sv=second_name).values[1])
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_receiver_filters_validate_only_requested_records(monkeypatch, legacy):
+    body = _row("G03", 0, np.nan, legacy=legacy)
+    body += _row("ABMF", 0, -0.25, kind="AR", legacy=legacy)
+    body += _row("BRUX", 0, np.inf, kind="AR", legacy=legacy)
+    body += _row("ABMF", 5, 0.02, kind="DR", legacy=legacy, sigma=0.001)
+    body += _row("ABMF", 5, -0.23, kind="AR", legacy=legacy)
+    body += _row("ABMF", 5, -0.22, kind="AR", legacy=legacy)
+    body += _row("G01", 5, 0.1, legacy=legacy)
+    body += _row("ABMF", 10, np.inf, kind="CR", legacy=legacy)
+    body += _row("ABMF", 10, -0.21, kind="AR", legacy=legacy)
+
+    def unexpected(*args):
+        pytest.fail("unselected AS records and other sites must not force scalar decoding")
+
+    monkeypatch.setattr(clk, "_loose_clocks", unexpected)
+    kwargs = {"stations": ["ABMF", "ABSENT"], "types": ["AR", "DR"]}
+    tags = ("2024-04-09T00:00:05", "2024-04-09T00:00:10")
+    ds = clk.load_receiver_clocks(_product(body), tlim=tags, **kwargs)
+    np.testing.assert_array_equal(ds.clock_type, ["DR", "AR", "AR", "AR"])
+    np.testing.assert_array_equal(ds.bias, [0.02, -0.23, -0.22, -0.21])
+    np.testing.assert_array_equal(ds.bias_sigma, [0.001, np.nan, np.nan, np.nan])
+    np.testing.assert_array_equal(ds.repeated_epoch, [False, True, True, False])
+    assert ds.attrs["stations"] == ["ABMF"]
+    assert not clk.load_receiver_clocks(_product(body), stations="ABMF ").bias.size
+
+
+def test_receiver_free_format_padded_name_matches_exact_selector():
+    row = _row("WSRT", 0, 2e-6, kind="AR").replace("WSRT     ", "     WSRT")
+    ds = clk.load_receiver_clocks(_product(row), stations="WSRT")
+    assert ds.station.item() == "WSRT"
+    assert ds.bias.item() == 2e-6

@@ -6,6 +6,8 @@ https://www.aiub.unibe.ch/download/CODE/2024/COD0OPSFIN_20241000000_01D_05S_CLK.
 https://www.aiub.unibe.ch/download/CODE_MGEX/CODE/2024/COD0MGXFIN_20241000000_01D_30S_CLK.CLK.gz
 
 Example: uv run python benchmarks/bench_clocks.py --repeat 5 --verify *.CLK.gz
+Use --station ABMF00GLP --station ABPO00MDG to time a common-view pair
+from the CODE OPS product and verify it against the full station series.
 
 Times are medians after a warm-up. Traced peak allocations (including
 NumPy buffers where supported) are measured in a separate read. Use
@@ -140,7 +142,8 @@ def _measure(path: Path, repeat: int, *, receivers=False, **kwargs) -> xr.Datase
     finally:
         tracemalloc.stop()
     if receivers:
-        kind, size = "stations", f"{ds.sizes['record']:>12,}"
+        kind = "selected" if "stations" in kwargs else "stations"
+        size = f"{ds.sizes['record']:>12,}"
     else:
         kind = "GPS hour" if "use" in kwargs else "full"
         size = f"{ds.time.size:>6} x {ds.sv.size:3}"
@@ -160,6 +163,9 @@ def main() -> None:
         "--auxiliary", action="store_true", help="Also load uncertainties and derivatives"
     )
     parser.add_argument("--receivers", action="store_true", help="Also load all station records")
+    parser.add_argument(
+        "--station", action="append", help="Exact station label to benchmark (repeatable)"
+    )
     parser.add_argument("--scan", action="store_true", help="Check timestamp-only reads")
     args = parser.parse_args()
     options = {"include_auxiliary": True} if args.auxiliary else {}
@@ -173,10 +179,16 @@ def main() -> None:
             _scan(path, full, args.repeat)
         if args.verify:
             _verify(path, full)
-        if args.receivers:
+        if args.receivers or args.station:
             receiver = _measure(path, args.repeat, receivers=True)
             if args.verify:
                 _verify_receivers(path, receiver)
+            if args.station:
+                selected = _measure(path, args.repeat, receivers=True, stations=args.station)
+                expected = receiver.isel(record=receiver.station.isin(args.station))
+                expected.attrs["stations"] = np.unique(expected.station.values).tolist()
+                xr.testing.assert_identical(selected, expected)
+                print(f"  checked {selected.sizes['record']:,} selected station records")
         if not full.time.size:
             continue
         start = full.time.values[0].astype("datetime64[D]") + np.timedelta64(10, "h")
