@@ -326,3 +326,35 @@ def test_general_clock_time_scan_uses_no_dense_loader(monkeypatch):
     np.testing.assert_array_equal(precise.time, expected)
     assert precise.dtype == np.dtype("datetime64[ns]")
     assert rp.gettime(source).dtype == np.dtype("datetime64[us]")
+
+
+@pytest.mark.parametrize("chunk", [20, 200, 570, 512 * 1024])
+def test_ordered_grid_across_partial_epochs_and_optional_sigmas(monkeypatch, chunk):
+    monkeypatch.setattr(clk, "_CLOCK_CHUNK_SIZE", chunk)
+    names = ["E02", "G03", "R04"]
+    values = np.arange(27).reshape(9, 3)
+    body = "".join(
+        _row(name, i * 5, float(value), sigma=1e-11 if i == 3 else None)
+        for i, row in enumerate(values)
+        for name, value in zip(names, row, strict=True)
+    )
+    full = load_clk(_product(body), include_auxiliary=True)
+    np.testing.assert_array_equal(full.sv, names)
+    np.testing.assert_array_equal(full.bias, values)
+    sigma = np.full(values.shape, np.nan)
+    sigma[3] = 1e-11
+    np.testing.assert_array_equal(full.bias_sigma, sigma)
+    assert full.rate.isnull().all()
+    assert full.acceleration_sigma.isnull().all()
+    xr.testing.assert_identical(load_clk(_product(body)).bias, full.bias)
+
+
+@pytest.mark.parametrize("second_name", ["E02", "G04", "R01"])
+def test_equal_satellite_counts_do_not_guarantee_matching_labels(second_name):
+    body = _row("E02", 0, 1) + _row("G03", 0, 2)
+    body += _row("E02", 5, 3, sigma=1e-13) + _row(second_name, 5, 4)
+    ds = load_clk(_product(body), include_auxiliary=True)
+    np.testing.assert_array_equal(ds.sv, sorted({"E02", "G03", second_name}))
+    assert ds.bias.sel(sv=second_name).values[1] == 4
+    assert np.isnan(ds.bias.sel(sv="G03").values[1])
+    assert np.isnan(ds.bias_sigma.sel(sv=second_name).values[1])

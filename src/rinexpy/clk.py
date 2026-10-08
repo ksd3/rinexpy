@@ -371,31 +371,69 @@ def _loose_clocks(
     )
 
 
+def _ordered_clock_grid(
+    batches: list[_ClockBatch], stamps: np.ndarray, n_fields: int
+) -> tuple[np.ndarray, np.ndarray, list[np.ndarray]] | None:
+    """Reshape repeated satellite runs only after checking each identifier."""
+    if not stamps.size or np.any(stamps[1:] < stamps[:-1]):
+        return None
+    # A block boundary can split any epoch, even when all satellites
+    # are reported in the same order every time.
+    starts = np.r_[0, np.flatnonzero(stamps[1:] != stamps[:-1]) + 1]
+    counts = np.add.reduceat(np.concatenate([b.counts for b in batches]), starts)
+    if np.any(counts != counts[0]):
+        return None
+    shape = (len(starts), int(counts[0]))
+    names = np.concatenate([b.names for b in batches]).reshape(shape)
+    labels = names[0]
+    if np.any(labels[1:] <= labels[:-1]) or not np.all(names == labels):
+        return None
+    labels = labels.copy()
+    del names
+    # No row indices, per-satellite searches or scatter are necessary
+    # when every cell has exactly one source in output order.
+    available = min(max(len(b.columns) for b in batches), n_fields)
+    arrays = [
+        np.concatenate(
+            [
+                b.columns[i] if i < len(b.columns) else np.full_like(b.columns[0], np.nan)
+                for b in batches
+            ]
+        ).reshape(shape)
+        for i in range(available)
+    ]
+    arrays.extend(np.full(shape, np.nan) for _ in range(n_fields - available))
+    return stamps[starts], labels, arrays
+
+
 def _clock_grid(batches: list[_ClockBatch], auxiliary: bool) -> xr.Dataset:
-    if batches:
-        times = np.unique(np.concatenate([b.epochs for b in batches]))
-        labels = np.unique(np.concatenate([b.names for b in batches]))
-    else:
-        times = np.empty(0, np.int64)
-        labels = np.empty(0, str)
     fields = _CLOCK_FIELDS if auxiliary else _CLOCK_FIELDS[:1]
-    arrays = [np.full((times.size, labels.size), np.nan) for _ in fields]
-    for batch in batches:
-        rows = np.repeat(np.searchsorted(times, batch.epochs), batch.counts)
-        cells = rows * labels.size + np.searchsorted(labels, batch.names)
-        if np.any(cells[1:] <= cells[:-1]):
-            # Repeated indices in a single advanced assignment have no
-            # guaranteed order. Resolve them explicitly, last valid row first.
-            _, rev = np.unique(cells[::-1], return_index=True)
-            keep = cells.size - 1 - rev
-            cells = cells[keep]
-            columns = tuple(column[keep] for column in batch.columns)
-        else:
-            columns = batch.columns
-        # A newer bias without a sigma must clear a previous duplicate's
-        # sigma as well. Each result cell comes from one source record.
-        for i, array in enumerate(arrays):
-            array.flat[cells] = columns[i] if i < len(columns) else np.nan
+    stamps = np.concatenate([b.epochs for b in batches]) if batches else np.empty(0, np.int64)
+    ordered = _ordered_clock_grid(batches, stamps, len(fields))
+    if ordered is not None:
+        times, labels, arrays = ordered
+    else:
+        times = np.unique(stamps)
+        labels = (
+            np.unique(np.concatenate([b.names for b in batches])) if batches else np.empty(0, str)
+        )
+        arrays = [np.full((times.size, labels.size), np.nan) for _ in fields]
+        for batch in batches:
+            rows = np.repeat(np.searchsorted(times, batch.epochs), batch.counts)
+            cells = rows * labels.size + np.searchsorted(labels, batch.names)
+            if np.any(cells[1:] <= cells[:-1]):
+                # Repeated indices in a single advanced assignment have no
+                # guaranteed order. Resolve them explicitly, last valid row first.
+                _, rev = np.unique(cells[::-1], return_index=True)
+                keep = cells.size - 1 - rev
+                cells = cells[keep]
+                columns = tuple(column[keep] for column in batch.columns)
+            else:
+                columns = batch.columns
+            # A newer bias without a sigma must clear a previous duplicate's
+            # sigma as well. Each result cell comes from one source record.
+            for i, array in enumerate(arrays):
+                array.ravel()[cells] = columns[i] if i < len(columns) else np.nan
     return xr.Dataset(
         {
             key: (("time", "sv"), array, {"units": units})
