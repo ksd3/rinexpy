@@ -45,3 +45,39 @@ def test_explicit_v3_without_consolidation(tmp_path):
     assert (path / "zarr.json").is_file()
     with xr.open_zarr(path, consolidated=False, chunks=None) as actual:
         xr.testing.assert_identical(actual, ds)
+
+
+def test_direct_chunk_layout_needs_no_dask_or_mutation(tmp_path):
+    ds = rp.load(fixture("demo.10o"))
+    before = {key: var.encoding.copy() for key, var in ds.variables.items()}
+    path = rp.to_zarr(ds, tmp_path / "small", chunks={"time": 1, "sv": 4})
+    group = zarr.open_group(str(path), mode="r")
+    assert group["C1"].chunks == (1, 4)
+    assert group["time"].chunks == (1,)
+    with xr.open_zarr(path, chunks=None) as saved:
+        xr.testing.assert_identical(saved, ds)
+    assert before == {key: var.encoding for key, var in ds.variables.items()}
+    for chunks in ({"other": 1}, {"time": 0}, {"time": True}):
+        with pytest.raises(ValueError, match="chunk"):
+            rp.to_zarr(ds, path, chunks=chunks)
+    with xr.open_zarr(path, chunks=None) as saved:
+        xr.testing.assert_identical(saved, ds)
+
+
+@pytest.mark.parametrize("requested, expected", [(None, (2, 4)), ({"time": 3, "sv": 2}, (3, 2))])
+def test_write_uneven_lazy_days_and_stale_chunk_encoding(tmp_path, requested, expected):
+    pytest.importorskip("dask.array")
+    times = np.datetime64("2024-01-01", "ns") + np.arange(6) * np.timedelta64(30, "s")
+    original = xr.Dataset(
+        {"C1C": (("time", "sv"), np.arange(24, dtype=float).reshape(6, 4))},
+        coords={"time": times, "sv": ["G01", "G02", "G03", "G04"]},
+    )
+    lazy = original.chunk({"time": (2, 1, 2, 1)})
+    lazy.C1C.encoding["chunks"] = (5, 4)
+    path = rp.to_zarr(lazy, tmp_path / "mixed", chunks=requested)
+    group = zarr.open_group(str(path), mode="r")
+    assert group["C1C"].chunks == expected
+    with xr.open_zarr(path, chunks=None) as actual:
+        xr.testing.assert_identical(actual, original)
+    assert lazy.C1C.encoding["chunks"] == (5, 4)
+    assert lazy.C1C.chunks[0] == (2, 1, 2, 1)

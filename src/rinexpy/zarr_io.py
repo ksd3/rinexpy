@@ -3,10 +3,48 @@
 from __future__ import annotations
 
 import inspect
+from collections.abc import Hashable, Mapping
 from pathlib import Path
 from typing import Any, Literal
 
 import xarray as xr
+
+
+def _chunked(ds: xr.Dataset, chunks: Mapping[str, int] | None) -> xr.Dataset:
+    """Regularize file-edge Dask blocks and match the stored chunk encoding."""
+    widths: dict[Hashable, int] = {}
+    for dim, width in (chunks or {}).items():
+        if dim not in ds.dims:
+            raise ValueError(f"unknown chunk dimension {dim!r}")
+        if isinstance(width, bool) or not isinstance(width, int) or width < 1:
+            raise ValueError(f"chunk size for {dim!r} must be a positive integer")
+        widths[dim] = width
+    lazy = False
+    for var in ds.variables.values():
+        if var.chunks is None:
+            continue
+        lazy = True
+        for axis, blocks in zip(var.dims, var.chunks, strict=True):
+            # Zarr permits only the very last block to be shorter. Keep
+            # normal layouts intact, including an already short final block.
+            if blocks[-1] > blocks[0] or any(n != blocks[0] for n in blocks[:-1]):
+                widths.setdefault(axis, max(blocks))
+    if not widths:
+        return ds
+
+    # Eager inputs can be chunked on disk without installing Dask. Never
+    # update a caller's encoding in place, even when reopening another store.
+    result = ds.chunk(widths) if lazy else ds.copy(deep=False)
+    for var in result.variables.values():
+        if any(dim in widths for dim in var.dims):
+            if var.chunks is not None:
+                shape = tuple(blocks[0] or 1 for blocks in var.chunks)
+            else:
+                shape = tuple(
+                    widths.get(dim, n or 1) for dim, n in zip(var.dims, var.shape, strict=True)
+                )
+            var.encoding = {**var.encoding, "chunks": shape}
+    return result
 
 
 def to_zarr(
@@ -16,6 +54,7 @@ def to_zarr(
     mode: Literal["w", "w-", "a", "r+"] = "w",
     consolidated: bool | None = None,
     zarr_format: Literal[2, 3] | None = None,
+    chunks: Mapping[str, int] | None = None,
 ) -> Path:
     """Write a parsed RINEX dataset to a Zarr store.
 
@@ -37,6 +76,11 @@ def to_zarr(
         older clients. Set 3 to opt into the newer on-disk representation
         with compatible xarray and Zarr versions. When updating a store
         without a format choice, xarray detects its format.
+    chunks:
+        Positive on-disk chunk lengths by dimension, for example
+        ``{"time": 2880}`` for days of 30-second measurements. Irregular
+        Dask chunks at file boundaries are automatically made uniform.
+        Eager arrays need no Dask dependency.
 
     Returns
     -------
@@ -57,6 +101,7 @@ def to_zarr(
         kwargs["zarr_format" if "zarr_format" in params else "zarr_version"] = zarr_format
     if "time" in ds.coords and ds.time.dtype != "datetime64[ns]":
         ds = ds.assign_coords(time=ds.time.astype("datetime64[ns]"))
+    ds = _chunked(ds, chunks)
     path = Path(store).expanduser()
     ds.to_zarr(path, mode=mode, consolidated=consolidated, **kwargs)
     return path
