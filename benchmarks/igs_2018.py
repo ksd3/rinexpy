@@ -48,6 +48,10 @@ def _download(name: str) -> bytes:
         source = "https://vmf.geo.tuwien.ac.at/trop_products/GNSS/VMF3/VMF3_OP/daily/2018/"
         with urlopen(source + name, timeout=90) as response:
             return response.read()
+    if name.endswith(".18I.Z") or name == "P1C11807.DCB.Z":
+        source = "https://www.aiub.unibe.ch/download/CODE/2018/"
+        with urlopen(source + name, timeout=90) as response:
+            return response.read()
     if name == "igs14.atx":
         with urlopen("https://files.igs.org/pub/station/general/" + name, timeout=90) as response:
             return response.read()

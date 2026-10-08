@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 from pathlib import Path
 
 import pytest
@@ -39,6 +40,9 @@ def test_all_weekly_files_have_checksums_and_correct_url_paths(monkeypatch, tmp_
     monkeypatch.setattr(reference, "_FILES", dict.fromkeys(names, hashlib.sha256(data).hexdigest()))
     for day in reference.DAYS:
         gps = reference.gps_day(day)
+        nav = f"BRDC00IGS_R_2018{day}0000_01D_MN.rnx.gz"
+        reference.product(tmp_path, nav, True)
+        assert seen[-1] == f"RETR /pub/rinex/2018/{day}/{nav}"
         for site in reference.STATIONS:
             source = reference.station_file(tmp_path, site, day, True)
             assert source.read_bytes() == data
@@ -50,6 +54,27 @@ def test_all_weekly_files_have_checksums_and_correct_url_paths(monkeypatch, tmp_
         for i in (day - 1, day, day + 1):
             for ending in ("sp3", "clk"):
                 reference.product(tmp_path, f"igs{reference.gps_day(i)}.{ending}.Z", True)
+
+
+def test_ionosphere_products_require_checksum_and_explicit_download(monkeypatch, tmp_path):
+    requested = []
+
+    def download(url, timeout):
+        assert timeout > 0
+        requested.append(url)
+        return io.BytesIO(b"example")
+
+    monkeypatch.setattr(reference, "urlopen", download)
+    for name in ["P1C11807.DCB.Z", *(f"CODG{day}0.18I.Z" for day in reference.DAYS)]:
+        with pytest.raises(FileNotFoundError):
+            reference.product(tmp_path, name, False)
+        with pytest.raises(ValueError, match="checksum"):
+            reference.product(tmp_path, name, True)
+        assert requested[-1] == "https://www.aiub.unibe.ch/download/CODE/2018/" + name
+        assert not (tmp_path / name).exists()
+        monkeypatch.setitem(reference._FILES, name, hashlib.sha256(b"example").hexdigest())
+        assert reference.product(tmp_path, name, True).read_bytes() == b"example"
+    assert len(requested) == 2 * (1 + len(reference.DAYS))
 
 
 def test_replay_missing_changed_and_reused_inputs(monkeypatch, tmp_path):
