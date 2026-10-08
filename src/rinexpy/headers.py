@@ -105,6 +105,18 @@ def rinexinfo(fn: FileLike) -> dict[Hashable, Any]:
     }
 
 
+def _require_product(
+    info: dict[Hashable, Any], expected: str, versions: tuple[int, ...] = ()
+) -> None:
+    """Keep an incompatible input from turning into an empty product."""
+    if info["rinextype"] != expected or (versions and int(info["version"]) not in versions):
+        name = "observation" if expected == "obs" else "navigation"
+        family = "/".join(map(str, versions)) + " " if versions else ""
+        raise ValueError(
+            f"expected a RINEX {family}{name} file, got {info['rinextype']} {info['version']}"
+        )
+
+
 def _iter_header_lines(stream: IO[str]):
     """Yield header lines until ``END OF HEADER`` is seen (consuming it)."""
     for line in stream:
@@ -224,6 +236,7 @@ def obsheader2(
         meas = None
 
     hdr = rinexinfo(f)
+    _require_product(hdr, "obs", (1, 2))
     n_obs = 0
     scale_records: list[str] = []
 
@@ -371,6 +384,7 @@ def obsheader3(
     f_max = 0
 
     hdr = rinexinfo(f)
+    _require_product(hdr, "obs", (3, 4))
 
     for line in _iter_header_lines(f):
         label = line[60:80]
@@ -476,6 +490,7 @@ def navheader2(f: FileLike) -> dict[Hashable, Any]:
             return navheader2(h)
 
     hdr = rinexinfo(f)
+    _require_product(hdr, "nav", (1, 2))
     for line in _iter_header_lines(f):
         label = line[60:].strip()
         hdr[label] = line[:60]
@@ -489,6 +504,7 @@ def navheader3(f: FileLike) -> dict[Hashable, Any]:
             return navheader3(h)
 
     hdr = rinexinfo(f)
+    _require_product(hdr, "nav", (3, 4))
 
     for line in _iter_header_lines(f):
         label = line[60:].strip()

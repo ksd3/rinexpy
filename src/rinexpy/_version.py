@@ -125,6 +125,10 @@ def detect_filetype(line: str, version: float | str) -> str:
     flag = line[20]
     if flag in ("O", "C"):
         return "obs"
+    # Legacy single-system files can have just the one-letter file type
+    # without the descriptive text containing "NAV".
+    if int(version) == 2 and flag in ("G", "E", "H"):
+        return "nav"
     if flag == "N" or "NAV" in line[20:40]:
         return "nav"
     if flag == "M":

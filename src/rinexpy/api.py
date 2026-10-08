@@ -19,7 +19,7 @@ from ._io import opener, probe_source  # noqa: F401  (re-exported for advanced u
 from ._time import normalize_tlim
 from ._types import FileLike, MeasSelection, SystemSelection, TimeLimit
 from .clk import clktime, load_clk
-from .headers import rinexinfo
+from .headers import _require_product, rinexinfo
 from .met import _mettime, load_met
 from .nav2 import rinexnav2
 from .nav3 import rinexnav3
@@ -239,6 +239,7 @@ def rinexnav(
 
     with probe_source(fn) as fn:
         info = rinexinfo(fn)
+        _require_product(info, "nav")
         nav = _read_nav(
             fn,
             int(info["version"]),
@@ -321,6 +322,7 @@ def rinexobs(
 
     with probe_source(fn) as fn:
         info = rinexinfo(fn)
+        _require_product(info, "obs")
         obs = _read_obs(
             fn,
             int(info["version"]),

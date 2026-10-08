@@ -25,6 +25,7 @@ from ._io import opener
 from ._nav import NavBatch, nav_dataset, nav_times, pack_nav
 from ._time import normalize_tlim, parse_nav3_epoch
 from ._types import FileLike, TimeLimit
+from ._version import detect_filetype, first_nonblank_line
 from .headers import navheader3
 from .nav3 import _nullable_fields, _system_fields
 
@@ -282,7 +283,8 @@ def iter_nav4_records(
     Raises
     ------
     ValueError
-        If an unsupported message class is requested.
+        If an unsupported message class is requested or the input is
+        not a RINEX 4 navigation file.
     """
     if isinstance(kinds, str):
         kinds = [kinds]
@@ -290,6 +292,15 @@ def iter_nav4_records(
     if not wanted.issubset(_KINDS):
         raise ValueError(f"unknown NAV 4 message class: {wanted.difference(_KINDS)}")
     with opener(fn) as f:
+        # This message reader also accepts older headers with an extra
+        # space before the label. It does not need correction tables.
+        first = first_nonblank_line(f)
+        if (
+            "RINEX VERSION / TYPE" not in first[59:]
+            or not 4 <= float(first[:9]) < 5
+            or detect_filetype(first, 4.0) != "nav"
+        ):
+            raise ValueError("expected a RINEX 4 navigation file")
         for line in f:
             if "END OF HEADER" in line:
                 break
