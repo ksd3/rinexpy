@@ -470,3 +470,7 @@ Run `uv run --extra lazy --extra native --extra gzip --extra lzw python benchmar
 | Deferred | 357 ms | 232 MiB |
 
 The median per-site speedup was 2.42× with a range of 1.13–2.75×. The median per-site reduction in peak memory was a factor of 7.17. These are selective queries. Reading every sample incurs a second pass, and a direct read of a known single file still avoids the weekly scan. A separate two-process cluster check compared both one-day and full-week results with eager data including metadata.
+
+### Storm-day check against GeoRinex
+
+The eight mixed files for May 10, 2024 came from ALGO, AUCK, BRUX, FAIR, KOUR, SUTH, TRO1 and YELL. I ran `uv run python benchmarks/bench_readers.py --reader georinex --repeat 3 --files ...` at `15a4615` with native decoding and GeoRinex 1.16.2, pinned to CPU 10 with Python 3.11.13, NumPy 2.4.4 and xarray 2026.4.0. Both readers opened the original compact gzip data. After one warm-up each, all eight passed the same field, satellite, time, missing-value and numeric checks (zero relative tolerance, 10⁻⁷ absolute). The median of the station timings was 143.47 ms for rinexpy and 220.70 s for GeoRinex. Median per-file speedup was 1,538×, range 1,344–1,928×. These particularly dense full-day reads took just over two hours to benchmark. Short files, other product types and installed extensions can give very different ratios.
