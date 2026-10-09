@@ -47,6 +47,10 @@ def test_all_weekly_files_have_checksums_and_correct_url_paths(monkeypatch, tmp_
             source = reference.station_file(tmp_path, site, day, True)
             assert source.read_bytes() == data
             assert seen[-1] == f"RETR /pub/rinex/2018/{day}/{source.name}"
+        for site in reference.MET_STATIONS:
+            name = f"{site.lower()}{day}0.18m.Z"
+            reference.product(tmp_path, name, True)
+            assert seen[-1] == f"RETR /pub/met/2018/{day}/{name}"
         station = f"igs18p{gps}.ssc.Z"
         reference.product(tmp_path, station, True)
         assert seen[-1] == f"RETR /pub/products/{gps[:4]}/{station}"

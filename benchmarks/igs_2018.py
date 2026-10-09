@@ -27,6 +27,7 @@ STATIONS = (
     "YELL",
     "ZIMM",
 )
+MET_STATIONS = ("ALIC", "IISC", "WTZR")
 DAYS = range(197, 204)
 _MANIFEST = Path(__file__).with_name("igs_2018.sha256")
 _FILES = {
@@ -57,6 +58,8 @@ def _download(name: str) -> bytes:
             return response.read()
     if name.endswith(".gz"):
         directory = f"/pub/rinex/2018/{name.split('_')[2][4:7]}/"
+    elif name.endswith(".18m.Z"):
+        directory = f"/pub/met/2018/{name[4:7]}/"
     else:
         week = name[6:10] if name.startswith("igs18p") else name[3:7]
         directory = f"/pub/products/{week}/"

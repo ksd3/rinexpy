@@ -14,6 +14,10 @@ The optional user-supplied grid determines GPT2w pressure, VMF1 mapping and
 the shared column temperature. VMF3 station products provide the comparison
 wet delays. Both water columns use the same conversion and temperature.
 
+Add --met-pressure to use archived station pressure at ALIC, IISC and
+WTZR. Compare this run to one with --site ALIC --site IISC --site WTZR
+and the same grid. No sensor height adjustment is applied.
+
 Default day 200 (July 19, 2018). Use --week for July 16-22 at twelve sites.
 Downloads are optional and verified against igs_2018.sha256. Re-running
 offline uses the same files. Detailed epoch traces can be generated with
@@ -37,11 +41,27 @@ import numpy as np
 import rinexpy as rp
 
 if __package__:
-    from .igs_2018 import DAYS, DEFAULT_FOLDER, STATIONS, gps_day, product, station_file
-    from .vmf3_2018 import WaterCheck, wet_delays
+    from .igs_2018 import (
+        DAYS,
+        DEFAULT_FOLDER,
+        MET_STATIONS,
+        STATIONS,
+        gps_day,
+        product,
+        station_file,
+    )
+    from .vmf3_2018 import WaterCheck, zenith_delays
 else:
-    from igs_2018 import DAYS, DEFAULT_FOLDER, STATIONS, gps_day, product, station_file
-    from vmf3_2018 import WaterCheck, wet_delays
+    from igs_2018 import (
+        DAYS,
+        DEFAULT_FOLDER,
+        MET_STATIONS,
+        STATIONS,
+        gps_day,
+        product,
+        station_file,
+    )
+    from vmf3_2018 import WaterCheck, zenith_delays
 
 
 def _check(
@@ -61,7 +81,7 @@ def _check(
     clock = rp.stitch_clk(*(file(f"igs{i}.clk.Z") for i in span), use="G")
     reference = rp.load_sinex(file(f"igs18p{span[1]}.ssc.Z"))
     delays = rp.load_tro(file(f"cod{span[1]}.tro.Z"))
-    vmf3 = wet_delays(file(f"2018{day}.vmf3_g")) if water is not None else {}
+    vmf3 = zenith_delays(file(f"2018{day}.vmf3_g")) if water is not None else {}
     if delays.attrs.get("time_system", "GPS") not in ("G", "GPS"):
         raise ValueError("expected GPS time on the reference delays")
 
@@ -79,6 +99,9 @@ def _check(
         masks = rp.detect_slips(obs, bands=(1, 2), adaptive=True, max_gf_step_m=0.5, as_mask=True)[
             "slips_by_sv"
         ]
+        pressure = None
+        if args.met_pressure:
+            pressure = rp.load_met(file(f"{site.lower()}{day}0.18m.Z"), meas="PR")
 
         solve = partial(
             rp.ppp_solve,
@@ -90,6 +113,7 @@ def _check(
             apply_marker_offset=True,
             estimate_zwd=True,
             gpt2w_grid=grid,
+            pressure_hpa=pressure,
             apply_wind_up=True,
             apply_solid_tides=True,
             satellite_antennas=calibrations,
@@ -144,15 +168,20 @@ def main() -> None:
     parser.add_argument("--compare-screen", action="store_true", help="also disable range checks")
     parser.add_argument("--gpt2w-grid", type=Path, help="use a local GPT2w grid with VMF1 mapping")
     parser.add_argument(
+        "--met-pressure", action="store_true", help="use RINEX MET pressure at ALIC, IISC or WTZR"
+    )
+    parser.add_argument(
         "--compare-vmf3",
         action="store_true",
-        help="compare wet delay and water to VMF3_OP at 06, 12 and 18 UTC",
+        help="compare zenith delays and water to VMF3_OP at 06, 12 and 18 UTC",
     )
     parser.add_argument(
         "--no-phase-screen", action="store_true", help="disable the phase innovation check"
     )
     parser.add_argument("--pole-eop", type=Path, help="Station pole tide using IERS C04 data")
-    parser.add_argument("--ocean-pole-grid", type=Path, help="Desai grid of ocean pole coefficients")
+    parser.add_argument(
+        "--ocean-pole-grid", type=Path, help="Desai grid of ocean pole coefficients"
+    )
     parser.add_argument("--pole-convention", choices=["2010", "2018"], default="2018")
     parser.add_argument("--repeat", type=int, default=1)
     args = parser.parse_args()
@@ -164,6 +193,13 @@ def main() -> None:
         parser.error("--ocean-pole-grid requires --pole-eop")
     if args.compare_vmf3 and not args.gpt2w_grid:
         parser.error("--compare-vmf3 requires --gpt2w-grid")
+    if args.met_pressure:
+        args.site = args.site or MET_STATIONS
+        if set(args.site) - set(MET_STATIONS):
+            parser.error(
+                "--met-pressure requires a station with MET data, " + ", ".join(MET_STATIONS)
+            )
+        print("Hydrostatic delay from RINEX MET station pressure")
     grid = rp.load_gpt2w_grid(args.gpt2w_grid) if args.gpt2w_grid else None
     water = WaterCheck() if args.compare_vmf3 else None
     if grid is not None:
