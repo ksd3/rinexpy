@@ -19,6 +19,7 @@ from typing import IO, Any, NamedTuple
 import numpy as np
 import xarray as xr
 
+from . import _native
 from ._common import fortran_float
 from ._io import opener
 from ._time import datetime_to_ns, normalize_tlim, observation_bounds
@@ -131,6 +132,20 @@ def _clock_chunks(stream: IO[str], auxiliary: bool) -> Iterator[str]:
 
 
 def _clock_numbers(fields: np.ndarray) -> np.ndarray:
+    """Decode ordinary E19.12 fields and retry uncommon ones individually."""
+    # A sparse station selection may yield only one or two records.
+    # For small arrays NumPy avoids the call and retry-mask overhead.
+    if _native.decode_clk_fields is None or fields.size < 64:
+        return _portable_clock_numbers(fields)
+    raw = np.ascontiguousarray(fields).view("u1").reshape(-1, 19)
+    values = _native.decode_clk_fields(raw)
+    retry = np.isnan(values)
+    if np.any(retry):
+        values[retry] = _portable_clock_numbers(fields[retry])
+    return values
+
+
+def _portable_clock_numbers(fields: np.ndarray) -> np.ndarray:
     # D exponents are uncommon and need an extra pass when present.
     try:
         return fields.astype(float)
@@ -528,6 +543,7 @@ def load_clk(
     ----------
     fn:
         Path or open text file. Supports the same compression as :func:`rinexpy.opener`.
+        An installed native wheel can accelerate standard E19.12 fields.
     use:
         System letters to keep. All satellite systems are read by default.
     tlim:

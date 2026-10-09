@@ -6,6 +6,7 @@
 #include "crc24q.hpp"
 #include "crinex_diff.hpp"
 #include "crinex_sv_decoder.hpp"
+#include "decode_clk.hpp"
 #include "decode_obs_batch.hpp"
 #include "decode_sp3.hpp"
 #include "format_obs_rows.hpp"
@@ -39,6 +40,7 @@
 #include <limits>
 #include <memory>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace nb = nanobind;
@@ -51,27 +53,50 @@ using BytesArray = nb::ndarray<const std::uint8_t,
                                nb::c_contig,
                                nb::device::cpu>;
 
-nb::ndarray<nb::numpy, double, nb::ndim<2>, nb::device::cpu>
-decode_sp3_fields_py(
-    nb::ndarray<const std::uint8_t, nb::ndim<2>, nb::device::cpu> fields) {
+using ByteRows = nb::ndarray<const std::uint8_t, nb::ndim<2>, nb::device::cpu>;
+
+std::size_t field_stride(const ByteRows& fields, std::size_t width, std::size_t outputs) {
     const auto n = fields.shape(0);
     const auto stride = fields.stride(0);
-    constexpr std::size_t width = 56;
     constexpr auto limit = std::numeric_limits<std::ptrdiff_t>::max();
     if (fields.shape(1) != width || (n && fields.stride(1) != 1) ||
         (n > 1 && stride < static_cast<std::ptrdiff_t>(width))) {
-        throw std::invalid_argument("expected non-overlapping rows of 56 contiguous bytes");
+        throw std::invalid_argument(
+            "expected non-overlapping rows of " + std::to_string(width) + " contiguous bytes");
     }
-    if (n > limit / (4 * sizeof(double)) ||
+    if (n > limit / (outputs * sizeof(double)) ||
         (n > 1 && static_cast<std::size_t>(stride) > (limit - width) / (n - 1))) {
-        throw std::invalid_argument("SP3 field array too large");
+        throw std::invalid_argument("field array too large");
     }
+    return n > 1 ? static_cast<std::size_t>(stride) : width;
+}
+
+nb::ndarray<nb::numpy, double, nb::ndim<1>, nb::device::cpu>
+decode_clk_fields_py(ByteRows fields) {
+    const auto n = fields.shape(0);
+    const auto stride = field_stride(fields, 19, 1);
+    std::unique_ptr<double[]> output(new double[n ? n : 1]);
+    {
+        nb::gil_scoped_release release;
+        rinexpy_native::decode_clk_fields(fields.data(), n, stride, output.get());
+    }
+    nb::capsule owner(output.get(), [](void* p) noexcept {
+        delete[] static_cast<double*>(p);
+    });
+    const std::size_t shape[1] = {n};
+    return nb::ndarray<nb::numpy, double, nb::ndim<1>, nb::device::cpu>(
+        output.release(), 1, shape, owner);
+}
+
+nb::ndarray<nb::numpy, double, nb::ndim<2>, nb::device::cpu>
+decode_sp3_fields_py(ByteRows fields) {
+    const auto n = fields.shape(0);
+    const auto stride = field_stride(fields, 56, 4);
     std::unique_ptr<double[]> output(new double[n ? n * 4 : 1]);
     bool valid;
     {
         nb::gil_scoped_release release;
-        valid = rinexpy_native::decode_sp3_fields(
-            fields.data(), n, static_cast<std::size_t>(stride), output.get());
+        valid = rinexpy_native::decode_sp3_fields(fields.data(), n, stride, output.get());
     }
     if (!valid) {
         throw std::invalid_argument("expected four F14.6 SP3 fields");
@@ -997,6 +1022,13 @@ NB_MODULE(_ext, m) {
         nb::arg("n_lines"),
         nb::arg("n_obs"),
         "Decode fixed-width observation values into a (N, n_obs) float64 array.");
+
+    m.def(
+        "decode_clk_fields",
+        &decode_clk_fields_py,
+        nb::arg("fields").noconvert(),
+        "Decode E19.12 clock fields in a uint8 array of shape (N, 19). Return NaN for "
+        "nonstandard fields or exponents outside -10 through +34 for portable parsing.");
 
     m.def(
         "decode_sp3_fields",
