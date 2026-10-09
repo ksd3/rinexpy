@@ -21,7 +21,7 @@ dispatch them.
 from __future__ import annotations
 
 import struct
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from typing import Any, BinaryIO
 
 #: UBX sync bytes.
@@ -39,13 +39,119 @@ def fletcher_checksum(data: bytes) -> tuple[int, int]:
     return a, b
 
 
-def iter_messages(stream: BinaryIO, *, check_crc: bool = True) -> Iterator[dict[str, Any]]:
-    """Iterate UBX messages from a binary stream.
+_Source = BinaryIO | Iterable[bytes] | bytes
+_Frame = tuple[int, int, bytes]
+_SYNC = bytes((SYNC1, SYNC2))
+
+
+class UBXDecoder:
+    """Recover checksum-validated messages across arbitrary binary reads.
+
+    Parameters
+    ----------
+    check_crc:
+        Check the UBX Fletcher checksum by default. Disable only for input
+        whose integrity has already been established.
+
+    Notes
+    -----
+    Use one decoder per connection. ``feed`` returns a list of decoded
+    messages. It retains at most 65,542 bytes of a partial frame between
+    calls. At disconnect call ``finish`` to recover complete messages
+    behind a damaged length field. The cumulative counters
+    ``checksum_errors`` and ``truncated_frames`` count rejected candidate
+    headers, including any false preambles in unrelated data.
+    """
+
+    def __init__(self, *, check_crc: bool = True) -> None:
+        self.check_crc = check_crc
+        self.checksum_errors = 0
+        self.truncated_frames = 0
+        self._pending = b""
+
+    def feed(self, data: bytes | memoryview | bytearray) -> list[dict[str, Any]]:
+        """Decode complete messages and retain a possible partial frame."""
+        return [decode_message(*frame) for frame in self._scan(data, final=False)]
+
+    def finish(self) -> list[dict[str, Any]]:
+        """Flush the last complete messages and discard any unfinished tail."""
+        return [decode_message(*frame) for frame in self._scan(b"", final=True)]
+
+    def _scan(
+        self, data: bytes | memoryview | bytearray, *, final: bool
+    ) -> Iterator[_Frame]:
+        if not isinstance(data, (bytes, memoryview, bytearray)):
+            raise TypeError("UBX chunks must be bytes-like")
+        buf = self._pending + bytes(data)
+        self._pending = b""
+        size = len(buf)
+        start = 0
+        while start < size:
+            pos = buf.find(_SYNC, start)
+            if pos < 0:
+                if not final and buf[-1] == SYNC1:
+                    self._pending = buf[-1:]
+                return
+            end = pos + 8
+            if pos + 6 <= size:
+                end += buf[pos + 4] | (buf[pos + 5] << 8)
+            if end > size:
+                if not final:
+                    self._pending = buf[pos:]
+                    return
+                self.truncated_frames += 1
+                if not self.check_crc:
+                    return
+                # Only at EOF can we rule out a valid frame containing
+                # what looks like another UBX message in its payload.
+                start = pos + 2
+                continue
+            if self.check_crc:
+                a, b = fletcher_checksum(buf[pos + 2 : end - 2])
+                if a != buf[end - 2] or b != buf[end - 1]:
+                    self.checksum_errors += 1
+                    start = pos + 2
+                    continue
+            yield buf[pos + 2], buf[pos + 3], buf[pos + 6 : end - 2]
+            start = end
+
+    def _frames(self, stream: _Source) -> Iterator[_Frame]:
+        if isinstance(stream, (bytes, bytearray, memoryview)):
+            yield from self._scan(stream, final=True)
+            return
+        if hasattr(stream, "read"):
+            read1 = getattr(stream, "read1", None)
+            while True:
+                if read1 is not None:
+                    block = read1(65536)
+                else:
+                    # Serial links can wait until all requested bytes arrive.
+                    # Request only what the current candidate is missing.
+                    pending = self._pending
+                    if len(pending) < 2:
+                        count = 1
+                    elif len(pending) < 6:
+                        count = 6 - len(pending)
+                    else:
+                        count = 8 + (pending[4] | pending[5] << 8) - len(pending)
+                    block = stream.read(count)
+                if not block:
+                    break
+                yield from self._scan(block, final=False)
+        else:
+            for block in stream:
+                yield from self._scan(block, final=False)
+        yield from self._scan(b"", final=True)
+
+
+def iter_messages(stream: _Source, *, check_crc: bool = True) -> Iterator[dict[str, Any]]:
+    """Iterate decoded UBX messages, skipping unrelated or damaged frames.
 
     Parameters
     ----------
     stream:
-        Anything supporting ``read(n)`` returning bytes.
+        Binary stream, bytes or iterable of binary chunks. Streams remain
+        open and may return fewer bytes than requested.
     check_crc:
         Validate the trailing Fletcher checksum on every frame.
         Default ``True``.
@@ -53,33 +159,11 @@ def iter_messages(stream: BinaryIO, *, check_crc: bool = True) -> Iterator[dict[
     Yields
     ------
     dict
-        Always contains ``msg_class``, ``msg_id``, ``length``,
-        ``payload_bytes``. Decoded message types add structured fields.
+        Always contains ``msg_class``, ``msg_id``, ``length`` and
+        ``payload_bytes``. Recognized message types add structured fields.
     """
-    while True:
-        # Re-sync on the 2-byte preamble.
-        b = stream.read(1)
-        if not b:
-            return
-        if b[0] != SYNC1:
-            continue
-        b2 = stream.read(1)
-        if not b2 or b2[0] != SYNC2:
-            continue
-        head = stream.read(4)
-        if len(head) < 4:
-            return
-        msg_class, msg_id, length = head[0], head[1], struct.unpack_from("<H", head, 2)[0]
-        payload = stream.read(length)
-        ck = stream.read(2)
-        if len(payload) < length or len(ck) < 2:
-            return
-        if check_crc:
-            ck_a, ck_b = fletcher_checksum(head + payload)
-            if (ck_a, ck_b) != (ck[0], ck[1]):
-                continue
-        out = decode_message(msg_class, msg_id, payload)
-        yield out
+    for frame in UBXDecoder(check_crc=check_crc)._frames(stream):
+        yield decode_message(*frame)
 
 
 def decode_message(msg_class: int, msg_id: int, payload: bytes) -> dict[str, Any]:
@@ -349,6 +433,7 @@ def _decode_nav_dop(p: bytes) -> dict[str, Any]:
 __all__ = [
     "SYNC1",
     "SYNC2",
+    "UBXDecoder",
     "decode_message",
     "fletcher_checksum",
     "iter_messages",

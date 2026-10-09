@@ -120,6 +120,7 @@ from .tides import (
 )
 from .time_transfer import receiver_clock_difference
 from .tro import load_tro
+from .ubx import UBXDecoder
 from .writer import to_rinex_obs
 from .zarr_io import to_zarr
 
@@ -128,6 +129,7 @@ __all__ = [
     "BroadcastEphemeris",
     "GlonassEphemeris",
     "RTCM3Decoder",
+    "UBXDecoder",
     "__version__",
     "aiter_load",
     "aload",
