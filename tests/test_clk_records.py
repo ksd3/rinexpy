@@ -392,3 +392,17 @@ def test_receiver_free_format_padded_name_matches_exact_selector():
     ds = clk.load_receiver_clocks(_product(row), stations="WSRT")
     assert ds.station.item() == "WSRT"
     assert ds.bias.item() == 2e-6
+
+
+def test_station_metadata_unifies_repeated_ids_across_record_widths(monkeypatch):
+    monkeypatch.setattr(clk, "_CLOCK_CHUNK_SIZE", 16)
+    body = _row("WSRT", 0, 1, kind="AR", legacy=True) * 3
+    body += _row("WSRT", 0, 1, kind="CR")
+    body += _row("WSRT00NLD", 0, 1, kind="AR")
+    body += "AR WSRT 2024 04 09 00 00 20.000000 1 1.0\n"
+    body += _row("ABMF", 10, 1, kind="CR", legacy=True)
+    body += _row("ZIMM", 10, 1, kind="DR", legacy=True)
+    body += _row("E03", 5, -0.01)
+    ds = load_clk(_product(body), use="G")
+    assert ds.bias.shape == (0, 0)
+    assert ds.attrs["stations"] == ["ABMF", "WSRT", "WSRT00NLD"]

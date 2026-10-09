@@ -142,7 +142,7 @@ def _clock_numbers(fields: np.ndarray) -> np.ndarray:
 def _fixed_clocks(
     text: str,
     query: _ClockQuery,
-    stations: set[str],
+    stations: set[bytes],
 ) -> _ClockBatch | None:
     """Decode equal-width AS/AR/CR/DR blocks from 2.00 to 3.04 (Table A16)."""
     # The epoch shifts by five columns with the longer station identifier.
@@ -221,7 +221,9 @@ def _fixed_clocks(
     if np.any(field(start + 51)[check_rows] > b" "):
         raise ValueError("shifted CLK bias")
     if names:
-        stations.update(name.decode().split()[0] for name in names if name.strip())
+        # Deduplicate raw identifiers here. Decode and trim each distinct
+        # form only once, after reading the entire product.
+        stations.update(names)
     if not selected.size:
         return None
     bounds = query.bounds
@@ -314,7 +316,7 @@ def _continuation(line: str, n: int) -> list[float]:
 def _loose_clocks(
     text: str,
     query: _ClockQuery,
-    stations: set[str],
+    stations: set[bytes],
 ) -> _ClockBatch | None:
     """Preserve free-format, malformed and mixed-width product handling."""
     bounds = query.bounds
@@ -339,7 +341,7 @@ def _loose_clocks(
                 continue
             fields = line.split(None, 2)
             if len(fields) == 3:
-                stations.add(fields[1])
+                stations.add(fields[1].encode())
             continue
         if query.receiver_types is not None:
             if kind not in query.receiver_types:
@@ -470,7 +472,7 @@ def _clock_grid(batches: list[_ClockBatch], auxiliary: bool) -> xr.Dataset:
 
 
 def _clock_batches(
-    stream: IO[str], query: _ClockQuery, stations: set[str]
+    stream: IO[str], query: _ClockQuery, stations: set[bytes]
 ) -> Iterator[_ClockBatch]:
     for text in _clock_chunks(stream, query.auxiliary):
         try:
@@ -501,12 +503,13 @@ def clktime(fn: FileLike, *, use: SystemSelection = None, tlim: TimeLimit = None
 
 
 def _collect_clocks(fn: FileLike, query: _ClockQuery) -> tuple[dict[str, Any], list[_ClockBatch]]:
-    stations: set[str] = set()
+    stations: set[bytes] = set()
     with opener(fn) as f:
         header = _clock_header(f, references=query.receiver_types is not None)
         batches = list(_clock_batches(f, query, stations))
     if query.receiver_types is None:
-        header["stations"] = sorted(stations)
+        # Legacy and 3.04 rows can contain different padding for one ID.
+        header["stations"] = sorted({name.decode().split()[0] for name in stations if name.strip()})
     if isinstance(fn, (str, Path)):
         header["filename"] = Path(fn).name
     return header, batches
