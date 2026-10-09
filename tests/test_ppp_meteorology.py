@@ -26,13 +26,14 @@ def _grid():
     return {"lat": [40], "lon": [357], "data": data, "layout": "gpt2w"}
 
 
-def _wet_session(zwd):
+def _wet_session(zwd, pressure_hpa=980):
     obs, orbit, clocks, truth = _synth_session(
         n_epochs=180, n_sv=12, sigma_code_m=0, sigma_phase_m=0
     )
     sv = interpolate_sp3(orbit, obs.time).position.values
     _, elevation = azimuth_elevation(truth, sv)
-    zhd = 0.0022768 * 980 / (1 - 0.00266 * np.cos(np.deg2rad(80)) - 0.000028)
+    pressure = np.broadcast_to(pressure_hpa, (len(obs.time),))
+    zhd = 0.0022768 * pressure / (1 - 0.00266 * np.cos(np.deg2rad(80)) - 0.000028)
     change = np.zeros_like(elevation)
     use = elevation > 7.0
     for k in range(len(elevation)):
@@ -40,7 +41,7 @@ def _wet_session(zwd):
         day = 60310 + k / 2880 - 44239 + 1
         angles = elevation[k, use[k]]
         dry, wet = vmf1(0.00123, 0.00059, angles, 40.0, 100.0, day)
-        change[k, use[k]] = dry * zhd + wet * zwd - saastamoinen(angles, 100.0)
+        change[k, use[k]] = dry * zhd[k] + wet * zwd - saastamoinen(angles, 100.0)
     for code, scale in (("C1C", 1), ("C2W", 1), ("L1C", LAMBDA_L1), ("L2W", LAMBDA_L2)):
         obs[code].values[:] += change / scale
         obs[code].values[~use] = np.nan

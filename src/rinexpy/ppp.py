@@ -41,6 +41,7 @@ import numpy as np
 import xarray as xr
 
 from . import _native
+from ._pressure import station_pressure
 from ._signals import SignalPair, phase_arcs, select_signals, signal_values, validated_slip_masks
 from .antex import _pcv_array, receiver_offset_enu
 from .clk import interpolate_clocks
@@ -544,6 +545,8 @@ def ppp_solve(
     apply_tropo: bool = True,
     estimate_zwd: bool = False,
     sigma_zwd_rate_m_per_sqrt_hr: float = 0.01,
+    pressure_hpa: float | xr.Dataset | xr.DataArray | None = None,
+    max_pressure_gap: float | None = None,
     antenna: dict[str, Any] | None = None,
     apply_marker_offset: bool = False,
     gpt2w_grid: dict[str, Any] | None = None,
@@ -668,13 +671,29 @@ def ppp_solve(
         Estimate a time-varying zenith wet delay jointly with the
         station coordinates. Requires ``apply_tropo=True`` and uses
         the Niell dry and wet mapping functions, or VMF1 with a supplied
-        GPT2w grid. The hydrostatic delay uses surface pressure from
-        GPT2w or a standard atmosphere. Height is approximated by the
+        GPT2w grid. The hydrostatic delay uses supplied station pressure,
+        GPT2w or a standard atmosphere, in that order. Height is approximated by the
         ellipsoidal height. Pressure errors can bias the estimated
         wet component.
     sigma_zwd_rate_m_per_sqrt_hr:
         Random walk of the estimated wet delay in metres per square
         root hour. Zero holds a single delay over the session.
+    pressure_hpa:
+        Optional measured pressure at the receiver for ``estimate_zwd=True``.
+        Pass a scalar in hPa, a :func:`rinexpy.load_met` Dataset with
+        ``PR``, or a time-indexed DataArray in hPa or mbar. Dataset
+        identifiers are checked against the receiver when available.
+        Times are GPS calendar readings unless tagged UTC. Values outside
+        (0, 2000] hPa, including failed sensors reporting zero, are treated
+        as missing in a series. Supply station-level pressure. A sea-level
+        pressure must first be reduced to the site. Sensor heights in MET
+        files can be ambiguous and are never applied automatically.
+    max_pressure_gap:
+        Maximum span in seconds for linear pressure interpolation. Defaults
+        to three median reporting intervals. At either end a pressure is
+        held for at most one reporting interval or this limit, whichever
+        is shorter. Use zero for exact samples only. Insufficient coverage
+        raises ValueError to avoid changing the pressure model mid-session.
     antenna:
         Optional ANTEX antenna entry (e.g. from
         :func:`rinexpy.antex.find_antenna`). When supplied, per-SV PCV
@@ -773,7 +792,8 @@ def ppp_solve(
         With ``estimate_zwd=True``, the final result and each trace
         entry include ``zhd_m``, ``zwd_m``, ``ztd_m`` (hydrostatic, wet
         and total zenith delay) and ``zwd_sigma_m`` (formal wet delay
-        standard deviation), all in metres. With a GPT2w grid, both
+        standard deviation), all in metres. If measured pressures are
+        supplied, ``pressure_hpa`` records the value used. With a GPT2w grid, both
         also include ``weighted_mean_temperature_k`` and ``pwv_mm``,
         the precipitable water inferred from the estimated wet delay
         and the modelled atmospheric column temperature. Early epochs
@@ -901,6 +921,13 @@ def ppp_solve(
     times = subset.time.values.astype("datetime64[ns]", copy=False)
     if np.isnat(times).any() or (times[1:] < times[:-1]).any():
         raise ValueError("observation times must be valid and in chronological order")
+    pressures = None
+    if pressure_hpa is not None:
+        if not estimate_zwd:
+            raise ValueError("pressure_hpa requires estimate_zwd=True")
+        pressures = station_pressure(pressure_hpa, obs.attrs, times, max_pressure_gap)
+    elif max_pressure_gap is not None:
+        raise ValueError("max_pressure_gap requires pressure_hpa")
     if max_phase_gap is not None and (max_phase_gap <= 0 or not np.isfinite(max_phase_gap)):
         raise ValueError("max_phase_gap must be positive and finite")
     arcs = phase_arcs(subset, pairs, max_gap_s=max_phase_gap, phases=(l1, l2))
@@ -1110,7 +1137,7 @@ def ppp_solve(
             model_zwd = 0.0
             if gpt2w_grid is not None:
                 w = gpt2w(gpt2w_grid, lat, lon, epoch, altitude_m=alt)
-                pressure = w["pressure_hpa"]
+                pressure = w["pressure_hpa"] if pressures is None else pressures[k]
                 if estimate_zwd:
                     column_temperature = w.get("weighted_mean_temperature_k")
                 elif gpt2w_wet_model == "askne_nordius":
@@ -1127,7 +1154,7 @@ def ppp_solve(
                     model_zwd = 0.002277 * (1255.0 / w["temperature_k"] + 0.05) * w["e_hpa"]
                 m_h, wet_mapping = vmf1(w["a_h"], w["a_w"], elev_deg, lat, alt, doy)
             else:
-                pressure = standard_atmosphere(alt)[1]
+                pressure = standard_atmosphere(alt)[1] if pressures is None else pressures[k]
                 m_h, wet_mapping = niell_mapping(elev_deg, lat, alt, doy)
             cos_2lat = np.cos(2 * np.deg2rad(lat))
             zhd = float(0.0022768 * pressure / (1.0 - 0.00266 * cos_2lat - 0.00028e-3 * alt))
@@ -1236,6 +1263,8 @@ def ppp_solve(
                 "ztd_m": zhd + flt.zwd_m,
                 "zwd_sigma_m": flt.zwd_sigma_m,
             }
+            if pressures is not None:
+                delays["pressure_hpa"] = float(pressures[k])
             if column_temperature is not None:
                 delays["weighted_mean_temperature_k"] = column_temperature
                 delays["pwv_mm"] = float(precipitable_water_vapor(flt.zwd_m, column_temperature))
