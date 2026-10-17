@@ -1,6 +1,7 @@
 #include "decode_clk.hpp"
 
 #include <array>
+#include <cstring>
 #include <limits>
 
 namespace rinexpy_native {
@@ -58,6 +59,37 @@ inline double parse_clock(const std::uint8_t* p) noexcept {
 void decode_clk_fields(const std::uint8_t* first, std::size_t rows,
                        std::size_t stride, double* out) noexcept {
     for (std::size_t i = 0; i < rows; ++i) out[i] = parse_clock(first + i * stride);
+}
+
+bool scan_clk_rows(const std::uint8_t* first, std::size_t rows, std::size_t width,
+                   std::size_t stride, std::size_t start, bool* satellite) noexcept {
+    for (std::size_t i = 0; i < rows; ++i) {
+        const auto* row = first + i * stride;
+        // Every newline must be at the declared boundary. Equal total
+        // lengths alone cannot prove that the rows are aligned.
+        if (row[width - 1] != '\n' || std::memchr(row, '\n', width - 1) ||
+            row[2] != ' ' || row[3] <= ' ' || row[start - 1] != ' ') {
+            return false;
+        }
+        const bool is_sat = row[0] == 'A' && row[1] == 'S';
+        if (is_sat) {
+            if (row[4] <= ' ' || row[5] <= ' ' ||
+                std::memcmp(row + 6, "       ", start - 6)) {
+                return false;
+            }
+        } else if (row[1] != 'R' || (row[0] != 'A' && row[0] != 'C' && row[0] != 'D')) {
+            return false;
+        }
+        // Two blanks, value count, three blanks, E19.12 bias, separator.
+        // Counts above two require the continuation-aware parser.
+        const auto* count = row + start + 26;
+        if (count[0] != ' ' || count[1] != ' ' || (count[2] != '1' && count[2] != '2') ||
+            std::memcmp(count + 3, "   ", 3) || count[25] > ' ') {
+            return false;
+        }
+        satellite[i] = is_sat;
+    }
+    return true;
 }
 
 }  // namespace rinexpy_native

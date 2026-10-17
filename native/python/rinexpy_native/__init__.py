@@ -4,6 +4,7 @@ The compiled extension currently exposes:
 
 - :func:`decode_obs_batch` — fixed-width values with LLI and SSI.
 - :func:`decode_obs_values` — fixed-width values only.
+- :func:`scan_clk_rows` — validate primary clock records and locate satellite rows.
 - :func:`decode_clk_fields` — canonical RINEX E19.12 clock fields.
 - :func:`decode_sp3_fields` — four SP3 position or velocity fields per record.
 - :func:`format_obs_rows` — fixed-width observation output with optional indicators.
@@ -84,6 +85,13 @@ except ImportError:
     pass
 else:
     __all__.append("decode_obs_values")
+
+try:
+    from ._ext import scan_clk_rows as scan_clk_rows
+except ImportError:
+    pass
+else:
+    __all__.append("scan_clk_rows")
 
 try:
     from ._ext import decode_clk_fields as decode_clk_fields

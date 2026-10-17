@@ -105,6 +105,97 @@ def test_clock_products_remain_identical_with_an_older_wheel(monkeypatch, legacy
     body += _row("G01", 20, -0.0, legacy=legacy)
     actual = clk.load_clk(_product(body), include_auxiliary=True)
     monkeypatch.setattr(_native, "decode_clk_fields", None)
+    monkeypatch.setattr(_native, "scan_clk_rows", None)
     fallback = clk.load_clk(_product(body), include_auxiliary=True)
     xr.testing.assert_identical(actual, fallback)
     assert np.signbit(actual.bias.sel(sv="G01").values[-1])
+
+
+needs_scan = pytest.mark.skipif(
+    _native.scan_clk_rows is None, reason="wheel lacks the CLK row validator"
+)
+
+
+@needs_scan
+@pytest.mark.parametrize("legacy", [True, False])
+@pytest.mark.parametrize("short", [True, False])
+def test_native_clock_primary_rows_work_with_padding_and_unaligned_views(legacy, short):
+    text = [
+        _row("G01", 0, -1e-4, legacy=legacy),
+        _row("ABCD", 0, 1e-6, legacy=legacy, kind="AR"),
+        _row("ABCD", 0, 1e-6, legacy=legacy, kind="DR"),
+        _row("ABCD", 0, -1e-6, legacy=legacy, kind="CR"),
+        _row("E02", 5, 1e-4, legacy=legacy),
+    ]
+    if short:
+        text = [line.rstrip() + "\n" for line in text]
+    data = np.frombuffer("".join(text).encode(), "u1").reshape(len(text), -1)
+    stride = data.shape[1] + 3
+    raw = np.ndarray(data.shape, "u1", buffer=bytearray(5 * stride), offset=1, strides=(stride, 1))
+    raw[:] = data
+    raw.setflags(write=False)
+    start = 8 if legacy else 13
+    mask = _native.scan_clk_rows(raw, start)
+    assert mask.dtype == np.bool_
+    np.testing.assert_array_equal(mask, [True, False, False, False, True])
+    assert _native.scan_clk_rows(raw[:0], start).shape == (0,)
+
+
+@needs_scan
+def test_native_clock_primary_rows_validate_width_and_strides():
+    raw = np.frombuffer((_row("G01", 0, 1e-4) * 3).encode(), "u1").reshape(3, -1)
+    for array in [raw[:, :-40], raw[::-1], raw[:, ::-1], np.broadcast_to(raw[0], raw.shape)]:
+        with pytest.raises(ValueError):
+            _native.scan_clk_rows(array, 13)
+    for start in [0, 9, 40, 2**63]:
+        with pytest.raises((ValueError, TypeError)):
+            _native.scan_clk_rows(raw, start)
+    for array in [raw.astype("i4"), raw.ravel()]:
+        with pytest.raises(TypeError):
+            _native.scan_clk_rows(array, 13)
+
+
+@needs_scan
+def test_native_clock_primary_rows_reject_misalignment_and_shifted_fields():
+    raw = np.frombuffer((_row("G01", 0, 1e-4) * 3).encode(), "u1").reshape(3, -1)
+    for offset, byte in {
+        0: "X",
+        1: "X",
+        2: "!",
+        3: " ",
+        4: " ",
+        5: " ",
+        6: "A",
+        12: "A",
+        39: "1",
+        40: "1",
+        41: "3",
+        44: "1",
+        64: "1",
+        72: "\n",
+        -1: " ",
+    }.items():
+        bad = raw.copy()
+        bad[1, offset] = ord(byte)
+        with pytest.raises(ValueError, match="irregular CLK"):
+            _native.scan_clk_rows(bad, 13)
+
+
+def test_clock_row_validator_fallback_ignores_unrelated_bad_records(monkeypatch):
+    body = _row("G03", 0, 1e-4) + _row("ABMF", 5, 4e-8, kind="AR")
+    body += _row("BRUX", 5, 3e-7, kind="DR")
+    body += _row("G12", 5, -2e-4)
+    expected = clk.load_clk(_product(body), use="G")
+    assert expected.attrs["stations"] == ["ABMF"]
+    stations = clk.load_receiver_clocks(_product(body))
+    assert stations.attrs["stations"] == ["ABMF", "BRUX"]
+    calls = []
+
+    def decline(raw, start):
+        calls.append((raw.shape, start))
+        raise ValueError("irregular CLK rows")
+
+    monkeypatch.setattr(_native, "scan_clk_rows", decline)
+    xr.testing.assert_identical(expected, clk.load_clk(_product(body), use="G"))
+    xr.testing.assert_identical(stations, clk.load_receiver_clocks(_product(body)))
+    assert calls == [((4, 96), 13)] * 2

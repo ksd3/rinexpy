@@ -173,7 +173,15 @@ def _fixed_clocks(
     def field(pos: int, size: int = 1) -> np.ndarray:
         return np.ndarray(n, f"S{size}", buffer=raw, offset=pos, strides=(width,))
 
-    if (
+    validated = None
+    if _native.scan_clk_rows is not None:
+        try:
+            validated = _native.scan_clk_rows(np.frombuffer(raw, "u1").reshape(n, width), start)
+        except ValueError:
+            # A station query may legitimately ignore an irregular AS
+            # record. Keep the same selective validation on older wheels.
+            pass
+    if validated is None and (
         not np.all(field(width - 1) == b"\n")
         or np.count_nonzero(np.frombuffer(raw, "u1") == 10) != n
     ):
@@ -182,20 +190,24 @@ def _fixed_clocks(
     check_rows: slice | np.ndarray = slice(None)
     names: list[bytes] = []
     if query.receiver_types is None:
-        kinds = field(0, 3)
-        sat = kinds == b"AS "
-        if not np.all(sat | (kinds == b"AR ") | (kinds == b"CR ")):
-            raise ValueError("unsupported fixed CLK record")
-        if (
-            not np.all(field(start - 1) == b" ")
-            or not np.all(field(6, start - 6)[sat] == b" " * (start - 6))
-            or not np.all(~sat | ((field(3) > b" ") & (field(4) > b" ") & (field(5) > b" ")))
-        ):
-            raise ValueError("nonstandard CLK satellite columns")
-        # The satellite product describes receiver labels across the
+        if validated is None:
+            kinds = field(0, 3)
+            sat = kinds == b"AS "
+            if not np.all(sat | (kinds == b"AR ") | (kinds == b"CR ") | (kinds == b"DR ")):
+                raise ValueError("unsupported fixed CLK record")
+            if (
+                not np.all(field(start - 1) == b" ")
+                or not np.all(field(6, start - 6)[sat] == b" " * (start - 6))
+                or not np.all(~sat | ((field(3) > b" ") & (field(4) > b" ") & (field(5) > b" ")))
+            ):
+                raise ValueError("nonstandard CLK satellite columns")
+        else:
+            sat = validated
+        # The satellite product describes AR and CR labels across the
         # entire file, even under time and constellation filters.
         if not query.time_only and not sat.all():
-            names = field(3, start - 3)[~sat].tolist()
+            sites = np.flatnonzero(~sat)
+            names = field(3, start - 3)[sites[field(0)[sites] != b"D"]].tolist()
         if query.systems is not None:
             sat &= np.isin(field(3), [s.encode() for s in query.systems])
         selected = np.flatnonzero(sat)
@@ -204,14 +216,13 @@ def _fixed_clocks(
         # thousands to one. Compare only possible AR, CR and DR rows.
         if not query.receiver_types:
             return None
-        selected = np.flatnonzero(field(1) == b"R")
+        selected = np.flatnonzero(field(1) == b"R" if validated is None else ~validated)
         if not selected.size:
             return None
-        kinds = field(0, 2)[selected]
-        selected = selected[np.isin(kinds, [s.encode() for s in query.receiver_types])]
-        if not selected.size:
-            return None
-        if (
+        if validated is None or len(query.receiver_types) != 3:
+            kinds = field(0, 2)[selected]
+            selected = selected[np.isin(kinds, [s.encode() for s in query.receiver_types])]
+        if validated is None and (
             np.any(field(2)[selected] != b" ")
             or np.any(field(3)[selected] <= b" ")
             or np.any(field(start - 1)[selected] != b" ")
@@ -230,11 +241,12 @@ def _fixed_clocks(
         check_rows = selected
     # On station queries validate only the remaining primary rows.
     # A selected continuation or a shifted field takes the tolerant path.
-    counts_field = count[check_rows]
-    if not np.all((counts_field == b"  1   ") | (counts_field == b"  2   ")):
-        raise ValueError("shifted CLK fields or continuation record")
-    if np.any(field(start + 51)[check_rows] > b" "):
-        raise ValueError("shifted CLK bias")
+    if validated is None:
+        counts_field = count[check_rows]
+        if not np.all((counts_field == b"  1   ") | (counts_field == b"  2   ")):
+            raise ValueError("shifted CLK fields or continuation record")
+        if np.any(field(start + 51)[check_rows] > b" "):
+            raise ValueError("shifted CLK bias")
     if names:
         # Deduplicate raw identifiers here. Decode and trim each distinct
         # form only once, after reading the entire product.

@@ -35,6 +35,11 @@ except ImportError:  # pragma: no cover
     _decode_obs_values = None
 
 try:
+    from rinexpy_native import scan_clk_rows as scan_clk_rows
+except ImportError:
+    scan_clk_rows = None
+
+try:
     from rinexpy_native import decode_clk_fields as decode_clk_fields
 except ImportError:
     decode_clk_fields = None

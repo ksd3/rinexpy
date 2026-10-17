@@ -71,6 +71,33 @@ std::size_t field_stride(const ByteRows& fields, std::size_t width, std::size_t 
     return n > 1 ? static_cast<std::size_t>(stride) : width;
 }
 
+nb::ndarray<nb::numpy, bool, nb::ndim<1>, nb::device::cpu>
+scan_clk_rows_py(ByteRows rows, std::size_t start) {
+    const auto n = rows.shape(0);
+    const auto width = rows.shape(1);
+    if ((start != 8 && start != 13) || width < start + 52 ||
+        width > static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max())) {
+        throw std::invalid_argument("invalid CLK row width or epoch column");
+    }
+    const auto stride = field_stride(rows, width, 1);
+    std::unique_ptr<bool[]> satellite(new bool[n ? n : 1]);
+    bool valid;
+    {
+        nb::gil_scoped_release release;
+        valid = rinexpy_native::scan_clk_rows(
+            rows.data(), n, width, stride, start, satellite.get());
+    }
+    if (!valid) {
+        throw std::invalid_argument("irregular CLK rows");
+    }
+    nb::capsule owner(satellite.get(), [](void* p) noexcept {
+        delete[] static_cast<bool*>(p);
+    });
+    const std::size_t shape[1] = {n};
+    return nb::ndarray<nb::numpy, bool, nb::ndim<1>, nb::device::cpu>(
+        satellite.release(), 1, shape, owner);
+}
+
 nb::ndarray<nb::numpy, double, nb::ndim<1>, nb::device::cpu>
 decode_clk_fields_py(ByteRows fields) {
     const auto n = fields.shape(0);
@@ -1035,6 +1062,14 @@ NB_MODULE(_ext, m) {
         nb::arg("n_lines"),
         nb::arg("n_obs"),
         "Decode fixed-width observation values into a (N, n_obs) float64 array.");
+
+    m.def(
+        "scan_clk_rows",
+        &scan_clk_rows_py,
+        nb::arg("rows").noconvert(),
+        nb::arg("start"),
+        "Validate fixed CLK rows and return a boolean AS mask. Each uint8 row must "
+        "include its newline. The zero-based epoch column is 8 or 13.");
 
     m.def(
         "decode_clk_fields",
