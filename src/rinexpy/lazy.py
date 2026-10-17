@@ -236,6 +236,7 @@ def load_lazy(
     strict:
         Raise on unreadable files or conflicting station identifiers. By
         default indexing errors are logged and those inputs are skipped.
+        Incompatible clock, bias or antenna correction states always raise.
         Changes or read errors at compute time always raise.
 
     Returns
@@ -303,7 +304,11 @@ def load_lazy(
         sorted({sv for src in sources for sv in src.coordinates.sv.values.tolist()})
     )
     parts = [_deferred(src, satellites, options, chunks) for src in sources]
-    return _combine_products(parts, dim="time", strict=strict)
+    # Deferred parts are already padded to the global satellite axis.
+    # Retain the original labels to check each file's applied corrections.
+    return _combine_products(
+        parts, dim="time", strict=strict, source_svs=[src.coordinates.sv.values for src in sources]
+    )
 
 
 __all__ = ["load_lazy"]

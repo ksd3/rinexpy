@@ -14,12 +14,12 @@ import math
 from collections.abc import Iterable
 from datetime import timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 import xarray as xr
 
-from ._obs import storage_factors
+from ._obs import _APPLIED_FIELDS, applied_corrections, storage_factors
 from ._types import MeasSelection, SystemSelection, TimeLimit
 from .api import load
 from .headers import rinexheader, rinexinfo
@@ -190,7 +190,10 @@ def concat_files(
     Raises
     ------
     ValueError
-        If no file was successfully parsed.
+        If no file was successfully parsed, or if a time join would mix
+        receiver clock states or incompatible bias or antenna corrections
+        for the same observed constellation. Split the time series at a
+        correction change, even when using ``strict=False``.
     """
     parts: list[xr.Dataset] = []
     if product is not None:
@@ -255,7 +258,90 @@ def _merge_signals(combined: xr.Dataset, parts: list[xr.Dataset]) -> None:
             )
 
 
-def _combine_products(parts: list[xr.Dataset], *, dim: str, strict: bool) -> xr.Dataset:
+class _ObservationSource(NamedTuple):
+    name: str
+    attrs: dict[str, Any]
+    satellites: frozenset[str] | None
+
+
+def _observation_sources(
+    parts: list[xr.Dataset], source_svs: list[np.ndarray] | None, retained: np.ndarray | None
+) -> list[_ObservationSource]:
+    """Include only files with at least one retained epoch, before SV alignment."""
+    sources = []
+    end = 0
+    for i, part in enumerate(parts):
+        start = end
+        end += part.sizes["time"]
+        if end == start or (retained is not None and not retained[start:end].any()):
+            continue
+        name = part.attrs.get("filename", f"input {i + 1}")
+        satellites = None
+        if source_svs is not None or "sv" in part:
+            labels = source_svs[i] if source_svs is not None else part.sv.values
+            satellites = frozenset(labels.astype(str, copy=False).ravel().tolist())
+        sources.append(_ObservationSource(name, part.attrs, satellites))
+    return sources
+
+
+def _merge_corrections(combined: xr.Dataset, sources: list[_ObservationSource]) -> None:
+    """A static OBS header must describe each contributing station day."""
+    if not sources:
+        return
+    # In OBS2 through OBS4 an omitted RCV CLOCK OFFS APPL defaults to 0.
+    clock = "receiver_clock_offset_applied"
+    combined.attrs.pop(clock, None)
+    first = sources[0]
+    flag = first.attrs.get(clock, 0)
+    for source in sources:
+        value = source.attrs.get(clock, 0)
+        if value not in (0, 1):
+            raise ValueError(f"invalid RCV CLOCK OFFS APPL in {source.name}: {value}")
+        if flag != value:
+            raise ValueError(
+                f"conflicting RCV CLOCK OFFS APPL in {first.name} ({flag}) and "
+                f"{source.name} ({value}). Split the series at the change."
+            )
+        if clock in source.attrs:
+            combined.attrs[clock] = int(value)
+
+    for label, key in _APPLIED_FIELDS.items():
+        combined.attrs.pop(key, None)
+        if not any(key in source.attrs for source in sources):
+            continue
+        per_file = [applied_corrections(s.attrs.get(key, ""), label) for s in sources]
+        if all(rows == per_file[0] for rows in per_file):
+            # Identical input headers can be preserved in full.
+            if per_file[0]:
+                combined.attrs[key] = "\n".join(per_file[0])
+            continue
+        # An absent correction is meaningful only where the constellation
+        # was observed. Unrelated constellations can carry separate records.
+        # For external archives without labels, check every candidate.
+        possible = {row[0] for rows in per_file for row in rows}
+        seen: dict[str, tuple[frozenset[str], str]] = {}
+        records: dict[str, None] = {}
+        for source, parsed in zip(sources, per_file):
+            svs = source.satellites
+            systems = possible if svs is None else {sv[:1] for sv in svs}
+            for system in sorted(systems):
+                current = frozenset(row for row in parsed if row[0] == system)
+                prior, origin = seen.setdefault(system, (current, source.name))
+                if prior != current:
+                    raise ValueError(
+                        f"conflicting {label} for {system} in {origin} and {source.name}. "
+                        "Split the series at the change."
+                    )
+            for row in parsed:
+                if row[0] in systems:
+                    records[row] = None
+        if records:
+            combined.attrs[key] = "\n".join(records)
+
+
+def _combine_products(
+    parts: list[xr.Dataset], *, dim: str, strict: bool, source_svs: list[np.ndarray] | None = None
+) -> xr.Dataset:
     """Join eager or deferred products with identical metadata and duplicate rules."""
     if not parts:
         raise ValueError("no parseable files to concatenate")
@@ -292,6 +378,8 @@ def _combine_products(parts: list[xr.Dataset], *, dim: str, strict: bool) -> xr.
         data_vars="all",
         compat="equals",
     )
+    obs = dim == "time" and len(parts) > 1 and combined.attrs.get("rinextype") == "obs"
+    retained = None
     if dim in combined.coords:
         values = combined[dim].values
         if not np.all(values[1:] > values[:-1]):
@@ -304,10 +392,15 @@ def _combine_products(parts: list[xr.Dataset], *, dim: str, strict: bool) -> xr.
             else:
                 _, idx = np.unique(values, return_index=True)
             combined = combined.isel({dim: idx})
+            if obs and idx.size < values.size:
+                retained = np.zeros(values.size, dtype=bool)
+                retained[idx] = True
     if dim == "time" and "receiver_clock_offset" in combined.coords:
         combined.attrs["time_offset"] = combined.receiver_clock_offset.values.tolist()
-    if dim == "time" and len(parts) > 1 and combined.attrs.get("rinextype") == "obs":
+    if obs:
         _merge_signals(combined, parts)
+        sources = _observation_sources(parts, source_svs, retained)
+        _merge_corrections(combined, sources)
     return combined
 
 
