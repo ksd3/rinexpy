@@ -95,3 +95,31 @@ def test_optional_ubx_checksum_matches_portable_at_rollover(monkeypatch):
     assert UBXDecoder()._checksum is kernel
     monkeypatch.setenv("RINEXPY_USE_NATIVE", "0")
     assert UBXDecoder()._checksum is fletcher_checksum
+
+
+def test_rawx_keeps_reported_values_and_marks_invalid_uncertainty():
+    import math
+    import struct
+
+    from rinexpy.ubx import decode_message
+
+    header = struct.pack("<dHbBBB2x", 12.25, 2386, 18, 1, 3, 1)
+    row = struct.pack(
+        "<ddfBBBBHBBBBBB", 24e6, 110e6, -2500, 0, 25, 0, 0, 100, 40, 1, 0xAF, 0, 15, 0
+    )
+    data = decode_message(2, 21, header + row)
+    assert data["version"] == 1 and data["clock_reset"] and data["leap_seconds_valid"]
+    link = data["measurements"][0]
+    assert link["pr_valid"] and not link["cp_valid"]
+    assert link["trk_status"] == 15 and link["carrier_phase_cycles"] == 110e6
+    assert link["half_cycle_valid"] and link["half_cycle_subtracted"]
+    assert math.isnan(link["cp_stdev_cycles"])
+
+
+@pytest.mark.parametrize("cls, code, size, index", [(1, 53, 8, 5), (2, 19, 8, 4), (2, 21, 16, 11)])
+def test_truncated_repeating_fields_do_not_pass_as_complete_messages(cls, code, size, index):
+    from rinexpy.ubx import decode_message
+
+    payload = bytearray(size)
+    payload[index] = 1
+    assert decode_message(cls, code, bytes(payload))["truncated"]

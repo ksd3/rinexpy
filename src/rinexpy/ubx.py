@@ -286,6 +286,7 @@ def _decode_nav_sat(p: bytes) -> dict[str, Any]:
         "version": version,
         "n_sat": n_sat,
         "satellites": sats,
+        **({"truncated": True} if len(sats) != n_sat else {}),
     }
 
 
@@ -293,7 +294,7 @@ def _decode_rxm_rawx(p: bytes) -> dict[str, Any]:
     """RXM-RAWX: header (16 bytes) + 32 bytes per measurement."""
     if len(p) < 16:
         return {"truncated": True}
-    rcv_tow, week, leap_s, n_meas, rec_stat = struct.unpack_from("<dHbBB", p)
+    rcv_tow, week, leap_s, n_meas, rec_stat, version = struct.unpack_from("<dHbBBB", p)
     meas: list[dict[str, Any]] = []
     bit = 16
     for _ in range(n_meas):
@@ -315,9 +316,15 @@ def _decode_rxm_rawx(p: bytes) -> dict[str, Any]:
                 "lock_time_ms": lock_ms,
                 "cno_dbhz": cno,
                 "pr_stdev_m": 0.01 * (2 ** (pr_stdev & 0x0F)),
-                "cp_stdev_cycles": 0.004 * (cp_stdev & 0x0F),
+                "cp_stdev_cycles": (
+                    float("nan") if cp_stdev & 15 == 15 else 0.004 * (cp_stdev & 15)
+                ),
                 "doppler_stdev_hz": 0.002 * (2 ** (do_stdev & 0x0F)),
                 "trk_status": trk_stat,
+                "pr_valid": bool(trk_stat & 1),
+                "cp_valid": bool(trk_stat & 2) and cp_stdev & 15 != 15,
+                "half_cycle_valid": bool(trk_stat & 4),
+                "half_cycle_subtracted": bool(trk_stat & 8),
             }
         )
         bit += 32
@@ -327,7 +334,11 @@ def _decode_rxm_rawx(p: bytes) -> dict[str, Any]:
         "leap_seconds": leap_s,
         "n_meas": n_meas,
         "rec_status": rec_stat,
+        "version": version,
+        "leap_seconds_valid": bool(rec_stat & 1),
+        "clock_reset": bool(rec_stat & 2),
         "measurements": meas,
+        **({"truncated": True} if len(meas) != n_meas else {}),
     }
 
 
@@ -354,6 +365,7 @@ def _decode_rxm_sfrbx(p: bytes) -> dict[str, Any]:
         "channel": chn,
         "version": version,
         "subframe_words": words,
+        **({"truncated": True} if len(words) != n_words else {}),
     }
 
 
