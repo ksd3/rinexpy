@@ -61,3 +61,17 @@ def test_maximum_frame_and_noise_bound():
     assert decoder.feed(frame[-1:])[0]["length"] == 65535
     with pytest.raises(TypeError, match="bytes"):
         decoder.feed("not binary")
+
+
+@pytest.mark.parametrize("size", [0, 1, 7, 63, 64, 128, 255, 256, 319, 320, 1352, 65539, 65540])
+def test_fletcher_matches_modular_prefix_sum(size):
+    import random
+
+    from rinexpy.ubx import fletcher_checksum
+
+    raw = random.Random(size).randbytes(size)
+    a = b = 0
+    for value in raw:
+        a = (a + value) % 256
+        b = (a + b) % 256
+    assert fletcher_checksum(raw) == (a, b)

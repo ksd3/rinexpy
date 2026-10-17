@@ -253,6 +253,7 @@
 89. **Skip irrelevant receivers before parsing clock fields.** A clock comparison may use two stations from a network of hundreds. Filtering exact receiver names early reduced a pair read from 162 to 113 ms and an 80-station request from 332 to 186 ms on a plain five-second CODE day. Forty selections from five products matched the previous results.
 90. **Deduplicate clock station IDs before converting text.** A station can appear thousands of times in the receiver records of a satellite product. Converting each distinct padded label once reduced a 30-second CODE day from 76.84 to 66.68 ms and the five-second file from 350.48 to 337.54 ms, preserving labels across field widths.
 91. **Accelerate clock bias and uncertainty conversion.** The native extension handles the regular E19.12 layout and retries uncommon fields individually in the portable parser. Tests included 23,040 randomized fields with signed zeros. Five-run median read time for a CODE five-second day fell from 339 to 229 ms plain and from 375 to 266 ms in gzip. All six columns took 273 ms plain, down from 380 ms.
+92. **Check long UBX frames with a weighted byte sum.** Each byte contributes to every remaining Fletcher prefix. Modulo-256 vector multiplication computes that sum directly, while tiny frames use a scalar loop. With the buffered parser, reading all messages in a 14.36 MB [F9P road log](https://rtkexplorer.com/downloads/gps-data/) fell from 532 to 200 ms. A 14.07 MB field log fell from 608 to 328 ms. Message and observation totals agreed.
 
 ## Correctness and interoperability
 

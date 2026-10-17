@@ -22,21 +22,36 @@ from __future__ import annotations
 
 import struct
 from collections.abc import Iterable, Iterator
+from functools import cache
 from typing import Any, BinaryIO
+
+import numpy as np
 
 #: UBX sync bytes.
 SYNC1 = 0xB5
 SYNC2 = 0x62
 
 
+@cache
+def _weights() -> np.ndarray:
+    """Descending coefficients modulo 256 for a maximum UBX frame."""
+    return np.arange(65535 + 4, 0, -1, dtype=np.uint32).astype(np.uint8)
+
+
 def fletcher_checksum(data: bytes) -> tuple[int, int]:
     """Compute UBX's 8-bit Fletcher (CK_A, CK_B) checksum over ``data``."""
-    a = 0
-    b = 0
+    n = len(data)
+    if 64 <= n <= 65539:
+        # The second checksum sums every prefix. Each byte appears
+        # exactly n - i times. uint8 dot products wrap modulo 256.
+        values = np.frombuffer(data, np.uint8)
+        a = sum(data) if n < 320 else int(values.sum())
+        return a & 255, int(values.dot(_weights()[-n:]))
+    a = b = 0
     for byte in data:
-        a = (a + byte) & 0xFF
-        b = (b + a) & 0xFF
-    return a, b
+        a += byte
+        b += a
+    return a & 255, b & 255
 
 
 _Source = BinaryIO | Iterable[bytes] | bytes
