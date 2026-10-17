@@ -64,6 +64,28 @@ def test_product_blocks_align_reordered_satellites_and_do_not_mutate(monkeypatch
     assert actual["trace"] == expected["trace"]
 
 
+@pytest.mark.parametrize("relativity", [False, True])
+def test_signal_blocks_match_epoch_updates_with_code_and_phase_outages(monkeypatch, relativity):
+    from rinexpy import ppp
+    from rinexpy.ssr import SSRCorrections
+
+    obs, sp3, clk, _ = _synth_session(n_epochs=25)
+    obs["C1C"].values[[7, 10], :] = np.nan  # phase-only updates
+    obs["L2W"].values[5:12, 1] = np.nan  # loss across two block boundaries
+    obs["L1C"].values[18, :] = 0
+    original = obs.copy(deep=True)
+    options = {"apply_light_time": True, "apply_relativity": relativity}
+    # An empty corrections provider preserves the products, while still
+    # requiring the per-epoch calculation of code bias and flight time.
+    control = ppp_solve(obs, sp3, clk, ssr=SSRCorrections(), **options)
+    monkeypatch.setattr(ppp, "_PRODUCT_BLOCK", 3)
+    actual = ppp_solve(obs, sp3, clk, **options)
+    assert actual["n_epochs"] == 25
+    assert actual["trace"] == control["trace"]
+    np.testing.assert_array_equal(actual["filter"].P, control["filter"].P)
+    assert obs.identical(original)
+
+
 def test_ppp_clock_gap_and_epoch_cap():
     obs, sp3, clk, _ = _synth_session(n_epochs=10)
     clk = clk.sel(time=[obs.time.values[0], obs.time.values[7]])

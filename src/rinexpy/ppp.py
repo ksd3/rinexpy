@@ -125,8 +125,11 @@ def _iono_free_code(p1: np.ndarray, p2: np.ndarray) -> np.ndarray:
     return _ALPHA_IF * p1 - _BETA_IF * p2
 
 
-def _iono_free_phase(phi1_m: np.ndarray, phi2_m: np.ndarray) -> np.ndarray:
-    return _ALPHA_IF * phi1_m - _BETA_IF * phi2_m
+def _combine_bands(first: np.ndarray, second: np.ndarray) -> np.ndarray:
+    """Consume private range matrices and pack contiguous ionosphere-free epochs."""
+    first *= _ALPHA_IF
+    second *= _BETA_IF
+    return np.subtract(first, second, order="C")
 
 
 def _combined_receiver_pcv(antenna: dict[str, Any]) -> dict[str, Any] | None:
@@ -259,6 +262,22 @@ def _transmit_positions(
     return corrected, relativity
 
 
+def _measured_delay(
+    ranges: np.ndarray,
+    clocks: np.ndarray,
+    positions: np.ndarray,
+    velocities: np.ndarray,
+    relativity: bool,
+) -> np.ndarray:
+    """Estimate time from transmission to the receiver's biased observation tag."""
+    # Code links OBS time to satellite time. Apply the satellite clock
+    # sign before estimating the receiver bias.
+    delay = ranges / _C + clocks
+    if relativity:
+        delay -= (2 / _C**2) * np.einsum("...j,...j->...", positions, velocities)
+    return delay
+
+
 def _aligned_products(
     sp3: xr.Dataset,
     clk: xr.Dataset | None,
@@ -272,7 +291,7 @@ def _aligned_products(
     receiver: StaticPPPFilter | StaticPPPFilterZTD,
     light_time: bool,
     relativity: bool,
-    codes: tuple[np.ndarray, np.ndarray] | None = None,
+    ranges: np.ndarray | None = None,
 ) -> Iterator[tuple[int, datetime, np.ndarray, np.ndarray]]:
     """Align product columns once, then interpolate in bounded time blocks."""
     t = sp3["time"].values
@@ -314,8 +333,15 @@ def _aligned_products(
             velocity *= 500 / step_ms
             acceleration = (1000 / step_ms) ** 2 * ((full - half) - (half - pos))
 
-        for i, k in enumerate(indices):
-            epoch = _as_datetime(epochs[i])
+        # SSR may change the clocks and orbits on each step. Otherwise
+        # the initial flight time estimate is independent of the filter
+        # state and can be computed for this entire interpolation block.
+        delays = None
+        if light_time and ranges is not None and ssr is None:
+            delays = _measured_delay(ranges[indices], clocks, pos, velocity, relativity)
+        dates = epochs.astype("datetime64[us]").tolist()
+        for i, k in enumerate(indices.tolist()):
+            epoch = dates[i]
             if ssr is not None:
                 sow = _epoch_seconds_of_week(epoch)
                 for j, sv in enumerate(labels):
@@ -326,13 +352,11 @@ def _aligned_products(
                     pos[i, j] -= ssr.orbit_correction_ecef(sv, pos[i, j], velocity[i, j], sow)
             coordinates = pos[i]
             if light_time:
-                delay = None
-                if codes is not None:
-                    # Code links OBS time to satellite time. Apply the
-                    # satellite clock sign before estimating receiver bias.
-                    delay = _iono_free_code(codes[0][k], codes[1][k]) / _C + clocks[i]
-                    if relativity:
-                        delay -= (2 / _C**2) * np.einsum("ij,ij->i", coordinates, velocity[i])
+                delay = None if delays is None else delays[i]
+                if ssr is not None and ranges is not None:
+                    delay = _measured_delay(
+                        ranges[k], clocks[i], coordinates, velocity[i], relativity
+                    )
                 coordinates, rel = _transmit_positions(
                     np.asarray(receiver.position),
                     coordinates,
@@ -345,7 +369,7 @@ def _aligned_products(
                     clocks[i] += rel
             elif relativity:
                 clocks[i] -= (2 / _C**2) * np.einsum("ij,ij->i", coordinates, velocity[i])
-            yield int(k), epoch, coordinates, clocks[i]
+            yield k, epoch, coordinates, clocks[i]
 
 
 def _mapping_days(times: np.ndarray, *, vienna: bool) -> np.ndarray:
@@ -986,6 +1010,21 @@ def ppp_solve(
         if not plausible or not np.array_equal(prior, start):
             source = "code"
         flt.x[:3] = start
+
+    # Convert phase cycles to metres before applying the IF coefficients.
+    # signal_values returns private arrays. Consume them once and retain
+    # per-band code only when SSR can change the bias during the session.
+    l1 *= LAMBDA_L1
+    l2 *= LAMBDA_L2
+    l1[~arcs.valid] = np.nan
+    phases = _combine_bands(l1, l2)
+    del l1, l2
+    ranges: np.ndarray | None
+    if ssr is None:
+        ranges = _combine_bands(c1, c2)
+        del c1, c2
+    else:
+        ranges = _iono_free_code(c1, c2) if apply_light_time else None
     anchor = flt.position
     offset_enu = None
     if apply_marker_offset:
@@ -1051,16 +1090,8 @@ def ppp_solve(
         receiver=flt,
         light_time=apply_light_time,
         relativity=apply_relativity,
-        codes=(c1, c2),
+        ranges=ranges,
     ):
-        # Per-band raw observations (m).
-        pr1 = c1[k]
-        pr2 = c2[k]
-        ph1_m = np.multiply(l1[k], LAMBDA_L1, dtype=float)
-        ph2_m = np.multiply(l2[k], LAMBDA_L2, dtype=float)
-
-        ph1_m[~arcs.valid[k]] = np.nan
-
         # Keep a stationary state. The same range is obtained by moving
         # every satellite by minus the tidal offset of the receiver.
         position = flt.position
@@ -1089,13 +1120,15 @@ def ppp_solve(
         # band's pseudorange (RTCM 1059-style; sign convention is
         # pr_precise = pr_raw + bias, so subtracting cancels it back).
         if ssr is not None:
+            pr1, pr2 = c1[k], c2[k]
             for j, sv, code1_name, code2_name in bias_keys:
                 pr1[j] -= ssr.code_bias_m(sv, code1_name)
                 pr2[j] -= ssr.code_bias_m(sv, code2_name)
-
-        # Iono-free code (m) and phase (m).
-        pr_if = _iono_free_code(pr1, pr2)
-        ph_if = _iono_free_phase(ph1_m, ph2_m)
+            pr_if = _iono_free_code(pr1, pr2)
+        else:
+            assert ranges is not None
+            pr_if = ranges[k]
+        ph_if = phases[k]
 
         if sat_pcv.size:
             pr_if -= sat_pcv
@@ -1313,13 +1346,6 @@ def ppp_solve(
         "obs_codes_by_sv": choices,
         "filter": flt,
     }
-
-
-def _as_datetime(t) -> datetime:
-    """Coerce a numpy datetime64 / datetime / xarray scalar to datetime."""
-    if isinstance(t, datetime):
-        return t
-    return np.datetime64(t, "us").astype(object)
 
 
 def _epoch_seconds_of_week(epoch: datetime) -> float:
