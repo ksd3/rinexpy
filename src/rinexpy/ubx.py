@@ -27,6 +27,8 @@ from typing import Any, BinaryIO
 
 import numpy as np
 
+from . import _native
+
 #: UBX sync bytes.
 SYNC1 = 0xB5
 SYNC2 = 0x62
@@ -80,6 +82,11 @@ class UBXDecoder:
 
     def __init__(self, *, check_crc: bool = True) -> None:
         self.check_crc = check_crc
+        self._checksum = (
+            _native.ubx_checksum
+            if _native.ubx_checksum is not None and _native.is_enabled()
+            else fletcher_checksum
+        )
         self.checksum_errors = 0
         self.truncated_frames = 0
         self._pending = b""
@@ -122,7 +129,7 @@ class UBXDecoder:
                 start = pos + 2
                 continue
             if self.check_crc:
-                a, b = fletcher_checksum(buf[pos + 2 : end - 2])
+                a, b = self._checksum(buf[pos + 2 : end - 2])
                 if a != buf[end - 2] or b != buf[end - 1]:
                     self.checksum_errors += 1
                     start = pos + 2

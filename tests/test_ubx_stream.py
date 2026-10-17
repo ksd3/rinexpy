@@ -75,3 +75,23 @@ def test_fletcher_matches_modular_prefix_sum(size):
         a = (a + value) % 256
         b = (a + b) % 256
     assert fletcher_checksum(raw) == (a, b)
+
+
+def test_optional_ubx_checksum_matches_portable_at_rollover(monkeypatch):
+    import random
+
+    from rinexpy import _native
+    from rinexpy.ubx import fletcher_checksum
+
+    kernel = _native.ubx_checksum
+    if kernel is None:
+        pytest.skip("requires updated native wheel")
+    rng = random.Random(1137)
+    for n in [0, 2, 64, 65535, 65539, *[rng.randint(1, 4096) for _ in range(300)]]:
+        data = rng.randbytes(n)
+        assert kernel(data) == fletcher_checksum(data)
+    assert kernel(b"\xff" * 65539) == fletcher_checksum(b"\xff" * 65539)
+    monkeypatch.setenv("RINEXPY_USE_NATIVE", "1")
+    assert UBXDecoder()._checksum is kernel
+    monkeypatch.setenv("RINEXPY_USE_NATIVE", "0")
+    assert UBXDecoder()._checksum is fletcher_checksum

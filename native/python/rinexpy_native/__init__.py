@@ -198,3 +198,10 @@ except ImportError:
     pass
 else:
     __all__.append("apply_ssr_clock_bias")
+
+try:
+    from ._ext import ubx_checksum as ubx_checksum
+except ImportError:
+    pass
+else:
+    __all__.append("ubx_checksum")

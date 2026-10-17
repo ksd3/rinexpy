@@ -196,6 +196,19 @@ std::string format_obs_rows_py(
     return rinexpy_native::format_obs_rows(values.data(), indicators, rows * cols);
 }
 
+// Accumulating unsigned words preserves the low eight bits, even for a
+// maximum-density payload where the unbounded prefix sum exceeds 32 bits.
+nb::tuple ubx_checksum_py(nb::bytes data) {
+    const auto* ptr = reinterpret_cast<const std::uint8_t*>(data.c_str());
+    const auto size = data.size();
+    std::uint32_t a = 0, b = 0;
+    for (std::size_t i = 0; i < size; ++i) {
+        a += ptr[i];
+        b += a;
+    }
+    return nb::make_tuple(a & 255u, b & 255u);
+}
+
 // CRC-24Q wrapper: accepts a Python `bytes` and returns the 24-bit
 // checksum as a Python int. Matches rinexpy.rtcm3.crc24q.
 std::uint32_t crc24q_py(nb::bytes data) {
@@ -1048,6 +1061,12 @@ NB_MODULE(_ext, m) {
         nb::arg("values").noconvert(),
         nb::arg("flags").noconvert().none() = nb::none(),
         "Pack a float64 (row, signal) block as F14.3 with optional ASCII indicator pairs.");
+
+    m.def(
+        "ubx_checksum",
+        &ubx_checksum_py,
+        nb::arg("data"),
+        "UBX Fletcher checksum of the message class through the end of the payload.");
 
     m.def(
         "crc24q",

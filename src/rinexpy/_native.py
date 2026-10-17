@@ -239,6 +239,12 @@ def decode_obs_values(flat, n_lines: int, n_obs: int):
     return _decode_obs_values(flat, n_lines, n_obs)
 
 
+try:
+    from rinexpy_native import ubx_checksum as ubx_checksum
+except ImportError:
+    ubx_checksum = None
+
+
 def have_crc24q() -> bool:
     """Return ``True`` if the C++ ``crc24q`` kernel is available."""
     return _crc24q is not None
