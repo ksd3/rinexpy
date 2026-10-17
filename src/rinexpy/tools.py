@@ -22,6 +22,7 @@ import xarray as xr
 from ._obs import _APPLIED_FIELDS, applied_corrections, storage_factors
 from ._types import MeasSelection, SystemSelection, TimeLimit
 from .api import load
+from .glonass import _format_slot_freq, _parse_slot_freq
 from .headers import rinexheader, rinexinfo
 
 log = logging.getLogger(__name__)
@@ -186,14 +187,17 @@ def concat_files(
         coordinate entries deduplicated (first occurrence kept).
         For observations, a time join retains the union of each signal's
         declared systems and a common storage divisor for lossless export.
+        A GLONASS slot is retained if its channel is known on every input
+        observing the satellite. Otherwise use NAV data to resolve it.
 
     Raises
     ------
     ValueError
         If no file was successfully parsed, or if a time join would mix
         receiver clock states or incompatible bias or antenna corrections
-        for the same observed constellation. Split the time series at a
-        correction change, even when using ``strict=False``.
+        for the same observed constellation, or different GLONASS channels
+        for one observed satellite. Split the time series at a change,
+        even when using ``strict=False``.
     """
     parts: list[xr.Dataset] = []
     if product is not None:
@@ -339,6 +343,49 @@ def _merge_corrections(combined: xr.Dataset, sources: list[_ObservationSource]) 
             combined.attrs[key] = "\n".join(records)
 
 
+def _merge_glonass_channels(combined: xr.Dataset, sources: list[_ObservationSource]) -> None:
+    """Preserve only unambiguous FDMA assignments over the selected observations."""
+    if not sources:
+        return
+    key = "glonass_slot_freq"
+    combined.attrs.pop(key, None)
+    raw = [s.attrs.get(key) for s in sources]
+    if not all(text is None or isinstance(text, str) for text in raw):
+        raise ValueError("glonass_slot_freq must contain a RINEX slot table string")
+    if all(text == raw[0] for text in raw):
+        if raw[0] is not None:
+            combined.attrs[key] = raw[0]
+        return
+    parsed = {text: _parse_slot_freq(text) for text in set(raw) if text is not None}
+    tables = [parsed.get(text, {}) for text in raw]
+    merged: dict[str, int] = {}
+    for sv in sorted({sv for table in parsed.values() for sv in table}):
+        active = [
+            (source.name, table.get(sv))
+            for source, table in zip(sources, tables)
+            if source.satellites is None or sv in source.satellites
+        ]
+        if not active:
+            # Keep common assignments for unobserved satellites. A change
+            # on an unused PRN must not reject a valid selection.
+            channels = {table.get(sv) for table in tables}
+            if len(channels) == 1 and None not in channels:
+                merged[sv] = tables[0][sv]
+            continue
+        known = {channel: name for name, channel in active if channel is not None}
+        if len(known) > 1:
+            (a, first), (b, second) = list(known.items())[:2]
+            raise ValueError(
+                f"conflicting GLONASS SLOT / FRQ # for {sv} in {first} ({a}) "
+                f"and {second} ({b}). Split the series at the change."
+            )
+        # A table from a single day cannot fill an unknown channel on
+        # another day. Leave that slot for independent NAV resolution.
+        if all(channel is not None for _, channel in active):
+            merged[sv] = next(iter(known))
+    combined.attrs[key] = _format_slot_freq(merged)
+
+
 def _combine_products(
     parts: list[xr.Dataset], *, dim: str, strict: bool, source_svs: list[np.ndarray] | None = None
 ) -> xr.Dataset:
@@ -401,6 +448,7 @@ def _combine_products(
         _merge_signals(combined, parts)
         sources = _observation_sources(parts, source_svs, retained)
         _merge_corrections(combined, sources)
+        _merge_glonass_channels(combined, sources)
     return combined
 
 

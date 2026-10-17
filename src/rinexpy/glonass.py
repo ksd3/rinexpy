@@ -24,6 +24,7 @@ combinations for GLONASS observations.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
@@ -46,6 +47,11 @@ CHANNEL_MAX = 6
 
 
 _SLOT = re.compile(r"R([0-9]{2}| ?[0-9]) +([+-]?[0-9]{1,2})\s*")
+
+
+def _format_slot_freq(slots: Mapping[str, int]) -> str:
+    """Store a normalized slot table in one NetCDF-compatible string."""
+    return f"{len(slots):3d}" + "".join(f" {sv} {k:2d}" for sv, k in slots.items())
 
 
 def _parse_slot_freq(content: str) -> dict[str, int]:

@@ -236,7 +236,8 @@ def load_lazy(
     strict:
         Raise on unreadable files or conflicting station identifiers. By
         default indexing errors are logged and those inputs are skipped.
-        Incompatible clock, bias or antenna correction states always raise.
+        Incompatible clock, bias or antenna corrections and conflicting
+        GLONASS channels for observed satellites always raise.
         Changes or read errors at compute time always raise.
 
     Returns

@@ -189,3 +189,50 @@ def test_unlabelled_archives_cannot_silently_inherit_a_correction(tmp_path):
         ds.to_netcdf(path)
     with pytest.raises(ValueError, match="DCBS APPLIED for G"):
         concat_files(paths, strict=True)
+
+
+def _glonass(day, observed, slots):
+    extra = _record(slots, "GLONASS SLOT / FRQ #") if slots else ""
+    text = _modern(day).replace("E    1 C5X", "R    1 C1C")
+    text = text.replace("E03", observed) if day == 19 else text.replace("R01", observed)
+    end = _record("", "END OF HEADER")
+    return text.replace(end, extra + end)
+
+
+def test_distinct_glonass_slot_tables_merge_by_observed_satellite(join, tmp_path):
+    # R01 was observed on day 19 and R02 on day 20. A change on R03
+    # cannot affect the measurements. R04 is stable throughout.
+    first = _glonass(19, "R01", "  3 R01  0 R03  1 R04 -4")
+    second = _glonass(20, "R02", "  4 R04 -4 R03  2 R02 -7 R01  6")
+    paths = _inputs(tmp_path, first, second)
+    ds = join(paths, strict=True)
+    assert ds.attrs["glonass_slot_freq"] == "  3 R01  0 R02 -7 R04 -4"
+    np.testing.assert_array_equal(rp.glonass_channels(ds), [0, -7])
+    path = rp.to_rinex_obs(ds.compute(), tmp_path / "joined.rnx")
+    assert rp.rinexheader(path)["glonass_channels"] == {"R01": 0, "R02": -7, "R04": -4}
+    only_gps = join(paths, strict=True, use="G")
+    assert only_gps.attrs["glonass_slot_freq"] == "  1 R04 -4"
+
+
+@pytest.mark.parametrize("second_table", ["", "  0", "  1 R02 -4"])
+def test_glonass_keeps_an_unknown_assignment_unknown(join, tmp_path, second_table):
+    first = _glonass(19, "R01", "  1 R01  0")
+    second = _glonass(20, "R01", second_table)
+    ds = join(_inputs(tmp_path, first, second), strict=True)
+    with pytest.raises(ValueError, match="missing GLONASS frequency channel for R01"):
+        rp.glonass_channels(ds)
+    nav = xr.Dataset({"FreqNum": ("sv", [0.0])}, coords={"sv": ["R01"]})
+    np.testing.assert_array_equal(rp.glonass_channels(ds, nav), [0])
+
+
+def test_observed_glonass_channel_change_needs_separate_series(join, tmp_path):
+    first = _glonass(19, "R01", "  1 R01  0")
+    second = _glonass(20, "R01", "  1 R01 -3")
+    paths = _inputs(tmp_path, first, second, _glonass(21, "R01", ""))
+    with pytest.raises(ValueError, match=r"GLONASS SLOT / FRQ # for R01.*day-0.*day-1.*Split"):
+        join(paths)
+    np.testing.assert_array_equal(
+        rp.glonass_channels(join(paths, tlim=("2019-07-20", "2019-07-20T23:59"))), [-3]
+    )
+    paths[1].write_text(_glonass(19, "R01", "  1 R01 -3"))
+    np.testing.assert_array_equal(rp.glonass_channels(join(paths[:2])), [0])

@@ -11,6 +11,7 @@ import numpy as np
 import xarray as xr
 
 from . import _jit, _native
+from .glonass import _format_slot_freq
 
 # RINEX 2 and 3/4 share exactly the same on-disk cell layout. An OBS2
 # continuation line starts a fresh group of five cells.
@@ -85,11 +86,7 @@ def attach_station_attrs(data: xr.Dataset, header: Mapping[Hashable, Any]) -> No
         if key in header:
             data.attrs[key] = header[key]
     if "glonass_channels" in header:
-        # A single normalized string survives NetCDF and Zarr round trips.
-        slots = header["glonass_channels"]
-        data.attrs["glonass_slot_freq"] = f"{len(slots):3d}" + "".join(
-            f" {sv} {k:2d}" for sv, k in slots.items()
-        )
+        data.attrs["glonass_slot_freq"] = _format_slot_freq(header["glonass_channels"])
     if scales := header.get("scale_factors"):
         # Avoid the singular CF attribute scale_factor, which would cause
         # NetCDF readers to rescale already normalized observations.
