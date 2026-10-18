@@ -121,6 +121,7 @@ from .tides import (
 from .time_transfer import receiver_clock_difference
 from .tro import load_tro
 from .ubx import UBXDecoder
+from .ubx_obs import iter_ubx_chunks, load_ubx
 from .writer import to_rinex_obs
 from .zarr_io import to_zarr
 
@@ -166,6 +167,7 @@ __all__ = [
     "iter_nav4_records",
     "iter_obs3_epochs",
     "iter_obs_chunks",
+    "iter_ubx_chunks",
     "keplerian2ecef",
     "lambda_dual_freq",
     "lambda_resolve",
@@ -183,6 +185,7 @@ __all__ = [
     "load_sinex",
     "load_sp3",
     "load_tro",
+    "load_ubx",
     "mslm_mapping",
     "navheader2",
     "navheader3",
