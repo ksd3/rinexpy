@@ -465,3 +465,37 @@ def test_mixed_legacy_sigma_spacing_never_loses_the_sign():
     body = first.rstrip("\n").ljust(len(second) - 1) + "\n" + second
     ds = load_clk(_product(body), include_auxiliary=True)
     np.testing.assert_array_equal(ds.bias_sigma[:, 0], [-2e-13, -8e-11])
+
+
+@pytest.mark.parametrize("read", [load_clk, clk.clktime, clk.load_receiver_clocks, clk.stitch_clk])
+@pytest.mark.parametrize(
+    "first",
+    [
+        f"{'     3.05           OBSERVATION DATA    G':60}RINEX VERSION / TYPE",
+        f"{'     2.11           G':60}RINEX VERSION / TYPE",
+        f"{'     4.00           NAVIGATION DATA     M':60}RINEX VERSION / TYPE",
+        f"{'     3.05           METEOROLOGICAL DATA':60}RINEX VERSION / TYPE",
+        f"{'     1.00           IONOSPHERE MAPS':60}IONEX VERSION / TYPE",
+        "#dP2024  4  9  0  0  0.00000000       1 ORBIT IGS20 FIT TEST",
+    ],
+)
+def test_direct_clock_readers_reject_incompatible_products(read, first):
+    text = first + f"\n{'':60}END OF HEADER\n" + _row("G01", 0, 2e-7)
+    with pytest.raises(ValueError, match="RINEX clock"):
+        read(StringIO(text))
+
+
+def test_incomplete_clock_header_does_not_disguise_missing_samples():
+    header = f"{'     3.00           C':60}RINEX VERSION / TYPE\n"
+    with pytest.raises(ValueError, match="END OF HEADER"):
+        load_clk(StringIO(header + _row("G01", 0, 1e-4)))
+    with pytest.raises(ValueError, match="version"):
+        load_clk(StringIO(header.replace("3.00", " NaN") + f"{'':60}END OF HEADER\n"))
+
+
+def test_unlabelled_legacy_clock_streams_and_station_only_products():
+    body = f"{'GPS':60}TIME SYSTEM ID\n{'':60}END OF HEADER\n"
+    body += _row("ABMF", 0, 3e-6, kind="AR", legacy=True)
+    assert not clk.clktime(StringIO(body)).size
+    assert load_clk(StringIO(body)).attrs["stations"] == ["ABMF"]
+    assert clk.load_receiver_clocks(StringIO(body)).bias.item() == 3e-6

@@ -24,6 +24,7 @@ from ._common import fortran_float
 from ._io import opener
 from ._time import datetime_to_ns, normalize_tlim, observation_bounds
 from ._types import FileLike, SystemSelection, TimeLimit
+from ._version import _SP3_PREFIXES, detect_filetype
 
 log = logging.getLogger(__name__)
 
@@ -54,12 +55,30 @@ def _clock_header(stream: IO[str], *, references: bool = False) -> dict[str, Any
     width = 60
     refs: list[str] = []
     header: dict[str, Any] = {"rinextype": "clk"}
+    first = True
     for line in stream:
         if line.rstrip().endswith("END OF HEADER"):
             break
-        if "RINEX VERSION / TYPE" in line[59:]:
-            width = 65 if line[65:85] == "RINEX VERSION / TYPE" else 60
-            header["version"] = float(line[:9])
+        # A station-only clock file is a valid empty satellite product.
+        # An observation or navigation file must not have that appearance.
+        if first:
+            if not line.strip():
+                continue
+            if line.startswith(_SP3_PREFIXES) and line[2:3] in {"P", "V"}:
+                raise ValueError("expected a RINEX clock file, got SP3")
+            first = False
+        tag = line[59:].rstrip()[-20:]
+        if tag in {"IONEX VERSION / TYPE", "CRINEX VERS   / TYPE"}:
+            raise ValueError(f"expected a RINEX clock file, got {tag.split()[0]}")
+        if tag == "RINEX VERSION / TYPE":
+            version = float(line[:9])
+            if not math.isfinite(version):
+                raise ValueError("invalid RINEX clock version")
+            kind = detect_filetype(line, version)
+            if kind != "clk":
+                raise ValueError(f"expected a RINEX clock file, got {kind} {version}")
+            width = 65 if line[65:85] == tag else 60
+            header["version"] = version
             header["RINEX VERSION / TYPE"] = line[:width]
             continue
         label = line[width:].strip()
@@ -69,6 +88,8 @@ def _clock_header(stream: IO[str], *, references: bool = False) -> dict[str, Any
             header["time_system"] = line[:width].strip()
         if references and label in {"# OF CLK REF", "ANALYSIS CLK REF", "STATION CLK REF"}:
             refs.append(line.rstrip())
+    else:
+        raise ValueError("missing END OF HEADER in RINEX clock file")
     if refs:
         header["reference_records"] = "\n".join(refs)
     return header
@@ -591,7 +612,8 @@ def load_clk(
     Raises
     ------
     ValueError
-        If the time bounds are invalid.
+        If the time bounds are invalid, the header declares a different
+        product, or the header terminator is missing.
     """
     bounds = observation_bounds(normalize_tlim(tlim), resolution_ps=1000)
     systems = set(use) if use else None
@@ -681,7 +703,8 @@ def load_receiver_clocks(
     Raises
     ------
     ValueError
-        If a record type is unknown or the time bounds are invalid.
+        If a record type is unknown, the time bounds are invalid, the
+        header declares a different product, or the terminator is missing.
 
     Notes
     -----
