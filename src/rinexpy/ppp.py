@@ -811,7 +811,13 @@ def ppp_solve(
         listing links rejected by the gross-error screen. ``phase_outliers``
         lists the tracks restarted by the carrier residual check. ``clock_reset``
         is true when a common step reinitialized the filter clock.
-        Epochs without any usable measurements are omitted.
+        Epochs without usable measurements are omitted. Use
+        ``observation_index`` to find the original row on the OBS time
+        axis. The GPS ``epoch`` is a Python datetime truncated to
+        microseconds. Add ``epoch_residual_ps`` (0 to 999999 picoseconds)
+        for its exact observation label. Prediction intervals include
+        RINEX 4.02 picoseconds. Orbit and clock interpolation uses the
+        nanosecond grid of the input time coordinate.
 
         With ``estimate_zwd=True``, the final result and each trace
         entry include ``zhd_m``, ``zwd_m``, ``ztd_m`` (hydrostatic, wet
@@ -1080,6 +1086,11 @@ def ppp_solve(
     last_index = -1
     trace: list[dict[str, Any]] = []
     ticks = times.view("i8").tolist()
+    # phase_arcs validated the optional picosecond residuals and order.
+    # Combine differences, as absolute picoseconds would overflow int64.
+    ps = None
+    if "time_residual_ps" in subset:
+        ps = subset["time_residual_ps"].values.astype("i8", copy=False).tolist()
     wind_up_cycles = np.zeros(n_sv)
     for k, epoch, sv_ecef, sat_clock_s in _aligned_products(
         sp3,
@@ -1276,7 +1287,14 @@ def ppp_solve(
         if not n_used:
             continue
 
-        dt = 0.0 if last_index < 0 else (ticks[k] - ticks[last_index]) / 1e9
+        dt = 0.0
+        if last_index >= 0:
+            elapsed_ns = ticks[k] - ticks[last_index]
+            dt = (
+                elapsed_ns / 1e9
+                if ps is None
+                else (elapsed_ns * 1000 + ps[k] - ps[last_index]) / 1e12
+            )
         # A phase ambiguity only remains valid on one continuous arc.
         # Reset at the first missing phase as well as on an explicit slip.
         lost = tracking & (starts[k] | ~active_phase) if consecutive else tracking
@@ -1314,6 +1332,8 @@ def ppp_solve(
         trace.append(
             {
                 "epoch": epoch,
+                "epoch_residual_ps": (ticks[k] % 1000) * 1000 + (0 if ps is None else ps[k]),
+                "observation_index": k,
                 **delays,
                 "n_used": int(n_used),
                 "code_outliers": outliers,

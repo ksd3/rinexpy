@@ -1,5 +1,7 @@
 """Integration checks for the orbit and clock inputs to the PPP filter."""
 
+from itertools import pairwise
+
 import numpy as np
 import pytest
 
@@ -116,6 +118,44 @@ def test_ppp_clock_gap_and_epoch_cap():
     assert ppp_solve(obs, sp3, clk, max_epochs=4)["n_epochs"] == 4
     with pytest.raises(ValueError, match="chronological"):
         ppp_solve(obs.isel(time=[3, 1]), sp3, clk)
+
+
+@pytest.mark.parametrize("extra", [True, False])
+def test_precise_observation_labels_and_prediction_steps_through_gaps(monkeypatch, extra):
+    from rinexpy.kalman import StaticPPPFilter
+
+    obs, sp3, clk, _ = _synth_session(n_epochs=8)
+    shift = np.timedelta64(123456789, "ns")
+    obs, sp3, clk = (ds.assign_coords(time=ds.time + shift) for ds in (obs, sp3, clk))
+    if extra:
+        # Two distinct observation tags share one nanosecond label.
+        obs = obs.isel(time=[0, 0, 1, 2, 3, 4, 5, 6, 7]).copy(deep=True)
+        ps = np.array([100, 101, 200, 100, 123, 987, 300, 50, 700], dtype=np.uint16)
+        obs = obs.assign_coords(time_residual_ps=("time", ps))
+    else:
+        ps = np.zeros(8, dtype=np.uint16)
+    for var in obs.data_vars:
+        obs[var].values[4] = np.nan
+    steps = []
+    predict = StaticPPPFilter.predict
+
+    def record_step(self, dt):
+        steps.append(dt)
+        predict(self, dt)
+
+    monkeypatch.setattr(StaticPPPFilter, "predict", record_step)
+    trace = ppp_solve(obs, sp3, clk)["trace"]
+    indices = [k for k in range(len(ps)) if k != 4]
+    assert [row["observation_index"] for row in trace] == indices
+    exact = []
+    for k, row in zip(indices, trace, strict=True):
+        label = np.datetime64(row["epoch"], "ns")
+        observed = int(label.astype("i8")) * 1000 + row["epoch_residual_ps"]
+        exact.append(int(obs.time.values[k].astype("i8")) * 1000 + int(ps[k]))
+        assert observed == exact[-1]
+    assert steps == [0.0, *((b - a) / 1e12 for a, b in pairwise(exact))]
+    if extra:
+        assert steps[1] == 1e-12
 
 
 def test_ambiguities_reset_on_gaps_receiver_events_and_loss_of_lock():
