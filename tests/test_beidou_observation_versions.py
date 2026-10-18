@@ -9,7 +9,9 @@ import pytest
 import xarray as xr
 
 import rinexpy as rp
+from rinexpy import lazy
 from rinexpy._signals import select_signals
+from rinexpy.tools import concat_files
 
 from .test_observation_scales import _cell, _record
 
@@ -85,3 +87,71 @@ def test_modern_b1c_keeps_its_distinct_carrier(tmp_path):
     again = rp.load(rp.to_rinex_obs(source, tmp_path / "modern.rnx"))
     c01 = next(s for s in select_signals(again) if s.sv == "C01")
     assert c01.l1 == "L1X" and c01.f1_hz == 1575.42e6
+
+
+@pytest.fixture(params=["eager", "lazy"])
+def join(request):
+    if request.param == "lazy":
+        pytest.importorskip("dask.array")
+        return rp.load_lazy
+    return concat_files
+
+
+def _paths(tmp_path, *days):
+    files = []
+    for i, text in enumerate(days):
+        p = tmp_path / f"station{i}.rnx"
+        p.write_text(text)
+        files.append(p)
+    return files
+
+
+@pytest.mark.parametrize("indicators", [True, False])
+@pytest.mark.parametrize("version", ["3.05", "4.02"])
+def test_mixed_revisions_split_shared_bds_and_gps_columns(
+    join, tmp_path, monkeypatch, indicators, version
+):
+    paths = _paths(tmp_path, _station("1X", version, 20), _station("1X"))
+    with monkeypatch.context() as patch:
+        patch.setattr(lazy, "load", lambda *a, **k: pytest.fail("loaded deferred data"))
+        data = join(paths, useindicators=indicators, strict=True)
+        assert data.attrs["version"] == float(version)
+        assert data.L1X.attrs["systems"] == data.L2X.attrs["systems"] == "CG"
+        assert data.L1X.attrs["scale_factors"] == "C=100 G=10"
+        assert data.L2X.attrs["scale_factors"] == "C=100 G=1000"
+        if join is rp.load_lazy:
+            assert data.L1X.chunks and data.L2X.chunks
+    data = data.compute()
+    np.testing.assert_equal(data.L1X.sel(sv="C01").values, [np.nan, 1_234_567_890.123 / 100])
+    np.testing.assert_equal(data.L2X.sel(sv="C01").values, [1_234_567_890.123 / 100, np.nan])
+    np.testing.assert_allclose(data.L1X.sel(sv="G07"), [102_030_405.0607] * 2, atol=2e-8, rtol=0)
+    np.testing.assert_allclose(data.L2X.sel(sv="G07"), [1_122_334.455667] * 2, atol=2e-9, rtol=0)
+    if indicators:
+        np.testing.assert_equal(data.L1Xlli.sel(sv="C01").values, [np.nan, 1])
+        np.testing.assert_equal(data.L2Xlli.sel(sv="C01").values, [1, np.nan])
+        np.testing.assert_equal(data.C2Xlli.sel(sv="C01").values, [4, np.nan])
+        np.testing.assert_equal(data.C1Xlli.sel(sv="G07").values, [0, 0])
+        np.testing.assert_equal(data.L2Xssi.sel(sv="G07").values, [7, 7])
+    if version == "4.02":
+        np.testing.assert_equal(data.time_residual_ps.values, [0, 708])
+    path = rp.to_rinex_obs(data, tmp_path / "week.rnx")
+    restored = rp.load(path, useindicators=indicators)
+    xr.testing.assert_equal(restored, data)
+
+
+def test_mixed_source_aliases_become_one_continuous_b1i_series(join, tmp_path):
+    paths = _paths(tmp_path, _station("1I"), _station("2I", "3.05", 20))
+    ds = join(paths, strict=True, use="C", useindicators=True).compute()
+    assert "L1I" not in ds
+    assert ds.L2I.attrs == {"systems": "C", "scale_factors": "C=100"}
+    assert ds.L2Illi.attrs["systems"] == "C"
+    np.testing.assert_equal(ds.L2Illi.values[:, 0], [1, 1])
+    (pair,) = select_signals(ds)
+    assert pair.l1 == "L2I" and pair.f1_hz == 1561.098e6
+    np.testing.assert_equal(ds.L2I.values[0], ds.L2I.values[1])
+
+
+def test_one_revision_preserves_original_aliases(join, tmp_path):
+    paths = _paths(tmp_path, _station("1I"), _station("1I", day=20))
+    ds = join(paths, strict=True, use="C")
+    assert ds.attrs["version"] == 3.02 and "L1I" in ds and "L2I" not in ds

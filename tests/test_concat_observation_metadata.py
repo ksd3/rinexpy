@@ -10,6 +10,7 @@ import rinexpy as rp
 from rinexpy import lazy
 from rinexpy.tools import concat_files
 
+from .test_obs2 import _obs2_stream
 from .test_observation_scales import _cell, _obs2, _record
 
 
@@ -106,6 +107,14 @@ def test_legacy_divisor_beyond_rinex_field_width_is_reported(join, tmp_path):
     second = _obs2().replace("    10     3", "999999     3").replace("19  7 19", "19  7 20")
     with pytest.raises(ValueError, match="OBS SCALE FACTOR"):
         join(_inputs(tmp_path, first, second))
+
+
+def test_legacy_revisions_select_the_legacy_writer(join, tmp_path):
+    first = _obs2_stream(" 19  7 18  0  0  0.0000000  0  1G01\n  22345678.123\n").getvalue()
+    ds = join(_inputs(tmp_path, first, _obs2()), strict=True).compute()
+    assert ds.attrs["version"] == 2.20
+    restored = rp.load(rp.to_rinex_obs(ds, tmp_path / "week.19o"))
+    xr.testing.assert_equal(restored, ds)
 
 
 _DCB = "SYS / DCBS APPLIED"

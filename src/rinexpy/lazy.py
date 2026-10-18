@@ -244,6 +244,8 @@ def load_lazy(
     -------
     xarray.Dataset
         Time-sorted and deduplicated, keeping the first input at exact ties.
+        Mixed revisions follow :func:`rinexpy.tools.concat_files`, including
+        the RINEX 3.02 BeiDou B1 signal rename after source filtering.
         OBS3/4 indexing scans epochs and satellite IDs. Compact signals are
         decoded and validated at compute time. Older formats and indicator
         selections need bounded measurement batches to discover empty

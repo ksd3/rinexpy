@@ -19,7 +19,7 @@ from typing import Any, NamedTuple
 import numpy as np
 import xarray as xr
 
-from ._obs import _APPLIED_FIELDS, applied_corrections, storage_factors
+from ._obs import _APPLIED_FIELDS, applied_corrections, bds302_renames, storage_factors
 from ._types import MeasSelection, SystemSelection, TimeLimit
 from .api import load
 from .glonass import _format_slot_freq, _parse_slot_freq
@@ -189,6 +189,9 @@ def concat_files(
         declared systems and a common storage divisor for lossless export.
         A GLONASS slot is retained if its channel is known on every input
         observing the satellite. Otherwise use NAV data to resolve it.
+        Mixed revisions within RINEX 2 or within RINEX 3/4 use the highest
+        input revision. In a mixed 3/4 series, RINEX 3.02 BeiDou B1
+        aliases 1I/Q/X become 2I/Q/X. Signal filters apply to source names.
 
     Raises
     ------
@@ -229,6 +232,88 @@ def concat_files(
     return _combine_products(parts, dim=dim, strict=strict)
 
 
+def _set_storage_factors(variable: xr.DataArray, factors: dict[str, int]) -> None:
+    if factors:
+        variable.attrs["scale_factors"] = " ".join(
+            f"{s}={factor}" for s, factor in sorted(factors.items())
+        )
+    else:
+        variable.attrs.pop("scale_factors", None)
+
+
+def _modern_bds_fields(part: xr.Dataset) -> xr.Dataset:
+    """Relabel RINEX 3.02 BeiDou signals separately from shared GPS/Galileo columns."""
+    labels = part.sv.values.astype(str, copy=False) if "sv" in part else np.array([], dtype=str)
+    systems = "".join(sorted({sv[:1] for sv in labels.ravel()}))
+    declared = {str(k): v.attrs.get("systems", systems) for k, v in part.data_vars.items()}
+    renames = bds302_renames([name for name, active in declared.items() if "C" in active])
+    if not renames:
+        return part
+    # In most recordings the old *1I fields belong exclusively to BeiDou.
+    # Keep array storage and Dask graph keys intact in this case.
+    simple = {k: v for k, v in renames.items() if declared[k] == "C" and v not in part}
+    result = part.rename_vars(simple)
+    if len(simple) == len(renames):
+        return result
+    if "sv" not in part.coords or part.sv.dims != ("sv",):
+        raise ValueError("RINEX 3.02 BeiDou B1 needs satellite labels to split shared signals")
+    bds = xr.DataArray(np.char.startswith(labels, "C"), dims="sv")
+    for old, new in renames.items():
+        if old in simple:
+            continue
+        field = part[old]
+        remaining = declared[old].replace("C", "")
+        old_factors = (
+            storage_factors(field.attrs["scale_factors"], old)
+            if "scale_factors" in field.attrs
+            else {}
+        )
+        moved = old_factors.pop("C", None)
+        if remaining:
+            result[old] = field.where(~bds)
+            result[old].attrs["systems"] = remaining
+            _set_storage_factors(result[old], old_factors)
+        else:
+            del result[old]
+        if new in part:
+            # GPS can legitimately use both 1X and 2X. Replace only the
+            # BeiDou entries of an existing 2X column, including indicators.
+            result[new] = part[new].where(~bds, field)
+            active = "".join(sorted(declared[new] + "C"))
+            attrs = part[new].attrs
+            factors = (
+                storage_factors(attrs["scale_factors"], new) if "scale_factors" in attrs else {}
+            )
+        else:
+            result[new] = field.where(bds)
+            active, factors = "C", {}
+        result[new].attrs["systems"] = active
+        if moved is not None:
+            factors["C"] = moved
+        _set_storage_factors(result[new], factors)
+    return result
+
+
+def _align_obs_versions(parts: list[xr.Dataset]) -> list[xr.Dataset]:
+    """Do not infer tracking codes or reinterpret LLI bits across the 2/3 boundary."""
+    if not all(part.attrs.get("rinextype") == "obs" and "version" in part.attrs for part in parts):
+        return parts
+    try:
+        versions = [float(part.attrs["version"]) for part in parts]
+    except (ValueError, TypeError):
+        # External archives may use their own version labels.
+        return parts
+    if len(set(versions)) == 1:
+        return parts
+    revision = max(versions)
+    if not (2 <= min(versions) <= revision < 3 or 3 <= min(versions) <= revision < 5):
+        return parts
+    return [
+        (_modern_bds_fields(part) if version == 3.02 else part).assign_attrs(version=revision)
+        for part, version in zip(parts, versions)
+    ]
+
+
 def _merge_signals(combined: xr.Dataset, parts: list[xr.Dataset]) -> None:
     """Reconcile signal declarations without reading any deferred measurements."""
     variables = [part.variables for part in parts]
@@ -256,10 +341,7 @@ def _merge_signals(combined: xr.Dataset, parts: list[xr.Dataset]) -> None:
                 if common > 999_999:
                     raise ValueError(f"common OBS SCALE FACTOR for {name} exceeds six digits")
                 factors[system] = common
-        if factors:
-            variable.attrs["scale_factors"] = " ".join(
-                f"{s}={factor}" for s, factor in sorted(factors.items())
-            )
+        _set_storage_factors(variable, factors)
 
 
 class _ObservationSource(NamedTuple):
@@ -404,6 +486,8 @@ def _combine_products(
     # Optional coordinates must exist on each segment before xarray can join
     # them. Absent clock offsets are unknown. An omitted flag means normal.
     if dim == "time":
+        if len(parts) > 1:
+            parts = _align_obs_versions(parts)
         for name, fill in (
             ("time_residual_ps", 0),
             ("epoch_flag", 0),
