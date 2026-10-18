@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Hashable, Mapping, Sequence
+from collections.abc import Collection, Hashable, Mapping, Sequence
 from typing import Any, cast
 
 import numpy as np
@@ -74,6 +74,27 @@ def storage_factors(raw: object, code: str) -> dict[str, int]:
             raise ValueError(f"invalid scale_factors for {code} in system {system}")
         factors[system] = factor
     return factors
+
+
+def bds302_renames(codes: Collection[str]) -> dict[str, str]:
+    """Map 3.02 BeiDou B1 names to their modern band, without changing other systems.
+
+    RINEX 3.02 Table 7 used 1I/Q/X for 1561.098 MHz. Since 3.03
+    these are 2I/Q/X and modern 1X denotes B1C at 1575.42 MHz.
+    Some 3.02 files already used 2I/Q/X (RINEX 4.02 Appendix A,
+    phase alignment table, note 4).
+    """
+    renames = {}
+    for name in codes:
+        if re.fullmatch(r"[CLDS]1[IQX](?:lli|ssi)?", name):
+            target = name[0] + "2" + name[2:]
+            if target in codes:
+                raise ValueError(
+                    f"RINEX 3.02 BeiDou B1 has both {name} and {target}. "
+                    "Select a single alias before converting."
+                )
+            renames[name] = target
+    return renames
 
 
 def attach_station_attrs(data: xr.Dataset, header: Mapping[Hashable, Any]) -> None:

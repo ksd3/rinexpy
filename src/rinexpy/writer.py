@@ -23,7 +23,13 @@ import numpy as np
 import xarray as xr
 
 from . import _native
-from ._obs import _APPLIED_FIELDS, _STATION_FIELDS, applied_corrections, storage_factors
+from ._obs import (
+    _APPLIED_FIELDS,
+    _STATION_FIELDS,
+    applied_corrections,
+    bds302_renames,
+    storage_factors,
+)
 from .glonass import _parse_slot_freq
 
 _BLANK = " " * 16
@@ -138,6 +144,13 @@ def _header(
     scales: dict[str, dict[str, int]],
 ) -> Iterator[str]:
     revision = {2: 2.11, 3: 3.05, 4: 4.02}[version]
+    if version >= 3 and obs.attrs.get("version") in (3.02, "3.02") and "C" in fields:
+        # Only the BeiDou header changes. The cells, indicators and scale
+        # divisors still occupy their original positions in each SV row.
+        renames = bds302_renames(fields["C"])
+        fields = {**fields, "C": [renames.get(code, code) for code in fields["C"]]}
+        if "C" in scales:
+            scales = {**scales, "C": {renames.get(k, k): v for k, v in scales["C"].items()}}
     if version == 2 and (
         scales
         or obs.attrs.get("version") == 2.20
@@ -490,8 +503,10 @@ def to_rinex_obs(
         nanoseconds plus any 0-999 picosecond remainder supplied in
         ``time_residual_ps(time)``. Defaults to the input version,
         or 3 for unlabelled data. Observation codes must be appropriate for
-        the destination format. Tracking modes cannot be inferred from
-        two-character codes.
+        the destination format. RINEX 3.02 BeiDou B1 signals using 1I/Q/X
+        are written as 2I/Q/X so the carrier frequency stays at 1561.098 MHz.
+        Simultaneous declarations of both aliases require selecting one
+        first. Tracking modes cannot be inferred from two-character codes.
 
     Returns
     -------

@@ -56,6 +56,23 @@ def test_writer_preserves_signals_indicators_and_equipment(name, tmp_path):
     obs = rp.load(fixture(name), useindicators=True)
     file = to_rinex_obs(obs.transpose("sv", "time"), tmp_path / "export.obs")
     reread = rp.load(file, useindicators=True)
+    if name.startswith("ABMF"):
+        # The 3.02 file declares BDS B1I even in this short slice with no
+        # visible BeiDou satellites. 3.05 names that same signal 2I.
+        assert obs.attrs["version"] == 3.02 and reread.attrs["version"] == 3.05
+        obs = obs.rename_vars(
+            {
+                "C1I": "C2I",
+                "L1I": "L2I",
+                "D1I": "D2I",
+                "S1I": "S2I",
+                "L1Illi": "L2Illi",
+                "C1Issi": "C2Issi",
+                "L1Issi": "L2Issi",
+                "D1Issi": "D2Issi",
+                "S1Issi": "S2Issi",
+            }
+        )
     xr.testing.assert_equal(obs, reread)
     for field in (
         "marker_name",
