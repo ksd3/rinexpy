@@ -4,7 +4,7 @@ The satellite records in IGS files share timestamps. Receiver records can
 outnumber satellites many times over. We collect their names without
 parsing receiver clock values when reading satellite products.
 
-See the RINEX Clock 3.04 format, Tables A15-A16.
+See the RINEX Clock 3.00, 3.02 and 3.04 formats, Tables A15-A16.
 """
 
 from __future__ import annotations
@@ -327,17 +327,16 @@ def _clock_extras(tokens: list[str], n: int) -> list[float]:
 
 
 def _continuation(line: str, n: int) -> list[float]:
-    # Fallback to whitespace for shortened records. On a fixed-width
-    # line a blank rate must not shift the acceleration to another slot.
-    if (
-        len(line) >= 1 + n * 21
-        and line[:3].isspace()
-        and all(line[pos : pos + 2].isspace() for pos in range(22, 1 + n * 21, 21))
-    ):
-        tokens = [line[3 + i * 21 : 22 + i * 21] for i in range(n)]
-    else:
-        tokens = line.split()
-    return _clock_extras(tokens, n)
+    # In Table A16 of Clock 3.00 and 3.02 the first E19.12 starts
+    # in column one. Version 3.04 adds a three-column indent and an
+    # extra space between fields. Preserve blank slots in both layouts.
+    for offset, step in ((3, 21), (0, 20)):
+        stop = offset + (n - 1) * step + 19
+        if len(line) < stop or line[stop:].strip() or line[:offset].strip():
+            continue
+        if all(line[pos + 19 : pos + step].isspace() for pos in range(offset, stop - 19, step)):
+            return _clock_extras([line[pos : pos + 19] for pos in range(offset, stop, step)], n)
+    return _clock_extras(line.split(), n)
 
 
 def _loose_clocks(
@@ -357,7 +356,9 @@ def _loose_clocks(
     last_fields = None
     for line in text.splitlines():
         if pending:
-            if line[:1].isspace():
+            # A legacy negative rate can begin directly with a minus
+            # sign. A missing continuation must leave the next primary.
+            if line and (line[0].isspace() or line[0] in "+-.0123456789"):
                 extra[-1][1 : pending + 1] = _continuation(line, pending)
                 pending = 0
                 continue

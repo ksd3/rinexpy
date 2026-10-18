@@ -406,3 +406,30 @@ def test_station_metadata_unifies_repeated_ids_across_record_widths(monkeypatch)
     ds = load_clk(_product(body), use="G")
     assert ds.bias.shape == (0, 0)
     assert ds.attrs["stations"] == ["ABMF", "WSRT", "WSRT00NLD"]
+
+
+def _legacy_record(name, second, values, *, kind="AS"):
+    primary = _row(name, second, values[0], sigma=values[1], kind=kind, legacy=True)
+    # Clock 3.00 and 3.02, Table A16. I3 count and one-space separators.
+    primary = primary[:34] + f"{len(values):3}   " + primary[40:59] + " " + primary[61:80]
+    fields = [f"{v:19.12E}" if v is not None else " " * 19 for v in values[2:]]
+    return primary + "\n" + (" ".join(fields) + "\n" if fields else "")
+
+
+@pytest.mark.parametrize("chunk", [7, 80, 512 * 1024])
+def test_legacy_clock_continuations_begin_in_the_first_column(monkeypatch, chunk):
+    monkeypatch.setattr(clk, "_CLOCK_CHUNK_SIZE", chunk)
+    body = _legacy_record("G01", 0, [1e-4, 2e-12, -1e-13, 4e-15, None, 8e-19])
+    body += _legacy_record("G01", 5, [5e-4, 0, None, 2e-14, -8e-19, 5e-20])
+    body += _legacy_record("ABMF", 5, [1e-8, 1e-12, -3e-14, 0], kind="AR")
+    body += _legacy_record("G01", 10, [3e-4, -2e-12, 1.2e-13])
+    assert body.splitlines()[1].startswith("-")
+    ds = load_clk(_product(body), include_auxiliary=True)
+    np.testing.assert_array_equal(ds.bias_sigma[:, 0], [2e-12, 0, -2e-12])
+    np.testing.assert_array_equal(ds.rate[:, 0], [-1e-13, np.nan, 1.2e-13])
+    np.testing.assert_array_equal(ds.rate_sigma[:, 0], [4e-15, 2e-14, np.nan])
+    np.testing.assert_array_equal(ds.acceleration[:, 0], [np.nan, -8e-19, np.nan])
+    np.testing.assert_array_equal(ds.acceleration_sigma[:, 0], [8e-19, 5e-20, np.nan])
+    receiver = clk.load_receiver_clocks(_product(body), stations="ABMF")
+    assert receiver.rate.item() == -3e-14
+    assert receiver.rate_sigma.item() == 0
