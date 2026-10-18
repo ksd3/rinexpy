@@ -299,6 +299,53 @@ def _observations(
     return columns, present
 
 
+def _wrap_phases(
+    columns: dict[str, np.ndarray], svs: list[str], scales: dict[str, dict[str, int]]
+) -> None:
+    """Apply a constant whole-cycle shift until F14.3 would overflow again.
+
+    RINEX 3.05 and 4.02 section 6.7 require LLI bit 0 at a phase
+    discontinuity. Never edit input array views, even for eager datasets.
+    """
+    for code, original in list(columns.items()):
+        if not re.fullmatch(r"L[0-9][A-Z0-9]?", code):
+            continue
+        factors = np.array([scales.get(s[0], scales.get("*", {})).get(code, 1) for s in svs])
+        # Use a conservative prefilter. Exact width depends on how the last
+        # digit rounds and the sign, including just below a power of ten.
+        with np.errstate(over="ignore"):
+            stored = original * factors
+        suspect = ((stored <= -999999999.999) | (stored >= 9999999999.999)).any(axis=0)
+        if not suspect.any():
+            continue
+        output = original.copy()
+        lli = columns.get(code + "lli")
+        flags = np.full(output.shape, np.nan) if lli is None else lli.copy()
+        for j in np.flatnonzero(suspect):
+            factor = int(factors[j])
+            step = 10 ** (len(str(10**9 // factor)) - 1)
+            shift = 0
+            for i in np.flatnonzero(np.isfinite(original[:, j])):
+                value = float(original[i, j])
+                if abs(value) >= 2**52:
+                    raise ValueError(f"{code} phase is too large for a precise whole-cycle shift")
+                adjusted = value - shift
+                if len(f"{adjusted * factor:14.3f}") > 14:
+                    # Use a round number of physical cycles, even when the
+                    # file stores tenths of cycles or a legacy scale factor.
+                    shift = round(value / step) * step
+                    adjusted = value - shift
+                    # A fixed-width 0.000 can be a missing-value sentinel.
+                    if abs(adjusted * factor) < 0.0005:
+                        shift -= step
+                        adjusted += step
+                    old = flags[i, j]
+                    flags[i, j] = 1 if np.isnan(old) else int(old) | 1
+                output[i, j] = adjusted
+        columns[code] = output
+        columns[code + "lli"] = flags
+
+
 def _rows(
     columns: dict[str, np.ndarray],
     codes: list[str],
@@ -374,7 +421,12 @@ def _encoded_observations(
 
 
 def _write_obs(
-    obs: xr.Dataset, stream: TextIO, version: int, *, compact_stamps: list[str] | None = None
+    obs: xr.Dataset,
+    stream: TextIO,
+    version: int,
+    *,
+    compact_stamps: list[str] | None = None,
+    wrap_phase: bool = False,
 ) -> None:
     if any(key not in obs.coords or obs[key].dims != (key,) for key in ("time", "sv")):
         raise ValueError("OBS dataset must have time and sv coords")
@@ -400,6 +452,8 @@ def _write_obs(
     if not np.isin(flags, (0, 1)).all():
         raise ValueError("only observation epoch flags 0 and 1 can be written")
     columns, present = _observations(obs, svs, fields)
+    if wrap_phase:
+        _wrap_phases(columns, svs, scales)
     keep = np.flatnonzero(present.any(axis=1))
     if keep.size == 0:
         raise ValueError("no observations to write")
@@ -445,7 +499,7 @@ def _output_stream(path: Path) -> Iterator[IO[bytes] | gzip.GzipFile]:
             yield raw
 
 
-def _compact(obs: xr.Dataset, version: int) -> Iterator[bytes]:
+def _compact(obs: xr.Dataset, version: int, *, wrap_phase: bool = False) -> Iterator[bytes]:
     try:
         from hatanaka import rnx2crx
     except ImportError as exc:
@@ -454,7 +508,7 @@ def _compact(obs: xr.Dataset, version: int) -> Iterator[bytes]:
     # smaller compressed result, even on a 1 Hz day.
     stamps: list[str] | None = [] if version == 4 else None
     with TemporaryFile("w+b") as raw, TextIOWrapper(raw, encoding="ascii", newline="\n") as text:
-        _write_obs(obs, text, version, compact_stamps=stamps)
+        _write_obs(obs, text, version, compact_stamps=stamps, wrap_phase=wrap_phase)
         text.flush()
         raw.seek(0)
         data = rnx2crx(raw)
@@ -471,6 +525,7 @@ def to_rinex_obs(
     fn: Path | str,
     *,
     version: int | None = None,
+    wrap_phase: bool = False,
 ) -> Path:
     """Write a filtered or edited observation dataset as RINEX text.
 
@@ -508,6 +563,13 @@ def to_rinex_obs(
         Simultaneous declarations of both aliases require selecting one
         first. Tracking modes cannot be inferred from two-character codes.
 
+    wrap_phase:
+        When a carrier phase overflows the F14.3 field, shift it by whole
+        cycles and set bit 0 of the loss-of-lock indicator. Keep that shift
+        for the satellite and signal until another overflow. The absolute
+        cycle count cannot be recovered from the output. By default, fail
+        on any overflow. Other measurements always have to fit.
+
     Returns
     -------
     pathlib.Path
@@ -532,11 +594,11 @@ def to_rinex_obs(
         compact = re.fullmatch(r"\.(crx|[0-9]{2}d)", name.suffix.lower())
         with _output_stream(path) as binary:
             if compact:
-                for block in _compact(obs, version):
+                for block in _compact(obs, version, wrap_phase=wrap_phase):
                     binary.write(block)
             else:
                 with TextIOWrapper(binary, encoding="ascii", newline="\n") as stream:
-                    _write_obs(obs, stream, version)
+                    _write_obs(obs, stream, version, wrap_phase=wrap_phase)
         path.replace(out)
     return out
 
