@@ -401,6 +401,7 @@
 135. **Separate closely spaced epochs in PPP diagnostics and prediction.** Two observations one picosecond apart used to share the same filter time. Prediction now uses the RINEX 4.02 residual through any skipped epochs. The trace records the original row and picoseconds below the displayed microsecond. Orbit and clock interpolation still use nanoseconds.
 136. **Align signal labels across observation revisions.** A mixed 3.02 and modern file series can contain two different BeiDou carriers called 1X. Concatenation separates them and keeps the right calibration, indicators and highest compatible revision. A shifted second copy of STR2 in 4.02 gave identical eager and lazy results across 53,006 B1 phases. Pure 3.02 datasets retain their original names.
 137. **Fail clearly when the wrong product reaches a clock reader.** Direct clock reads, timestamp queries, station reads and stitched files check the declared type and header terminator. They previously returned plausible empty results on some observation files and truncated downloads. Complete unversioned clock headers are still accepted.
+138. **Distinguish compact encoding from the observation revision.** A CRINEX 3.0 envelope may hold RINEX 3.02 observations with different signal meanings. Header readers now expose both versions and check the embedded product type without unpacking the observations. The one-line `rinexinfo` probe still describes the wrapper. All 112 compact headers checked against the source lines agreed.
 
 ## Measurements and verification
 

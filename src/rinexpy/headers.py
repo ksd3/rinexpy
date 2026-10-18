@@ -62,7 +62,9 @@ def rinexinfo(fn: FileLike) -> dict[Hashable, Any]:
     dict
         Always contains ``rinextype`` (one of ``"obs"``, ``"nav"``, ``"met"``, ``"clk"``, ``"sp3"``,
         or — for ``.nc`` inputs — a list of types found). For RINEX/CRINEX/SP3
-        also contains ``version``, ``filetype``, and ``systems``.
+        also contains ``version``, ``filetype``, and ``systems``. For Compact RINEX
+        this fast probe reports the compression wrapper. Use :func:`rinexheader`
+        for the underlying RINEX revision and constellation.
 
     Raises
     ------
@@ -85,6 +87,11 @@ def rinexinfo(fn: FileLike) -> dict[Hashable, Any]:
     except (TypeError, AttributeError, ValueError) as e:
         raise ValueError(f"not a known/valid RINEX file: {e}") from e
 
+    return _type_record(line)
+
+
+def _type_record(line: str) -> dict[Hashable, Any]:
+    """Decode the physical first line or a compact file's embedded version record."""
     # SP3 short-circuit.
     if line.startswith(_SP3_PREFIXES):
         return {"version": line[1], "rinextype": "sp3"}
@@ -115,6 +122,21 @@ def _require_product(
         raise ValueError(
             f"expected a RINEX {family}{name} file, got {info['rinextype']} {info['version']}"
         )
+
+
+def _embedded_obs_version(hdr: dict[Hashable, Any], versions: tuple[int, ...]) -> None:
+    """Keep the CRINEX revision separate from the RINEX observation layout."""
+    if hdr["filetype"] != "C":
+        return
+    line = hdr.get("RINEX VERSION / TYPE")
+    if line is None:
+        raise ValueError("Compact RINEX header lacks RINEX VERSION / TYPE")
+    inner = _type_record(line)
+    _require_product(inner, "obs", versions)
+    if inner["filetype"] != "O":
+        raise ValueError("invalid RINEX VERSION / TYPE inside Compact RINEX")
+    hdr["crinex_version"] = hdr["version"]
+    hdr.update(inner)
 
 
 def _iter_header_lines(stream: IO[str]):
@@ -257,10 +279,7 @@ def obsheader2(
         else:
             hdr[label] += " " + content
 
-    try:
-        hdr["systems"] = hdr["RINEX VERSION / TYPE"][40]
-    except (KeyError, IndexError):
-        pass
+    _embedded_obs_version(hdr, (2,))
     if not hdr["systems"].strip():
         # A blank satellite system in a RINEX 2 observation file means GPS.
         hdr["systems"] = "G"
@@ -425,6 +444,7 @@ def obsheader3(
         else:
             hdr[key] += " " + content
 
+    _embedded_obs_version(hdr, (3, 4))
     _glonass_slots(hdr)
     if scale_records:
         scales = _observation_scales(scale_records, fields)
@@ -543,8 +563,10 @@ def rinexheader(fn: FileLike) -> dict[Hashable, Any]:
     Returns
     -------
     dict
-        The RINEX header. For ``.nc`` inputs this is just the metadata as
-        returned by :func:`rinexinfo`.
+        The RINEX header. For Compact RINEX, ``version``, ``filetype`` and
+        ``systems`` describe the embedded observation file. The compression
+        revision is ``crinex_version``. For ``.nc`` inputs this is just the
+        metadata returned by :func:`rinexinfo`.
 
     Raises
     ------
