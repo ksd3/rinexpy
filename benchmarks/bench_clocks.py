@@ -1,13 +1,19 @@
 """Measure and validate full-day and one-hour GPS RINEX CLK loading.
 
-Supply local products. Two benchmark inputs are available from CODE at
+Supply local products. Example high-rate and multi-GNSS inputs from CODE
 
 https://www.aiub.unibe.ch/download/CODE/2024/COD0OPSFIN_20241000000_01D_05S_CLK.CLK.gz
 https://www.aiub.unibe.ch/download/CODE_MGEX/CODE/2024/COD0MGXFIN_20241000000_01D_30S_CLK.CLK.gz
 
-Example: uv run python benchmarks/bench_clocks.py --repeat 5 --verify *.CLK.gz
+Legacy 79-column IGS and 59-column GFZ products
+
+https://igs.bkg.bund.de/root_ftp/IGS/products/2309/IGS0OPSFIN_20241000000_01D_30S_CLK.CLK.gz
+https://isdc-data.gfz.de/gnss/products/final/w2309/GFZ0OPSFIN_20241000000_01D_30S_CLK.CLK.gz
+
+Example: uv run python benchmarks/bench_clocks.py --repeat 5 --verify --auxiliary *.CLK.gz
 Use --station ABMF00GLP --station ABPO00MDG to time a common-view pair
 from the CODE OPS product and verify it against the full station series.
+Use --station GPST --station ABMF for the IGS 30-second product.
 
 Times are medians after a warm-up. Traced peak allocations (including
 NumPy buffers where supported) are measured in a separate read. Use

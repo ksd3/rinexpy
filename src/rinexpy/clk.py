@@ -286,10 +286,20 @@ def _fixed_clocks(
     if query.auxiliary:
         present = count[selected] == b"  2   "
         if present.any():
-            if width < start + 73 or not np.all(field(start + 52)[check_rows] <= b" "):
+            # Clock 3.00 and 3.02 have one space after the bias.
+            # Some legacy-width products use the 3.04 two-space gap.
+            # Look at the actual end of the sigma before choosing either.
+            rows = selected[present]
+            if width < start + 72:
+                raise ValueError("short CLK sigma")
+            if start == 8 and np.all(field(start + 71)[rows] <= b" "):
+                offset = start + 52
+            elif width >= start + 73 and np.all(field(start + 52)[rows] <= b" "):
+                offset = start + 53
+            else:
                 raise ValueError("shifted CLK sigma")
             sigma = np.full_like(bias, np.nan)
-            sigma[present] = _clock_numbers(field(start + 53, 19)[selected][present])
+            sigma[present] = _clock_numbers(field(offset, 19)[rows])
             sigma[~np.isfinite(sigma)] = np.nan
             columns = (bias, sigma)
     if query.receiver_types is not None:

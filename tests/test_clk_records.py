@@ -433,3 +433,35 @@ def test_legacy_clock_continuations_begin_in_the_first_column(monkeypatch, chunk
     receiver = clk.load_receiver_clocks(_product(body), stations="ABMF")
     assert receiver.rate.item() == -3e-14
     assert receiver.rate_sigma.item() == 0
+
+
+@pytest.mark.parametrize("padding", [0, 1, 10])
+def test_legacy_single_space_clk_sigmas_use_the_fixed_reader(monkeypatch, padding):
+    def compact(name, second, value, sigma, kind="AS"):
+        row = _legacy_record(name, second, [value, sigma], kind=kind)
+        assert len(row.rstrip("\n")) == 79
+        return row.rstrip("\n").replace("E", "e") + " " * padding + "\n"
+
+    body = compact("GPST", 0, 3.919071724033e-9, 0, "AR")
+    body += compact("ABMF", 0, -4.212971713433e-4, 4.362864090350e-11, "AR")
+    body += compact("G01", 0, 1.787540274487e-4, 1.806894063290e-11)
+    body += compact("G01", 30, 1.787540274488e-4, -1.123456789123e-11)
+
+    def unexpected(*args):
+        pytest.fail("79-column RINEX Clock 3.00 rows must use the batch decoder")
+
+    monkeypatch.setattr(clk, "_loose_clocks", unexpected)
+    ds = load_clk(_product(body), include_auxiliary=True)
+    np.testing.assert_array_equal(ds.bias_sigma[:, 0], [1.806894063290e-11, -1.123456789123e-11])
+    receivers = clk.load_receiver_clocks(_product(body))
+    np.testing.assert_array_equal(receivers.station, ["GPST", "ABMF"])
+    np.testing.assert_array_equal(receivers.bias_sigma, [0, 4.362864090350e-11])
+    np.testing.assert_array_equal(receivers.bias, [3.919071724033e-9, -4.212971713433e-4])
+
+
+def test_mixed_legacy_sigma_spacing_never_loses_the_sign():
+    first = _legacy_record("G01", 0, [2e-6, -2e-13])
+    second = _row("G01", 5, 3e-6, legacy=True, sigma=-8e-11)
+    body = first.rstrip("\n").ljust(len(second) - 1) + "\n" + second
+    ds = load_clk(_product(body), include_auxiliary=True)
+    np.testing.assert_array_equal(ds.bias_sigma[:, 0], [-2e-13, -8e-11])
