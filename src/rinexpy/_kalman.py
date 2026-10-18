@@ -8,7 +8,7 @@ import numpy as np
 
 from . import _native
 
-_NO_WET = np.empty(0, dtype=np.float64)
+_NO_DELAY = np.empty(0, dtype=np.float64)
 _NO_ISB = np.empty(0, dtype=np.int32)
 
 
@@ -76,6 +76,25 @@ def corrected_observations(
         if tropo.shape != shape:
             raise ValueError(f"tropospheric delay shape mismatch: expected {shape}")
 
+    if (
+        _native.kalman_correct_observations is not None
+        and sv.flags.aligned
+        and clock.flags.aligned
+        and code.flags.aligned
+        and phase.flags.aligned
+        and (wet is None or wet.flags.aligned)
+        and (tropo is None or tropo.flags.aligned)
+    ):
+        rows = _native.kalman_correct_observations(
+            sv,
+            clock,
+            code,
+            phase,
+            _NO_DELAY if tropo is None else tropo,
+            _NO_DELAY if wet is None else wet,
+        )
+        return sv, rows[0], rows[1]
+
     invalid = ~np.isfinite(sv).all(axis=1)
     if wet is not None:
         invalid |= ~np.isfinite(wet)
@@ -99,7 +118,7 @@ def try_epoch_update(
     phase: np.ndarray,
     sigma_code: float,
     sigma_phase: float,
-    wet: np.ndarray = _NO_WET,
+    wet: np.ndarray = _NO_DELAY,
     isb: np.ndarray = _NO_ISB,
 ) -> bool:
     """Use one native call when the state can be updated without a copy."""
@@ -108,6 +127,8 @@ def try_epoch_update(
     if (
         not x.flags.c_contiguous
         or not covariance.flags.c_contiguous
+        or not sv.flags.aligned
+        or not wet.flags.aligned
         or x.dtype != np.float64
         or covariance.dtype != np.float64
     ):

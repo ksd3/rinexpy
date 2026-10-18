@@ -50,6 +50,7 @@ def test_replay_matches_every_numpy_update(monkeypatch, systems):
         native.update(*args)
         with monkeypatch.context() as patch:
             patch.setattr(_native, "have_kalman_scalar_update", lambda: False)
+            patch.setattr(_native, "kalman_correct_observations", None)
             reference.update(*args)
         np.testing.assert_array_equal(native._ambig_initialised, reference._ambig_initialised)
         np.testing.assert_allclose(native.x, reference.x, atol=2e-6, rtol=0)

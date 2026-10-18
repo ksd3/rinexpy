@@ -136,6 +136,11 @@ try:
 except ImportError:  # pragma: no cover
     _kalman_scalar_update_sparse = None  # type: ignore[assignment]
 
+try:
+    from rinexpy_native import kalman_correct_observations as kalman_correct_observations
+except ImportError:
+    kalman_correct_observations = None
+
 # Older wheels provide only the scalar Joseph update.
 try:
     from rinexpy_native import kalman_epoch_update as _kalman_epoch_update

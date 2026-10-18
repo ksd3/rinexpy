@@ -604,6 +604,28 @@ nb::tuple ppp_transmit_positions_py(
     return nb::make_tuple(make_owned_2d(xyz, n, 3), make_owned_1d(rel));
 }
 
+auto kalman_correct_observations_py(
+        PppMatrix sv, PppVector clocks, PppVector code, PppVector phase,
+        PppVector tropo, PppVector wet) {
+    const auto n = sv.shape(0);
+    if (sv.shape(1) != 3 || clocks.size() != n || code.size() != n || phase.size() != n ||
+        (tropo.size() && tropo.size() != n) || (wet.size() && wet.size() != n) ||
+        n > std::numeric_limits<std::ptrdiff_t>::max() / (3 * sizeof(double))) {
+        throw std::invalid_argument("expected one position, clock and channel per satellite");
+    }
+    for (const auto* data : {sv.data(), clocks.data(), code.data(), phase.data(),
+                             tropo.data(), wet.data()}) {
+        if (reinterpret_cast<std::uintptr_t>(data) % alignof(double))
+            throw std::invalid_argument("Kalman observations require aligned doubles");
+    }
+    std::vector<double> output(2*n);
+    rinexpy_native::kalman_correct_observations(
+        sv.data(), clocks.data(), code.data(), phase.data(),
+        tropo.size() ? tropo.data() : nullptr, wet.size() ? wet.data() : nullptr,
+        n, output.data());
+    return make_owned_2d(output, 2, n);
+}
+
 void kalman_epoch_update_py(
         nb::ndarray<double, nb::ndim<1>, nb::c_contig, nb::device::cpu> x,
         nb::ndarray<double, nb::ndim<2>, nb::c_contig, nb::device::cpu> P,
@@ -1210,6 +1232,12 @@ NB_MODULE(_ext, m) {
         nb::arg("receiver"), nb::arg("position"), nb::arg("velocity"),
         nb::arg("acceleration"), nb::arg("delay"), nb::arg("receiver_clock"),
         "Return transmit positions rotated to reception ECEF and satellite relativity in seconds.");
+
+    m.def(
+        "kalman_correct_observations", &kalman_correct_observations_py,
+        nb::arg("sv"), nb::arg("clocks"), nb::arg("code"), nb::arg("phase"),
+        nb::arg("tropo"), nb::arg("wet"),
+        "Return corrected code and phase in metres, masking unavailable geometry.");
 
     m.def(
         "kalman_epoch_update",

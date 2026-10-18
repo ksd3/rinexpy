@@ -5,7 +5,8 @@
 Each epoch sees ten active satellites from a catalogue of 32. One phase
 drops out, one satellite lacks geometry, and tracked ambiguities reset
 periodically. The synthetic geometry tests throughput and numerical
-agreement, not the physical accuracy of the positioning model.
+agreement. The "delays" row includes native clock corrections and
+geometry checks on top of the "epoch" Kalman backend.
 """
 
 from __future__ import annotations
@@ -81,6 +82,9 @@ def main() -> None:
         backends.append("scalar")
     if getattr(_native, "have_kalman_epoch_update", lambda: False)():
         backends.append("epoch")
+    correct = getattr(_native, "kalman_correct_observations", None)
+    if correct is not None and "epoch" in backends:
+        backends.append("delays")
     for mode in ("GPS", "ZTD", "Multi"):
         reference = None
         for backend in backends:
@@ -91,7 +95,13 @@ def main() -> None:
                 patch.object(
                     _native,
                     "have_kalman_epoch_update",
-                    new=lambda b=backend: b == "epoch",
+                    new=lambda b=backend: b in ("epoch", "delays"),
+                    create=True,
+                ),
+                patch.object(
+                    _native,
+                    "kalman_correct_observations",
+                    new=correct if backend == "delays" else None,
                     create=True,
                 ),
             ):

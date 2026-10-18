@@ -143,6 +143,13 @@ else:
     __all__.append("lambda_ils_reduced")
 
 try:
+    from ._ext import kalman_correct_observations as kalman_correct_observations
+except ImportError:
+    pass
+else:
+    __all__.append("kalman_correct_observations")
+
+try:
     from ._ext import kalman_epoch_update as kalman_epoch_update
 except ImportError:
     pass

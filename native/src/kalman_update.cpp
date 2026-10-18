@@ -19,6 +19,7 @@
 #include "kalman_update.hpp"
 
 #include <cmath>
+#include <limits>
 #include <vector>
 
 namespace rinexpy_native {
@@ -99,6 +100,29 @@ void kalman_scalar_update_sparse(
     double innov, double r) {
     std::vector<double> scratch(2 * n);
     update_sparse(x, P, n, h_idx, h_val, hn, innov, r, scratch.data());
+}
+
+void kalman_correct_observations(
+    const double* sv, const double* clocks, const double* code, const double* phase,
+    const double* tropo, const double* wet, std::size_t n_sv, double* output) {
+    constexpr double missing = std::numeric_limits<double>::quiet_NaN();
+    for (std::size_t j = 0; j < n_sv; ++j) {
+        const double* xyz = sv + 3 * j;
+        if (!std::isfinite(xyz[0]) || !std::isfinite(xyz[1]) || !std::isfinite(xyz[2]) ||
+            (wet && !std::isfinite(wet[j]))) {
+            output[j] = output[n_sv + j] = missing;
+            continue;
+        }
+        // Apply corrections in the same order as the NumPy path.
+        // Code and phase can be independently unavailable.
+        const double clock_m = 299792458.0 * clocks[j];
+        output[j] = code[j] + clock_m;
+        output[n_sv + j] = phase[j] + clock_m;
+        if (tropo) {
+            output[j] -= tropo[j];
+            output[n_sv + j] -= tropo[j];
+        }
+    }
 }
 
 void kalman_epoch_update(

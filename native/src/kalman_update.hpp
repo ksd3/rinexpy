@@ -39,6 +39,12 @@ void kalman_scalar_update_sparse(
     const int* h_indices, const double* h_values, int hn,
     double innovation, double r);
 
+// Apply satellite clock and optional tropospheric delays in metres.
+// output has two rows, code and phase, in original satellite order.
+void kalman_correct_observations(
+    const double* sv, const double* clocks, const double* code, const double* phase,
+    const double* tropo, const double* wet, std::size_t n_sv, double* output);
+
 // One epoch in code -> initialize new ambiguities -> phase order.
 // The last n_sv entries of x are the carrier ambiguities. Optional wet
 // mapping and inter-system bias indices describe the states in between.
