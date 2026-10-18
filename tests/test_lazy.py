@@ -125,6 +125,38 @@ def test_extra_picoseconds_are_not_duplicates(tmp_path, synchronous):
     xr.testing.assert_identical(ds.compute(), concat_files([path]))
 
 
+@pytest.mark.parametrize("indicators", [True, False])
+def test_compact31_does_not_deduplicate_distinct_picoseconds(tmp_path, synchronous, indicators):
+    from .test_crinex_31 import _compact31
+
+    path = tmp_path / "receiver.crx"
+    path.write_text(
+        _compact31(
+            "> 2019 07 19 00 00 00.0000001  0  1      G01\n 12345\n3&1000 &7\n"
+            "\n     6\n1000\n"
+            "\n     7\n0\n"
+        )
+    )
+    ds = rp.load_lazy([path, path], chunk_size=1, strict=True, useindicators=indicators)
+    np.testing.assert_array_equal(ds.time_residual_ps, [345, 346, 347])
+    np.testing.assert_array_equal(ds.C1C.values[:, 0], [1, 2, 3])
+    xr.testing.assert_identical(ds.compute(), concat_files([path], useindicators=indicators))
+
+
+def test_late_compact31_extension_includes_earlier_chunks(tmp_path, synchronous):
+    from .test_crinex_31 import _compact31
+
+    path = tmp_path / "receiver.crx"
+    body = []
+    for i in range(257):
+        epoch = f"> 2019 07 19 00 {i // 60:02} {i % 60:02}.0000001  0  1      G01\n"
+        body.append(epoch + (" 00003" if i == 256 else "") + "\n3&1000 &7\n")
+    path.write_text(_compact31("".join(body)))
+    data = rp.load_lazy([path], strict=True, useindicators=True)
+    np.testing.assert_array_equal(data.time_residual_ps, [0] * 256 + [3])
+    xr.testing.assert_identical(data.compute(), concat_files([path], useindicators=True))
+
+
 def test_chunked_scan_keeps_metadata_from_later_blocks(tmp_path, synchronous):
     path = tmp_path / "variable.rnx"
     header, body = fixture("minimal3.10o").read_text().split(">", 1)

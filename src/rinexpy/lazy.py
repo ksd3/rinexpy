@@ -140,7 +140,10 @@ def _scan_chunks(path: Path, version: int, options: dict[str, Any]) -> tuple[xr.
             else np.full(n, np.nan)
         )
         flags.append(block.epoch_flag.values if "epoch_flag" in block.coords else np.zeros(n, "i1"))
-        if version >= 4:
+        # The first-line probe reports CRINEX 3.1 for a compact RINEX
+        # 4.02 file. Only the decoded observation version identifies
+        # whether equal nanosecond labels can be distinct instants.
+        if attrs["version"] >= 4.02:
             present |= "time_residual_ps" in block.coords
             residuals.append(
                 block.time_residual_ps.values
