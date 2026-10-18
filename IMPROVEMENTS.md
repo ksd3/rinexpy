@@ -258,6 +258,7 @@
 94. **Use an optional compiled UBX checksum.** Each stream selects its checksum routine once. The native accumulator handles long messages with unsigned arithmetic, preserving the required low bytes even across overflow. The same F9P road log dropped from 200 to 163 ms and the field log from 328 to 248 ms. Randomized parity checks include the maximum frame size.
 95. **Classify clock records in a single native scan.** Even a query for one hour used to revisit the fixed fields in every epoch. On the 2024 day 100 CODE final clock product, the full read took 160 ms with the combined scan and decoder, 232 ms with native numeric decoding alone, and 342 ms with the portable path. A GPS hour took 122 vs 196 ms. Malformed rows still reach the portable checks.
 96. **Combine geometry checks and clock corrections for a Kalman epoch.** Temporary arrays for a few dozen satellites accumulated over thousands of filter steps. The native correction pass reduced GPS time from 16.08 to 14.22 µs per epoch on the 2,880-epoch benchmark. Four paired station days ran 1.05–1.06× faster end to end with unchanged PPP decisions, states and covariances.
+97. **Reduce PPP bookkeeping between filter updates.** Contiguous selections can share arrays and the solver can use integer time differences directly. Five paired runs on ABMF, ALGO, YELL and WTZR with meteorology ran 1.10–1.13× faster while keeping decisions, coordinates and final filter state identical.
 
 ## Correctness and interoperability
 

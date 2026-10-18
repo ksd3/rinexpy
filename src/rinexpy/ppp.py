@@ -358,7 +358,7 @@ def _aligned_products(
                         ranges[k], clocks[i], coordinates, velocity[i], relativity
                     )
                 coordinates, rel = _transmit_positions(
-                    np.asarray(receiver.position),
+                    receiver.x[:3],
                     coordinates,
                     velocity[i],
                     acceleration[i],
@@ -939,7 +939,11 @@ def ppp_solve(
 
     if max_epochs is not None and max_epochs <= 0:
         raise ValueError("max_epochs must be positive")
-    subset = obs.isel(time=slice(max_epochs), sv=gps_indices)
+    # A slice keeps all unused observation variables as views. GPS is
+    # usually a single run of columns even in a mixed-system dataset.
+    first, stop = int(gps_indices[0]), int(gps_indices[-1]) + 1
+    columns = slice(first, stop) if stop - first == n_sv else gps_indices
+    subset = obs.isel(time=slice(max_epochs), sv=columns)
     pairs, choices = _gps_signals(subset, obs_codes)
     c1, c2, l1, l2 = (signal_values(subset, pairs, role) for role in ("p1", "p2", "l1", "l2"))
     times = subset.time.values.astype("datetime64[ns]", copy=False)
@@ -959,13 +963,12 @@ def ppp_solve(
     for j, label in enumerate(gps_svs):
         if label in masks:
             arcs.start[:, j] |= masks[label][: len(times)]
+    valid = np.ascontiguousarray(arcs.valid)
+    starts = np.ascontiguousarray(arcs.start)
+    del arcs
     bias_keys = [
         (j, sv, choices[sv][0], choices[sv][1]) for j, sv in enumerate(gps_svs) if sv in choices
     ]
-    # The signal matrices are private copies. Mask missing codes before any
-    # bias can turn a placeholder into a plausible positive measurement.
-    c1[c1 <= 0] = np.nan
-    c2[c2 <= 0] = np.nan
     if dcb_records is not None:
         index = dcb_records if isinstance(dcb_records, BiasIndex) else BiasIndex(dcb_records)
         _require_gps_time(index.time_system, "Bias-SINEX")
@@ -1016,7 +1019,7 @@ def ppp_solve(
     # per-band code only when SSR can change the bias during the session.
     l1 *= LAMBDA_L1
     l2 *= LAMBDA_L2
-    l1[~arcs.valid] = np.nan
+    l1[~valid] = np.nan
     phases = _combine_bands(l1, l2)
     del l1, l2
     ranges: np.ndarray | None
@@ -1076,7 +1079,7 @@ def ppp_solve(
     initial_clock_variance = flt.P[3, 3]
     last_index = -1
     trace: list[dict[str, Any]] = []
-    last_time: np.datetime64 | None = None
+    ticks = times.view("i8").tolist()
     wind_up_cycles = np.zeros(n_sv)
     for k, epoch, sv_ecef, sat_clock_s in _aligned_products(
         sp3,
@@ -1095,7 +1098,7 @@ def ppp_solve(
         # Keep a stationary state. The same range is obtained by moving
         # every satellite by minus the tidal offset of the receiver.
         position = flt.position
-        rx_guess = np.array(position)
+        rx_guess = flt.x[:3]
         lat, lon, alt = ecef_to_lla(*position)
         if ground and not _station_height(alt):
             raise ValueError(f"static PPP solution diverged before {epoch}: invalid station height")
@@ -1106,7 +1109,7 @@ def ppp_solve(
             station = rx_guess if tides is None else rx_guess + tides[k]
             axes = None
             if apply_wind_up:
-                wind_up_cycles[arcs.start[k]] = 0.0
+                wind_up_cycles[starts[k]] = 0.0
                 # Receiver antenna axes are north and west in the same
                 # local frame used for the elevation mask and atmosphere.
                 axes = _rx_antenna_axes(rx_guess, rotation=rotation)
@@ -1137,7 +1140,7 @@ def ppp_solve(
         if apply_wind_up:
             # No continuation across a visibility gap, even when a
             # prediction was available at an unobserved satellite.
-            wind_up_cycles[~arcs.valid[k] | ~(elev_deg > 0)] = 0.0
+            wind_up_cycles[~(valid[k] & (elev_deg > 0))] = 0.0
             ph_if += _WIND_UP_M_PER_CYCLE * wind_up_cycles
 
         # The antenna is closer to the satellite by the projection
@@ -1208,19 +1211,20 @@ def ppp_solve(
             wet, zwd = wet_mapping, flt.zwd_m
         else:
             wet, zwd = _EMPTY_DELAY, 0.0
+        consecutive = k == last_index + 1
         rows, low, high, code_change = _prefit(
             rx_guess, sv_ecef, range_targets, elev_deg, elevation_mask_deg, sat_clock_s,
             tropo_m, wet, zwd, pr_if, ph_if, flt.ambiguities_m,
-            tracking if k == last_index + 1 else _EMPTY_TRACKING,
-            arcs.start[k], prior_clock,
+            tracking if consecutive else _EMPTY_TRACKING,
+            starts[k], prior_clock,
         )
         pr_if, ph_if, code_clock, phase_clock = rows
         outliers: list[str] = []
         phase_outliers: list[str] = []
         clock_reset = False
-        if last_time is None or max_code_residual_m is not None:
+        if last_index < 0 or max_code_residual_m is not None:
             bad = None
-            if last_time is None:
+            if last_index < 0:
                 samples = code_clock[np.isfinite(code_clock)]
                 if samples.size:
                     if max_code_residual_m is not None and samples.size >= 2:
@@ -1240,7 +1244,7 @@ def ppp_solve(
                     bad, restart, new_clock = _screen_clock_step(
                         code_clock, phase_clock, prior_clock, max_code_residual_m
                     )
-                    arcs.start[k] |= restart
+                    starts[k] |= restart
                     phase_clock[bad | restart] = np.nan
                     if new_clock is not None:
                         # A clock discontinuity breaks the correlation with
@@ -1260,7 +1264,7 @@ def ppp_solve(
                         restart = np.isfinite(phase_clock)
                     else:
                         restart = np.abs(phase_clock - phase_center) > max_phase_residual_m
-                    arcs.start[k] |= restart
+                    starts[k] |= restart
                     phase_outliers = [gps_svs[j] for j in np.flatnonzero(restart)]
             if bad is not None:
                 outliers = [gps_svs[j] for j in np.flatnonzero(bad)]
@@ -1268,17 +1272,15 @@ def ppp_solve(
                 ph_if[bad] = np.nan
 
         active_phase = np.isfinite(ph_if)
-        usable = np.isfinite(pr_if) | active_phase
-        if not usable.any():
+        n_used = np.count_nonzero(np.isfinite(pr_if) | active_phase)
+        if not n_used:
             continue
 
-        dt = 0.0 if last_time is None else float((times[k] - last_time) / np.timedelta64(1, "s"))
+        dt = 0.0 if last_index < 0 else (ticks[k] - ticks[last_index]) / 1e9
         # A phase ambiguity only remains valid on one continuous arc.
         # Reset at the first missing phase as well as on an explicit slip.
-        if k > last_index + 1:
-            reset = np.flatnonzero(tracking)
-        else:
-            reset = np.flatnonzero(tracking & (arcs.start[k] | ~active_phase))
+        lost = tracking & (starts[k] | ~active_phase) if consecutive else tracking
+        reset = lost.nonzero()[0]
         if reset.size:
             flt.reset_ambiguities(reset)
         tracking = active_phase
@@ -1306,20 +1308,20 @@ def ppp_solve(
 
         # A static station cannot move 100 km from a checked initial
         # estimate. Catch a runaway update even on the final epoch.
-        if not math.dist(flt.position, anchor) <= 100_000 or not math.isfinite(flt.clock_bias_s):
+        position, clock_bias = flt.position, flt.clock_bias_s
+        if not math.dist(position, anchor) <= 100_000 or not math.isfinite(clock_bias):
             raise ValueError(f"static PPP solution diverged at {epoch}")
-        last_time = times[k]
         trace.append(
             {
                 "epoch": epoch,
                 **delays,
-                "n_used": int(usable.sum()),
+                "n_used": int(n_used),
                 "code_outliers": outliers,
                 "phase_outliers": phase_outliers,
                 "clock_reset": clock_reset,
                 "ambiguity_resets": [gps_svs[j] for j in reset],
-                "position": flt.position,
-                "clock_bias_s": flt.clock_bias_s,
+                "position": position,
+                "clock_bias_s": clock_bias,
             }
         )
 

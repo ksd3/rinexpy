@@ -64,6 +64,28 @@ def test_product_blocks_align_reordered_satellites_and_do_not_mutate(monkeypatch
     assert actual["trace"] == expected["trace"]
 
 
+@pytest.mark.parametrize("split", [3, 8])
+def test_gps_subset_matches_mixed_session_through_missing_epochs(split):
+    obs, sp3, clk, _ = _synth_session(n_epochs=20)
+    for var in obs.data_vars:
+        obs[var].values[6:8] = np.nan
+    obs["L2W"].values[10, 2] = np.nan
+    obs["C1C"].values[11, 2] = 0
+    masks = {"G02": np.arange(20) == 15}
+    options = {"max_epochs": 18, "slip_masks": masks}
+    expected = ppp_solve(obs, sp3, clk, **options)
+    labels = list(obs.sv.values)
+    mixed = obs.reindex(sv=["C05", *labels[:split], "E01", *labels[split:]])
+    for var in mixed.data_vars:
+        mixed[var].values.flags.writeable = False
+    original = mixed.copy(deep=True)
+    actual = ppp_solve(mixed, sp3, clk, **options)
+    assert actual["n_epochs"] == 16
+    assert actual["trace"] == expected["trace"]
+    np.testing.assert_array_equal(actual["filter"].P, expected["filter"].P)
+    assert mixed.identical(original)
+
+
 @pytest.mark.parametrize("relativity", [False, True])
 def test_signal_blocks_match_epoch_updates_with_code_and_phase_outages(monkeypatch, relativity):
     from rinexpy import ppp
