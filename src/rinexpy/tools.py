@@ -19,7 +19,14 @@ from typing import Any, NamedTuple
 import numpy as np
 import xarray as xr
 
-from ._obs import _APPLIED_FIELDS, applied_corrections, bds302_renames, storage_factors
+from ._obs import (
+    _APPLIED_FIELDS,
+    _SNR_CODE,
+    applied_corrections,
+    bds302_renames,
+    signal_strength_unit,
+    storage_factors,
+)
 from ._types import MeasSelection, SystemSelection, TimeLimit
 from .api import load
 from .glonass import _format_slot_freq, _parse_slot_freq
@@ -192,6 +199,8 @@ def concat_files(
         Mixed revisions within RINEX 2 or within RINEX 3/4 use the highest
         input revision. In a mixed 3/4 series, RINEX 3.02 BeiDou B1
         aliases 1I/Q/X become 2I/Q/X. Signal filters apply to source names.
+        A missing signal strength unit leaves that Snn column unlabelled
+        when other files use dB-Hz. Explicitly incompatible units raise.
 
     Raises
     ------
@@ -346,8 +355,12 @@ def _merge_signals(combined: xr.Dataset, parts: list[xr.Dataset]) -> None:
 
 class _ObservationSource(NamedTuple):
     name: str
-    attrs: dict[str, Any]
+    part: xr.Dataset
     satellites: frozenset[str] | None
+
+    @property
+    def attrs(self) -> dict[str, Any]:
+        return self.part.attrs
 
 
 def _observation_sources(
@@ -366,8 +379,39 @@ def _observation_sources(
         if source_svs is not None or "sv" in part:
             labels = source_svs[i] if source_svs is not None else part.sv.values
             satellites = frozenset(labels.astype(str, copy=False).ravel().tolist())
-        sources.append(_ObservationSource(name, part.attrs, satellites))
+        sources.append(_ObservationSource(name, part, satellites))
     return sources
+
+
+def _merge_signal_units(combined: xr.Dataset, sources: list[_ObservationSource]) -> None:
+    """Never infer units from just the files that happened to declare them."""
+    names = [name for name in combined.data_vars if _SNR_CODE.fullmatch(str(name))]
+    if not names:
+        return
+    units: dict[Any, set[str | None]] = {name: set() for name in names}
+    for source in sources:
+        labels = source.satellites
+        systems = {sv[:1] for sv in labels} if labels is not None else None
+        variables = source.part.variables
+        for name in names:
+            if name not in variables:
+                continue
+            attrs = variables[name].attrs
+            if systems is not None and systems.isdisjoint(attrs.get("systems", systems)):
+                continue
+            units[name].add(signal_strength_unit(attrs.get("units")))
+    for name, declared in units.items():
+        if not declared:
+            continue
+        if len(declared) > 1 and declared != {None, "dB-Hz"}:
+            raise ValueError(
+                f"conflicting SIGNAL STRENGTH UNIT for {name}. "
+                "Split the series or convert to a common unit before joining."
+            )
+        if None in declared:
+            combined[name].attrs.pop("units", None)
+        else:
+            combined[name].attrs["units"] = declared.pop()
 
 
 def _merge_corrections(combined: xr.Dataset, sources: list[_ObservationSource]) -> None:
@@ -531,6 +575,7 @@ def _combine_products(
     if obs:
         _merge_signals(combined, parts)
         sources = _observation_sources(parts, source_svs, retained)
+        _merge_signal_units(combined, sources)
         _merge_corrections(combined, sources)
         _merge_glonass_channels(combined, sources)
     return combined

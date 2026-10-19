@@ -25,9 +25,11 @@ import xarray as xr
 from . import _native
 from ._obs import (
     _APPLIED_FIELDS,
+    _SNR_CODE,
     _STATION_FIELDS,
     applied_corrections,
     bds302_renames,
+    signal_strength_unit,
     storage_factors,
 )
 from .glonass import _parse_slot_freq
@@ -136,6 +138,21 @@ def _scale_records(
                         prefix = " " * 10
 
 
+def _strength_unit(obs: xr.Dataset, fields: dict[str, list[str]]) -> str | None:
+    """RINEX supports just one unit for all signal strength observables."""
+    names = {name for row in fields.values() for name in row if _SNR_CODE.fullmatch(name)}
+    if not names:
+        return None
+    units = {signal_strength_unit(obs.variables[name].attrs.get("units")) for name in names}
+    if len(units) > 1:
+        raise ValueError(
+            "SIGNAL STRENGTH UNIT must agree across all Snn observations. "
+            "Select signals with the same unit or supply each missing units attribute."
+        )
+    unit = units.pop()
+    return "DBHZ" if unit == "dB-Hz" else unit
+
+
 def _header(
     obs: xr.Dataset,
     fields: dict[str, list[str]],
@@ -144,6 +161,7 @@ def _header(
     scales: dict[str, dict[str, int]],
 ) -> Iterator[str]:
     revision = {2: 2.11, 3: 3.05, 4: 4.02}[version]
+    unit = _strength_unit(obs, fields) if version >= 3 else None
     if version >= 3 and obs.attrs.get("version") in (3.02, "3.02") and "C" in fields:
         # Only the BeiDou header changes. The cells, indicators and scale
         # divisors still occupy their original positions in each SV row.
@@ -173,6 +191,8 @@ def _header(
         if key in attrs:
             yield _record(label, str(attrs[key]))
     yield from _type_records(fields, version)
+    if unit:
+        yield _record("SIGNAL STRENGTH UNIT", unit)
     yield from _scale_records(scales, fields)
     if times.size > 1 and "time_residual_ps" not in obs.coords:
         intervals = np.diff(times.astype(np.int64))
@@ -540,6 +560,9 @@ def to_rinex_obs(
         RINEX 3 and 4 preserve the ``dcbs_applied`` and ``pcvs_applied``
         attributes for the declared systems. Each line stores the
         corresponding 60-column header payload without trailing spaces.
+        RINEX 3 and 4 can declare one ``SIGNAL STRENGTH UNIT`` for all
+        Snn variables. Supply the same ``units`` attribute on each or leave
+        them all unlabelled. A declaration of ``dB-Hz`` becomes ``DBHZ``.
     fn:
         Destination path. A ``.gz``, ``.bz2`` or ``.zip`` suffix streams
         the output through the corresponding compressor. ZIP archives

@@ -33,6 +33,21 @@ _APPLIED_FIELDS = {
     "SYS / DCBS APPLIED": "dcbs_applied",
     "SYS / PCVS APPLIED": "pcvs_applied",
 }
+_SNR_CODE = re.compile(r"S[0-9][A-Z0-9]")
+
+
+def signal_strength_unit(raw: object) -> str | None:
+    """Preserve receiver-specific units and normalize the RINEX spelling DBHZ."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.isascii() or not raw.isprintable():
+        raise ValueError("SIGNAL STRENGTH UNIT must be printable ASCII text")
+    unit = raw.strip()
+    if len(unit) > 20:
+        raise ValueError("SIGNAL STRENGTH UNIT exceeds 20 characters")
+    if unit.upper().replace("-", "").replace(" ", "") == "DBHZ":
+        return "dB-Hz"
+    return unit or None
 
 
 def applied_corrections(value: object, label: str) -> list[str]:
@@ -108,6 +123,12 @@ def attach_station_attrs(data: xr.Dataset, header: Mapping[Hashable, Any]) -> No
             data.attrs[key] = header[key]
     if "glonass_channels" in header:
         data.attrs["glonass_slot_freq"] = _format_slot_freq(header["glonass_channels"])
+    if "SIGNAL STRENGTH UNIT" in header:
+        unit = signal_strength_unit(header["SIGNAL STRENGTH UNIT"][:20])
+        if unit:
+            for name, variable in data.variables.items():
+                if _SNR_CODE.fullmatch(str(name)):
+                    variable.attrs["units"] = unit
     if scales := header.get("scale_factors"):
         # Avoid the singular CF attribute scale_factor, which would cause
         # NetCDF readers to rescale already normalized observations.
