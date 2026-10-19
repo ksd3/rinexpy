@@ -290,3 +290,87 @@ def encode_samples(
                 scaled = values[present] * 10_000_000
             detail.view(_DETAILS)[pair][:, :, i][present] = _detail_codes(scaled, name, 8)
     return suffix, detail
+
+
+def _project(
+    weights: np.ndarray,
+    valid: np.ndarray,
+    coefficients: dict[tuple[int, int], np.ndarray],
+    assume_independent: bool,
+) -> np.ndarray:
+    """Compute the quadratic form, checking the reported correlation matrix."""
+    size = weights.shape[-1]
+    if not assume_independent and len(coefficients) != size * (size - 1) // 2:
+        return np.full(valid.shape, np.nan)
+    active = np.zeros(valid.shape, bool)
+    for rho in coefficients.values():
+        missing = np.isnan(rho)
+        valid &= (np.abs(rho) <= 1) | (assume_independent & missing)
+        active |= ~missing & (rho != 0)
+
+    # Most products have no EP records. The diagonal case requires no
+    # eigenproblem and never materializes a matrix for each satellite.
+    variance = np.einsum("...i,...i->...", weights, weights)
+    rows, cols = np.nonzero(valid & active)
+    identity = np.eye(size)
+    for start in range(0, rows.size, 16384):
+        stop = start + 16384
+        cells = rows[start:stop], cols[start:stop]
+        block = weights[cells]
+        corr = np.broadcast_to(identity, (len(block), size, size)).copy()
+        for (i, j), rho in coefficients.items():
+            values = rho[cells]
+            values[np.isnan(values)] = 0
+            corr[:, i, j] = corr[:, j, i] = values
+        # A positive projection alone cannot certify the covariance.
+        # Allow roundoff at a semidefinite boundary, never repair bad data.
+        psd = np.linalg.eigvalsh(corr)[:, 0] >= -64 * np.finfo(float).eps
+        projected = np.einsum("ki,kij,kj->k", block, corr, block)
+        variance[cells] = np.where(psd, np.maximum(0, projected), np.nan)
+    variance[~valid | ~np.isfinite(variance)] = np.nan
+    return np.sqrt(variance, out=variance)
+
+
+def range_sigma(
+    ds: xr.Dataset,
+    receiver: np.ndarray,
+    include_clock: bool,
+    assume_independent: bool,
+) -> np.ndarray:
+    """Scale range derivatives by their formal uncertainties in SI units."""
+    units = ds.position.attrs.get("units", "m")
+    if units not in {"km", "m"}:
+        raise ValueError("SP3 position units must be km or m")
+    dims = ("time", "sv", "ECEF")
+    xyz = _accuracy_values(ds.position, units, *dims)
+    sigma = _accuracy_values(ds.position_sigma, "m", *dims)
+    valid = np.any(xyz != 0, axis=-1) & np.all(sigma >= 0, axis=-1)
+    valid &= np.any(receiver != 0, axis=-1)[:, None]
+    with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
+        delta = xyz * (1000.0 if units == "km" else 1.0) - receiver[:, None, :]
+        length = np.linalg.norm(delta, axis=-1)
+        valid &= (length > 0) & np.isfinite(length)
+        weights = np.empty((*valid.shape, 4 if include_clock else 3))
+        weights[..., :3] = delta / length[..., None] * sigma
+        if include_clock:
+            clock_units = ds.clock.attrs.get("units", "us")
+            if clock_units not in {"us", "s"}:
+                raise ValueError("SP3 clock units must be us or s")
+            clock = _accuracy_values(ds.clock, clock_units, "time", "sv")
+            if clock_units == "s":
+                clock = clock * 1e6
+            clock_sigma = _accuracy_values(ds.clock_sigma, "s", "time", "sv")
+            valid &= np.isfinite(clock) & ((clock < 999999) | (clock >= 1_000_000))
+            valid &= clock_sigma >= 0
+            weights[..., 3] = -299_792_458.0 * clock_sigma
+        valid &= np.all(np.isfinite(weights), axis=-1)
+        coefficients = {}
+        if "position_clock_correlation" in ds:
+            rho = _accuracy_values(
+                ds.position_clock_correlation, "1", "time", "sv", "correlation_pair"
+            )
+            for k, pair in enumerate(_pairs(ds)):
+                if include_clock or "c" not in pair:
+                    i, j = map("xyzc".index, pair)
+                    coefficients[i, j] = rho[..., k]
+        return _project(weights, valid, coefficients, assume_independent)

@@ -16,7 +16,7 @@ import logging
 from collections.abc import Iterator
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import IO
+from typing import IO, TypeVar
 
 import numpy as np
 import xarray as xr
@@ -652,7 +652,10 @@ def _format_header(
     return "".join(lines)
 
 
-def _xyz_order(ds: xr.Dataset) -> xr.Dataset:
+_Cartesian = TypeVar("_Cartesian", xr.Dataset, xr.DataArray)
+
+
+def _xyz_order(ds: _Cartesian) -> _Cartesian:
     """Put labelled coordinates into Cartesian order before using raw arrays."""
     if "ECEF" in ds.coords:
         axes = [str(axis).lower() for axis in ds.ECEF.values]
@@ -661,6 +664,151 @@ def _xyz_order(ds: xr.Dataset) -> xr.Dataset:
                 raise ValueError("SP3 requires x, y and z coordinates")
             ds = ds.isel(ECEF=[axes.index(axis) for axis in "xyz"])
     return ds
+
+
+def _range_receiver(
+    sp3: xr.Dataset, receiver: tuple[float, float, float] | np.ndarray | xr.DataArray
+) -> np.ndarray:
+    """Align a fixed station or receiver trajectory without interpolating."""
+    if isinstance(receiver, xr.DataArray):
+        if receiver.attrs.get("units", "m") != "m":
+            raise ValueError("receiver_ecef_m must use meters")
+        if set(receiver.dims) not in ({"ECEF"}, {"time", "ECEF"}):
+            raise ValueError("receiver_ecef_m requires ECEF or time and ECEF dimensions")
+        frame = str(sp3.attrs.get("coord_sys", "")).strip().upper()
+        station_frame = str(receiver.attrs.get("coord_sys", "")).strip().upper()
+        if station_frame and frame and station_frame != frame:
+            raise ValueError("receiver_ecef_m has a different coord_sys from the SP3 product")
+        if "time" in receiver.dims and "time" in receiver.coords:
+            index = receiver.get_index("time")
+            if not index.is_unique:
+                raise ValueError("receiver_ecef_m requires unique time labels")
+            rows = index.get_indexer(sp3.get_index("time"))
+            if np.any(rows < 0):
+                raise ValueError("receiver_ecef_m must cover all SP3 epochs")
+            receiver = receiver.isel(time=rows)
+        if "time" in receiver.dims:
+            if "time_residual_ps" in receiver.coords and np.any(receiver.time_residual_ps.values):
+                raise ValueError("receiver_ecef_m has sub-nanosecond offsets from the SP3 epochs")
+            aliases = {"G": "GPS", "GPST": "GPS"}
+            expected = str(sp3.attrs.get("time_system", "")).strip().upper()
+            system = receiver.attrs.get("time_system", receiver.time.attrs.get("time_system", ""))
+            actual = str(system).strip().upper()
+            if (
+                actual
+                and expected
+                and aliases.get(actual, actual) != aliases.get(expected, expected)
+            ):
+                raise ValueError("receiver_ecef_m has a different time_system from the SP3 product")
+        aligned = _xyz_order(receiver)
+        receiver = aligned.transpose("time", "ECEF") if "time" in aligned.dims else aligned
+
+    values = np.asarray(receiver, dtype=float)
+    if values.shape == (3,):
+        if not np.isfinite(values).all() or not values.any():
+            raise ValueError("receiver_ecef_m must be a nonzero finite station position")
+        return values[None, :]
+    if values.shape != (sp3.sizes["time"], 3):
+        raise ValueError("receiver_ecef_m must have shape (3,) or (time, 3)")
+    return values
+
+
+def sp3_range_sigma(
+    sp3: xr.Dataset,
+    receiver_ecef_m: tuple[float, float, float] | np.ndarray | xr.DataArray,
+    *,
+    include_clock: bool = True,
+    assume_independent: bool = False,
+) -> xr.DataArray:
+    """Project SP3 orbit and clock uncertainties onto the receiver's line of sight.
+
+    Parameters
+    ----------
+    sp3:
+        Dataset from :func:`load_sp3` with ``include_accuracy=True``.
+        Positions can be in km or m (untagged custom positions assume m).
+        Standard deviations use SI units. The file-wide orbit accuracy
+        cannot replace missing component estimates.
+    receiver_ecef_m:
+        A finite nonzero XYZ vector in meters in the SP3 frame or a
+        trajectory of shape (time, 3). Labelled DataArrays use the ECEF
+        dimension and may supply a unique time label for each SP3 epoch.
+        No receiver position interpolation or time conversion is applied.
+    include_clock:
+        Include satellite clock uncertainty. Set False for geometry only.
+    assume_independent:
+        Supply zero only for missing correlation coefficients. By default,
+        an absent coefficient makes the estimate unknown. Reported values
+        always contribute, including correlations with the satellite clock.
+
+    Returns
+    -------
+    xarray.DataArray
+        Formal one-sigma range error in meters on (time, sv). NaN indicates
+        missing inputs, invalid geometry, a missing correlation under the
+        default policy, or an invalid correlation matrix.
+
+    Raises
+    ------
+    ValueError
+        If required variables or axes are absent, receiver labels conflict
+        with the product, or the fixed receiver position is invalid.
+
+    Notes
+    -----
+    Let ``u`` point from receiver to satellite. The first-order gradient
+    of geometric range minus light speed times satellite clock bias is
+    ``[u_x, u_y, u_z, -c]``. The result is the square root of the gradient
+    projected through the XYZ and clock covariance from the SP3 EP record.
+    This is the satellite product contribution at the supplied epochs.
+    It excludes interpolation, light-time rotation, receiver uncertainty,
+    atmosphere, measurement noise and antenna corrections.
+
+    See the `IGS SP3-c EP fields <https://files.igs.org/pub/data/format/sp3c.txt>`_
+    and the `ESA pseudorange equation <https://gssc.esa.int/navipedia/index.php/GNSS_Basic_Observables>`_.
+
+    Examples
+    --------
+    Evaluate the bundled IGS example at an illustrative fixed ECEF station.
+    This product supplies standard deviations but lacks EP correlations.
+
+    >>> orbit = load_sp3("tests/data/igs19362.sp3c", include_accuracy=True)
+    >>> station = (4789028.4701, 176610.0133, 4195017.0310)
+    >>> sp3_range_sigma(orbit, station).isnull().all().item()
+    True
+    >>> sigma = sp3_range_sigma(orbit, station, assume_independent=True)
+    >>> sigma.sel(sv="G01").notnull().any().item()
+    True
+    """
+    if (
+        not isinstance(sp3, xr.Dataset)
+        or "position" not in sp3
+        or set(sp3.position.dims) != {"time", "sv", "ECEF"}
+        or sp3.sizes.get("ECEF") != 3
+        or not {"time", "sv"} <= set(sp3.coords)
+    ):
+        raise ValueError("SP3 requires time, sv and three ECEF position components")
+    if "position_sigma" not in sp3 or (
+        include_clock and ("clock" not in sp3 or "clock_sigma" not in sp3)
+    ):
+        raise ValueError("load SP3 with include_accuracy=True to supply per-epoch uncertainties")
+    receiver = _range_receiver(sp3, receiver_ecef_m)
+    values = _sp3_accuracy.range_sigma(_xyz_order(sp3), receiver, include_clock, assume_independent)
+    attrs = {
+        "units": "m",
+        "clock_term": "included" if include_clock else "omitted",
+        "missing_correlations": "zero" if assume_independent else "mask",
+    }
+    for key in ("time_system", "coord_sys"):
+        if key in sp3.attrs:
+            attrs[key] = sp3.attrs[key]
+    return xr.DataArray(
+        values,
+        dims=("time", "sv"),
+        coords={"time": sp3.time, "sv": sp3.sv},
+        name="range_sigma",
+        attrs=attrs,
+    )
 
 
 def _pack_records(ds: xr.Dataset) -> np.ndarray:
@@ -914,4 +1062,4 @@ def stitch_sp3(
     return combined
 
 
-__all__ = ["load_sp3", "sp3time", "stitch_sp3", "write_sp3"]
+__all__ = ["load_sp3", "sp3_range_sigma", "sp3time", "stitch_sp3", "write_sp3"]
