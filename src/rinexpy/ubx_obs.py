@@ -191,7 +191,8 @@ def _dataset(
                 continue
             matrix = np.full(shape, np.nan)
             matrix[target] = values[selected]
-            variables[name] = (("time", "sv"), matrix, attrs)
+            metadata = {**attrs, "units": "dB-Hz"} if prefix == "S" else attrs
+            variables[name] = (("time", "sv"), matrix, metadata)
             if prefix == "L" and lli is not None:
                 flags = np.full(shape, np.nan)
                 flags[target] = lli[selected]

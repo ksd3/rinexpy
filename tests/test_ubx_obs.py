@@ -180,3 +180,53 @@ def test_duplicate_and_unrepresentable_tracks():
     data = rawx(0, row(6, 3, 0, 12)) + rawx(1, row(6, 3, 0, 10))
     with pytest.raises(ValueError, match="channel changed"):
         list(rp.iter_ubx_chunks(data, chunk_size=1))
+
+
+def test_cli_ubx_filter(tmp_path, capsys):
+    from rinexpy.cli import main
+
+    source = tmp_path / "car.ubx"
+    source.write_bytes(rawx(0, week=0) + rawx(1, row(), row(2, 4, 3)))
+    path = tmp_path / "car.rnx.gz"
+    args = [
+        "ubx",
+        str(source),
+        "-o",
+        str(path),
+        "--use",
+        "E",
+        "--meas",
+        "L",
+        "--version",
+        "4",
+        "--marker",
+        "CAR",
+    ]
+    assert main(args) == 0
+    report = capsys.readouterr()
+    assert "skipped_epochs=1" in report.err
+    data = rp.load(path)
+    assert data.attrs["version"] == 4.02 and data.attrs["marker_name"] == "CAR"
+    assert data.sv.item() == "E04" and set(data.data_vars) == {"L5I"}
+    assert main(args) == 1
+    for bad in (source, tmp_path / "data.txt"):
+        assert main(["ubx", str(source), "-o", str(bad)]) == 1
+    assert main(["ubx", str(source), "-o", str(tmp_path / "other.rnx"), "-u", "S"]) == 1
+
+
+def test_cli_ubx_precision_and_reset(tmp_path):
+    pytest.importorskip("netCDF4")
+    from rinexpy.cli import main
+
+    source = tmp_path / "large.ubx"
+    source.write_bytes(rawx(1, row(7, 5, cp=-1447627302.12345), status=3))
+    nc = tmp_path / "large.nc"
+    rnx = tmp_path / "large.rnx"
+    assert main(["ubx", str(source), "-o", str(nc)]) == 0
+    with rp.load(nc) as ds:
+        assert ds.L5A.item() == -1447627302.12345
+        assert ds.S5A.attrs["units"] == "dB-Hz"
+        assert ds.receiver_clock_reset.item()
+    assert main(["ubx", str(source), "-o", str(rnx)]) == 1
+    assert main(["ubx", str(source), "-o", str(rnx), "--wrap-phase"]) == 0
+    assert rp.load(rnx, useindicators=True).L5Alli.item() == 1

@@ -3,6 +3,7 @@
 Subcommands:
 
 - ``read``    — read a single file and print/save the dataset.
+- ``ubx``     — convert receiver observations to RINEX or NetCDF.
 - ``times``   — print just the epoch timestamps.
 - ``info``    — print the parsed header.
 - ``convert`` — batch-convert a directory to NetCDF.
@@ -72,6 +73,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_read.add_argument(
         "--interval", type=float, help="decimate to this many seconds between epochs"
+    )
+
+    ubx = sub.add_parser("ubx", help="convert UBX-RXM-RAWX to RINEX or NetCDF observations")
+    ubx.add_argument("file", help="u-blox recording, optionally gzip compressed")
+    ubx.add_argument(
+        "-o", "--out", required=True, help="new .rnx, .crx, .rnx.gz, .crx.gz or .nc file"
+    )
+    ubx.add_argument("--marker", help="station name to include in the output")
+    ubx.add_argument("-u", "--use", nargs="+", choices=list("CEGIJRS"), help="constellations")
+    ubx.add_argument("-m", "--meas", nargs="+", help="measurement prefixes such as C1 L1")
+    ubx.add_argument("-t", "--tlim", nargs=2, metavar=("START", "STOP"), help="GPS time bounds")
+    ubx.add_argument("--version", type=int, choices=(3, 4), help="RINEX major version (default 3)")
+    ubx.add_argument(
+        "--strict", action="store_true", help="fail on damaged or unsupported RAWX records"
+    )
+    ubx.add_argument(
+        "--wrap-phase",
+        action="store_true",
+        help="shift overflowing phases by whole cycles in RINEX and mark discontinuities",
     )
 
     stability = sub.add_parser("stability", help="compare two receiver clocks as a CSV table")
@@ -230,6 +250,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if ns.cmd == "read":
             return _cmd_read(ns)
+        if ns.cmd == "ubx":
+            return _cmd_ubx(ns)
         if ns.cmd == "stability":
             return _cmd_stability(ns)
         if ns.cmd == "times":
@@ -272,6 +294,42 @@ def _cmd_read(ns: argparse.Namespace) -> int:
     finally:
         for ds in data.values() if isinstance(data, dict) else [data]:
             ds.close()
+    return 0
+
+
+def _cmd_ubx(ns: argparse.Namespace) -> int:
+    """Export one receiver recording, preserving full precision for NetCDF."""
+    from .ubx_obs import load_ubx
+    from .writer import to_rinex_obs
+
+    out = Path(ns.out).expanduser()
+    check_destination(ns.file, out)
+    if out.exists() or out.is_symlink():
+        raise ValueError(f"{out} already exists. Choose a new output file")
+    netcdf = out.suffix.lower() == ".nc"
+    if netcdf and (ns.version is not None or ns.wrap_phase):
+        raise ValueError("--version and --wrap-phase apply only to RINEX output")
+    name = out.with_suffix("") if out.suffix.lower() in {".gz", ".bz2", ".zip"} else out
+    if not netcdf and name.suffix.lower() not in {".rnx", ".crx"}:
+        raise ValueError("choose .rnx or .crx with optional compression, or .nc")
+    data = load_ubx(
+        ns.file,
+        use=ns.use,
+        meas=ns.meas,
+        marker_name=ns.marker,
+        tlim=tuple(ns.tlim) if ns.tlim else None,
+        strict=ns.strict,
+    )
+    if not data.data_vars:
+        raise ValueError("no supported RXM-RAWX measurements in the requested selection")
+    if netcdf:
+        write_dataset(data, out, group="OBS")
+    else:
+        to_rinex_obs(data, out, version=ns.version, wrap_phase=ns.wrap_phase)
+    print(f"wrote {out} from {data.sizes['time']} epochs and {data.sizes['sv']} satellites")
+    for key in ("skipped_epochs", "skipped_measurements", "checksum_errors", "truncated_frames"):
+        if count := data.attrs[key]:
+            print(f"{key}={count}", file=sys.stderr)
     return 0
 
 
