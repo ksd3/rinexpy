@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import gc
 import platform
+import re
 import tempfile
 import time
 import warnings
@@ -212,11 +213,19 @@ def _compare_text(ours: xr.Dataset, other: dict) -> str:
     return f"{checked:,} numeric fields and indicators checked, different output formats"
 
 
+def _expanded_name(source: Path) -> str:
+    # PyRINEX reads the two-digit year from the suffix for RINEX 2. A
+    # synthetic .rnx name makes every one of those epoch tests fail.
+    name = re.sub(r"(?i)\.(?:z|gz|bz2|zip)$", "", source.name)
+    year = re.search(r"(?i)\.([0-9]{2})[do]$", name)
+    return f"expanded.{year[1]}o" if year else "expanded.rnx"
+
+
 def compare(name: str | Path, args: argparse.Namespace, directory: Path) -> None:
     case, kwargs = EXTRA.get(name, (name, {})) if isinstance(name, str) else (name, {})
     if isinstance(case, Path):
         source = case
-        plain = "expanded.rnx"
+        plain = _expanded_name(case)
     elif case == "vill":
         source = DATA / "VILL00ESP_R_20181700000_01D_MN.rnx.gz"
         plain = "vill.rnx"

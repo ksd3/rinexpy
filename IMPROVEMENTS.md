@@ -412,6 +412,7 @@
 139. **Keep distinct picosecond epochs in lazy compact reads.** With indicators enabled, three RINEX 4.02 observations at 345, 346 and 347 picoseconds into the same nanosecond collapsed to a single measurement. The lazy index now uses the embedded revision for timestamps, even when the first extra digit appears after 256 epochs.
 140. **Interpolate incomplete antenna calibration grids consistently.** At 0° a partial 90–180° grid extrapolated −8 mm in a scalar call while the array path returned the edge correction of +1 mm. Both now clamp to the available extent, accept single-point axes and ignore absent neighbours with zero interpolation weight at exact nodes.
 141. **Compare satellite numbers independently of space padding.** PyRINEX returns the source label `G 1` at STR2, while rinexpy consistently reports `G01`. The benchmark now compares those labels after the timers stop and rejects duplicate or unknown satellites. All 2,371,620 STR2 fields then matched.
+142. **Keep the two-digit year when expanding legacy files for comparisons.** [PyRINEX 4](https://github.com/geumjin99/PyRINEX/blob/55aaa5b3e288cb4c2a5a06103e17e4535b5e9db3/PyRINEX/reader.py) uses the filename to identify RINEX 2 epochs. With the original year restored, all six daily legacy files matched at every timestamp. Those files now contribute 3,689,063 more checked fields to the comparison.
 
 ## Measurements and verification
 

@@ -56,3 +56,20 @@ def test_text_benchmark_normalizes_prn_padding_and_checks_duplicates():
     epoch["R 1"] = satellite
     with pytest.raises(AssertionError, match="unknown satellite"):
         _compare_text(data, values)
+
+
+@pytest.mark.parametrize(
+    "name, expected",
+    [
+        ("abcd2000.18d.Z", "expanded.18o"),
+        ("19992340.99O.gz", "expanded.99o"),
+        ("station.04o", "expanded.04o"),
+        ("station.crx.gz", "expanded.rnx"),
+    ],
+)
+def test_expanded_path_keeps_legacy_year_for_reader(name, expected):
+    from pathlib import Path
+
+    from benchmarks.bench_readers import _expanded_name
+
+    assert _expanded_name(Path(name)) == expected
