@@ -33,7 +33,7 @@ from __future__ import annotations
 import logging
 import math
 import re
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from datetime import datetime
 from typing import Any, Literal
 
@@ -43,7 +43,7 @@ import xarray as xr
 from . import _native
 from ._pressure import station_pressure
 from ._signals import SignalPair, phase_arcs, select_signals, signal_values, validated_slip_masks
-from .antex import _pcv_array, receiver_offset_enu
+from .antex import _prepare_pcv, receiver_offset_enu
 from .clk import interpolate_clocks
 from .dcb import BiasIndex
 from .geodesy import (
@@ -157,6 +157,18 @@ def _combined_receiver_pcv(antenna: dict[str, Any]) -> dict[str, Any] | None:
             return None
         common[key] = _iono_free_code(np.asarray(a, dtype=float), np.asarray(b, dtype=float))
     return {"frequencies": {"IF": common}}
+
+
+def _receiver_variations(
+    antenna: dict[str, Any],
+) -> Callable[[np.ndarray, np.ndarray], np.ndarray]:
+    """Prepare the receiver PCV lookup for all epochs in one session."""
+    combined = _combined_receiver_pcv(antenna)
+    if combined is not None:
+        return _prepare_pcv(combined, "IF")
+    first = _prepare_pcv(antenna, "G01")
+    second = _prepare_pcv(antenna, "G02")
+    return lambda az, el: _iono_free_code(first(az, el), second(az, el))
 
 
 _PRODUCT_BLOCK = 1024
@@ -1044,7 +1056,7 @@ def ppp_solve(
                 receiver_offset_enu(obs, antenna, "G01"),
                 receiver_offset_enu(obs, antenna, "G02"),
             )
-    combined_pcv = _combined_receiver_pcv(antenna) if antenna is not None else None
+    variations = _receiver_variations(antenna) if antenna is not None else None
     satellites = None
     if satellite_antennas is not None:
         satellites = _satellite_grid(satellite_antennas, times, gps_svs)
@@ -1162,14 +1174,8 @@ def ppp_solve(
         if projection is not None:
             pr_if += projection
             ph_if += projection
-        if antenna is not None:
-            if combined_pcv is not None:
-                pcv = _pcv_array(combined_pcv, "IF", azi_deg, elev_deg)
-            else:
-                pcv = _iono_free_code(
-                    _pcv_array(antenna, "G01", azi_deg, elev_deg),
-                    _pcv_array(antenna, "G02", azi_deg, elev_deg),
-                )
+        if variations is not None:
+            pcv = variations(azi_deg, elev_deg)
             pr_if -= pcv
             ph_if -= pcv
 

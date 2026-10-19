@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -431,11 +431,13 @@ _EMPTY_ROW = np.empty(0)
 _EMPTY_GRID = np.empty((0, 0))
 
 
-def _pcv_array(entry: dict[str, Any], freq_id: str, az: np.ndarray, el: np.ndarray) -> np.ndarray:
-    """Apply the same angular and missing-data conventions as apply_antex_pcv."""
+def _prepare_pcv(
+    entry: dict[str, Any], freq_id: str
+) -> Callable[[np.ndarray, np.ndarray], np.ndarray]:
+    """Prepare a frequency table once for successive vectors of azimuth and elevation."""
     freq = entry.get("frequencies", {}).get(freq_id)
     if not freq:
-        return np.zeros_like(el, dtype=float)
+        return lambda az, el: np.zeros_like(el, dtype=float)
     zen_axis = freq.get("zenith_deg")
     az_axis = freq.get("azimuth_deg")
     grid = freq.get("pcv")
@@ -448,40 +450,48 @@ def _pcv_array(entry: dict[str, Any], freq_id: str, az: np.ndarray, el: np.ndarr
         and grid.shape == (az_axis.size, zen_axis.size)
     )
     row = freq.get("noazi")
+    if row is not None and zen_axis is None:
+        zen_axis = np.linspace(0.0, 90.0, row.size)
+    native = _native.receiver_pcv
     if (
-        _native.receiver_pcv is not None
+        native is not None
         and zen_axis is not None
         and zen_axis.size
         and (has_grid or row is not None)
         and (row is None or np.shape(row) == zen_axis.shape)
     ):
-        return _native.receiver_pcv(
-            az.reshape(-1),
-            el.reshape(-1),
-            zen_axis,
-            az_axis if has_grid else _EMPTY_ROW,
-            grid if has_grid else _EMPTY_GRID,
-            row if row is not None else _EMPTY_ROW,
-        ).reshape(el.shape)
+        if not has_grid:
+            az_axis, grid = _EMPTY_ROW, _EMPTY_GRID
+        if row is None:
+            row = _EMPTY_ROW
+        return lambda az, el: native(az, el, zen_axis, az_axis, grid, row)
 
-    result = np.zeros_like(el, dtype=float)
-    zen = 90.0 - el
-    visible = (zen >= 0) & (zen <= 90)
-    result[~np.isfinite(el)] = np.nan
-    if has_grid:
-        use = visible & np.isfinite(az)
-        a0, a1, wa = _weights(az_axis, az[use] % 360.0)
-        z0, z1, wz = _weights(zen_axis, zen[use])
-        low = grid[a0, z0] * (1.0 - wz) + grid[a0, z1] * wz
-        high = grid[a1, z0] * (1.0 - wz) + grid[a1, z1] * wz
-        result[use] = (low * (1.0 - wa) + high * wa) * 1e-3
-        visible &= ~use
-    if "noazi" in freq and visible.any():
-        row = freq["noazi"]
-        if zen_axis is None:
-            zen_axis = np.linspace(0.0, 90.0, row.size)
-        result[visible] = np.interp(zen[visible], zen_axis, row) * 1e-3
-    return result
+    def evaluate(az: np.ndarray, el: np.ndarray) -> np.ndarray:
+        result = np.zeros_like(el, dtype=float)
+        zen = 90.0 - el
+        visible = (zen >= 0) & (zen <= 90)
+        result[~np.isfinite(el)] = np.nan
+        if has_grid:
+            use = visible & np.isfinite(az)
+            a0, a1, wa = _weights(az_axis, az[use] % 360.0)
+            z0, z1, wz = _weights(zen_axis, zen[use])
+            low = grid[a0, z0] * (1.0 - wz) + grid[a0, z1] * wz
+            high = grid[a1, z0] * (1.0 - wz) + grid[a1, z1] * wz
+            result[use] = (low * (1.0 - wa) + high * wa) * 1e-3
+            visible &= ~use
+        if row is not None and visible.any():
+            result[visible] = np.interp(zen[visible], zen_axis, row) * 1e-3
+        return result
+
+    return evaluate
+
+
+def _pcv_array(entry: dict[str, Any], freq_id: str, az: np.ndarray, el: np.ndarray) -> np.ndarray:
+    """Apply the same angular and missing-data conventions as apply_antex_pcv."""
+    lookup = _prepare_pcv(entry, freq_id)
+    if az.ndim == 1 and el.ndim == 1:
+        return lookup(az, el)
+    return lookup(az.reshape(-1), el.reshape(-1)).reshape(el.shape)
 
 
 def pcv_corrections_for_observations(

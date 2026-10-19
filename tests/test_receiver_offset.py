@@ -91,3 +91,36 @@ def test_ppp_combines_only_matching_antenna_grids():
     assert _combined_receiver_pcv(model) is None
     del bands["G02"]
     assert _combined_receiver_pcv(model) is None
+
+
+@pytest.mark.parametrize("numpy_only", [False, True])
+def test_prepared_tables_preserve_different_frequency_grids(monkeypatch, numpy_only):
+    from rinexpy import _native
+    from rinexpy.antex import apply_antex_pcv
+    from rinexpy.ppp import _iono_free_code, _receiver_variations
+
+    if numpy_only:
+        monkeypatch.setattr(_native, "receiver_pcv", None)
+    # G01 has an azimuth grid, G02 only an implicit uniform NOAZI row.
+    bands = {
+        "G01": {
+            "azimuth_deg": np.array([0, 180, 360]),
+            "zenith_deg": np.array([0.0, 40.0, 80.0]),
+            "pcv": np.arange(18.0).reshape(3, 6)[:, ::2],
+            "noazi": np.array([-1.0, 2.0, 6.0]),
+        },
+        "G02": {"noazi": np.array([3.0, 5.0, 7.0, 8.0])},
+    }
+    antenna = {"frequencies": bands}
+    lookup = _receiver_variations(antenna)
+    for shift in (0, 47, -20):
+        az = np.array([0.0, 140, 270, np.nan, 15, 340]) + shift
+        el = np.array([45.0, 30, 70, 89, -1, np.nan])
+        reference = []
+        for band in bands:
+            values = [
+                apply_antex_pcv(antenna, band, e, az_deg=a) for a, e in zip(az, el, strict=True)
+            ]
+            reference.append(np.asarray(values))
+        expected = _iono_free_code(*reference)
+        np.testing.assert_allclose(lookup(az, el), expected, rtol=0, atol=1e-15)
