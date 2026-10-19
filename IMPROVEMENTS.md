@@ -408,6 +408,7 @@
 138. **Distinguish compact encoding from the observation revision.** A CRINEX 3.0 envelope may hold RINEX 3.02 observations with different signal meanings. Header readers now expose both versions and check the embedded product type without unpacking the observations. The one-line `rinexinfo` probe still describes the wrapper. All 112 compact headers checked against the source lines agreed.
 139. **Keep distinct picosecond epochs in lazy compact reads.** With indicators enabled, three RINEX 4.02 observations at 345, 346 and 347 picoseconds into the same nanosecond collapsed to a single measurement. The lazy index now uses the embedded revision for timestamps, even when the first extra digit appears after 256 epochs.
 140. **Interpolate incomplete antenna calibration grids consistently.** At 0° a partial 90–180° grid extrapolated −8 mm in a scalar call while the array path returned the edge correction of +1 mm. Both now clamp to the available extent, accept single-point axes and ignore absent neighbours with zero interpolation weight at exact nodes.
+141. **Compare satellite numbers independently of space padding.** PyRINEX returns the source label `G 1` at STR2, while rinexpy consistently reports `G01`. The benchmark now compares those labels after the timers stop and rejects duplicate or unknown satellites. All 2,371,620 STR2 fields then matched.
 
 ## Measurements and verification
 

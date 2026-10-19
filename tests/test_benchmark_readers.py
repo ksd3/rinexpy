@@ -36,3 +36,23 @@ def test_sparse_comparison_accounts_for_all_finite_cells():
         _compare_table(grid, table.assign(epoch_flag=0))
     empty = grid.assign(L2=xr.full_like(grid.L1, np.nan))
     assert "omitted empty" in _compare_table(empty, table)
+
+
+def test_text_benchmark_normalizes_prn_padding_and_checks_duplicates():
+    from benchmarks.bench_readers import _compare_text
+
+    data = xr.Dataset(
+        {"L1C": (("time", "sv"), [[123.5]])},
+        coords={"time": pd.date_range("2018-07-19", periods=1), "sv": ["G01"]},
+    )
+    satellite = {"L1C": "       123.500  "}
+    epoch = {"G 1": satellite}
+    values = {"2018 07 19 00 00 0.0000000": epoch}
+    assert "1 numeric" in _compare_text(data, values)
+    epoch["G01"] = satellite
+    with pytest.raises(AssertionError, match="duplicate"):
+        _compare_text(data, values)
+    epoch.clear()
+    epoch["R 1"] = satellite
+    with pytest.raises(AssertionError, match="unknown satellite"):
+        _compare_text(data, values)

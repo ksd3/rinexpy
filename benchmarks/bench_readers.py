@@ -168,9 +168,20 @@ def _compare_text(ours: xr.Dataset, other: dict) -> str:
             # and keep this case separate from matched data.
             empty_epochs += 1
             missing += sum(int(np.isfinite(a[i]).sum()) for a in arrays.values())
-        for sv, fields in epoch.items():
-            if sv == "sat_num":
+        satellites = set()
+        for raw_id, fields in epoch.items():
+            if raw_id == "sat_num":
                 continue
+            # STR2 uses space-padded identifiers such as G 1. PyRINEX
+            # preserves the raw field, while rinexpy labels this G01.
+            sv = raw_id
+            if len(sv) == 3 and sv[1] == " " and sv[2].isdigit():
+                sv = sv[0] + "0" + sv[2]
+            if sv in satellites:
+                raise AssertionError(f"duplicate satellite {sv} at epoch {i}")
+            if sv not in labels:
+                raise AssertionError(f"unknown satellite {raw_id!r} at epoch {i}")
+            satellites.add(sv)
             seen.add(sv)
             j = labels[sv]
             for code, cell in fields.items():
