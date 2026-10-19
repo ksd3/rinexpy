@@ -344,8 +344,10 @@ def apply_antex_pcv(
     az_deg:
         Optional satellite azimuth in degrees. If given AND the entry
         has an azimuth-dependent ``pcv`` grid, the 2-D grid is
-        bilinearly interpolated. Otherwise (or for entries without a
-        ``DAZI`` step) the azimuth-independent ``noazi`` row is used.
+        bilinearly interpolated. Wrap azimuth at 360 degrees and clamp
+        each angle to the available axis range. Exact samples do not
+        require valid neighbouring cells. Otherwise (or for entries
+        without a ``DAZI`` step) use the azimuth-independent ``noazi`` row.
 
     Returns
     -------
@@ -379,7 +381,6 @@ def apply_antex_pcv(
         zen_axis = f_entry["zenith_deg"]
         grid = f_entry["pcv"]  # (n_az, n_zen)
         if grid.shape == (az_axis.size, zen_axis.size) and az_axis.size and zen_axis.size:
-            zen = min(max(zen, zen_axis[0]), zen_axis[-1])
             val_mm = float(_bilinear(az_axis, zen_axis, grid, az_deg % 360.0, zen))
             return val_mm * 1e-3
 
@@ -392,40 +393,37 @@ def apply_antex_pcv(
     return val_mm * 1e-3
 
 
+def _bracket(axis: np.ndarray, value: float) -> tuple[int, int, float]:
+    """Use one cell at an exact node so a missing neighbour has no effect."""
+    upper = min(int(axis.searchsorted(value)), axis.size - 1)
+    if upper == 0 or value >= axis[upper]:
+        return upper, upper, 0.0
+    lower = upper - 1
+    return lower, upper, (value - axis[lower]) / (axis[upper] - axis[lower])
+
+
 def _bilinear(x_axis, y_axis, grid, x: float, y: float) -> float:
-    """Bilinear interpolation on a regular ``(x_axis, y_axis)`` grid.
-
-    Used by :func:`apply_antex_pcv` for the 2-D PCV table; kept as a
-    private helper because the only consumer is right above.
-    """
-    x_idx = int(np.searchsorted(x_axis, x))
-    x_idx = max(1, min(x_axis.size - 1, x_idx))
-    x0, x1 = x_axis[x_idx - 1], x_axis[x_idx]
-    wx = 0.0 if x1 == x0 else (x - x0) / (x1 - x0)
-
-    y_idx = int(np.searchsorted(y_axis, y))
-    y_idx = max(1, min(y_axis.size - 1, y_idx))
-    y0, y1 = y_axis[y_idx - 1], y_axis[y_idx]
-    wy = 0.0 if y1 == y0 else (y - y0) / (y1 - y0)
-
-    v00 = grid[x_idx - 1, y_idx - 1]
-    v01 = grid[x_idx - 1, y_idx]
-    v10 = grid[x_idx, y_idx - 1]
-    v11 = grid[x_idx, y_idx]
-    v0 = v00 * (1 - wy) + v01 * wy
-    v1 = v10 * (1 - wy) + v11 * wy
-    return float(v0 * (1 - wx) + v1 * wx)
+    """Bilinear interpolation on a possibly partial azimuth/zenith grid."""
+    i, j, wx = _bracket(x_axis, x)
+    k, m, wy = _bracket(y_axis, y)
+    low = grid[i, k] * (1 - wy) + grid[i, m] * wy
+    if i == j:
+        return float(low)
+    high = grid[j, k] * (1 - wy) + grid[j, m] * wy
+    return float(low * (1 - wx) + high * wx)
 
 
 def _weights(axis: np.ndarray, points: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Find bracketing grid points and linear weights, clamping at the limits."""
-    if axis.size == 1:
-        idx = np.zeros(points.shape, dtype=np.intp)
-        return idx, idx, np.zeros_like(points)
-    upper = np.searchsorted(axis, points).clip(1, axis.size - 1)
-    lower = upper - 1
+    upper = np.minimum(np.searchsorted(axis, points), axis.size - 1)
+    lower = np.where((upper == 0) | (points >= axis[upper]), upper, upper - 1)
     start = axis[lower]
-    weight = ((points - start) / (axis[upper] - start)).clip(0.0, 1.0)
+    weight = np.divide(
+        points - start,
+        axis[upper] - start,
+        out=np.zeros_like(points, dtype=float),
+        where=upper != lower,
+    )
     return lower, upper, weight
 
 

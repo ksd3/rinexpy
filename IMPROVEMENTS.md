@@ -407,6 +407,7 @@
 137. **Fail clearly when the wrong product reaches a clock reader.** Direct clock reads, timestamp queries, station reads and stitched files check the declared type and header terminator. They previously returned plausible empty results on some observation files and truncated downloads. Complete unversioned clock headers are still accepted.
 138. **Distinguish compact encoding from the observation revision.** A CRINEX 3.0 envelope may hold RINEX 3.02 observations with different signal meanings. Header readers now expose both versions and check the embedded product type without unpacking the observations. The one-line `rinexinfo` probe still describes the wrapper. All 112 compact headers checked against the source lines agreed.
 139. **Keep distinct picosecond epochs in lazy compact reads.** With indicators enabled, three RINEX 4.02 observations at 345, 346 and 347 picoseconds into the same nanosecond collapsed to a single measurement. The lazy index now uses the embedded revision for timestamps, even when the first extra digit appears after 256 epochs.
+140. **Interpolate incomplete antenna calibration grids consistently.** At 0° a partial 90–180° grid extrapolated −8 mm in a scalar call while the array path returned the edge correction of +1 mm. Both now clamp to the available extent, accept single-point axes and ignore absent neighbours with zero interpolation weight at exact nodes.
 
 ## Measurements and verification
 

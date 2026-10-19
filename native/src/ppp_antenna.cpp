@@ -75,14 +75,17 @@ struct Bracket {
 };
 
 inline Bracket bracket(const double* axis, std::size_t size, double point) {
-    if (size == 1) return {0, 0, 0.0};
+    if (point <= axis[0] || size == 1) return {0, 0, 0.0};
+    if (point >= axis[size-1]) return {size-1, size-1, 0.0};
     const auto upper = std::lower_bound(axis, axis + size, point);
-    const auto hi = std::clamp<std::size_t>(upper - axis, 1, size - 1);
+    const auto hi = static_cast<std::size_t>(upper - axis);
+    if (*upper == point) return {hi, hi, 0.0};
     const double w = (point - axis[hi-1]) / (axis[hi] - axis[hi-1]);
-    return {hi-1, hi, std::clamp(w, 0.0, 1.0)};
+    return {hi-1, hi, w};
 }
 
 inline double blend(const double* row, const Bracket& z) {
+    if (z.lo == z.hi) return row[z.lo];
     return row[z.lo] * (1 - z.weight) + row[z.hi] * z.weight;
 }
 }  // namespace
@@ -107,13 +110,12 @@ void receiver_pcv(
             double direction = std::fmod(azimuth[i], 360.0);
             if (direction < 0) direction += 360.0;
             const Bracket a = bracket(az_axis, height, direction);
-            mm = blend(grid + a.lo * width, z) * (1 - a.weight)
-               + blend(grid + a.hi * width, z) * a.weight;
+            mm = blend(grid + a.lo * width, z);
+            if (a.lo != a.hi) {
+                mm = mm * (1 - a.weight) + blend(grid + a.hi * width, z) * a.weight;
+            }
         } else if (noazi) {
-            // Like numpy.interp, exact NOAZI nodes survive missing neighbours.
-            if (z.weight == 0) mm = noazi[z.lo];
-            else if (z.weight == 1) mm = noazi[z.hi];
-            else mm = blend(noazi, z);
+            mm = blend(noazi, z);
         }
         result[i] = mm * 1e-3;
     }
