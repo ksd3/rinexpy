@@ -504,3 +504,19 @@ The median per-site speedup was 2.42× with a range of 1.13–2.75×. The median
 ### Storm-day check against GeoRinex
 
 The eight mixed files for May 10, 2024 came from ALGO, AUCK, BRUX, FAIR, KOUR, SUTH, TRO1 and YELL. I ran `uv run python benchmarks/bench_readers.py --reader georinex --repeat 3 --files ...` at `15a4615` with native decoding and GeoRinex 1.16.2, pinned to CPU 10 with Python 3.11.13, NumPy 2.4.4 and xarray 2026.4.0. Both readers opened the original compact gzip data. After one warm-up each, all eight passed the same field, satellite, time, missing-value and numeric checks (zero relative tolerance, 10⁻⁷ absolute). The median of the station timings was 143.47 ms for rinexpy and 220.70 s for GeoRinex. Median per-file speedup was 1,538×, range 1,344–1,928×. These particularly dense full-day reads took just over two hours to benchmark. Short files, other product types and installed extensions can give very different ratios.
+
+### From receiver bytes to a usable observation file
+
+`uv run --extra native python benchmarks/check_ubx.py --repeat 7 --convbin /path/to/convbin *.ubx` compares the u-blox path with [RTKLIB EX 2.5.1 at c89aadd](https://github.com/rtklibexplorer/RTKLIB/tree/c89aadd88d17846874dc56cc76a4755e8790c127). I set `RINEXPY_USE_NATIVE=1`, pinned the process to CPU 6 and used the EX Makefile with six frequencies, three extra signals and all available systems. Timings are medians after a warmup with alternating order. Both write plain observations. The EX time includes process launch, its metadata processing and RINEX 3.04 output. The rinexpy time includes constructing a numeric xarray dataset and writing RINEX 3.05 in an already running Python process. These are workflow timings.
+
+| Recording | Epochs | Load in memory | Load and write | convbin |
+|---|---:|---:|---:|---:|
+| Antarctic ship | 121 | 2.13 ms | 6.43 ms | 9.77 ms |
+| M8T base | 1,590 | 4.56 ms | 21.51 ms | 40.59 ms |
+| F9P car | 7,956 | 66.00 ms | 190.83 ms | 365.16 ms |
+| M8T car | 7,947 | 24.35 ms | 102.99 ms | 175.03 ms |
+| F9P field | 4,521 | 71.61 ms | 163.10 ms | 377.76 ms |
+
+The [60-second ship sample](https://github.com/sensorlab/AntarcticaData/blob/20770221df756ca262548a2187ee0010d92099ce/verify/fixtures/sample_60s.ubx) accompanies the [Antarctic expedition study by Bertalanič, Dimc and Blatnik](https://doi.org/10.5194/essd-2026-432) and [dataset](https://doi.org/10.5281/zenodo.20344100). The [RTK Explorer car recording](https://rtkexplorer.com/download/car-data-u-blox-f9p-and-u-blox-m8t/) contains `base_m8t_2346.ubx`, `rov_f9_2346.ubx` and `rov_m8t_2346.ubx`. The [December 2020 kinematic recording](https://rtkexplorer.com/download/u-blox-f9p-kinematic-ppp-data-set-12-24-20/) contains `rover.ubx`.
+
+All 22,135 timestamps and satellite labels matched. I checked each 257-epoch batch against the complete recording and the output file against the original measurements. Across the five logs, 3,293,249 measurements round-tripped to RINEX precision after accounting for a one-billion-cycle offset on 121 I05 phases. Both exports needed that offset. The EX reference left one zero Doppler blank. All other values matched within 0.00051 of their respective units using `-MULTICODE -MAX_STD_CP=14`. There were 1,580 differences in lock flags. Of those, 901 occurred on missing phases, 68 at the first epoch and 611 on later SBAS phases. rinexpy tracks the receiver’s half-cycle validity directly, only signals a change after a previous sample and reports a loss when valid phase resumes. The outputs are not byte-identical.
