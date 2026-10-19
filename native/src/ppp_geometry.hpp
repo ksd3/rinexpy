@@ -8,6 +8,12 @@ struct PrefitLimits {
     double lowest_phase, highest_phase, max_code_change;
 };
 
+// Project ECEF lines of sight into a common ENU frame. Output rows are
+// azimuth and elevation in degrees and optionally antenna offset in m.
+void receiver_geometry(
+    const double* receiver, const double* positions, const double* rotation,
+    const double* offset_enu, std::size_t n, double* output);
+
 // Rows of output are masked code, masked phase, inferred code clocks
 // and inferred continuous-phase clocks, all in metres. A null tracking
 // array marks an outage. A null wet mapping disables the ZWD state.

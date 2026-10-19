@@ -178,6 +178,13 @@ else:
     __all__.append("troposphere_mapping")
 
 try:
+    from ._ext import receiver_geometry as receiver_geometry
+except ImportError:
+    pass
+else:
+    __all__.append("receiver_geometry")
+
+try:
     from ._ext import receiver_pcv as receiver_pcv
 except ImportError:
     pass

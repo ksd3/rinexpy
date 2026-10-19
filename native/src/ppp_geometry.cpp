@@ -19,6 +19,31 @@ inline double range(const double* point, const double* receiver) {
 }
 }  // namespace
 
+void receiver_geometry(
+        const double* receiver, const double* positions, const double* rotation,
+        const double* offset_enu, std::size_t n, double* output) {
+    constexpr double degrees = 57.2957795130823208768;
+    for (std::size_t j = 0; j < n; ++j) {
+        const double x = positions[3*j] - receiver[0];
+        const double y = positions[3*j+1] - receiver[1];
+        const double z = positions[3*j+2] - receiver[2];
+        const double east = rotation[0]*x + rotation[1]*y + rotation[2]*z;
+        const double north = rotation[3]*x + rotation[4]*y + rotation[5]*z;
+        const double up = rotation[6]*x + rotation[7]*y + rotation[8]*z;
+        const double horizontal = std::hypot(east, north);
+        const double az = std::atan2(east, north) * degrees;
+        output[j] = az < 0.0 ? az + 360.0 : az;
+        output[n+j] = std::atan2(up, horizontal) * degrees;
+        if (offset_enu) {
+            const double length = std::hypot(horizontal, up);
+            const double projection =
+                east*offset_enu[0] + north*offset_enu[1] + up*offset_enu[2];
+            // Zero length has the former azimuth=elevation=0 convention.
+            output[2*n+j] = length == 0.0 ? offset_enu[1] : projection / length;
+        }
+    }
+}
+
 PrefitLimits ppp_prefit(
         const double* receiver, const double* orbit, const double* target,
         const double* elevation, double min_elevation, const double* clocks,

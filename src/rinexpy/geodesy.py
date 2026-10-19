@@ -249,19 +249,52 @@ def azimuth_elevation(
         raise ValueError("expected (3,) receiver and (..., 3) satellite ECEF coordinates")
     lat_deg, lon_deg, _ = ecef_to_lla(*rx)
     rotation = _enu_rotation(math.radians(lat_deg), math.radians(lon_deg))
-    return _azimuth_elevation(rx, sv, rotation)
+    azimuth, elevation, _ = _receiver_geometry(rx, sv, rotation)
+    return azimuth, elevation
 
 
-def _azimuth_elevation(
-    rx: np.ndarray, sv: np.ndarray, rotation: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
-    """Project every line of sight onto a shared east, north and up basis."""
+_NO_OFFSET = np.empty(0)
+
+
+def _receiver_geometry(
+    rx: np.ndarray, sv: np.ndarray, rotation: np.ndarray, offset_enu: np.ndarray | None = None
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    """Compute local angles and optional antenna displacement along each sight line."""
+    if (
+        _native.receiver_geometry is not None
+        and sv.ndim >= 2
+        and sv.flags.aligned
+        and rx.flags.aligned
+        and rotation.flags.aligned
+        and (offset_enu is None or offset_enu.flags.aligned)
+    ):
+        rows = _native.receiver_geometry(
+            rx,
+            sv if sv.ndim == 2 else sv.reshape(-1, 3),
+            rotation,
+            _NO_OFFSET if offset_enu is None else offset_enu,
+        )
+        if sv.ndim > 2:
+            rows = rows.reshape((rows.shape[0], *sv.shape[:-1]))
+        return rows[0], rows[1], None if offset_enu is None else rows[2]
+
     enu = (sv - rx) @ rotation.T
     east, north, up = enu[..., 0], enu[..., 1], enu[..., 2]
     horiz = np.hypot(east, north)
     el = np.degrees(np.arctan2(up, horiz))
     az = np.degrees(np.arctan2(east, north)) % 360.0
-    return az, el
+    if offset_enu is None:
+        return az, el, None
+    # Dot with the local unit vector directly. This is the projection
+    # onto (sin az cos el, cos az cos el, sin el) without reconstructing it.
+    length = np.hypot(horiz, up)
+    projection = np.divide(
+        enu @ offset_enu,
+        length,
+        out=np.full_like(length, offset_enu[1]),
+        where=length != 0,
+    )
+    return az, el, projection
 
 
 def dop(sv_ecef: np.ndarray, rx_ecef: tuple[float, float, float]) -> dict[str, float]:

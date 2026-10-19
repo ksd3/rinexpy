@@ -505,6 +505,40 @@ using PppVector = nb::ndarray<const double, nb::ndim<1>, nb::c_contig, nb::devic
 using PppMatrix = nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu>;
 using PppFlags = nb::ndarray<const bool, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
 
+auto receiver_geometry_py(
+        PppVector receiver, PppMatrix positions, PppMatrix rotation, PppVector offset) {
+    const auto n = positions.shape(0);
+    if (receiver.size() != 3 || positions.shape(1) != 3 ||
+        rotation.shape(0) != 3 || rotation.shape(1) != 3 ||
+        (offset.size() && offset.size() != 3) ||
+        n > std::numeric_limits<std::ptrdiff_t>::max() / (3 * sizeof(double))) {
+        throw std::invalid_argument("expected XYZ coordinates, 3x3 rotation and optional ENU offset");
+    }
+    for (const auto* data : {receiver.data(), positions.data(), rotation.data(), offset.data()}) {
+        if (reinterpret_cast<std::uintptr_t>(data) % alignof(double))
+            throw std::invalid_argument("receiver geometry requires aligned doubles");
+    }
+    const std::size_t rows = offset.size() ? 3 : 2;
+    std::unique_ptr<double[]> result(new double[n ? rows*n : 1]);
+    const auto compute = [&] {
+        rinexpy_native::receiver_geometry(
+            receiver.data(), positions.data(), rotation.data(),
+            offset.size() ? offset.data() : nullptr, n, result.get());
+    };
+    if (n >= 1024) {
+        nb::gil_scoped_release release;
+        compute();
+    } else {
+        compute();
+    }
+    nb::capsule owner(result.get(), [](void* p) noexcept {
+        delete[] static_cast<double*>(p);
+    });
+    const std::size_t shape[2] = {rows, n};
+    return nb::ndarray<nb::numpy, double, nb::ndim<2>, nb::device::cpu>(
+        result.release(), 2, shape, owner);
+}
+
 auto troposphere_mapping_py(
         PppVector elevation, double altitude, double ah, double bh, double ch,
         double aw, double bw, double cw) {
@@ -1218,6 +1252,11 @@ NB_MODULE(_ext, m) {
         nb::arg("azimuth"), nb::arg("elevation"), nb::arg("zen_axis"),
         nb::arg("az_axis"), nb::arg("grid"), nb::arg("noazi"),
         "Interpolate a receiver ANTEX pattern for angular queries in degrees, returning metres.");
+
+    m.def(
+        "receiver_geometry", &receiver_geometry_py,
+        nb::arg("receiver"), nb::arg("positions"), nb::arg("rotation"), nb::arg("offset"),
+        "Return azimuth, elevation and optionally the projected antenna offset.");
 
     m.def(
         "ppp_prefit", &ppp_prefit_py,

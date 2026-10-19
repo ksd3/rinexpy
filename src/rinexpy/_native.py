@@ -158,6 +158,11 @@ except ImportError:
     troposphere_mapping = None
 
 try:
+    from rinexpy_native import receiver_geometry as receiver_geometry
+except ImportError:
+    receiver_geometry = None
+
+try:
     from rinexpy_native import receiver_pcv as receiver_pcv
 except ImportError:
     receiver_pcv = None

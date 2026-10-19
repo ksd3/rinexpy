@@ -1,4 +1,4 @@
-"""Compare scalar and array WGS-84 transforms on a 1 Hz receiver track.
+"""Compare WGS-84 transforms on a 1 Hz receiver track and satellite sky angles.
 
 Run ``uv run python benchmarks/bench_geodesy.py``. Change the sample
 count with ``--points``. Input generation is outside the timed calls.
@@ -10,10 +10,38 @@ import argparse
 import statistics
 import timeit
 import tracemalloc
+from unittest.mock import patch
 
 import numpy as np
 
-from rinexpy.geodesy import ecef_to_lla, lla_to_ecef
+from rinexpy import _native
+from rinexpy.geodesy import azimuth_elevation, ecef_to_lla, lla_to_ecef
+
+
+def sky_angles(rx: np.ndarray, points: int, repeat: int) -> None:
+    """Time satellite directions for an epoch or an extended observing session."""
+    if getattr(_native, "receiver_geometry", None) is None:
+        return
+    rng = np.random.default_rng(23)
+    sv = rng.normal(size=(points, 3))
+    sv *= 26_600_000 / np.linalg.norm(sv, axis=1, keepdims=True)
+    calls = max(1, 20_000 // points)
+
+    def angles():
+        return azimuth_elevation(rx, sv)
+
+    def elapsed():
+        return statistics.median(timeit.repeat(angles, number=calls, repeat=repeat)) / calls
+
+    with patch.object(_native, "receiver_geometry", None):
+        reference = angles()
+        numpy_s = elapsed()
+    np.testing.assert_allclose(angles(), reference, atol=1e-9, rtol=0)
+    native_s = elapsed()
+    print(
+        f"azimuth_elevation ({points:,}) NumPy {numpy_s * 1e6:.2f} µs, "
+        f"native {native_s * 1e6:.2f} µs, {numpy_s / native_s:.1f}x"
+    )
 
 
 def main() -> None:
@@ -30,6 +58,7 @@ def main() -> None:
     xyz = np.column_stack(lla_to_ecef(lat, lon, height))
     print(f"{args.points:,} samples, median of {args.repeat} runs")
     for transform, inputs in ((lla_to_ecef, (lat, lon, height)), (ecef_to_lla, xyz.T)):
+
         def scalar(fn=transform, data=inputs):
             return [fn(*point) for point in zip(*data)]
 
@@ -48,6 +77,8 @@ def main() -> None:
             f"array {vector_s * 1e3:.3f} ms, {scalar_s / vector_s:.1f}x, "
             f"array peak {peak / 2**20:.2f} MiB"
         )
+    sky_angles(xyz[0], 32, args.repeat)
+    sky_angles(xyz[0], args.points, args.repeat)
 
 
 if __name__ == "__main__":

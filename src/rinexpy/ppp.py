@@ -47,8 +47,8 @@ from .antex import _pcv_array, receiver_offset_enu
 from .clk import interpolate_clocks
 from .dcb import BiasIndex
 from .geodesy import (
-    _azimuth_elevation,
     _enu_rotation,
+    _receiver_geometry,
     ecef_to_lla,
     niell_mapping,
     phase_wind_up_correction,
@@ -1128,7 +1128,9 @@ def ppp_solve(
                 sv_ecef, station, solar[k], satellites, k, axes, wind_up_cycles
             )
         range_targets = target if tides is None else target - tides[k]
-        azi_deg, elev_deg = _azimuth_elevation(rx_guess, range_targets, rotation)
+        azi_deg, elev_deg, projection = _receiver_geometry(
+            rx_guess, range_targets, rotation, offset_enu
+        )
 
         # SSR code bias: subtracts a per-(sv, obs_code) bias from each
         # band's pseudorange (RTCM 1059-style; sign convention is
@@ -1157,10 +1159,7 @@ def ppp_solve(
         # The antenna is closer to the satellite by the projection
         # of its ENU displacement. Undo that shortening and subtract the
         # directional variation (ANTEX 2.0, equations 2 and 4).
-        if offset_enu is not None:
-            az, el = np.deg2rad(azi_deg), np.deg2rad(elev_deg)
-            east, north, up = offset_enu
-            projection = (east * np.sin(az) + north * np.cos(az)) * np.cos(el) + up * np.sin(el)
+        if projection is not None:
             pr_if += projection
             ph_if += projection
         if antenna is not None:
