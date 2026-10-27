@@ -162,10 +162,10 @@ def test_native_mapping_matches_numpy_near_horizon(monkeypatch, lat):
         lambda el: niell_mapping(el, lat, 1357.6, 138),
         lambda el: vmf1(0.001205, 0.000612, el, lat, 1357.6, 138),
     ):
-        actual = func(angles)
-        with monkeypatch.context() as patch:
-            patch.setattr(_native, "troposphere_mapping", None)
-            expected = func(angles)
-        np.testing.assert_allclose(actual, expected, atol=1e-12, rtol=2e-14)
-        for el in (np.array(23.0), angles[:0]):
-            assert all(m.shape == el.shape for m in func(el))
+        for el in (angles, angles[1], angles[1, :0], np.array(23.0), angles[:0]):
+            actual = func(el)
+            with monkeypatch.context() as patch:
+                patch.setattr(_native, "troposphere_mapping", None)
+                expected = func(el)
+            assert all(m.shape == el.shape for m in actual)
+            np.testing.assert_allclose(actual, expected, atol=1e-12, rtol=2e-14)

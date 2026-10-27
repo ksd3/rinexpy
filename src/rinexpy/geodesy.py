@@ -451,6 +451,9 @@ _NIELL = np.array(
         [4.3472961e-2, 4.6729510e-2, 4.3908931e-2, 4.4626982e-2, 5.4736038e-2],
     ]
 ).T.tolist()
+# Per interval, the difference between adjacent latitude rows supplies
+# all nine slopes. Keep the small rows as Python floats for scalar queries.
+_NIELL_STEPS = np.diff(_NIELL, axis=0).tolist()
 
 
 def _mapping_pair(
@@ -461,7 +464,11 @@ def _mapping_pair(
 ) -> tuple[Any, Any]:
     """Evaluate the two mapping functions and Niell's height correction."""
     sine: float | np.ndarray
-    scalar = np.isscalar(el_deg)
+    # Most calls pass one Python angle or a vector for a station epoch.
+    # Preserve NumPy's scalar handling for other numeric types.
+    scalar = isinstance(el_deg, float) or (
+        not isinstance(el_deg, np.ndarray) and np.isscalar(el_deg)
+    )
     if scalar:
         if el_deg <= 0:
             return math.inf, math.inf
@@ -469,6 +476,9 @@ def _mapping_pair(
     else:
         angles = np.asarray(el_deg, dtype=float)
         if _native.troposphere_mapping is not None:
+            if angles.ndim == 1:
+                factors = _native.troposphere_mapping(angles, altitude_m, *dry, *wet)
+                return factors[0], factors[1]
             factors = _native.troposphere_mapping(angles.reshape(-1), altitude_m, *dry, *wet)
             return factors[0].reshape(angles.shape), factors[1].reshape(angles.shape)
         hidden = angles <= 0
@@ -547,16 +557,18 @@ def niell_mapping(
     bin_pos = min(max(abs(float(lat_deg)) / 15.0 - 1, 0.0), 4.0)
     lower = min(int(bin_pos), 3)
     weight = bin_pos - lower
-    # Interpolate the short coefficient rows as scalars. This avoids
-    # creating temporary NumPy arrays on every single-station epoch.
-    a, b, c, da, db, dc, aw, bw, cw = (
-        x + weight * (y - x)
-        for x, y in zip(_NIELL[lower], _NIELL[lower + 1], strict=True)
-    )
+    row = _NIELL[lower]
+    step = _NIELL_STEPS[lower]
     phase = (doy - 28) / 365.25 * math.tau
     season = math.cos(phase) * (-1 if lat_deg < 0 else 1)
-    dry = a - season * da, b - season * db, c - season * dc
-    return _mapping_pair(el_deg, altitude_m, dry, (aw, bw, cw))
+    # Apply the seasonal amplitudes in columns 3–5 only to the dry part.
+    dry = (
+        row[0] + weight * step[0] - season * (row[3] + weight * step[3]),
+        row[1] + weight * step[1] - season * (row[4] + weight * step[4]),
+        row[2] + weight * step[2] - season * (row[5] + weight * step[5]),
+    )
+    wet = row[6] + weight * step[6], row[7] + weight * step[7], row[8] + weight * step[8]
+    return _mapping_pair(el_deg, altitude_m, dry, wet)
 
 
 @overload

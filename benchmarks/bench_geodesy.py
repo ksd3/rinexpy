@@ -10,12 +10,30 @@ import argparse
 import statistics
 import timeit
 import tracemalloc
+from functools import partial
 from unittest.mock import patch
 
 import numpy as np
 
 from rinexpy import _native
-from rinexpy.geodesy import azimuth_elevation, ecef_to_lla, lla_to_ecef
+from rinexpy.geodesy import azimuth_elevation, ecef_to_lla, lla_to_ecef, niell_mapping, vmf1
+
+
+def atmospheric_mapping(repeat: int) -> None:
+    """Time a single direction and a station epoch with 32 satellites."""
+    angles = np.linspace(-78, 88, 32)
+    for name, model in (
+        ("Niell", niell_mapping),
+        ("VMF1", partial(vmf1, 0.00123, 0.00059)),
+    ):
+        times = []
+        for elevation in (31.0, angles):
+            inputs = elevation, 44.35, 150.4, 119.4
+            values = timeit.repeat(
+                lambda fn=model, args=inputs: fn(*args), repeat=repeat, number=2000
+            )
+            times.append(statistics.median(values) * 1e6 / 2000)
+        print(f"{name} mapping scalar {times[0]:.3f} µs, 32 elevations {times[1]:.3f} µs")
 
 
 def sky_angles(rx: np.ndarray, points: int, repeat: int) -> None:
@@ -79,6 +97,7 @@ def main() -> None:
         )
     sky_angles(xyz[0], 32, args.repeat)
     sky_angles(xyz[0], args.points, args.repeat)
+    atmospheric_mapping(args.repeat)
 
 
 if __name__ == "__main__":
