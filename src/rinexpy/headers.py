@@ -40,6 +40,7 @@ from .clk import _clock_header
 from .glonass import _parse_slot_freq
 from .met import _parse_header as _met_header
 from .netcdf import netcdf_info
+from .phase_shifts import _SHIFT_LABELS, _header_shifts
 
 log = logging.getLogger(__name__)
 
@@ -387,6 +388,9 @@ def obsheader3(
         non-unit divisors before any measurement selection.
         ``dcbs_applied`` and ``pcvs_applied`` preserve correction records
         for the selected systems, one fixed-width payload per line.
+        In RINEX 3, ``phase_shifts`` stores normalized SYS / PHASE SHIFT
+        payloads for selected phase signals. These corrections are already
+        included in the recorded values.
     """
     if isinstance(f, (str, Path)):
         with opener(f, header=True) as h:
@@ -399,6 +403,7 @@ def obsheader3(
 
     fields: dict[str, list[str]] = {}
     scale_records: list[str] = []
+    shift_records: list[str] = []
     corrections: dict[str, list[str]] = {}
     f_max = 0
 
@@ -435,6 +440,8 @@ def obsheader3(
         key = label.strip()
         if key == "SYS / SCALE FACTOR":
             scale_records.append(content)
+        elif key in _SHIFT_LABELS:
+            shift_records.append(content)
         elif key in _APPLIED_FIELDS:
             corrections.setdefault(_APPLIED_FIELDS[key], []).extend(
                 applied_corrections(content, key)
@@ -496,6 +503,11 @@ def obsheader3(
             sys_ind[sk] = row
     else:
         sys_ind = dict.fromkeys(fields, np.s_[:])
+
+    if shift_records and hdr["version"] < 4:
+        selected_shifts = _header_shifts(shift_records, fields)
+        if selected_shifts:
+            hdr["phase_shifts"] = selected_shifts
 
     hdr["fields"] = fields
     hdr["fields_ind"] = sys_ind

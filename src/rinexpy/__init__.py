@@ -100,6 +100,7 @@ from .nav_writer import write_nav3
 from .obs2 import obstime2, rinexobs2
 from .obs3 import obstime3, rinexobs3
 from .otl import ocean_tide_loading_displacement, ocean_tide_loading_ecef, read_blq
+from .phase_shifts import phase_shift_cycles
 from .positioning import spp_solve
 from .ppp import ppp_solve
 from .qc import code_multipath, detect_slips, hatch_filter, hatch_filter_divergence_free
@@ -201,6 +202,7 @@ __all__ = [
     "ocean_tide_loading_ecef",
     "opener",
     "pcv_corrections_for_observations",
+    "phase_shift_cycles",
     "pierce_point",
     "pierce_point_ecef",
     "pole_tide_displacement",

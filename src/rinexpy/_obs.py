@@ -118,7 +118,7 @@ def attach_station_attrs(data: xr.Dataset, header: Mapping[Hashable, Any]) -> No
         value = header.get(label, "")[:60].rstrip()
         if value:
             data.attrs[key] = value
-    for key in _APPLIED_FIELDS.values():
+    for key in (*_APPLIED_FIELDS.values(), "phase_shifts"):
         if key in header:
             data.attrs[key] = header[key]
     if "glonass_channels" in header:

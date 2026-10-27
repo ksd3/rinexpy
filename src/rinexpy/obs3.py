@@ -34,6 +34,7 @@ from ._time import normalize_interval, normalize_tlim, observation_bounds, parse
 from ._types import FileLike, MeasSelection, SystemSelection, TimeLimit
 from .crinex import _CompactRows
 from .headers import obsheader3
+from .phase_shifts import _SHIFT_LABELS
 
 log = logging.getLogger(__name__)
 
@@ -130,6 +131,8 @@ def rinexobs3(
         The optional ``dcbs_applied`` and ``pcvs_applied`` attributes identify
         prior code-bias and antenna phase-center corrections. Each line
         holds a constellation, program and source as in the RINEX header.
+        In RINEX 3, ``phase_shifts`` records already applied shifts.
+        Query them with :func:`rinexpy.phase_shift_cycles`.
 
     Raises
     ------
@@ -274,6 +277,8 @@ def _iter_obs3_epochs(
                         raise ValueError("mid-file changes to SYS / SCALE FACTOR are unsupported")
                     label = record[60:80].strip()
                     if label in _APPLIED_FIELDS or label == "SIGNAL STRENGTH UNIT":
+                        raise ValueError(f"mid-file changes to {label} are unsupported")
+                    if label in _SHIFT_LABELS and hdr["version"] < 4:
                         raise ValueError(f"mid-file changes to {label} are unsupported")
                     if "GLONASS SLOT / FRQ #" in record[60:80]:
                         raise ValueError("mid-file changes to GLONASS SLOT / FRQ # are unsupported")
