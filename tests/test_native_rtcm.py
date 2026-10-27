@@ -12,7 +12,7 @@ import pytest
 from rinexpy import _native
 from rinexpy.rtcm3 import _bits, crc24q, iter_messages
 
-pytest.importorskip("rinexpy_native")
+native = pytest.importorskip("rinexpy_native")
 
 
 def test_native_crc24q_available():
@@ -26,8 +26,8 @@ def test_native_read_bits_available():
 
 
 def test_native_decode_msm_available():
-    """The MSM frame decoder ships with the >=0.2 native wheel."""
-    assert _native.have_decode_msm() is True
+    """Ignore older kernels with invalid compact and missing-rate layouts."""
+    assert _native.have_decode_msm() is hasattr(native, "decode_msm_standard")
 
 
 def test_crc24q_empty_buffer():
@@ -76,6 +76,7 @@ def test_read_bits_matches_python_on_random_offsets():
         assert py_val == cpp_val, (size, start, nb, signed, py_val, cpp_val)
 
 
+@pytest.mark.skipif(not _native.have_decode_msm(), reason="updated MSM wheel required")
 def test_msm_decoder_matches_python_on_real_capture():
     """Every MSM4/MSM7 frame in the bundled RTKLIB GMSD7 capture decodes
     bit-identically through the native kernel vs the pure-Python decoder.

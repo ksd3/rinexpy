@@ -92,9 +92,9 @@ try:
 except ImportError:  # pragma: no cover
     _lambda_ils = None  # type: ignore[assignment]
 
-# decode_msm landed in the same round as lambda_ils.
+# Older MSM decoders consumed extra fields in five of the seven layouts.
 try:
-    from rinexpy_native import decode_msm as _decode_msm  # type: ignore[attr-defined]
+    from rinexpy_native import decode_msm_standard as _decode_msm  # type: ignore[attr-defined]
 except ImportError:  # pragma: no cover
     _decode_msm = None  # type: ignore[assignment]
 

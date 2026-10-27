@@ -11,7 +11,7 @@ The compiled extension currently exposes:
 - :func:`crc24q` — the RTCM3 CRC-24Q checksum.
 - :func:`read_bits` — MSB-first bit-cursor extraction (RTCM3 / SSR / MSM).
 - :func:`lambda_ils` — LAMBDA branch-and-bound integer least squares.
-- :func:`decode_msm` — full MSM4 / MSM7 frame decoder.
+- :func:`decode_msm` — full MSM1 through MSM7 frame decoder.
 - :func:`interpolate_sp3_lagrange` — batched order-N SP3 Lagrange interp.
 
 These are wired up by ``rinexpy.obs3`` / ``rinexpy.rtcm3`` when the
@@ -227,3 +227,10 @@ except ImportError:
     pass
 else:
     __all__.append("ubx_checksum")
+
+try:
+    from ._ext import decode_msm_standard as decode_msm_standard
+except ImportError:
+    pass
+else:
+    __all__.append("decode_msm_standard")

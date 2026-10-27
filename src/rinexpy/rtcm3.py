@@ -703,6 +703,8 @@ def _assemble_msm_from_native(msg_id: int, body: bytes, msm_kind: int) -> dict[s
         "sv_indices": [int(x) for x in raw["sv_indices"]],
         "signal_indices": [int(x) for x in raw["signal_indices"]],
     }
+    if msm_kind <= 3:
+        out["range_modulo_ms"] = 1
     if raw["payload_truncated"]:
         out["payload_truncated"] = True
         return out
@@ -752,23 +754,17 @@ def _assemble_msm_from_native(msg_id: int, body: bytes, msm_kind: int) -> dict[s
 
 
 def _decode_msm_header(msg_id: int, body: bytes, *, msm_kind: int = 7) -> dict[str, Any]:
-    """Decode an MSM4 or MSM7 message: header + per-satellite + per-cell blocks.
+    """Decode an RTCM MSM1 through MSM7 header and the active signal cells.
 
-    All MSM message types share the header. MSM4 (1074/1084/.../1134)
-    uses a reduced-precision per-cell layout (15+22+4+1+6 = 48 bits per
-    cell, no Doppler). MSM7 (1077/1087/.../1137) uses the full-precision
-    layout (20+24+10+1+10+15 = 80 bits per cell).
-
-    The output dict has the header fields plus a ``satellites`` list
-    (one dict per SV in the SV mask) and an ``observations`` list (one
-    dict per cell present in the cell mask). All observations are in
-    SI units regardless of MSM kind.
-
-    Dispatches to :func:`rinexpy_native.decode_msm` when available
-    (~5-10x faster end-to-end on full MSM7 frames) and assembles the
-    public dict shape from the returned parallel arrays. Falls back to
-    the pure-Python walk below otherwise.
+    MSM1 to MSM3 omit the integer milliseconds of range. The result
+    includes ``range_modulo_ms=1`` for these formats. Range values in metres
+    then contain the transmitted fractional millisecond plus fine terms
+    and require external information to resolve the integer ambiguity.
+    Absent code, phase, signal strength and rate are NaN. Signal indices
+    are zero-based positions in the mask.
     """
+    if len(body) * 8 < 169:
+        return {"msg_id": msg_id, "payload_truncated": True}
     if _native.have_decode_msm():
         return _assemble_msm_from_native(msg_id, body, msm_kind)
     bit = 12
@@ -816,6 +812,8 @@ def _decode_msm_header(msg_id: int, body: bytes, *, msm_kind: int = 7) -> dict[s
         "signal_indices": sig_indices,
     }
 
+    if msm_kind <= 3:
+        out["range_modulo_ms"] = 1
     # Cell mask follows: n_sv * n_sig bits.
     n_cells = n_sv * n_sig
     if bit + n_cells > 8 * len(body):
@@ -825,13 +823,11 @@ def _decode_msm_header(msg_id: int, body: bytes, *, msm_kind: int = 7) -> dict[s
     bit += n_cells
     out["cell_mask"] = cell_mask_bits
 
-    # Per-satellite block: COLUMN-MAJOR per RTCM 10403.3 §3.5.16.2.
-    # Wire order is "all SVs' rough_int_ms, then all SVs' ext_info,
-    # then all SVs' rough_mod_1ms, then all SVs' rough_doppler".
-    # MSM1/2/3 omit ext_info; MSM1/2/3/4/6 omit rough_doppler.
-    has_ext_info = msm_kind in (4, 5, 6, 7)
-    has_rough_doppler = msm_kind in (5, 7)
-    sat_block_bits = 8 + (4 if has_ext_info else 0) + 10 + (14 if has_rough_doppler else 0)
+    # RTCM 10403.3 §3.5.16 transmits one column for all satellites
+    # before the next field. DF398 is the only shared satellite field.
+    full_range = msm_kind >= 4
+    has_rate = msm_kind in (5, 7)
+    sat_block_bits = 10 + (8 if full_range else 0) + (18 if has_rate else 0)
 
     sat_letter = _MSM_SYSTEM_LETTER.get(msg_id, "?")
     if bit + sat_block_bits * n_sv > 8 * len(body):
@@ -842,16 +838,21 @@ def _decode_msm_header(msg_id: int, body: bytes, *, msm_kind: int = 7) -> dict[s
     ext_infos = [0] * n_sv
     rough_mod = [0] * n_sv
     rough_dop = [0] * n_sv
-    for i in range(n_sv):
-        rough_int[i] = _bits(body, bit, 8); bit += 8
-    if has_ext_info:
+    if full_range:
         for i in range(n_sv):
-            ext_infos[i] = _bits(body, bit, 4); bit += 4
-    for i in range(n_sv):
-        rough_mod[i] = _bits(body, bit, 10); bit += 10
-    if has_rough_doppler:
+            rough_int[i] = _bits(body, bit, 8)
+            bit += 8
+    if has_rate:
         for i in range(n_sv):
-            rough_dop[i] = _bits(body, bit, 14, signed=True); bit += 14
+            ext_infos[i] = _bits(body, bit, 4)
+            bit += 4
+    for i in range(n_sv):
+        rough_mod[i] = _bits(body, bit, 10)
+        bit += 10
+    if has_rate:
+        for i in range(n_sv):
+            rough_dop[i] = _bits(body, bit, 14, signed=True)
+            bit += 14
 
     sats: list[dict[str, Any]] = []
     for i, sv_idx in enumerate(sv_indices):
@@ -863,49 +864,15 @@ def _decode_msm_header(msg_id: int, body: bytes, *, msm_kind: int = 7) -> dict[s
         })
     out["satellites"] = sats
 
-    # Per-cell signal block layout:
-    #   MSM1:  15 (fine_pr)             + 4 (lock) + 1 (halfcyc) + 6 (CNR)           = 26 bits
-    #   MSM2:                15 (fine_phase) + 4 + 1 + 6                              = wait
-    #
-    # Actually per RTCM 10403.3 Table 3.5-78..-83:
-    #   MSM1:  fine_pr(15s) + lock(4) + halfcyc(1) + cnr(6)                          = 26 bits
-    #   MSM2:  fine_phase(22s) + lock(4) + halfcyc(1) + cnr(6)                       = 33 bits
-    #   MSM3:  fine_pr(15s) + fine_phase(22s) + lock(4) + halfcyc(1) + cnr(6)        = 48 bits
-    #   MSM4:  fine_pr(15s) + fine_phase(22s) + lock(4) + halfcyc(1) + cnr(6)        = 48 bits
-    #          (same as MSM3 -- MSM4 differs in SAT block, not cell block)
-    #   MSM5:  fine_pr(15s) + fine_phase(22s) + lock(4) + halfcyc(1) + cnr(6)
-    #          + fine_doppler(15s)                                                    = 63 bits
-    #   MSM6:  fine_pr(20s) + fine_phase(24s) + lock(10) + halfcyc(1) + cnr(10)      = 65 bits
-    #   MSM7:  fine_pr(20s) + fine_phase(24s) + lock(10) + halfcyc(1) + cnr(10)
-    #          + fine_doppler(15s)                                                    = 80 bits
-    _MSM_CELL_BITS = {1: 26, 2: 33, 3: 48, 4: 48, 5: 63, 6: 65, 7: 80}
-    bits_per_cell = _MSM_CELL_BITS[msm_kind]
+    # MSM1 has only fine code. MSM2 and 3 also omit the CNR column.
+    has_code = msm_kind != 2
+    has_phase = msm_kind != 1
+    hi_prec = msm_kind in (6, 7)
+    bits_per_cell = (0, 15, 27, 42, 48, 63, 65, 80)[msm_kind]
     n_present = sum(cell_mask_bits)
     if bit + bits_per_cell * n_present > 8 * len(body):
         out["payload_truncated"] = True
         return out
-
-    # Per-cell scale factors and field widths vary by MSM type.
-    # `has_code`, `has_phase`, `has_fine_doppler` toggle which fields
-    # are present; `*_bits` and `*_scale` configure the bit widths and
-    # ms→m conversion for the present fields. Reference: RTCM 10403.3
-    # tables 3.5-78 .. 3.5-84.
-    if msm_kind == 1:
-        has_code, has_phase, hi_prec, has_fine_doppler = True, False, False, False
-    elif msm_kind == 2:
-        has_code, has_phase, hi_prec, has_fine_doppler = False, True, False, False
-    elif msm_kind == 3:
-        has_code, has_phase, hi_prec, has_fine_doppler = True, True, False, False
-    elif msm_kind == 4:
-        has_code, has_phase, hi_prec, has_fine_doppler = True, True, False, False
-    elif msm_kind == 5:
-        has_code, has_phase, hi_prec, has_fine_doppler = True, True, False, True
-    elif msm_kind == 6:
-        has_code, has_phase, hi_prec, has_fine_doppler = True, True, True, False
-    elif msm_kind == 7:
-        has_code, has_phase, hi_prec, has_fine_doppler = True, True, True, True
-    else:
-        raise ValueError(f"unsupported MSM kind {msm_kind}")
 
     fine_pr_bits = 20 if hi_prec else 15
     fine_phase_bits = 24 if hi_prec else 22
@@ -931,15 +898,20 @@ def _decode_msm_header(msg_id: int, body: bytes, *, msm_kind: int = 7) -> dict[s
         for j in range(n_cell_present):
             cells_fine_phase[j] = _bits(body, bit, fine_phase_bits, signed=True)
             bit += fine_phase_bits
-    for j in range(n_cell_present):
-        cells_lock[j] = _bits(body, bit, lock_bits); bit += lock_bits
-    for j in range(n_cell_present):
-        cells_halfcyc[j] = _bits(body, bit, 1); bit += 1
-    for j in range(n_cell_present):
-        cells_cnr_raw[j] = _bits(body, bit, cnr_bits); bit += cnr_bits
-    if has_fine_doppler:
         for j in range(n_cell_present):
-            cells_fine_dop[j] = _bits(body, bit, 15, signed=True); bit += 15
+            cells_lock[j] = _bits(body, bit, lock_bits)
+            bit += lock_bits
+        for j in range(n_cell_present):
+            cells_halfcyc[j] = _bits(body, bit, 1)
+            bit += 1
+    if full_range:
+        for j in range(n_cell_present):
+            cells_cnr_raw[j] = _bits(body, bit, cnr_bits)
+            bit += cnr_bits
+    if has_rate:
+        for j in range(n_cell_present):
+            cells_fine_dop[j] = _bits(body, bit, 15, signed=True)
+            bit += 15
 
     observations: list[dict[str, Any]] = []
     present_iter = 0
@@ -966,7 +938,9 @@ def _decode_msm_header(msg_id: int, body: bytes, *, msm_kind: int = 7) -> dict[s
         halfcyc = cells_halfcyc[j]
         cnr_raw = cells_cnr_raw[j]
         cnr = (cnr_raw / 16.0) if hi_prec else float(cnr_raw)
-        if has_fine_doppler:
+        if not full_range:
+            cnr = float("nan")
+        if has_rate:
             doppler_mps = cells_fine_dop[j] * 1e-4
         else:
             doppler_mps = float("nan")

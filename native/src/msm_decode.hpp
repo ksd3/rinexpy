@@ -1,4 +1,4 @@
-// MSM4 / MSM7 frame decoder kernel.
+// MSM1 through MSM7 frame decoder kernel.
 //
 // Maps directly onto rinexpy.rtcm3._decode_msm_header: parses the
 // header, walks the SV mask + signal mask + cell mask, decodes the
@@ -67,7 +67,7 @@ struct MsmResult {
 
 // Decode an MSM frame body (the bytes after the preamble + length but
 // before the CRC). `msg_id` is forwarded as-is for the caller's
-// records; this kernel branches solely on `msm_kind` (4 or 7).
+// records; this kernel branches solely on `msm_kind` (1 through 7).
 MsmResult decode_msm(const std::uint8_t* body, std::size_t n_bytes,
                      int msm_kind) noexcept;
 

@@ -1,4 +1,4 @@
-// MSM4 / MSM7 decoder kernel implementation. Single-pass walk of the
+// MSM1 through MSM7 decoder kernel implementation. Single-pass walk of the
 // header, masks, per-SV block, and per-cell signal block.
 
 #include "msm_decode.hpp"
@@ -102,17 +102,10 @@ MsmResult decode_msm(const std::uint8_t* body, std::size_t n_bytes,
     }
     bit += n_cells;
 
-    // Per-satellite block layout (RTCM 10403.3 §3.5.16):
-    //   MSM1, 2, 3:  rough_int_ms(8) + rough_mod_1ms(10)                  = 18
-    //   MSM4, 6:     rough_int_ms(8) + ext_info(4) + rough_mod_1ms(10)    = 22
-    //   MSM5, 7:     same as MSM4 + rough_doppler(14, signed)              = 36
-    const bool has_ext_info       = (msm_kind == 4 || msm_kind == 5 ||
-                                     msm_kind == 6 || msm_kind == 7);
-    const bool has_rough_doppler  = (msm_kind == 5 || msm_kind == 7);
-    const unsigned sat_block_bits = 8U
-                                  + (has_ext_info ? 4U : 0U)
-                                  + 10U
-                                  + (has_rough_doppler ? 14U : 0U);
+    // RTCM 10403.3 §3.5.16. Only DF398 occurs in all seven layouts.
+    const bool full_range = msm_kind >= 4;
+    const bool has_rate = msm_kind == 5 || msm_kind == 7;
+    const unsigned sat_block_bits = 10U + (full_range ? 8U : 0U) + (has_rate ? 18U : 0U);
     if (bit + static_cast<std::size_t>(sat_block_bits) * out.n_sv > bits_total) {
         out.payload_truncated = true;
         return out;
@@ -125,12 +118,13 @@ MsmResult decode_msm(const std::uint8_t* body, std::size_t n_bytes,
 
     std::vector<std::uint32_t> rough_int_ms(out.n_sv);
     std::vector<std::uint32_t> rough_mod_1ms(out.n_sv);
-    for (int k = 0; k < out.n_sv; ++k) {
-        rough_int_ms[k] = static_cast<std::uint32_t>(
-            read_bits(body, n_bytes, bit, 8));
-        bit += 8;
+    if (full_range) {
+        for (int k = 0; k < out.n_sv; ++k) {
+            rough_int_ms[k] = static_cast<std::uint32_t>(read_bits(body, n_bytes, bit, 8));
+            bit += 8;
+        }
     }
-    if (has_ext_info) {
+    if (has_rate) {
         for (int k = 0; k < out.n_sv; ++k) {
             out.extended_info[k] = static_cast<int>(
                 read_bits(body, n_bytes, bit, 4));
@@ -142,7 +136,7 @@ MsmResult decode_msm(const std::uint8_t* body, std::size_t n_bytes,
             read_bits(body, n_bytes, bit, 10));
         bit += 10;
     }
-    if (has_rough_doppler) {
+    if (has_rate) {
         for (int k = 0; k < out.n_sv; ++k) {
             out.rough_doppler[k] = static_cast<int>(
                 read_bits_signed(body, n_bytes, bit, 14));
@@ -154,17 +148,10 @@ MsmResult decode_msm(const std::uint8_t* body, std::size_t n_bytes,
                               + static_cast<double>(rough_mod_1ms[k]) / 1024.0;
     }
 
-    // Per-cell signal block configuration:
-    //   MSM1:  fine_pr(15s) + lock(4) + halfcyc(1) + cnr(6)                       = 26
-    //   MSM2:  fine_phase(22s) + lock(4) + halfcyc(1) + cnr(6)                    = 33
-    //   MSM3, MSM4: fine_pr(15s) + fine_phase(22s) + lock(4) + halfcyc(1) + cnr(6) = 48
-    //   MSM5:  MSM4 layout + fine_doppler(15s)                                    = 63
-    //   MSM6:  fine_pr(20s) + fine_phase(24s) + lock(10) + halfcyc(1) + cnr(10)   = 65
-    //   MSM7:  MSM6 layout + fine_doppler(15s)                                    = 80
+    // MSM1 has code alone. MSM2/3 omit CNR and include lock and half-cycle.
     const bool has_code             = (msm_kind != 2);
     const bool has_phase            = (msm_kind != 1);
     const bool hi_prec              = (msm_kind == 6 || msm_kind == 7);
-    const bool has_fine_doppler     = (msm_kind == 5 || msm_kind == 7);
     const unsigned fine_pr_bits     = hi_prec ? 20U : 15U;
     const unsigned fine_phase_bits  = hi_prec ? 24U : 22U;
     const unsigned lock_bits        = hi_prec ? 10U : 4U;
@@ -173,8 +160,9 @@ MsmResult decode_msm(const std::uint8_t* body, std::size_t n_bytes,
     const double fine_phase_scale   = hi_prec ? MSM7_FINE_PHASE_SCALE : MSM4_FINE_PHASE_SCALE;
     const unsigned cell_bits        = (has_code ? fine_pr_bits : 0U)
                                     + (has_phase ? fine_phase_bits : 0U)
-                                    + lock_bits + 1U + cnr_bits
-                                    + (has_fine_doppler ? 15U : 0U);
+                                    + (has_phase ? lock_bits + 1U : 0U)
+                                    + (full_range ? cnr_bits : 0U)
+                                    + (has_rate ? 15U : 0U);
     if (bit + static_cast<std::size_t>(cell_bits) * n_present > bits_total) {
         out.payload_truncated = true;
         return out;
@@ -209,20 +197,22 @@ MsmResult decode_msm(const std::uint8_t* body, std::size_t n_bytes,
             fine_phase_v[j] = read_bits_signed(body, n_bytes, bit, fine_phase_bits);
             bit += fine_phase_bits;
         }
+        for (std::size_t j = 0; j < n_present; ++j) {
+            lock_v[j] = static_cast<int>(read_bits(body, n_bytes, bit, lock_bits));
+            bit += lock_bits;
+        }
+        for (std::size_t j = 0; j < n_present; ++j) {
+            halfcyc_v[j] = static_cast<int>(read_bits(body, n_bytes, bit, 1));
+            bit += 1;
+        }
     }
-    for (std::size_t j = 0; j < n_present; ++j) {
-        lock_v[j] = static_cast<int>(read_bits(body, n_bytes, bit, lock_bits));
-        bit += lock_bits;
+    if (full_range) {
+        for (std::size_t j = 0; j < n_present; ++j) {
+            cnr_raw_v[j] = read_bits(body, n_bytes, bit, cnr_bits);
+            bit += cnr_bits;
+        }
     }
-    for (std::size_t j = 0; j < n_present; ++j) {
-        halfcyc_v[j] = static_cast<int>(read_bits(body, n_bytes, bit, 1));
-        bit += 1;
-    }
-    for (std::size_t j = 0; j < n_present; ++j) {
-        cnr_raw_v[j] = read_bits(body, n_bytes, bit, cnr_bits);
-        bit += cnr_bits;
-    }
-    if (has_fine_doppler) {
+    if (has_rate) {
         for (std::size_t j = 0; j < n_present; ++j) {
             fine_dop_v[j] = read_bits_signed(body, n_bytes, bit, 15);
             bit += 15;
@@ -252,10 +242,9 @@ MsmResult decode_msm(const std::uint8_t* body, std::size_t n_bytes,
         const double phase_m = has_phase
             ? (rough_ms + static_cast<double>(fine_phase_v[j]) * fine_phase_scale) * SPEED_OF_LIGHT_M_PER_MS
             : nan_v;
-        const double cnr = hi_prec
-            ? (static_cast<double>(cnr_raw_v[j]) / 16.0)
-            : static_cast<double>(cnr_raw_v[j]);
-        const double doppler_mps_v = has_fine_doppler
+        const double cnr = full_range
+            ? static_cast<double>(cnr_raw_v[j]) / (hi_prec ? 16.0 : 1.0) : nan_v;
+        const double doppler_mps_v = has_rate
             ? (static_cast<double>(fine_dop_v[j]) * 1e-4)
             : nan_v;
 

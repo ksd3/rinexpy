@@ -330,7 +330,7 @@ interpolate_sp3_py(
         data, 3, shape, owner);
 }
 
-// Full MSM4 / MSM7 frame decoder. Returns a Python dict with the
+// Full MSM1 through MSM7 frame decoder. Returns a Python dict with the
 // header scalars plus several typed ndarrays:
 //
 //   - sv_indices       int32 (n_sv,)
@@ -1196,10 +1196,12 @@ NB_MODULE(_ext, m) {
         &decode_msm_py,
         nb::arg("body"),
         nb::arg("msm_kind"),
-        "Decode an MSM4 (msm_kind=4) or MSM7 (msm_kind=7) RTCM3 frame\n"
+        "Decode an RTCM3 MSM1 through MSM7 frame\n"
         "body. Returns a dict of header scalars plus several typed\n"
         "ndarrays (sv_indices, signal_indices, cell_mask, the per-SV\n"
         "block, and parallel arrays of per-cell observations).");
+    // Distinguish the corrected compact and no-rate layouts on older wheels.
+    m.attr("decode_msm_standard") = m.attr("decode_msm");
 
     m.def(
         "interpolate_sp3_lagrange",
