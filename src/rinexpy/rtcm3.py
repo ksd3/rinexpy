@@ -19,6 +19,12 @@ the framing and common message types including:
 Unknown messages parse as ``{"msg_id": N, "payload_bytes": b}`` and the
 caller can dispatch them.
 
+MSM5 and MSM7 include ``phase_range_rate_mps`` (satellite rough rate
+plus the fine rate of that signal). The historical ``doppler_mps``
+field holds just the fine correction, DF404. Both use the range-rate
+sign convention. To get Doppler in Hz, negate the full rate and divide
+by wavelength. Unavailable measurements are NaN.
+
 CRC-24Q defaults on for :class:`RTCM3Decoder` and off for :func:`iter_messages`.
 """
 
@@ -738,6 +744,7 @@ def _assemble_msm_from_native(msg_id: int, body: bytes, msm_kind: int) -> dict[s
     half_arr = raw["half_cycle_ambiguity"]
     cnr_arr = raw["cnr_dbhz"]
     dop_arr = raw["doppler_mps"]
+    rates = raw["phase_range_rate_mps"]
     for i in range(len(pr_arr)):
         observations.append({
             "sv": sv_labels[int(obs_sv_k[i])],
@@ -748,6 +755,7 @@ def _assemble_msm_from_native(msg_id: int, body: bytes, msm_kind: int) -> dict[s
             "half_cycle_ambiguity": int(half_arr[i]),
             "cnr_dbhz": float(cnr_arr[i]),
             "doppler_mps": float(dop_arr[i]),
+            "phase_range_rate_mps": float(rates[i]),
         })
     out["observations"] = observations
     return out
@@ -858,7 +866,9 @@ def _decode_msm_header(msg_id: int, body: bytes, *, msm_kind: int = 7) -> dict[s
     for i, sv_idx in enumerate(sv_indices):
         sats.append({
             "sv": f"{sat_letter}{sv_idx + 1:02d}",
-            "rough_range_ms": rough_int[i] + rough_mod[i] / 1024.0,
+            "rough_range_ms": (
+                float("nan") if rough_int[i] == 255 else rough_int[i] + rough_mod[i] / 1024.0
+            ),
             "extended_info": ext_infos[i],
             "rough_doppler_mps": rough_dop[i],
         })
@@ -926,11 +936,11 @@ def _decode_msm_header(msg_id: int, body: bytes, *, msm_kind: int = 7) -> dict[s
         j = present_iter
         present_iter += 1
 
-        if has_code:
+        if has_code and cells_fine_pr[j] != -(1 << (fine_pr_bits - 1)):
             pr_m = (rough_ms + cells_fine_pr[j] * fine_pr_scale) * _MSM_C
         else:
             pr_m = float("nan")
-        if has_phase:
+        if has_phase and cells_fine_phase[j] != -(1 << (fine_phase_bits - 1)):
             phase_m = (rough_ms + cells_fine_phase[j] * fine_phase_scale) * _MSM_C
         else:
             phase_m = float("nan")
@@ -940,7 +950,7 @@ def _decode_msm_header(msg_id: int, body: bytes, *, msm_kind: int = 7) -> dict[s
         cnr = (cnr_raw / 16.0) if hi_prec else float(cnr_raw)
         if not full_range:
             cnr = float("nan")
-        if has_rate:
+        if has_rate and cells_fine_dop[j] != -16384:
             doppler_mps = cells_fine_dop[j] * 1e-4
         else:
             doppler_mps = float("nan")
@@ -955,6 +965,9 @@ def _decode_msm_header(msg_id: int, body: bytes, *, msm_kind: int = 7) -> dict[s
                 "half_cycle_ambiguity": halfcyc,
                 "cnr_dbhz": cnr,
                 "doppler_mps": doppler_mps,
+                "phase_range_rate_mps": (
+                    float("nan") if rough_dop[sv_k] == -8192 else rough_dop[sv_k] + doppler_mps
+                ),
             }
         )
     out["observations"] = observations

@@ -207,3 +207,40 @@ def test_sparse_two_satellite_two_signal_column_layouts(kind, monkeypatch):
             assert cells[1]["cnr_dbhz"] == 35 / (16 if kind >= 6 else 1)
         assert decode_message(msg, wire[:-1])["payload_truncated"]
         assert decode_message(msg, wire[:15])["payload_truncated"]
+
+
+@pytest.mark.parametrize("kind", [5, 7])
+@pytest.mark.parametrize("invalid", ["rough", "code", "phase", "rough_rate", "fine_rate", None])
+def test_reserved_values_and_complete_phase_rates(kind, invalid, monkeypatch):
+    import math
+
+    from rinexpy import _native
+
+    code, phase, lock, cnr = (20, 24, 10, 10) if kind == 7 else (15, 22, 4, 6)
+    wire = pack_bits(
+        *_msm_header_fields(1070 + kind, 0, 1),
+        (255 if invalid == "rough" else 76, 8),
+        (2, 4),
+        (60, 10),
+        (-8192 if invalid == "rough_rate" else -218, 14),
+        (-(1 << (code - 1)) if invalid == "code" else 9, code),
+        (-(1 << (phase - 1)) if invalid == "phase" else 3, phase),
+        (4, lock),
+        (0, 1),
+        (40, cnr),
+        (-16384 if invalid == "fine_rate" else -2097, 15),
+    )
+    for portable in [False, True]:
+        if portable:
+            monkeypatch.setattr(_native, "have_decode_msm", lambda: False)
+        decoded = decode_message(1070 + kind, wire)
+        obs = decoded["observations"][0]
+        assert math.isnan(decoded["satellites"][0]["rough_range_ms"]) == (invalid == "rough")
+        assert math.isnan(obs["pseudorange_m"]) == (invalid in ("code", "rough"))
+        assert math.isnan(obs["phase_m"]) == (invalid in ("phase", "rough"))
+        assert math.isnan(obs["doppler_mps"]) == (invalid == "fine_rate")
+        if invalid in ("rough_rate", "fine_rate"):
+            assert math.isnan(obs["phase_range_rate_mps"])
+        else:
+            assert obs["phase_range_rate_mps"] == pytest.approx(-218.2097)
+            assert obs["doppler_mps"] == pytest.approx(-0.2097)

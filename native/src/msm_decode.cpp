@@ -144,8 +144,8 @@ MsmResult decode_msm(const std::uint8_t* body, std::size_t n_bytes,
         }
     }
     for (int k = 0; k < out.n_sv; ++k) {
-        out.rough_range_ms[k] = static_cast<double>(rough_int_ms[k])
-                              + static_cast<double>(rough_mod_1ms[k]) / 1024.0;
+        out.rough_range_ms[k] = rough_int_ms[k] == 255 ? std::nan("")
+            : static_cast<double>(rough_int_ms[k]) + static_cast<double>(rough_mod_1ms[k]) / 1024.0;
     }
 
     // MSM1 has code alone. MSM2/3 omit CNR and include lock and half-cycle.
@@ -167,15 +167,6 @@ MsmResult decode_msm(const std::uint8_t* body, std::size_t n_bytes,
         out.payload_truncated = true;
         return out;
     }
-
-    out.obs_sv_k.reserve(n_present);
-    out.obs_sig_k.reserve(n_present);
-    out.pseudorange_m.reserve(n_present);
-    out.phase_m.reserve(n_present);
-    out.lock_time.reserve(n_present);
-    out.half_cycle_ambiguity.reserve(n_present);
-    out.cnr_dbhz.reserve(n_present);
-    out.doppler_mps.reserve(n_present);
 
     const double nan_v = std::nan("");
     // COLUMN-MAJOR cell block: all cells' fine_pr, then fine_phase,
@@ -227,6 +218,7 @@ MsmResult decode_msm(const std::uint8_t* body, std::size_t n_bytes,
     out.half_cycle_ambiguity.reserve(n_present);
     out.cnr_dbhz.reserve(n_present);
     out.doppler_mps.reserve(n_present);
+    out.phase_range_rate_mps.reserve(n_present);
 
     std::size_t present_iter = 0;
     for (std::size_t cell_idx = 0; cell_idx < n_cells; ++cell_idx) {
@@ -236,15 +228,17 @@ MsmResult decode_msm(const std::uint8_t* body, std::size_t n_bytes,
         const double rough_ms = out.rough_range_ms[sv_k];
         const std::size_t j = present_iter++;
 
-        const double pr_m = has_code
+        // Signed wire minima are reserved, even when the satellite
+        // rough range is present. CF RTCM DF400/401 and DF405/406.
+        const double pr_m = has_code && fine_pr_v[j] != -(1LL << (fine_pr_bits - 1))
             ? (rough_ms + static_cast<double>(fine_pr_v[j]) * fine_pr_scale) * SPEED_OF_LIGHT_M_PER_MS
             : nan_v;
-        const double phase_m = has_phase
+        const double phase_m = has_phase && fine_phase_v[j] != -(1LL << (fine_phase_bits - 1))
             ? (rough_ms + static_cast<double>(fine_phase_v[j]) * fine_phase_scale) * SPEED_OF_LIGHT_M_PER_MS
             : nan_v;
         const double cnr = full_range
             ? static_cast<double>(cnr_raw_v[j]) / (hi_prec ? 16.0 : 1.0) : nan_v;
-        const double doppler_mps_v = has_rate
+        const double doppler_mps_v = has_rate && fine_dop_v[j] != -16384
             ? (static_cast<double>(fine_dop_v[j]) * 1e-4)
             : nan_v;
 
@@ -256,6 +250,8 @@ MsmResult decode_msm(const std::uint8_t* body, std::size_t n_bytes,
         out.half_cycle_ambiguity.push_back(halfcyc_v[j]);
         out.cnr_dbhz.push_back(cnr);
         out.doppler_mps.push_back(doppler_mps_v);
+        out.phase_range_rate_mps.push_back(out.rough_doppler[sv_k] == -8192
+            ? nan_v : out.rough_doppler[sv_k] + doppler_mps_v);
     }
 
     return out;

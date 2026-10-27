@@ -415,6 +415,7 @@ nb::dict decode_msm_py(nb::bytes body, int msm_kind) {
     d["half_cycle_ambiguity"] = i32(r.half_cycle_ambiguity);
     d["cnr_dbhz"] = f64(r.cnr_dbhz);
     d["doppler_mps"] = f64(r.doppler_mps);
+    d["phase_range_rate_mps"] = f64(r.phase_range_rate_mps);
 
     return d;
 }

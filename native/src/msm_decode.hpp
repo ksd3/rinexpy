@@ -60,7 +60,8 @@ struct MsmResult {
     std::vector<int> lock_time;
     std::vector<int> half_cycle_ambiguity;
     std::vector<double> cnr_dbhz;
-    std::vector<double> doppler_mps;
+    std::vector<double> doppler_mps;  // DF404, fine rate only
+    std::vector<double> phase_range_rate_mps;  // DF399 + DF404
 
     bool payload_truncated = false;
 };
