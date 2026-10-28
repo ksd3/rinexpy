@@ -532,3 +532,17 @@ The eight mixed files for May 10, 2024 came from ALGO, AUCK, BRUX, FAIR, KOUR, S
 The [60-second ship sample](https://github.com/sensorlab/AntarcticaData/blob/20770221df756ca262548a2187ee0010d92099ce/verify/fixtures/sample_60s.ubx) accompanies the [Antarctic expedition study by Bertalanič, Dimc and Blatnik](https://doi.org/10.5194/essd-2026-432) and [dataset](https://doi.org/10.5281/zenodo.20344100). The [RTK Explorer car recording](https://rtkexplorer.com/download/car-data-u-blox-f9p-and-u-blox-m8t/) contains `base_m8t_2346.ubx`, `rov_f9_2346.ubx` and `rov_m8t_2346.ubx`. The [December 2020 kinematic recording](https://rtkexplorer.com/download/u-blox-f9p-kinematic-ppp-data-set-12-24-20/) contains `rover.ubx`.
 
 All 22,135 timestamps and satellite labels matched. I checked each 257-epoch batch against the complete recording and the output file against the original measurements. Across the five logs, 3,293,249 measurements round-tripped to RINEX precision after accounting for a one-billion-cycle offset on 121 I05 phases. Both exports needed that offset. The EX reference left one zero Doppler blank. All other values matched within 0.00051 of their respective units using `-MULTICODE -MAX_STD_CP=14`. There were 1,580 differences in lock flags. Of those, 901 occurred on missing phases, 68 at the first epoch and 611 on later SBAS phases. rinexpy tracks the receiver’s half-cycle validity directly, only signals a change after a previous sample and reports a loss when valid phase resumes. The outputs are not byte-identical.
+
+### The same 136 files, including indicators
+
+I repeated the entire [GSI CRX2RNX](https://terras.gsi.go.jp/ja/crx2rnx.html) verification on the portable stack at `9cf853f` on Python 3.11.13 with NumPy 1.26.4 and xarray 2024.1.0, excluding the native module and hatanaka. All 2,614,967,082 expanded bytes matched. Each file also matched the dataset produced from its expanded plain text file, gzip file and open text stream, including all 148,763,759 measurements, 27,066,356 lock indicators and 69,107,392 signal strength indicators.
+
+For [PyRINEX 4.0.0](https://github.com/geumjin99/PyRINEX/tree/55aaa5b3e288cb4c2a5a06103e17e4535b5e9db3), I used `benchmarks/bench_readers.py --reader pyrinex --repeat 3 --files …` on `77b43e9`, Python 3.13.5, native enabled, pinned to CPU 8. All 136 comparisons completed and checked 244,937,507 populated fields. After one warmup I took three timings per reader per file. Both readers used the same expanded plain input, excluding decompression and subsequent verification from the timed region.
+
+| Input | Files | rinexpy median | PyRINEX median | Median paired ratio |
+|---|---:|---:|---:|---:|
+| RINEX 3 | 130 | 63.41 ms | 274.81 ms | 4.26× |
+| RINEX 2 | 6 | 43.92 ms | 189.67 ms | 3.89× |
+| Combined | 136 | 63.22 ms | 274.25 ms | 4.26× |
+
+The individual ratios ranged from 3.11× to 7.62×. PyRINEX returns nested dictionaries of strings. rinexpy returns numeric xarray grids and indicators. The comparison cannot distinguish a blank field replaced by the string for zero in PyRINEX. The independent reference check above covers the blank masks. Small files can show different results, including the faster PyRINEX time on AB43.
