@@ -91,6 +91,31 @@ def test_only_uncorrelated_unseen_ambiguities_stay_unchanged():
     np.testing.assert_array_equal(state.P[5:], np.diag(np.diag(before))[5:])
 
 
+@pytest.mark.parametrize("n", [4, 5, 6, 7, 8, 11, 31, 32, 33, 37, 96])
+def test_joseph_rows_match_dense_updates_across_vector_tails(n):
+    rng = np.random.default_rng(765 + n)
+    # Vary both the row stride and the starting address modulo 32.
+    backing = np.full(n * n + 2, np.nan)
+    covariance = backing[1:-1].reshape(n, n)
+    factor = rng.normal(size=(n, n))
+    covariance[:] = factor @ factor.T + np.eye(n)
+    x = rng.normal(size=n)
+    indices = np.array([0, 2, 3] if n == 4 else [0, 2, 3, n - 1], dtype=np.int32)
+    coefficients = rng.normal(size=indices.size)
+    h = np.zeros(n)
+    h[indices] = coefficients
+    variance = 2.5e-5
+    innovation = -1.25
+    gain = covariance @ h / (h @ covariance @ h + variance)
+    transform = np.eye(n) - np.outer(gain, h)
+    expected = transform @ covariance @ transform.T + variance * np.outer(gain, gain)
+    expected_x = x + gain * innovation
+    _native.kalman_scalar_update_sparse(x, covariance, indices, coefficients, innovation, variance)
+    assert np.isnan(backing[[0, -1]]).all()
+    np.testing.assert_allclose(x, expected_x, atol=1e-14, rtol=1e-14)
+    np.testing.assert_allclose(covariance, expected, atol=1e-12, rtol=1e-14)
+
+
 def _args():
     return [
         np.zeros(8),

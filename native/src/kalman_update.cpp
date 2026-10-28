@@ -31,6 +31,13 @@ inline std::size_t IJ(std::size_t i, std::size_t j, std::size_t n) noexcept {
     return i * n + j;
 }
 
+// Let GCC select a wider covariance loop on capable x86-64 CPUs.
+// The automatic resolver needs glibc and ELF, and other targets keep
+// the same portable implementation. No global -march flags or fast math.
+#if defined(__x86_64__) && defined(__ELF__) && defined(__GLIBC__) && \
+    defined(__GNUC__) && __GNUC__ >= 9 && !defined(__clang__)
+[[gnu::target_clones("avx2", "default")]]
+#endif
 void update_sparse(
     double* x, double* P, std::size_t n,
     const int* h_idx, const double* h_val, int hn,
