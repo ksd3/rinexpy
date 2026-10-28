@@ -57,6 +57,40 @@ def test_replay_matches_every_numpy_update(monkeypatch, systems):
         np.testing.assert_allclose(native.P, reference.P, atol=1e-8, rtol=1e-9)
 
 
+def test_only_uncorrelated_unseen_ambiguities_stay_unchanged():
+    n = 32
+    receiver = np.array([4.1e6, -5e5, 4.4e6])
+    state = StaticPPPFilterZTD(n, tuple(receiver))
+    # Link 17 was tracked earlier and retains a clock correlation.
+    # Although absent now, it must move during the code update on link 0.
+    slot = 5 + 17
+    state._ambig_initialised[17] = True
+    state.P[slot, 3] = state.P[3, slot] = 300
+    before = state.P.copy()
+    position = np.full((n, 3), np.nan)
+    position[0] = receiver + np.array([20e6, 0, 0])
+    code = np.full(n, np.nan)
+    code[0] = 20e6 + 1.0
+    phase = np.full(n, np.nan)
+    wet = np.full(n, 1.5)
+    # Independent full Joseph update. H has only x, clock and delay terms.
+    h = np.zeros(5 + n)
+    h[[0, 3, 4]] = [-1, 1, wet[0]]
+    variance = state.sigma_code**2
+    gain = before @ h / (h @ before @ h + variance)
+    transform = np.eye(h.size) - np.outer(gain, h)
+    expected = transform @ before @ transform.T + variance * np.outer(gain, gain)
+    state.update(position, np.zeros(n), code, phase, wet)
+    np.testing.assert_allclose(state.P, expected, atol=1e-10, rtol=1e-14)
+    assert state.x[slot] != 0.0
+    assert state.P[slot, 3] != before[slot, 3]
+    rest = np.arange(5, 5 + n) != slot
+    np.testing.assert_array_equal(state.P[5:][rest], before[5:][rest])
+    state.reset_ambiguity(17)
+    state.update(position, np.zeros(n), code, phase, wet)
+    np.testing.assert_array_equal(state.P[5:], np.diag(np.diag(before))[5:])
+
+
 def _args():
     return [
         np.zeros(8),

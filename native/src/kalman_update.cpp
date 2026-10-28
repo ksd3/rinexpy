@@ -86,6 +86,11 @@ void update_sparse(
             const int j = h_idx[a];
             qi += h_val[a] * (row[j] - ki * hp[j]);
         }
+        // Unseen or reset ambiguities have no covariance with the
+        // measured states. Both Joseph row corrections vanish exactly.
+        // A previously tracked satellite can retain correlations across
+        // a gap, so its current visibility alone is not a sufficient test.
+        if (ki == 0.0 && qi == 0.0) continue;
         for (std::size_t j = 0; j < n; ++j) {
             row[j] = (row[j] - ki * hp[j]) + (-qi * k[j] + ki_r * k[j]);
         }
