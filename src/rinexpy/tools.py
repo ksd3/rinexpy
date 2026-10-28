@@ -31,6 +31,7 @@ from ._types import MeasSelection, SystemSelection, TimeLimit
 from .api import load
 from .glonass import _format_slot_freq, _parse_slot_freq
 from .headers import rinexheader, rinexinfo
+from .phase_shifts import _joined_shifts, _rename_bds_shifts
 
 log = logging.getLogger(__name__)
 
@@ -201,6 +202,8 @@ def concat_files(
         aliases 1I/Q/X become 2I/Q/X. Signal filters apply to source names.
         A missing signal strength unit leaves that Snn column unlabelled
         when other files use dB-Hz. Explicitly incompatible units raise.
+        If RINEX 3 phase alignment metadata changes, the affected phase
+        corrections are marked unknown without altering the observations.
 
     Raises
     ------
@@ -262,6 +265,8 @@ def _modern_bds_fields(part: xr.Dataset) -> xr.Dataset:
     # Keep array storage and Dask graph keys intact in this case.
     simple = {k: v for k, v in renames.items() if declared[k] == "C" and v not in part}
     result = part.rename_vars(simple)
+    if "phase_shifts" in part.attrs:
+        result.attrs["phase_shifts"] = _rename_bds_shifts(part.attrs["phase_shifts"], renames)
     if len(simple) == len(renames):
         return result
     if "sv" not in part.coords or part.sv.dims != ("sv",):
@@ -578,6 +583,12 @@ def _combine_products(
         _merge_signal_units(combined, sources)
         _merge_corrections(combined, sources)
         _merge_glonass_channels(combined, sources)
+        if sources and any("phase_shifts" in part.attrs for part in parts):
+            combined.attrs.pop("phase_shifts", None)
+            if float(combined.attrs.get("version", 3)) < 4:
+                shifts = _joined_shifts([(s.part, s.satellites) for s in sources])
+                if shifts:
+                    combined.attrs["phase_shifts"] = shifts
     return combined
 
 

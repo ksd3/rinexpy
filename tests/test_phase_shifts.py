@@ -10,6 +10,7 @@ import xarray as xr
 
 import rinexpy as rp
 from rinexpy.phase_shifts import phase_shift_cycles
+from rinexpy.tools import concat_files
 
 from .conftest import fixture
 from .test_observation_scales import _cell, _record
@@ -229,3 +230,63 @@ def test_malformed_custom_alignment_cannot_replace_an_existing_file(tmp_path, re
     with pytest.raises(ValueError, match=_LABEL):
         rp.to_rinex_obs(data, out)
     assert out.read_text() == "existing"
+
+
+@pytest.fixture(params=["eager", "lazy"])
+def join(request):
+    if request.param == "lazy":
+        pytest.importorskip("dask.array")
+        return rp.load_lazy
+    return concat_files
+
+
+def _days(tmp_path, first, second):
+    paths = (tmp_path / "day1.rnx", tmp_path / "day2.rnx")
+    paths[0].write_text(first)
+    paths[1].write_text(second.replace("2019 07 19", "2019 07 20"))
+    return paths
+
+
+@pytest.mark.parametrize("changed", [["G L1W  0.25000  01 G02"], []])
+def test_join_retains_stable_corrections_by_observed_satellite(join, tmp_path, changed, caplog):
+    paths = _days(
+        tmp_path,
+        _source(["G L1W -0.25000", "G L2W  0.00000"]),
+        _source(["G L2W  0.00000", "G L1W -0.25000  02 G01 G03", *changed]),
+    )
+    data = join(paths, strict=True)
+    assert "varies or is incomplete for G L1W" in caplog.text
+    shifts = phase_shift_cycles(data, "L1W")
+    np.testing.assert_equal(shifts.values, [-0.25, np.nan, -0.25, np.nan])
+    np.testing.assert_equal(phase_shift_cycles(data, "L2W").values, [0, 0, 0, np.nan])
+    np.testing.assert_equal(data.L1W.sel(sv="G02").values, [123.25, 123.25])
+    restored = rp.load(rp.to_rinex_obs(data.compute(), tmp_path / "session.rnx"))
+    xr.testing.assert_identical(phase_shift_cycles(restored, "L1W"), shifts)
+    # A completely overlapped day never makes the first day's metadata ambiguous.
+    paths[1].write_text(_source([]))
+    first = join(paths, strict=True)
+    np.testing.assert_equal(phase_shift_cycles(first, "L1W").values, [-0.25] * 3 + [np.nan])
+
+
+def test_disjoint_satellites_can_keep_distinct_alignment_records(join, tmp_path):
+    first = _source(["G L1W -0.25000"], satellites=["G01"])
+    second = _source(["G L1W  0.25000"], satellites=["G02"])
+    data = join(_days(tmp_path, first, second), strict=True)
+    np.testing.assert_equal(phase_shift_cycles(data, "L1W").values, [-0.25, 0.25])
+
+
+def test_renamed_beidou_alignment_survives_a_mixed_revision_join(join, tmp_path):
+    from .test_beidou_observation_versions import _station
+
+    def day(version, band):
+        end = _record("", "END OF HEADER")
+        payload = _record(f"C L{band}  0.25000", _LABEL) + _record("G L1X -0.25000", _LABEL)
+        return _station(band, version).replace(end, payload + end)
+
+    old = day("3.02", "1X")
+    data = join(_days(tmp_path, old, day("3.05", "2X")), strict=True)
+    assert phase_shift_cycles(data, "L2X").sel(sv="C01").item() == 0.25
+    assert phase_shift_cycles(data, "L1X").sel(sv="G07").item() == -0.25
+    assert np.isnan(phase_shift_cycles(data, "L2X").sel(sv="G07").item())
+    modern = join(_days(tmp_path, old, day("4.02", "2X")), strict=True)
+    assert "phase_shifts" not in modern.attrs

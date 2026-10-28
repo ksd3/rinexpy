@@ -142,14 +142,16 @@ def _header_shifts(records: list[str], fields: Mapping[str, Sequence[str]]) -> s
     return "\n".join(_shift_lines(shifts, fields))
 
 
-def _shift_lines(shifts: _PhaseTable, fields: Mapping[str, Sequence[str]]) -> Iterator[str]:
+def _shift_lines(
+    shifts: _PhaseTable, fields: Mapping[str, Sequence[str]] | None = None
+) -> Iterator[str]:
     """Emit normalized records for the selected systems and phase codes."""
     for system, phases in shifts.items():
-        allowed = fields.get(system, ())
-        if not phases and any(code.startswith("L") for code in allowed):
+        allowed = fields.get(system, ()) if fields is not None else None
+        if not phases and (allowed is None or any(code.startswith("L") for code in allowed)):
             yield system
         for code, assignments in phases.items():
-            if code not in allowed:
+            if allowed is not None and code not in allowed:
                 continue
             groups: dict[float | None, list[str]] = {}
             for sv, value in assignments.items():
@@ -192,6 +194,64 @@ def _export_shifts(
             if relevant:
                 group[code] = relevant
     yield from _shift_lines(selected, fields)
+
+
+def _rename_bds_shifts(raw: object, renames: Mapping[str, str]) -> str:
+    """Match the RINEX 3.02 B1 rename when joining mixed revisions."""
+    shifts = _parse_shifts(raw)
+    if "C" in shifts:
+        shifts["C"] = {renames.get(k, k): v for k, v in shifts["C"].items()}
+    return "\n".join(_shift_lines(shifts))
+
+
+def _joined_shifts(sources: list[tuple[xr.Dataset, frozenset[str] | None]]) -> str:
+    """Only report corrections consistent across every file observing an SV."""
+    records = [part.attrs.get("phase_shifts", "") for part, _ in sources]
+    if not records:
+        return ""
+    if all(text == records[0] for text in records):
+        return records[0]
+    tables = [_parse_shifts(text) for text in records]
+    combined: _PhaseTable = {system: {} for table in tables for system in table}
+    changed = []
+    for system in combined:
+        signals = sorted({code for table in tables for code in table.get(system, {})})
+        for code in signals:
+            known: _Assignments = {}
+            unknown: set[str] = set()
+            for (part, satellites), table in zip(sources, tables):
+                if code not in part or system not in part.variables[code].attrs.get(
+                    "systems", system
+                ):
+                    continue
+                if satellites is None:
+                    # Without SV labels the scope of a change is unknown.
+                    known.clear()
+                    changed.append(f"{system} {code}")
+                    break
+                assignments = table.get(system, {}).get(code, {})
+                for sv in satellites:
+                    if not sv.startswith(system):
+                        continue
+                    key = "*" if "*" in assignments else sv
+                    if (
+                        key not in assignments
+                        or known.setdefault(sv, assignments[key]) != assignments[key]
+                    ):
+                        unknown.add(sv)
+            if known.keys() & unknown:
+                changed.append(f"{system} {code}")
+            stable = {sv: known[sv] for sv in sorted(known.keys() - unknown)}
+            if stable:
+                combined[system][code] = stable
+    if changed:
+        log.warning(
+            "%s varies or is incomplete for %s. Affected corrections are unknown. "
+            "Recorded phase values are unchanged.",
+            _LABEL,
+            ", ".join(changed),
+        )
+    return "\n".join(_shift_lines(combined))
 
 
 def phase_shift_cycles(obs: xr.Dataset, signal: str) -> xr.DataArray:
