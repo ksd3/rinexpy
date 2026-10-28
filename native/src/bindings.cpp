@@ -352,15 +352,7 @@ interpolate_sp3_py(
 // The Python wrapper assembles the public dict-of-list-of-dicts shape
 // from these arrays so existing callers (test_rtcm3_real, NTRIP
 // streamers, real-time PPP) don't have to change.
-nb::dict decode_msm_py(nb::bytes body, int msm_kind) {
-    if (msm_kind < 1 || msm_kind > 7) {
-        throw std::invalid_argument("msm_kind must be in [1, 7]");
-    }
-    const auto* ptr = reinterpret_cast<const std::uint8_t*>(body.c_str());
-    const std::size_t n = body.size();
-    rinexpy_native::MsmResult r = rinexpy_native::decode_msm(
-        ptr, n, msm_kind);
-
+nb::dict msm_header(const rinexpy_native::MsmResult& r) {
     nb::dict d;
     d["station_id"] = r.station_id;
     d["tow_ms"] = r.tow_ms;
@@ -372,6 +364,80 @@ nb::dict decode_msm_py(nb::bytes body, int msm_kind) {
     d["signal_mask"] = r.signal_mask;
     d["n_sv"] = r.n_sv;
     d["n_sig"] = r.n_sig;
+
+    return d;
+}
+
+// A stream consumer wants Python records, not 14 short-lived NumPy columns
+// plus a trip back through individual array scalars for each observation.
+nb::dict decode_msm_message_py(nb::bytes body, int msg_id) {
+    const int system = msg_id / 10 - 107;
+    const int kind = msg_id % 10;
+    if (system < 0 || system > 6 || kind < 1 || kind > 7) {
+        throw std::invalid_argument("expected RTCM3 MSM message identifier");
+    }
+    const auto r = rinexpy_native::decode_msm(
+        reinterpret_cast<const std::uint8_t*>(body.c_str()), body.size(), kind);
+    nb::dict out = msm_header(r);
+    out["msg_id"] = msg_id;
+    out["sv_indices"] = r.sv_indices;
+    out["signal_indices"] = r.signal_indices;
+    if (kind <= 3) out["range_modulo_ms"] = 1;
+    if (r.payload_truncated) {
+        out["payload_truncated"] = true;
+        return out;
+    }
+    out["cell_mask"] = r.cell_mask;
+
+    // Reuse the same key objects and satellite labels for the whole frame.
+    const nb::str sv("sv"), rough("rough_range_ms"), ext("extended_info");
+    const nb::str rough_dop("rough_doppler_mps"), signal("signal_index");
+    const nb::str pr("pseudorange_m"), phase("phase_m"), lock("lock_time");
+    const nb::str half("half_cycle_ambiguity"), cnr("cnr_dbhz"), dop("doppler_mps");
+    const nb::str rate("phase_range_rate_mps");
+    std::vector<nb::str> labels;
+    labels.reserve(r.n_sv);
+    nb::list satellites, cells;
+    for (int i = 0; i < r.n_sv; ++i) {
+        const int number = r.sv_indices[i] + 1;
+        const char label[] = {"GRESJCI"[system], static_cast<char>('0' + number / 10),
+                              static_cast<char>('0' + number % 10), '\0'};
+        labels.emplace_back(label);
+        nb::dict sat;
+        sat[sv] = labels.back();
+        sat[rough] = r.rough_range_ms[i];
+        sat[ext] = r.extended_info[i];
+        sat[rough_dop] = r.rough_doppler[i];
+        satellites.append(sat);
+    }
+    for (std::size_t i = 0; i < r.obs_sv_k.size(); ++i) {
+        nb::dict cell;
+        cell[sv] = labels[r.obs_sv_k[i]];
+        cell[signal] = r.signal_indices[r.obs_sig_k[i]];
+        cell[pr] = r.pseudorange_m[i];
+        cell[phase] = r.phase_m[i];
+        cell[lock] = r.lock_time[i];
+        cell[half] = r.half_cycle_ambiguity[i];
+        cell[cnr] = r.cnr_dbhz[i];
+        cell[dop] = r.doppler_mps[i];
+        cell[rate] = r.phase_range_rate_mps[i];
+        cells.append(cell);
+    }
+    out["satellites"] = satellites;
+    out["observations"] = cells;
+    return out;
+}
+
+nb::dict decode_msm_py(nb::bytes body, int msm_kind) {
+    if (msm_kind < 1 || msm_kind > 7) {
+        throw std::invalid_argument("msm_kind must be in [1, 7]");
+    }
+    const auto* ptr = reinterpret_cast<const std::uint8_t*>(body.c_str());
+    const std::size_t n = body.size();
+    rinexpy_native::MsmResult r = rinexpy_native::decode_msm(
+        ptr, n, msm_kind);
+
+    nb::dict d = msm_header(r);
     d["payload_truncated"] = r.payload_truncated;
 
     // Convert vector<int> -> int32 ndarray.
@@ -1203,6 +1269,8 @@ NB_MODULE(_ext, m) {
         "block, and parallel arrays of per-cell observations).");
     // Distinguish the corrected compact and no-rate layouts on older wheels.
     m.attr("decode_msm_standard") = m.attr("decode_msm");
+    m.def("decode_msm_message", &decode_msm_message_py, nb::arg("body"), nb::arg("msg_id"),
+          "Decode an RTCM3 multi-signal payload directly into Python records.");
 
     m.def(
         "interpolate_sp3_lagrange",

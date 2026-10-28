@@ -184,3 +184,30 @@ def test_iter_messages_with_native_dispatch_decodes_msm():
     msgs = list(iter_messages(BytesIO(frame), check_crc=True))
     assert len(msgs) == 1
     assert msgs[0]["msg_id"] == 42
+
+
+@pytest.mark.skipif(_native.decode_msm_message is None, reason="updated MSM wheel required")
+def test_native_msm_records_and_column_api_agree():
+    from .test_rtcm3_msm_family import _msm_header_fields, pack_bits
+
+    body = pack_bits(
+        *_msm_header_fields(1097, 8, 14),
+        (64, 8), (0, 4), (20, 10), (-218, 14),
+        (-47, 20), (410, 24), (352, 10), (0, 1), (816, 10), (-2097, 15),
+    )
+    columns = _native.decode_msm(body, 7)
+    result = _native.decode_msm_message(body, 1097)
+    assert "payload_truncated" not in result
+    assert result["satellites"][0]["sv"] == "E09"
+    assert result["cell_mask"] == [1]
+    assert result["signal_indices"] == [14]
+    obs = result["observations"][0]
+    assert obs["sv"] == "E09"
+    assert obs["signal_index"] == 14
+    for key in ("phase_m", "pseudorange_m", "cnr_dbhz", "phase_range_rate_mps", "doppler_mps"):
+        assert type(obs[key]) is float and obs[key] == columns[key][0]
+    assert obs["phase_range_rate_mps"] == pytest.approx(-218.2097)
+    assert _native.decode_msm_message(body[:-1], 1097)["payload_truncated"]
+    for msg_id in (1070, 1098, 1147, -1):
+        with pytest.raises(ValueError):
+            _native.decode_msm_message(body, msg_id)

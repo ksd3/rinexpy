@@ -98,6 +98,11 @@ try:
 except ImportError:  # pragma: no cover
     _decode_msm = None  # type: ignore[assignment]
 
+try:
+    from rinexpy_native import decode_msm_message as decode_msm_message
+except ImportError:
+    decode_msm_message = None
+
 # interpolate_sp3_lagrange follows decode_msm.
 try:
     from rinexpy_native import (  # type: ignore[attr-defined]

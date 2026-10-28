@@ -234,3 +234,10 @@ except ImportError:
     pass
 else:
     __all__.append("decode_msm_standard")
+
+try:
+    from ._ext import decode_msm_message as decode_msm_message
+except ImportError:
+    pass
+else:
+    __all__.append("decode_msm_message")
