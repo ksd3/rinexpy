@@ -33,6 +33,7 @@ from ._obs import (
     storage_factors,
 )
 from .glonass import _parse_slot_freq
+from .phase_shifts import _export_shifts
 
 _BLANK = " " * 16
 _LEO_CODES = {"LA", "SA", "CH"}
@@ -162,6 +163,7 @@ def _header(
 ) -> Iterator[str]:
     revision = {2: 2.11, 3: 3.05, 4: 4.02}[version]
     unit = _strength_unit(obs, fields) if version >= 3 else None
+    renames: dict[str, str] = {}
     if version >= 3 and obs.attrs.get("version") in (3.02, "3.02") and "C" in fields:
         # Only the BeiDou header changes. The cells, indicators and scale
         # divisors still occupy their original positions in each SV row.
@@ -219,6 +221,10 @@ def _header(
                     raise ValueError(f"RINEX 2 cannot represent {label}")
                 if payload[0] in fields:
                     yield _record(label, payload)
+    if version == 3:
+        svs = set(obs.sv.values.astype(str, copy=False).tolist())
+        for payload in _export_shifts(attrs.get("phase_shifts", ""), fields, svs, renames):
+            yield _record("SYS / PHASE SHIFT", payload)
     if "glonass_slot_freq" in attrs:
         slots = _parse_slot_freq(attrs["glonass_slot_freq"])
         entries = [f" {sv} {channel:2d}" for sv, channel in slots.items()]
@@ -563,6 +569,9 @@ def to_rinex_obs(
         RINEX 3 and 4 can declare one ``SIGNAL STRENGTH UNIT`` for all
         Snn variables. Supply the same ``units`` attribute on each or leave
         them all unlabelled. A declaration of ``dB-Hz`` becomes ``DBHZ``.
+        RINEX 3 preserves already applied ``phase_shifts`` for selected
+        phase signals and satellites. A system-only record indicates
+        unknown alignment. RINEX 4 omits this deprecated field.
     fn:
         Destination path. A ``.gz``, ``.bz2`` or ``.zip`` suffix streams
         the output through the corresponding compressor. ZIP archives

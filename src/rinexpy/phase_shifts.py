@@ -166,6 +166,34 @@ def _shift_lines(shifts: _PhaseTable, fields: Mapping[str, Sequence[str]]) -> It
                         prefix = " " * 18
 
 
+def _export_shifts(
+    raw: object,
+    fields: Mapping[str, Sequence[str]],
+    satellites: set[str],
+    bds_renames: Mapping[str, str],
+) -> Iterator[str]:
+    """Write only selected 3.05 corrections, preserving unknown alignment explicitly."""
+    shifts = _parse_shifts(raw)
+    original = {target: source for source, target in bds_renames.items()}
+    selected: _PhaseTable = {}
+    for system, codes in fields.items():
+        for code in codes:
+            if not code.startswith("L"):
+                continue
+            # Section 5.2.12 specifies a system-only record when the
+            # alignment is unknown. Never invent a zero correction.
+            group = selected.setdefault(system, {})
+            key = original.get(code, code) if system == "C" else code
+            assignments = shifts.get(system, {}).get(key, {})
+            relevant = {
+                sv: value for sv, value in assignments.items() if sv == "*" or sv in satellites
+            }
+            # The empty list would mean all satellites on disk.
+            if relevant:
+                group[code] = relevant
+    yield from _shift_lines(selected, fields)
+
+
 def phase_shift_cycles(obs: xr.Dataset, signal: str) -> xr.DataArray:
     """Look up the phase correction already applied to each satellite in RINEX 3.
 

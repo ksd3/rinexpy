@@ -155,3 +155,77 @@ def test_lookup_uses_only_metadata(tmp_path, storage):
     with cached:
         actual = phase_shift_cycles(cached, "L1W")
     xr.testing.assert_identical(actual, phase_shift_cycles(obs, "L1W"))
+
+
+@pytest.mark.parametrize("suffix", [".rnx", ".crx.gz"])
+def test_export_gage_preserves_all_stored_phases_and_known_corrections(tmp_path, suffix):
+    if ".crx" in suffix:
+        pytest.importorskip("hatanaka")
+    data = rp.load(fixture("obs3.05gage.19o"), useindicators=True)
+    out = rp.to_rinex_obs(data, tmp_path / ("site" + suffix))
+    header = rp.rinexheader(out)
+    assert _LABEL in header and _LABEL + "S" not in header
+    restored = rp.load(out, useindicators=True)
+    xr.testing.assert_equal(restored, data)
+    for code in data.data_vars:
+        if code.startswith("L") and len(code) == 3:
+            xr.testing.assert_identical(
+                phase_shift_cycles(restored, code), phase_shift_cycles(data, code)
+            )
+
+
+def test_export_recounts_continuations_for_selected_satellites(tmp_path):
+    labels = [f"G{i:02}" for i in range(1, 24)]
+    rows = [
+        "G L1W -0.25000  22 " + " ".join(labels[:10]),
+        " " * 19 + " ".join(labels[10:20]),
+        " " * 19 + "G21 G22",
+        "G L2W  0.00000",
+    ]
+    data = rp.load(StringIO(_source(rows, satellites=labels)), use="G", meas="L1W")
+    partial = data.sel(sv=labels[10:])
+    out = rp.to_rinex_obs(partial, tmp_path / "part.rnx")
+    lines = [line for line in out.read_text().splitlines() if _LABEL in line]
+    assert len(lines) == 2 and all(len(row) == 80 for row in lines)
+    assert lines[0][:60].rstrip() == "G L1W -0.25000  12 " + " ".join(labels[10:20])
+    assert lines[1][:60].rstrip() == " " * 19 + "G21 G22"
+    restored = rp.load(out)
+    np.testing.assert_equal(phase_shift_cycles(restored, "L1W").values, [-0.25] * 12 + [np.nan])
+    # A completely filtered subset may not turn into a correction for all SVs.
+    other = rp.to_rinex_obs(partial.sel(sv=["G23"]), tmp_path / "other.rnx")
+    assert rp.rinexheader(other)["phase_shifts"] == "G"
+    assert phase_shift_cycles(rp.load(other), "L1W").isnull().all()
+
+
+def test_export_preserves_reference_zero_and_unknown_without_inference(tmp_path):
+    data = rp.load(StringIO(_source(["G L1C", "G L2W  0.00000"])))
+    path = rp.to_rinex_obs(data, tmp_path / "mixed.rnx")
+    lines = [row[:60].rstrip() for row in path.read_text().splitlines() if _LABEL in row]
+    assert lines == ["G L1C", "G L2W  0.00000", "R"]
+    codes = rp.to_rinex_obs(data[["C1C"]], tmp_path / "codes.rnx")
+    assert _LABEL not in codes.read_text()
+    modern = rp.to_rinex_obs(data, tmp_path / "modern.rnx", version=4)
+    assert _LABEL not in modern.read_text()
+
+
+def test_export_updates_302_beidou_alias_without_touching_gps(tmp_path):
+    from .test_beidou_observation_versions import _station
+
+    end = _record("", "END OF HEADER")
+    rows = _record("C L1X  0.25000", _LABEL) + _record("G L1X -0.25000", _LABEL)
+    data = rp.load(StringIO(_station().replace(end, rows + end)))
+    restored = rp.load(rp.to_rinex_obs(data, tmp_path / "modern.rnx"))
+    assert phase_shift_cycles(restored, "L2X").sel(sv="C01").item() == 0.25
+    assert phase_shift_cycles(restored, "L1X").sel(sv="G07").item() == -0.25
+    assert np.isnan(phase_shift_cycles(restored, "L2X").sel(sv="G07").item())
+
+
+@pytest.mark.parametrize("record", ["G L1W     1E-2", "G L1W  0.25000  01", "G\r", 1])
+def test_malformed_custom_alignment_cannot_replace_an_existing_file(tmp_path, record):
+    data = rp.load(StringIO(_source([])))
+    data.attrs["phase_shifts"] = record
+    out = tmp_path / "site.rnx"
+    out.write_text("existing")
+    with pytest.raises(ValueError, match=_LABEL):
+        rp.to_rinex_obs(data, out)
+    assert out.read_text() == "existing"
