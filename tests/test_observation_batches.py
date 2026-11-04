@@ -68,7 +68,13 @@ def test_obs3_filtered_system_with_no_matching_signals_still_has_satellites():
     path = fixture("obs3.01gage.10o")
     full = rp.load(path)
     filtered = rp.load(path, meas=["S1C"])
-    xr.testing.assert_identical(filtered, full[["S1C"]])
+    expected = full[["S1C"]]
+    # xarray keeps dataset attributes during column selection. The reader
+    # omits L1C alignment records when only signal strengths are requested.
+    assert expected.attrs.pop("phase_shifts") == (
+        "R L1C  0.00000  03 R11 R19 R23\nS L1C  0.00000  01 S24"
+    )
+    xr.testing.assert_identical(filtered, expected)
 
 
 @pytest.mark.parametrize("filename", ["demo.10o", "obs3.01gage.10o"])
