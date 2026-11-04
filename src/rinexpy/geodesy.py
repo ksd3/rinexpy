@@ -297,57 +297,61 @@ def _receiver_geometry(
     return az, el, projection
 
 
-def dop(sv_ecef: np.ndarray, rx_ecef: tuple[float, float, float]) -> dict[str, float]:
-    """Compute GDOP/PDOP/HDOP/VDOP/TDOP from sat positions and receiver location.
+_DOP_NAMES = ("GDOP", "PDOP", "HDOP", "VDOP", "TDOP")
+
+
+def _dop_svd(sv: np.ndarray, rx: np.ndarray, rotation: np.ndarray) -> np.ndarray:
+    """Obtain the diagonal of (G.T @ G)^-1 without forming normal equations."""
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        delta = sv - rx
+        length = np.hypot(np.hypot(delta[:, 0], delta[:, 1]), delta[:, 2])
+        enu = (delta / length[:, None]) @ rotation.T
+    valid = np.isfinite(enu).all(axis=1) & (sv != 0).any(axis=1)
+    count = int(np.count_nonzero(valid))
+    if count < 4:
+        return np.full(5, np.nan)
+    design = np.ones((count, 4))
+    design[:, :3] = enu[valid]
+    _, singular, right = np.linalg.svd(design, full_matrices=False)
+    if singular[-1] <= singular[0] * np.finfo(float).eps * count:
+        return np.full(5, np.nan)
+    # For G = U S V.T, the variance of each parameter is the squared
+    # norm of the corresponding row of V S^-1. Lengths are nonnegative
+    # even for nearly coplanar geometry.
+    east, north, up, clock = np.square(right / singular[:, None]).sum(axis=0)
+    horizontal = east + north
+    position = horizontal + up
+    return np.sqrt([position + clock, position, horizontal, up, clock])
+
+
+def dop(sv_ecef: np.ndarray, rx_ecef: tuple[float, float, float] | np.ndarray) -> dict[str, float]:
+    """Compute unweighted dilution of precision for a common receiver clock.
 
     Parameters
     ----------
     sv_ecef:
-        ``(n_sv, 3)`` ECEF satellite positions in meters.
+        Satellite ECEF positions in metres, shape ``(n_sv, 3)``. Omit
+        non-finite positions, SP3 zero triplets and zero-length links.
+        All other directions contribute, including below the horizon.
     rx_ecef:
-        Receiver ECEF position.
+        Receiver ECEF coordinates in metres, shape ``(3,)``.
 
     Returns
     -------
     dict
-        ``{"GDOP", "PDOP", "HDOP", "VDOP", "TDOP"}``. Returns NaN values
-        if the geometry matrix is singular (e.g. fewer than 4 SVs).
+        Dimensionless ``GDOP``, ``PDOP``, ``HDOP``, ``VDOP`` and ``TDOP``
+        for geometry, position, horizontal, vertical and clock uncertainty.
+        All five values are NaN with fewer than four independent directions.
+        Separate constellation clock offsets are not estimated.
     """
-    rx = np.asarray(rx_ecef, dtype=float)
     sv = np.asarray(sv_ecef, dtype=float)
-    if sv.shape[0] < 4:
-        return dict.fromkeys(("GDOP", "PDOP", "HDOP", "VDOP", "TDOP"), float("nan"))
-
-    los = rx - sv
-    norms = np.linalg.norm(los, axis=1, keepdims=True)
-    unit = los / norms
-    # Geometry matrix in ENU; use the rotation that puts row 4 at clock.
-    lat_deg, lon_deg, _ = ecef_to_lla(*rx)
-    lat = np.radians(lat_deg)
-    lon = np.radians(lon_deg)
-    sl, cl = np.sin(lon), np.cos(lon)
-    sp, cp = np.sin(lat), np.cos(lat)
-    rot = np.array(
-        [
-            [-sl, cl, 0.0],
-            [-sp * cl, -sp * sl, cp],
-            [cp * cl, cp * sl, sp],
-        ]
-    )
-    enu = unit @ rot.T
-    g = np.hstack([enu, np.ones((enu.shape[0], 1))])
-    try:
-        cov = np.linalg.inv(g.T @ g)
-    except np.linalg.LinAlgError:
-        return dict.fromkeys(("GDOP", "PDOP", "HDOP", "VDOP", "TDOP"), float("nan"))
-    e2, n2, u2, t2 = float(cov[0, 0]), float(cov[1, 1]), float(cov[2, 2]), float(cov[3, 3])
-    return {
-        "GDOP": float(np.sqrt(e2 + n2 + u2 + t2)),
-        "PDOP": float(np.sqrt(e2 + n2 + u2)),
-        "HDOP": float(np.sqrt(e2 + n2)),
-        "VDOP": float(np.sqrt(u2)),
-        "TDOP": float(np.sqrt(t2)),
-    }
+    rx = np.asarray(rx_ecef, dtype=float)
+    if sv.ndim != 2 or sv.shape[1] != 3 or rx.shape != (3,):
+        raise ValueError("expected (n_sv, 3) satellite and (3,) receiver ECEF coordinates")
+    lat, lon, _ = ecef_to_lla(*rx)
+    rotation = _enu_rotation(math.radians(lat), math.radians(lon))
+    values = _dop_svd(sv, rx, rotation)
+    return dict(zip(_DOP_NAMES, values.tolist(), strict=True))
 
 
 def klobuchar(
