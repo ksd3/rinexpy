@@ -76,3 +76,19 @@ def test_only_unfinished_tail_retained_on_noisy_input():
         assert len(decoder._pending) <= 1028
     with pytest.raises(TypeError, match="bytes"):
         decoder.feed(1000)
+
+
+def test_message_selection_checks_crc_before_skipping_unrelated_payloads():
+    corrupt = bytearray(_frame(3020))
+    corrupt[-1] ^= 0xFF
+    # Decoding a two-byte 1005 as a station record would raise IndexError.
+    # The CRC is valid, so the whole frame should be skipped without dispatch.
+    data = _frame(1005) + _frame(3050, _frame(3000)) + corrupt + _frame(3000) + b"\xd3"
+    decoder = RTCM3Decoder(message_types=(i for i in [3000]))
+    assert decoder.feed(data) == [{"msg_id": 3000, "payload_bytes": (3000 << 4).to_bytes(2, "big")}]
+    assert decoder.checksum_errors == 1 and decoder.truncated_frames == 0
+    assert decoder.finish() == []
+    assert decoder.checksum_errors == decoder.truncated_frames == 1
+    assert not decoder.finish() and decoder.truncated_frames == 1
+    assert len(list(iter_messages(data, message_types={3000}, check_crc=True))) == 1
+    assert list(iter_messages([data], message_types=())) == []

@@ -99,6 +99,9 @@ class RTCM3Decoder:
         Check CRC-24Q and search for the next valid frame after a corrupt
         preamble or frame. Enabled by default. Use False only on input
         whose integrity has already been checked.
+    message_types : iterable of int, optional
+        Only decode selected message IDs, e.g. ``{1005, 1077}``. Frame
+        boundaries and checksums are still checked for all message types.
 
     Notes
     -----
@@ -106,6 +109,8 @@ class RTCM3Decoder:
     list of complete messages and retains at most 1,028 bytes for the
     next read. Call ``finish`` on disconnect to recover complete frames
     hidden behind a truncated prefix and discard any unfinished tail.
+    The cumulative counters ``checksum_errors`` and ``truncated_frames``
+    include rejected frame candidates in unrelated or corrupt data.
 
     Examples
     --------
@@ -119,8 +124,13 @@ class RTCM3Decoder:
             consume(message)
     """
 
-    def __init__(self, *, check_crc: bool = True) -> None:
+    def __init__(
+        self, *, check_crc: bool = True, message_types: Iterable[int] | None = None
+    ) -> None:
         self.check_crc = check_crc
+        self.message_types = None if message_types is None else frozenset(message_types)
+        self.checksum_errors = 0
+        self.truncated_frames = 0
         self._pending = b""
 
     def feed(self, data: bytes | bytearray | memoryview) -> list[dict[str, Any]]:
@@ -145,6 +155,8 @@ class RTCM3Decoder:
             if pos < 0:
                 return
             if pos + 3 > size:
+                if final:
+                    self.truncated_frames += 1
                 break
             length = ((buf[pos + 1] & 3) << 8) | buf[pos + 2]
             if buf[pos + 1] & 0xFC or length < 2:
@@ -152,6 +164,8 @@ class RTCM3Decoder:
                 continue
             end = pos + 6 + length
             if end > size:
+                if final:
+                    self.truncated_frames += 1
                 # During delivery the payload might contain a complete
                 # frame-like byte string. Wait until the outer length is
                 # known to be spurious before searching inside it.
@@ -162,9 +176,13 @@ class RTCM3Decoder:
             # A valid message including its 24-bit remainder divides
             # exactly by the CRC generator polynomial.
             if self.check_crc and crc24q(buf[pos:end]):
+                self.checksum_errors += 1
                 pos += 1
                 continue
             msg_id = (buf[pos + 3] << 4) | (buf[pos + 4] >> 4)
+            if self.message_types is not None and msg_id not in self.message_types:
+                pos = end
+                continue
             payload = buf[pos + 3:end - 3]
             pos = end
             yield decode_message(msg_id, payload)
@@ -176,6 +194,7 @@ def iter_messages(
     stream: BinaryIO | Iterable[bytes] | bytes,
     *,
     check_crc: bool = False,
+    message_types: Iterable[int] | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Iterate decoded RTCM3 messages from a file, bytes or a stream of byte chunks.
 
@@ -189,6 +208,9 @@ def iter_messages(
     check_crc:
         Verify CRC-24Q and resynchronize after damaged frames. Defaults
         to False for compatibility. Enable for raw live data.
+    message_types:
+        Message IDs to decode. The default includes all messages.
+        Skipping an unselected message still validates its CRC when enabled.
 
     Yields
     ------
@@ -196,7 +218,13 @@ def iter_messages(
         A decoded message including ``msg_id``. Unrecognized messages
         include the original ``payload_bytes``.
     """
-    decoder = RTCM3Decoder(check_crc=check_crc)
+    decoder = RTCM3Decoder(check_crc=check_crc, message_types=message_types)
+    yield from _iter_stream(decoder, stream)
+
+
+def _iter_stream(
+    decoder: RTCM3Decoder, stream: BinaryIO | Iterable[bytes] | bytes
+) -> Iterator[dict[str, Any]]:
     if isinstance(stream, (bytes, bytearray, memoryview)):
         yield from decoder._scan(stream, final=True)
         return
