@@ -31,7 +31,7 @@ CRC-24Q defaults on for :class:`RTCM3Decoder` and off for :func:`iter_messages`.
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
-from functools import cache
+from functools import cache, lru_cache
 from typing import Any, BinaryIO
 
 from . import _native
@@ -682,6 +682,17 @@ def _decode_1033(body: bytes) -> dict[str, Any]:
 _MSM_C = 299_792.458  # speed of light in m/ms
 
 
+@lru_cache(maxsize=512)
+def _mask_slots(mask: int, width: int) -> tuple[int, ...]:
+    """Return set bits in transmission order. Constellation masks change slowly."""
+    return tuple(i for i in range(width) if mask & (1 << (width - 1 - i)))
+
+
+@cache
+def _msm_labels(letter: str) -> tuple[str, ...]:
+    return tuple(f"{letter}{i:02d}" for i in range(1, 65))
+
+
 def _decode_msm_header(msg_id: int, body: bytes, *, msm_kind: int = 7) -> dict[str, Any]:
     """Decode an RTCM MSM1 through MSM7 header and the active signal cells.
 
@@ -696,201 +707,118 @@ def _decode_msm_header(msg_id: int, body: bytes, *, msm_kind: int = 7) -> dict[s
         return {"msg_id": msg_id, "payload_truncated": True}
     if _native.have_decode_msm() and _native.decode_msm_message is not None:
         return _native.decode_msm_message(bytes(body), msg_id)
-    bit = 12
-    sta_id = _bits(body, bit, 12)
-    bit += 12
-    tow_ms = _bits(body, bit, 30)
-    bit += 30
-    sync = _bits(body, bit, 1)
-    bit += 1
-    iod = _bits(body, bit, 3)
-    bit += 3
-    bit += 7  # session time
-    bit += 2  # clock steering
-    bit += 2  # external clock
-    smooth = _bits(body, bit, 1)
-    bit += 1
-    smooth_iv = _bits(body, bit, 3)
-    bit += 3
-    sv_mask_hi = _bits(body, bit, 32)
-    bit += 32
-    sv_mask_lo = _bits(body, bit, 32)
-    bit += 32
-    sv_mask = (sv_mask_hi << 32) | sv_mask_lo
-    sig_mask = _bits(body, bit, 32)
-    bit += 32
-
-    sv_indices = [i for i in range(64) if (sv_mask >> (63 - i)) & 1]
-    sig_indices = [i for i in range(32) if (sig_mask >> (31 - i)) & 1]
-    n_sv = len(sv_indices)
-    n_sig = len(sig_indices)
-
+    # The fixed 169-bit header ends at the last signal mask bit.
+    # Decode it once, then dispatch the variable fields one column at a time.
+    header = int.from_bytes(body[:22], "big") >> 7
+    sv_mask = (header >> 32) & ((1 << 64) - 1)
+    sig_mask = header & ((1 << 32) - 1)
+    sv_indices = _mask_slots(sv_mask, 64)
+    sig_indices = _mask_slots(sig_mask, 32)
+    n_sv, n_sig = len(sv_indices), len(sig_indices)
     out: dict[str, Any] = {
         "msg_id": msg_id,
-        "station_id": sta_id,
-        "tow_ms": tow_ms,
-        "sync": sync,
-        "iod": iod,
-        "smoothing_indicator": smooth,
-        "smoothing_interval": smooth_iv,
+        "station_id": (header >> 145) & 0xFFF,
+        "tow_ms": (header >> 115) & 0x3FFFFFFF,
+        "sync": (header >> 114) & 1,
+        "iod": (header >> 111) & 7,
+        "smoothing_indicator": (header >> 99) & 1,
+        "smoothing_interval": (header >> 96) & 7,
         "sv_mask": sv_mask,
         "signal_mask": sig_mask,
         "n_sv": n_sv,
         "n_sig": n_sig,
-        "sv_indices": sv_indices,
-        "signal_indices": sig_indices,
+        "sv_indices": list(sv_indices),
+        "signal_indices": list(sig_indices),
     }
-
-    if msm_kind <= 3:
-        out["range_modulo_ms"] = 1
-    # Cell mask follows: n_sv * n_sig bits.
-    n_cells = n_sv * n_sig
-    if bit + n_cells > 8 * len(body):
-        out["payload_truncated"] = True
-        return out
-    cell_mask_bits = [_bits(body, bit + i, 1) for i in range(n_cells)]
-    bit += n_cells
-    out["cell_mask"] = cell_mask_bits
-
-    # RTCM 10403.3 §3.5.16 transmits one column for all satellites
-    # before the next field. DF398 is the only shared satellite field.
     full_range = msm_kind >= 4
     has_rate = msm_kind in (5, 7)
-    sat_block_bits = 10 + (8 if full_range else 0) + (18 if has_rate else 0)
-
-    sat_letter = _MSM_SYSTEM_LETTER.get(msg_id, "?")
-    if bit + sat_block_bits * n_sv > 8 * len(body):
-        out["payload_truncated"] = True
-        return out
-
-    rough_int = [0] * n_sv
-    ext_infos = [0] * n_sv
-    rough_mod = [0] * n_sv
-    rough_dop = [0] * n_sv
-    if full_range:
-        for i in range(n_sv):
-            rough_int[i] = _bits(body, bit, 8)
-            bit += 8
-    if has_rate:
-        for i in range(n_sv):
-            ext_infos[i] = _bits(body, bit, 4)
-            bit += 4
-    for i in range(n_sv):
-        rough_mod[i] = _bits(body, bit, 10)
-        bit += 10
-    if has_rate:
-        for i in range(n_sv):
-            rough_dop[i] = _bits(body, bit, 14, signed=True)
-            bit += 14
-
-    sats: list[dict[str, Any]] = []
-    for i, sv_idx in enumerate(sv_indices):
-        sats.append({
-            "sv": f"{sat_letter}{sv_idx + 1:02d}",
-            "rough_range_ms": (
-                float("nan") if rough_int[i] == 255 else rough_int[i] + rough_mod[i] / 1024.0
-            ),
-            "extended_info": ext_infos[i],
-            "rough_doppler_mps": rough_dop[i],
-        })
-    out["satellites"] = sats
-
-    # MSM1 has only fine code. MSM2 and 3 also omit the CNR column.
-    has_code = msm_kind != 2
-    has_phase = msm_kind != 1
     hi_prec = msm_kind in (6, 7)
-    bits_per_cell = (0, 15, 27, 42, 48, 63, 65, 80)[msm_kind]
-    n_present = sum(cell_mask_bits)
-    if bit + bits_per_cell * n_present > 8 * len(body):
+    if not full_range:
+        out["range_modulo_ms"] = 1
+    n_cells = n_sv * n_sig
+    sat_bits = 10 + (8 if full_range else 0) + (18 if has_rate else 0)
+    bit = 169
+    if bit + n_cells + sat_bits * n_sv > 8 * len(body):
         out["payload_truncated"] = True
         return out
 
-    fine_pr_bits = 20 if hi_prec else 15
-    fine_phase_bits = 24 if hi_prec else 22
-    lock_bits = 10 if hi_prec else 4
-    cnr_bits = 10 if hi_prec else 6
-    fine_pr_scale = 2.0 ** -29 if hi_prec else 2.0 ** -24
-    fine_phase_scale = 2.0 ** -31 if hi_prec else 2.0 ** -29
+    def column(width: int, count: int, signed: bool = False) -> list[int]:
+        """Unpack one field for all active satellites or cells (MSB first)."""
+        nonlocal bit
+        total = width * count
+        end = bit + total
+        raw = int.from_bytes(body[bit >> 3 : (end + 7) >> 3], "big") >> (-end & 7)
+        bit = end
+        mask = (1 << width) - 1
+        shifts = range(total - width, -1, -width)
+        if signed:
+            sign = 1 << (width - 1)
+            return [(((raw >> shift) & mask) ^ sign) - sign for shift in shifts]
+        return [(raw >> shift) & mask for shift in shifts]
 
-    # Cell block also column-major: all cells' fine_pr first, then all
-    # cells' fine_phase, then lock, halfcyc, cnr, fine_doppler.
-    n_cell_present = n_present
-    cells_fine_pr = [0] * n_cell_present
-    cells_fine_phase = [0] * n_cell_present
-    cells_lock = [0] * n_cell_present
-    cells_halfcyc = [0] * n_cell_present
-    cells_cnr_raw = [0] * n_cell_present
-    cells_fine_dop = [0] * n_cell_present
-    if has_code:
-        for j in range(n_cell_present):
-            cells_fine_pr[j] = _bits(body, bit, fine_pr_bits, signed=True)
-            bit += fine_pr_bits
-    if has_phase:
-        for j in range(n_cell_present):
-            cells_fine_phase[j] = _bits(body, bit, fine_phase_bits, signed=True)
-            bit += fine_phase_bits
-        for j in range(n_cell_present):
-            cells_lock[j] = _bits(body, bit, lock_bits)
-            bit += lock_bits
-        for j in range(n_cell_present):
-            cells_halfcyc[j] = _bits(body, bit, 1)
-            bit += 1
-    if full_range:
-        for j in range(n_cell_present):
-            cells_cnr_raw[j] = _bits(body, bit, cnr_bits)
-            bit += cnr_bits
-    if has_rate:
-        for j in range(n_cell_present):
-            cells_fine_dop[j] = _bits(body, bit, 15, signed=True)
-            bit += 15
+    cell_mask = column(1, n_cells)
+    count = sum(cell_mask)
+    cell_bits = (0, 15, 27, 42, 48, 63, 65, 80)[msm_kind]
+    if bit + sat_bits * n_sv + count * cell_bits > 8 * len(body):
+        out["payload_truncated"] = True
+        return out
+    out["cell_mask"] = cell_mask
 
-    observations: list[dict[str, Any]] = []
-    present_iter = 0
-    for cell_idx, present in enumerate(cell_mask_bits):
+    # RTCM 10403.3 §3.5.16 transmits one field for every satellite
+    # before the next field. Only DF398 is present in all seven layouts.
+    integer = column(8, n_sv) if full_range else [0] * n_sv
+    extra = column(4, n_sv) if has_rate else [0] * n_sv
+    fraction = column(10, n_sv)
+    rates = column(14, n_sv, True) if has_rate else [0] * n_sv
+    labels = _msm_labels(_MSM_SYSTEM_LETTER[msg_id])
+    nan = float("nan")
+    rough = [
+        nan if integer[i] == 255 else integer[i] + fraction[i] / 1024.0
+        for i in range(n_sv)
+    ]
+    out["satellites"] = [
+        {
+            "sv": labels[index],
+            "rough_range_ms": rough[i],
+            "extended_info": extra[i],
+            "rough_doppler_mps": rates[i],
+        }
+        for i, index in enumerate(sv_indices)
+    ]
+
+    # Signed minima indicate missing values. Use the same sentinels for
+    # omitted columns so all seven layouts share the projection below.
+    code_bits, phase_bits = (20, 24) if hi_prec else (15, 22)
+    code_unit, phase_unit = (2.0**-29, 2.0**-31) if hi_prec else (2.0**-24, 2.0**-29)
+    no_code = -(1 << (code_bits - 1))
+    no_phase = -(1 << (phase_bits - 1))
+    code = column(code_bits, count, True) if msm_kind != 2 else [no_code] * count
+    phase = column(phase_bits, count, True) if msm_kind != 1 else [no_phase] * count
+    lock = column(10 if hi_prec else 4, count) if msm_kind != 1 else [0] * count
+    half = column(1, count) if msm_kind != 1 else [0] * count
+    cnr = column(10 if hi_prec else 6, count) if full_range else []
+    cnr_unit = 0.0625 if hi_prec else 1.0
+    rate = column(15, count, True) if has_rate else [-16384] * count
+
+    observations = []
+    j = 0
+    for index, present in enumerate(cell_mask):
         if not present:
             continue
-        sv_k = cell_idx // n_sig
-        sig_k = cell_idx % n_sig
-        sv_label = sats[sv_k]["sv"]
-        rough_ms = sats[sv_k]["rough_range_ms"]
-
-        j = present_iter
-        present_iter += 1
-
-        if has_code and cells_fine_pr[j] != -(1 << (fine_pr_bits - 1)):
-            pr_m = (rough_ms + cells_fine_pr[j] * fine_pr_scale) * _MSM_C
-        else:
-            pr_m = float("nan")
-        if has_phase and cells_fine_phase[j] != -(1 << (fine_phase_bits - 1)):
-            phase_m = (rough_ms + cells_fine_phase[j] * fine_phase_scale) * _MSM_C
-        else:
-            phase_m = float("nan")
-        lock = cells_lock[j]
-        halfcyc = cells_halfcyc[j]
-        cnr_raw = cells_cnr_raw[j]
-        cnr = (cnr_raw / 16.0) if hi_prec else float(cnr_raw)
-        if not full_range:
-            cnr = float("nan")
-        if has_rate and cells_fine_dop[j] != -16384:
-            doppler_mps = cells_fine_dop[j] * 1e-4
-        else:
-            doppler_mps = float("nan")
-
-        observations.append(
-            {
-                "sv": sv_label,
-                "signal_index": sig_indices[sig_k],
-                "pseudorange_m": pr_m,
-                "phase_m": phase_m,
-                "lock_time": lock,
-                "half_cycle_ambiguity": halfcyc,
-                "cnr_dbhz": cnr,
-                "doppler_mps": doppler_mps,
-                "phase_range_rate_mps": (
-                    float("nan") if rough_dop[sv_k] == -8192 else rough_dop[sv_k] + doppler_mps
-                ),
-            }
-        )
+        i, k = divmod(index, n_sig)
+        fine = rate[j] * 1e-4 if rate[j] != -16384 else nan
+        observations.append({
+            "sv": labels[sv_indices[i]],
+            "signal_index": sig_indices[k],
+            "pseudorange_m": (rough[i] + code[j] * code_unit) * _MSM_C if code[j] != no_code else nan,
+            "phase_m": (rough[i] + phase[j] * phase_unit) * _MSM_C if phase[j] != no_phase else nan,
+            "lock_time": lock[j],
+            "half_cycle_ambiguity": half[j],
+            "cnr_dbhz": cnr[j] * cnr_unit if full_range else nan,
+            "doppler_mps": fine,
+            "phase_range_rate_mps": rates[i] + fine if rates[i] != -8192 else nan,
+        })
+        j += 1
     out["observations"] = observations
     return out
 

@@ -244,3 +244,41 @@ def test_reserved_values_and_complete_phase_rates(kind, invalid, monkeypatch):
         else:
             assert obs["phase_range_rate_mps"] == pytest.approx(-218.2097)
             assert obs["doppler_mps"] == pytest.approx(-0.2097)
+
+
+def test_portable_header_bits_and_cached_mask_ownership(monkeypatch):
+    from rinexpy import _native
+
+    monkeypatch.setattr(_native, "have_decode_msm", lambda: False)
+    wire = pack_bits(
+        (1074, 12),
+        (3972, 12),
+        (567891234, 30),
+        (1, 1),
+        (5, 3),
+        (102, 7),
+        (2, 2),
+        (1, 2),
+        (1, 1),
+        (3, 3),
+        ((1 << 63) | (1 << 32) | 1, 64),
+        (1, 32),
+        (0, 3),
+        (2, 8),
+        (1, 8),
+        (3, 8),
+        (10, 10),
+        (512, 10),
+        (0, 10),
+    )
+    a = decode_message(1074, wire)
+    assert (a["station_id"], a["tow_ms"], a["sync"], a["iod"]) == (3972, 567891234, 1, 5)
+    assert (a["smoothing_indicator"], a["smoothing_interval"]) == (1, 3)
+    assert a["sv_indices"] == [0, 31, 63]
+    assert a["signal_indices"] == [31]
+    assert a["observations"] == []
+    a["sv_indices"].clear()
+    a["signal_indices"].clear()
+    b = decode_message(1074, wire)
+    assert b["sv_indices"] == [0, 31, 63]
+    assert b["signal_indices"] == [31]
