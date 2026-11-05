@@ -227,6 +227,60 @@ def test_older_wheels_and_borrowed_streams_use_line_reader(monkeypatch, tmp_path
 
 
 @requires_packer
+@pytest.mark.parametrize("size", [1, 160, 1 << 20])
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"useindicators": True},
+        {"use": "R", "meas": "C"},
+        {"meas": "D1C", "interval": 3},
+        {"meas": "L9"},
+    ],
+)
+def test_stream_packs_only_selected_rows_and_reuses_block_bytes(
+    monkeypatch, tmp_path, size, options
+):
+    path = tmp_path / "sample.rnx.gz"
+    path.write_bytes(gzip.compress(_text().replace("\n", "\r\n").encode("ascii")))
+    monkeypatch.setattr(_obs3_blocks, "_BLOCK_CHARS", size)
+    monkeypatch.setenv("RINEXPY_USE_NATIVE", "0")
+    expected = list(rp.iter_obs_chunks(path, chunk_size=2, **options))
+    calls = []
+    pack = _native.pack_obs3_rows
+
+    def traced(block, epochs, layouts):
+        calls.append(block)
+        assert len(epochs) <= 2
+        return pack(block, epochs, layouts)
+
+    monkeypatch.setattr(_native, "pack_obs3_rows", traced)
+    monkeypatch.setenv("RINEXPY_USE_NATIVE", "1")
+    actual = list(rp.iter_obs_chunks(path, chunk_size=2, **options))
+    assert calls
+    if size == 1 << 20:
+        assert len(calls) == len(actual)
+        assert all(block is calls[0] for block in calls)
+    for loaded, reference in zip(actual, expected, strict=True):
+        xr.testing.assert_identical(loaded, reference)
+
+
+@requires_packer
+def test_chunk_packer_never_reads_ahead_on_shared_streams_or_single_epochs(monkeypatch, tmp_path):
+    path = tmp_path / "sample.rnx"
+    path.write_text(_text())
+    monkeypatch.setenv("RINEXPY_USE_NATIVE", "1")
+    monkeypatch.setattr(
+        _native, "pack_obs3_rows", lambda *args: pytest.fail("unexpected packer read-ahead")
+    )
+    with path.open() as stream:
+        assert next(rp.iter_obs_chunks(stream, chunk_size=2)).sizes["time"] == 2
+        assert stream.readline().startswith("ignore > inside event text")
+    assert next(rp.iter_obs_chunks(path, chunk_size=1)).sizes["time"] == 1
+    compact = fixture("P43300USA_R_20190012056_17M_15S_MO.crx")
+    assert next(rp.iter_obs_chunks(compact, chunk_size=8)).sizes["time"] == 8
+
+
+@requires_packer
 def test_native_input_validation():
     pack = _native.pack_obs3_rows
     for descriptors in (

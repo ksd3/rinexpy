@@ -16,7 +16,7 @@ from ._time import normalize_interval, normalize_tlim
 from ._types import FileLike, MeasSelection, SystemSelection, TimeLimit
 from .headers import obsheader3, rinexinfo
 from .obs2 import _iter_obs2_chunks
-from .obs3 import _assemble_obs3, _attach_obs3_attrs, _iter_obs3_epochs
+from .obs3 import _assemble_obs3, _attach_obs3_attrs, _can_pack_rows, _iter_obs3_epochs
 
 
 def _iter_obs3_chunks(
@@ -43,6 +43,7 @@ def _iter_obs3_chunks(
             tlim=normalize_tlim(tlim),
             interval=normalize_interval(interval),
             compact=compact,
+            buffered=chunk_size > 1 and _can_pack_rows(fn, f, hdr, native, compact),
         )
         while True:
             # One iterator owns the decimation state for the entire file.

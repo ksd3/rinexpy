@@ -52,7 +52,7 @@ def _marker_blocks(stream: IO[str]) -> Iterator[str]:
 class BlockRows(NamedTuple):
     """Reference to the records after an already selected epoch marker."""
 
-    block: str
+    block: bytes
     start: int
     n_records: int
 
@@ -63,6 +63,7 @@ class Obs3Blocks:
     def __init__(self, stream: IO[str], *, markers_only: bool = False) -> None:
         self._blocks = _marker_blocks(stream) if markers_only else _blocks(stream)
         self.block = ""
+        self._encoded: bytes | None = None
         self.position = 0
 
     def next_header(self) -> str:
@@ -76,6 +77,7 @@ class Obs3Blocks:
                     return self.readline()
                 marker = self.block.find(">", marker + 1)
             self.block = next(self._blocks, "")
+            self._encoded = None
             self.position = 0
             if not self.block:
                 return ""
@@ -87,6 +89,12 @@ class Obs3Blocks:
         self.position = end + 1 if end >= 0 else len(self.block)
         return self.block[start : self.position]
 
+    def rows(self, count: int) -> BlockRows:
+        """Encode a selected block just once, even across many small chunks."""
+        if self._encoded is None:
+            self._encoded = self.block.encode("ascii")
+        return BlockRows(self._encoded, self.position, count)
+
 
 class PackedEpochs:
     """Group selected epochs from one block and pack just the requested fields."""
@@ -95,7 +103,7 @@ class PackedEpochs:
         self._groups = groups
         self._layouts = layouts
         self._width = max(1, max((len(fields) for _, fields in layouts), default=0))
-        self._block = ""
+        self._block = b""
         self._epochs: list[tuple[int, int, int]] = []
         self._cells = 0
 
@@ -115,7 +123,7 @@ class PackedEpochs:
             return
         assert _native.pack_obs3_rows is not None
         packed, truncated = _native.pack_obs3_rows(
-            self._block.encode("ascii"), np.asarray(self._epochs, dtype=np.int64), self._layouts
+            self._block, np.asarray(self._epochs, dtype=np.int64), self._layouts
         )
         for index in truncated:
             log.warning("truncated OBS3 epoch at index %d", self._epochs[index][0])

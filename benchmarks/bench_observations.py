@@ -5,6 +5,9 @@ Run with ``uv run python benchmarks/bench_observations.py``. Set
 Hatanaka decompression of CEBR and YORK happens before timing so changes
 to CRINEX decompression do not obscure the RINEX reader performance.
 The CEDA benchmark includes gzip decompression.
+To measure a complete streaming pass, add ``--chunk-size 256``. This
+fingerprints each block separately during warm-up, so compare digests
+only when using the same chunk size.
 """
 
 from __future__ import annotations
@@ -47,17 +50,39 @@ def fingerprint(dataset) -> str:
     return result.hexdigest()[:16]
 
 
-def benchmark(name: str, path: Path, kwargs: dict, repeat: int) -> None:
+def _consume(path: Path, kwargs: dict, chunk_size: int) -> None:
+    for _ in rp.iter_obs_chunks(path, chunk_size=chunk_size, **kwargs):
+        pass
+
+
+def benchmark(
+    name: str, path: Path, kwargs: dict, repeat: int, *, chunk_size: int | None = None
+) -> None:
     # Inspect the warm-up outside the timed region, then release it.
-    dataset = rp.load(path, **kwargs)
-    dimensions = f"{dataset.time.size} x {dataset.sv.size}"
-    digest = fingerprint(dataset)
-    del dataset
+    if chunk_size is None:
+        dataset = rp.load(path, **kwargs)
+        dimensions = f"{dataset.time.size} x {dataset.sv.size}"
+        digest = fingerprint(dataset)
+        del dataset
+    else:
+        count = 0
+        satellites = set()
+        result = hashlib.sha256()
+        for block in rp.iter_obs_chunks(path, chunk_size=chunk_size, **kwargs):
+            count += block.sizes["time"]
+            satellites.update(block.sv.values.tolist())
+            result.update(fingerprint(block).encode("ascii"))
+            del block
+        dimensions = f"{count} x {len(satellites)}"
+        digest = result.hexdigest()[:16]
 
     seconds = []
     for _ in range(repeat):
         start = perf_counter()
-        rp.load(path, **kwargs)
+        if chunk_size is None:
+            rp.load(path, **kwargs)
+        else:
+            _consume(path, kwargs, chunk_size)
         seconds.append(perf_counter() - start)
     print(f"{name:20} {dimensions:12} {median(seconds) * 1e3:9.3f} ms   {digest}")
 
@@ -66,15 +91,20 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", choices=CASES, action="append")
     parser.add_argument("--repeat", type=int, default=5)
+    parser.add_argument("--chunk-size", type=int, help="stream blocks of this many epochs")
     args = parser.parse_args()
     if args.repeat < 1:
         parser.error("--repeat must be positive")
+    if args.chunk_size is not None and args.chunk_size < 1:
+        parser.error("--chunk-size must be positive")
     sources = {
         "cebr.rnx": DATA / "CEBR00ESP_R_20182000000_01D_30S_MO.crx.gz",
         "york.15o": DATA / "york0440.15d",
     }
     with TemporaryDirectory() as tmp:
         print(f"{rp.__file__} (median of {args.repeat} after warm-up)")
+        if args.chunk_size is not None:
+            print(f"Streaming all observations in blocks of {args.chunk_size} epochs")
         print("case                 epochs x SVs      median       SHA-256 prefix")
         for name in args.case or CASES:
             file, options = CASES[name]
@@ -84,7 +114,7 @@ def main() -> None:
                     path.write_bytes(hatanaka.decompress(sources[file]))
             else:
                 path = DATA / file
-            benchmark(name, path, options, args.repeat)
+            benchmark(name, path, options, args.repeat, chunk_size=args.chunk_size)
 
 
 if __name__ == "__main__":

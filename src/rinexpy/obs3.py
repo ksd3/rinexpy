@@ -49,6 +49,23 @@ def _can_read_blocks(source: FileLike, stream: IO[str]) -> bool:
     return isinstance(source, (str, Path)) and isinstance(stream, io.TextIOWrapper)
 
 
+def _can_pack_rows(
+    source: FileLike,
+    stream: IO[str],
+    hdr: Mapping[Hashable, Any],
+    native: bool,
+    compact: _CompactRows | None,
+) -> bool:
+    """Keep borrowed streams, differential records and older wheels on the line reader."""
+    return (
+        native
+        and _native.pack_obs3_rows is not None
+        and _can_read_blocks(source, stream)
+        and compact is None
+        and hdr["Fmax"] <= 999
+    )
+
+
 def rinexobs3(
     fn: FileLike,
     use: SystemSelection = None,
@@ -181,15 +198,6 @@ def rinexobs3(
             if use_native is not False and not jit
             else None
         )
-        # Only read ahead on owned ASCII text streams. Keep caller-owned
-        # streams, compact input and older wheels on the line reader.
-        buffered = (
-            native
-            and _native.pack_obs3_rows is not None
-            and _can_read_blocks(fn, f)
-            and compact is None
-            and hdr["Fmax"] <= 999
-        )
         epochs = _iter_obs3_epochs(
             f,
             hdr,
@@ -197,7 +205,7 @@ def rinexobs3(
             interval=interval,
             verbose=verbose,
             compact=compact,
-            buffered=buffered,
+            buffered=_can_pack_rows(fn, f, hdr, native, compact),
         )
         data = _assemble_obs3(
             epochs,
@@ -330,8 +338,7 @@ def _iter_obs3_epochs(
                 yield t_ns, labels, values, offset, residual, int(flag)
             continue
         if blocks is not None:
-            rows = BlockRows(blocks.block, blocks.position, count)
-            yield t_ns, [], rows, offset, residual, int(flag)
+            yield t_ns, [], blocks.rows(count), offset, residual, int(flag)
             continue
 
         svs: list[str] = []
