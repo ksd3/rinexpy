@@ -230,3 +230,20 @@ def test_cli_ubx_precision_and_reset(tmp_path):
     assert main(["ubx", str(source), "-o", str(rnx)]) == 1
     assert main(["ubx", str(source), "-o", str(rnx), "--wrap-phase"]) == 0
     assert rp.load(rnx, useindicators=True).L5Alli.item() == 1
+
+
+def test_cli_ubx_grid_correction(tmp_path):
+    from rinexpy.cli import main
+
+    path = tmp_path / "rover.ubx"
+    path.write_bytes(rawx(344798.603, row()) + rawx(344798.803, row()))
+    out = tmp_path / "aligned.rnx"
+    args = ["ubx", str(path), "-o", str(out), "--align-clock", "0.2"]
+    assert main([*args, "0.001"]) == 1
+    assert not out.exists()
+    assert main([*args, "0.005"]) == 0
+    obs = rp.load(out)
+    assert obs.time.values[0] == np.datetime64("2018-11-28T23:46:38.600")
+    np.testing.assert_array_equal(obs.receiver_clock_offset, [0.003, 0.003])
+    np.testing.assert_allclose(obs.C1C, 21e6 - 299792458 * 0.003, atol=0.0005, rtol=0)
+    np.testing.assert_allclose(obs.L1C, 100e6 - 1575.42e6 * 0.003, atol=0.0005, rtol=0)

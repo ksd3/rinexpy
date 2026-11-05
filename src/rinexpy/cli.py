@@ -80,6 +80,13 @@ def build_parser() -> argparse.ArgumentParser:
     ubx.add_argument(
         "-o", "--out", required=True, help="new .rnx, .crx, .rnx.gz, .crx.gz or .nc file"
     )
+    ubx.add_argument(
+        "--align-clock",
+        type=float,
+        nargs=2,
+        metavar=("INTERVAL_S", "MAX_OFFSET_S"),
+        help="correct clock offsets from a known sampling grid, in seconds",
+    )
     ubx.add_argument("--marker", help="station name to include in the output")
     ubx.add_argument("-u", "--use", nargs="+", choices=list("CEGIJRS"), help="constellations")
     ubx.add_argument("-m", "--meas", nargs="+", help="measurement prefixes such as C1 L1")
@@ -322,6 +329,11 @@ def _cmd_ubx(ns: argparse.Namespace) -> int:
     )
     if not data.data_vars:
         raise ValueError("no supported RXM-RAWX measurements in the requested selection")
+    if ns.align_clock:
+        from .receiver_clock import align_receiver_clock
+
+        interval, limit = ns.align_clock
+        data = align_receiver_clock(data, interval, max_offset_s=limit)
     if netcdf:
         write_dataset(data, out, group="OBS")
     else:

@@ -126,3 +126,42 @@ def test_receiver_clock_wrong_order_or_overflow():
     obs = obs.isel(time=[0]).assign_coords(time=np.array([np.iinfo("i8").max], "datetime64[ns]"))
     with pytest.raises(ValueError, match="outside"):
         rp.apply_receiver_clock(obs, -1e-9)
+
+
+def _grid_observations():
+    obs = _observations().drop_vars("receiver_clock_offset")
+    del obs.attrs["time_offset"]
+    return obs
+
+
+def test_align_receiver_clock():
+    obs = _grid_observations()
+    nominal = obs.time.values.copy()
+    obs.coords["time"] = nominal + np.array([3, -2], "m8[ms]")
+    obs.coords["time_residual_ps"] = ("time", [235, 778])
+    aligned = rp.align_receiver_clock(obs, 0.2, max_offset_s=0.004)
+    np.testing.assert_array_equal(aligned.time, nominal)
+    np.testing.assert_array_equal(aligned.time_residual_ps, [0, 0])
+    np.testing.assert_allclose(
+        aligned.receiver_clock_offset, [0.003000000235, -0.001999999222], rtol=0, atol=1e-15
+    )
+    restored = rp.apply_receiver_clock(aligned, undo=True)
+    np.testing.assert_array_equal(restored.time, obs.time)
+    np.testing.assert_array_equal(restored.time_residual_ps, obs.time_residual_ps)
+    with pytest.raises(ValueError, match="exceeds"):
+        rp.align_receiver_clock(obs, 0.2, max_offset_s=0.003)
+
+
+def test_alignment_refuses_conflicts():
+    with pytest.raises(ValueError, match="recorded"):
+        rp.align_receiver_clock(_observations(), 1, max_offset_s=0.1)
+    with pytest.raises(ValueError, match="increasing"):
+        rp.align_receiver_clock(_grid_observations(), 4, max_offset_s=1)
+    with pytest.raises(ValueError, match="halfway"):
+        rp.align_receiver_clock(_grid_observations(), 2, max_offset_s=1)
+
+
+@pytest.mark.parametrize("interval,limit", [(0, 0), (1, -0.1), (1, 0.51), (1.1e-9, 0), (np.nan, 0)])
+def test_alignment_invalid(interval, limit):
+    with pytest.raises(ValueError, match=r"interval_s|max_offset_s"):
+        rp.align_receiver_clock(_grid_observations(), interval, max_offset_s=limit)

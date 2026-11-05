@@ -12,6 +12,7 @@
 10. Some weather logs use four digits for the year. The original reader skipped all 19,007 modern samples checked. A one-column shift in older files could wipe out a whole day of humidity readings.
 11. A researcher may want one day from a week of files. The old lazy reader first loaded the entire week into memory. At one Spanish station that operation took over two GiB, even when the final query requested only two signals.
 12. Raw receiver recordings can have a valid tracking flag beside an invalid phase, several empty timestamps during startup and phase values too large to fit in the exchange format. The wrong conversion can inject false jumps into a route or lose the entire file.
+13. Two receivers recording the same drive can disagree on every timestamp. One 5 Hz rover logged each epoch 3 milliseconds past the expected time. Rounding the label alone leaves nearly 900 km of clock bias in the measured range.
 
 ## New features
 
@@ -177,6 +178,7 @@
 160. **Plan satellite coverage for real IGS sites.** `benchmarks/check_sky_geometry.py` reports GPS PDOP and the longest sampled outage over a day. Raising the assumed elevation mask from 15° to 25° at ALIC on day 200 of 2018 increased the longest gap beyond PDOP 6 from 270 to 4,470 seconds. This is an orbit-based estimate that excludes local obstructions and equipment. Native evaluation for 12 sites × 2,880 epochs took 21.48 ms against 182.42 ms with SVD, excluding loading and interpolation.
 161. **Correct and undo receiver clock offsets.** A clock bias affects the timestamp, range and phase together. `rp.apply_receiver_clock(obs)` uses the recorded offset or an explicit per-epoch vector and the carrier frequency of each signal, including GLONASS channel numbers. It also corrects Doppler if clock drift is known. It checks the applied flag, preserves picosecond remainders and rejects merged or reordered epochs. See [RINEX 4.02, Table 5](https://files.igs.org/pub/data/format/rinex_4.02.pdf#page=21).
 162. **Evaluate a grid of GPS ionospheric delays.** `geodesy.klobuchar` broadcasts over moving receivers, satellites and epochs in bounded blocks. Evaluating 12,000 random links took 0.824 ms against 29.66 ms for the original scalar loop, with a maximum absolute difference of 1.42 × 10⁻¹⁴ m from the RTKLIB implementation.
+163. **Synchronize a receiver with a known sampling grid.** `rp.align_receiver_clock(obs, 0.2, max_offset_s=0.005)` and `rinexpy ubx --align-clock 0.2 0.005` apply the time, range and phase changes together. In a public car recording this aligned 7,956 rover epochs at 5 Hz, including 1,591 shared with the base. The caller sets the tolerance. Use this only when receiver clock bias explains the offset. It cannot resample asynchronous measurements.
 
 ## Speedups and optimizations
 

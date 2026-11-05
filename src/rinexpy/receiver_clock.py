@@ -178,3 +178,58 @@ def apply_receiver_clock(
     out.attrs[_APPLIED] = int(not undo)
     out.attrs["time_offset"] = offset.tolist()
     return out
+
+
+def align_receiver_clock(
+    obs: xr.Dataset, interval_s: float, *, max_offset_s: float, nav: xr.Dataset | None = None
+) -> xr.Dataset:
+    """Correct small receiver time offsets relative to a known sampling grid.
+
+    Parameters
+    ----------
+    obs
+        Uncorrected observations whose nominal sampling times are known.
+        Use :func:`apply_receiver_clock` instead if the file already
+        contains receiver offsets.
+    interval_s
+        Grid spacing in seconds, in whole nanoseconds. The grid starts
+        at 1980-01-06 00:00:00 in the observation time system.
+    max_offset_s
+        Largest permitted absolute offset in seconds, at most half an
+        interval. Equidistant epochs and collisions always raise.
+    nav
+        Optional GLONASS navigation data to resolve missing channel numbers.
+
+    Returns
+    -------
+    xarray.Dataset
+        Observations on the nearest grid points with the corresponding
+        range and phase corrections. Missing epochs stay missing.
+
+    Notes
+    -----
+    Use only if off-grid labels come from the receiver clock. This cannot
+    estimate the true acquisition instant of an asynchronously sampled
+    receiver. In particular, do not use it to resample a moving receiver.
+    """
+    if not np.isfinite(interval_s) or not 0 < interval_s < 9e6:
+        raise ValueError("interval_s must be a positive finite number of seconds below 9e6")
+    step = round(interval_s * 1e9)
+    if step <= 0 or not np.isclose(interval_s * 1e9, step, rtol=0, atol=1e-6):
+        raise ValueError("interval_s must be a whole number of nanoseconds")
+    if not 0 <= max_offset_s <= interval_s / 2:
+        raise ValueError("max_offset_s must be nonnegative and at most half of interval_s")
+    ns, ps = _epochs(obs)
+    recorded = obs.coords.get(_OFFSET, obs.attrs.get("time_offset"))
+    if recorded is not None and np.isfinite(recorded).any():
+        raise ValueError("recorded offsets present, use apply_receiver_clock")
+    origin = int(np.datetime64("1980-01-06", "ns").astype(np.int64))
+    remainder = ((ns % step - origin % step) % step) * 1000 + ps
+    period_ps = step * 1000
+    half = period_ps // 2
+    if np.any(remainder == half):
+        raise ValueError("an observation is halfway between two grid points")
+    delta = np.where(remainder > half, remainder - period_ps, remainder)
+    if np.any(np.abs(delta) > max_offset_s * 1e12):
+        raise ValueError(f"observed offset exceeds max_offset_s of {max_offset_s:g} seconds")
+    return apply_receiver_clock(obs, delta / 1e12, nav=nav)
