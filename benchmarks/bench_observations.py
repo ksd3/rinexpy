@@ -8,6 +8,9 @@ The CEDA benchmark includes gzip decompression.
 To measure a complete streaming pass, add ``--chunk-size 256``. This
 fingerprints each block separately during warm-up, so compare digests
 only when using the same chunk size.
+For lazy loading, install the lazy extra or run with ``uv run --with
+'dask[array]'`` and add ``--lazy-index``. This times indexing and graph
+construction and fingerprints the coordinates and signal names only.
 """
 
 from __future__ import annotations
@@ -56,10 +59,23 @@ def _consume(path: Path, kwargs: dict, chunk_size: int) -> None:
 
 
 def benchmark(
-    name: str, path: Path, kwargs: dict, repeat: int, *, chunk_size: int | None = None
+    name: str,
+    path: Path,
+    kwargs: dict,
+    repeat: int,
+    *,
+    chunk_size: int | None = None,
+    lazy_index: bool = False,
 ) -> None:
     # Inspect the warm-up outside the timed region, then release it.
-    if chunk_size is None:
+    if lazy_index:
+        dataset = rp.load_lazy([path], strict=True, **kwargs)
+        dimensions = f"{dataset.time.size} x {dataset.sv.size}"
+        result = hashlib.sha256(fingerprint(dataset.coords.to_dataset()).encode("ascii"))
+        result.update(" ".join(sorted(dataset.data_vars)).encode("ascii"))
+        digest = result.hexdigest()[:16]
+        del dataset
+    elif chunk_size is None:
         dataset = rp.load(path, **kwargs)
         dimensions = f"{dataset.time.size} x {dataset.sv.size}"
         digest = fingerprint(dataset)
@@ -79,7 +95,9 @@ def benchmark(
     seconds = []
     for _ in range(repeat):
         start = perf_counter()
-        if chunk_size is None:
+        if lazy_index:
+            rp.load_lazy([path], strict=True, **kwargs)
+        elif chunk_size is None:
             rp.load(path, **kwargs)
         else:
             _consume(path, kwargs, chunk_size)
@@ -91,12 +109,19 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", choices=CASES, action="append")
     parser.add_argument("--repeat", type=int, default=5)
-    parser.add_argument("--chunk-size", type=int, help="stream blocks of this many epochs")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--chunk-size", type=int, help="stream blocks of this many epochs")
+    modes.add_argument("--lazy-index", action="store_true", help="build a Dask index and graph")
     args = parser.parse_args()
     if args.repeat < 1:
         parser.error("--repeat must be positive")
     if args.chunk_size is not None and args.chunk_size < 1:
         parser.error("--chunk-size must be positive")
+    if args.lazy_index:
+        try:
+            import dask.array  # noqa: F401
+        except ImportError:
+            parser.error("--lazy-index needs the lazy extra or uv run --with 'dask[array]'")
     sources = {
         "cebr.rnx": DATA / "CEBR00ESP_R_20182000000_01D_30S_MO.crx.gz",
         "york.15o": DATA / "york0440.15d",
@@ -105,6 +130,8 @@ def main() -> None:
         print(f"{rp.__file__} (median of {args.repeat} after warm-up)")
         if args.chunk_size is not None:
             print(f"Streaming all observations in blocks of {args.chunk_size} epochs")
+        elif args.lazy_index:
+            print("Lazy indexing and graph creation only, digest of coordinates and signal names")
         print("case                 epochs x SVs      median       SHA-256 prefix")
         for name in args.case or CASES:
             file, options = CASES[name]
@@ -114,7 +141,14 @@ def main() -> None:
                     path.write_bytes(hatanaka.decompress(sources[file]))
             else:
                 path = DATA / file
-            benchmark(name, path, options, args.repeat, chunk_size=args.chunk_size)
+            benchmark(
+                name,
+                path,
+                options,
+                args.repeat,
+                chunk_size=args.chunk_size,
+                lazy_index=args.lazy_index,
+            )
 
 
 if __name__ == "__main__":

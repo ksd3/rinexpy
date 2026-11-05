@@ -13,6 +13,7 @@ import xarray as xr
 
 import rinexpy as rp
 from rinexpy import _native, _obs3_blocks, obs3
+from rinexpy.tools import concat_files
 
 from .conftest import fixture
 from .test_observation_scales import _cell, _record
@@ -278,6 +279,64 @@ def test_chunk_packer_never_reads_ahead_on_shared_streams_or_single_epochs(monke
     assert next(rp.iter_obs_chunks(path, chunk_size=1)).sizes["time"] == 1
     compact = fixture("P43300USA_R_20190012056_17M_15S_MO.crx")
     assert next(rp.iter_obs_chunks(compact, chunk_size=8)).sizes["time"] == 8
+
+
+@requires_packer
+@pytest.mark.parametrize("size", [1, 1 << 20])
+@pytest.mark.parametrize("compressed", [False, True])
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"use": "G", "meas": "D"},
+        {"meas": "unavailable"},
+        {"interval": 3},
+        {"tlim": ("2019-07-19T00:00:02.000000012347", "2019-07-19T00:00:05.000000012349")},
+    ],
+)
+def test_lazy_index_packs_labels_without_measurements(
+    monkeypatch, tmp_path, size, compressed, options
+):
+    pytest.importorskip("dask.array")
+    path = tmp_path / "sample.rnx"
+    raw = _text().replace("\n", "\r\n").encode("ascii")
+    path.write_bytes(gzip.compress(raw) if compressed else raw)
+    monkeypatch.setattr(_obs3_blocks, "_BLOCK_CHARS", size)
+    monkeypatch.setenv("RINEXPY_USE_NATIVE", "0")
+    expected = concat_files([path], strict=True, **options)
+    pack = _native.pack_obs3_rows
+    selected = []
+
+    def traced(block, epochs, layouts):
+        assert all(fields == [] for _, fields in layouts)
+        selected.extend(epochs[:, 0].tolist())
+        groups, truncated = pack(block, epochs, layouts)
+        assert all(positions == cells == b"" for _, positions, cells in groups)
+        return groups, truncated
+
+    monkeypatch.setenv("RINEXPY_USE_NATIVE", "1")
+    with monkeypatch.context() as index:
+        index.setattr(_native, "pack_obs3_rows", traced)
+        actual = rp.load_lazy([path], strict=True, **options)
+    assert selected == list(range(expected.sizes["time"]))
+    xr.testing.assert_identical(actual.compute(scheduler="synchronous"), expected)
+
+
+@requires_packer
+def test_lazy_index_keeps_line_reader_for_old_wheels_and_compact_files(monkeypatch, tmp_path):
+    pytest.importorskip("dask.array")
+    monkeypatch.setenv("RINEXPY_USE_NATIVE", "1")
+    monkeypatch.setattr(_native, "pack_obs3_rows", None)
+    path = tmp_path / "sample.rnx"
+    path.write_text(_text())
+    assert rp.load_lazy([path], strict=True).sv.values.tolist() == ["G01", "G02", "R10"]
+    monkeypatch.setattr(
+        _native, "pack_obs3_rows", lambda *args: pytest.fail("unexpected compact block read")
+    )
+    compact = fixture("P43300USA_R_20190012056_17M_15S_MO.crx")
+    actual = rp.load_lazy([compact], strict=True)
+    expected = concat_files([compact], strict=True)
+    xr.testing.assert_identical(actual.compute(scheduler="synchronous"), expected)
 
 
 @requires_packer

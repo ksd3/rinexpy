@@ -11,15 +11,17 @@ from typing import Any, NamedTuple
 import numpy as np
 import xarray as xr
 
+from . import _native
 from ._crinex_io import numeric_rows
 from ._io import opener
 from ._obs import attach_epoch_coords
+from ._obs3_blocks import BlockRows, PackedEpochs
 from ._time import normalize_interval, normalize_tlim
 from ._types import MeasSelection, SystemSelection, TimeLimit
 from .api import load
 from .headers import obsheader2, obsheader3, rinexinfo
 from .obs2 import _iter_obs2_chunks
-from .obs3 import _add_residuals, _attach_obs3_attrs, _iter_obs3_epochs
+from .obs3 import _add_residuals, _attach_obs3_attrs, _can_pack_rows, _iter_obs3_epochs
 from .streaming import _iter_obs3_chunks
 from .tools import _combine_products, concat_files
 
@@ -70,13 +72,15 @@ def _scan_modern(path: Path, options: dict[str, Any]) -> tuple[xr.Dataset, _Sche
     use = options["use"]
     systems = {use} if isinstance(use, str) else set(use) if use is not None else None
     svs: set[str] = set()
-    times = []
+    times: list[int] = []
     offsets = []
     residuals = []
     flags = []
     with opener(path) as stream:
         header = obsheader3(stream, use=systems, meas=options["meas"])
         compact = numeric_rows(stream, path, header["fields"], False)
+        buffered = _can_pack_rows(path, stream, header, _native.is_enabled(), compact)
+        packed = PackedEpochs.for_index(header["fields"], svs) if buffered else None
         epochs = _iter_obs3_epochs(
             stream,
             header,
@@ -84,13 +88,20 @@ def _scan_modern(path: Path, options: dict[str, Any]) -> tuple[xr.Dataset, _Sche
             interval=normalize_interval(options["interval"]),
             compact=compact,
             index_only=True,
+            buffered=buffered,
         )
-        for time_ns, labels, _, offset, remainder, flag in epochs:
+        for time_ns, labels, rows, offset, remainder, flag in epochs:
+            if packed is not None:
+                assert isinstance(rows, BlockRows)
+                packed.append(len(times), rows)
+            else:
+                svs.update(labels)
             times.append(time_ns)
-            svs.update(labels)
             offsets.append(offset)
             residuals.append(remainder)
             flags.append(flag)
+        if packed is not None:
+            packed.flush()
 
     # Use scalar placeholders so the bulk attribute helper can annotate
     # shared and scaled signals without allocating a time-by-SV array.

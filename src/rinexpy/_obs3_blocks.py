@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from typing import IO, NamedTuple
 
 import numpy as np
@@ -102,10 +102,18 @@ class PackedEpochs:
     def __init__(self, groups: list[ObservationRows], layouts: list[tuple[str, list[int]]]) -> None:
         self._groups = groups
         self._layouts = layouts
+        self._satellite_index: set[str] | None = None
         self._width = max(1, max((len(fields) for _, fields in layouts), default=0))
         self._block = b""
         self._epochs: list[tuple[int, int, int]] = []
         self._cells = 0
+
+    @classmethod
+    def for_index(cls, systems: Iterable[str], satellites: set[str]) -> PackedEpochs:
+        """Request distinct labels only, without positions or measurement buffers."""
+        index = cls([], [(system, []) for system in systems])
+        index._satellite_index = satellites
+        return index
 
     def append(self, i: int, rows: BlockRows) -> None:
         # Even a short text file can declare hundreds of missing fields.
@@ -127,7 +135,11 @@ class PackedEpochs:
         )
         for index in truncated:
             log.warning("truncated OBS3 epoch at index %d", self._epochs[index][0])
-        for group, (labels, positions, cells) in zip(self._groups, packed, strict=True):
-            group.append_packed(labels, positions, cells)
+        if self._satellite_index is not None:
+            for labels, _, _ in packed:
+                self._satellite_index.update(labels)
+        else:
+            for group, (labels, positions, cells) in zip(self._groups, packed, strict=True):
+                group.append_packed(labels, positions, cells)
         self._epochs.clear()
         self._cells = 0
