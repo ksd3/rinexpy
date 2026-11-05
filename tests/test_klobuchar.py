@@ -59,3 +59,67 @@ def test_invalid_coefficients_do_not_masquerade_as_night(bad):
     for alpha, beta in ((bad, _BETA), (_ALPHA, bad)):
         with pytest.raises(ValueError, match="Klobuchar coefficients"):
             klobuchar(alpha, beta, (1, 0, 20), 2, 85, 0)
+
+
+def test_track_and_tuple_against_rtklib():
+    lat, lon, az, el, sow, expected, short = np.array(_REFERENCE).T
+    receivers = np.column_stack((lat, lon, np.full(len(lat), 10.0)))
+    for coords in (receivers, tuple(receivers.T)):
+        np.testing.assert_allclose(
+            klobuchar(_ALPHA, _BETA, coords, az, el, sow), expected, rtol=0, atol=2e-13
+        )
+        np.testing.assert_allclose(
+            klobuchar(*_SHORT, coords, az, el, sow), short, rtol=0, atol=2e-13
+        )
+
+
+def test_broadcast_invalid_links_stay_missing():
+    az = np.array([0.0, 235, 13, np.nan, 90, 130])
+    el = np.array([10.0, 88, -19.8, 60, np.inf, -10])
+    times = np.array([np.nan, 50400.0, 86400.0])
+    lat = np.array([10.0, np.nan, -41.0, 181.0])
+    with np.errstate(all="raise"):
+        actual = klobuchar(_ALPHA, _BETA, (lat[:, None, None], 5, 10), az, el, times[:, None])
+    assert actual.shape == (4, 3, 6)
+    for i, j, k in np.ndindex(actual.shape):
+        expected = klobuchar(_ALPHA, _BETA, (lat[i], 5, 10), az[k], el[k], times[j])
+        np.testing.assert_allclose(actual[i, j, k], expected, rtol=0, atol=1e-13)
+
+
+def test_block_boundaries_across_strides_and_moving_receivers():
+    rng = np.random.default_rng(421)
+    epochs, satellites = 2051, 17
+    receivers = np.column_stack(
+        (rng.uniform(-90, 90, epochs), rng.uniform(-180, 180, epochs), np.zeros(epochs))
+    )
+    times = np.arange(epochs) * 30
+    az = rng.uniform(-90, 360, (satellites, epochs)).T
+    el = rng.uniform(0, 90, (epochs, satellites))[:, ::-1]
+    delays = klobuchar(_ALPHA, _BETA, receivers[:, None, :], az, el, times[:, None])
+    assert delays.shape == (epochs, satellites)
+    assert np.isfinite(delays).all()
+    for index in [0, 1, 16383, 16384, 16385, 32767, 32768, 32769, delays.size - 1]:
+        i, j = divmod(index, satellites)
+        expected = klobuchar(_ALPHA, _BETA, receivers[i], az[i, j], el[i, j], times[i])
+        assert delays[i, j] == pytest.approx(expected, abs=1e-13)
+
+
+def test_empty_and_inconsistent_shapes():
+    assert klobuchar(_ALPHA, _BETA, (0, 0, 0), np.empty((7, 0)), [], 0).shape == (7, 0)
+    with pytest.raises(ValueError, match="receiver"):
+        klobuchar(_ALPHA, _BETA, np.zeros((3, 7)), 3, 4, 0)
+    with pytest.raises(ValueError, match="shape"):
+        klobuchar(_ALPHA, _BETA, (0, 0, 0), np.ones(7), np.ones(8), 0)
+
+
+@pytest.mark.parametrize("count", [0, 1, 12, 64, 65])
+def test_one_station_satellites(count):
+    az = np.arange(5, 360, 4, dtype=float)[:count]
+    el = np.arange(90, 0, -1, dtype=float)[:count][::-1]
+    el[3:6] = np.nan
+    expected = [
+        klobuchar(_ALPHA, _BETA, (50, 13, 0), a, e, 36000) for a, e in zip(az, el, strict=True)
+    ]
+    actual = klobuchar(_ALPHA, _BETA, (50, 13, 0), az, el, 36000)
+    assert actual.shape == (count,)
+    np.testing.assert_allclose(actual, expected, rtol=0, atol=2e-13)

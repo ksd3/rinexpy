@@ -494,14 +494,59 @@ def _klobuchar_scalar(
     return 299_792_458.0 * obliquity * delay
 
 
+def _klobuchar_block(alpha, beta, lat, lon, azimuth, elevation, sow) -> np.ndarray:
+    valid = (
+        (np.abs(lat) <= 90)
+        & (elevation >= 0)
+        & (elevation <= 90)
+        & np.isfinite(lon)
+        & np.isfinite(azimuth)
+        & np.isfinite(sow)
+    )
+    # Missing or below-horizon samples can produce undefined intermediate
+    # values (e.g. the earth-centred angle at -19.8 degrees). Mask them last.
+    with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
+        el = elevation / 180.0
+        az = np.radians(azimuth)
+        psi = 0.0137 / (el + 0.11) - 0.022
+        phi = np.clip(lat / 180.0 + psi * np.cos(az), -0.416, 0.416)
+        lam = lon / 180.0 + psi * np.sin(az) / np.cos(phi * math.pi)
+        phi += 0.064 * np.cos((lam - 1.617) * math.pi)
+        local = (43_200.0 * lam + sow) % 86_400.0
+
+        a, b, c, d = alpha
+        amp = a + phi * (b + phi * (c + phi * d))
+        a, b, c, d = beta
+        period = a + phi * (b + phi * (c + phi * d))
+        phase = math.tau * (local - 50_400.0) / np.maximum(72_000.0, period)
+        square = phase * phase
+        extra = amp * (1.0 + square * (-0.5 + square / 24.0))
+        delay = 5e-9 + np.where((np.abs(phase) < 1.57) & (amp > 0), extra, 0.0)
+        obliquity = 1.0 + 16.0 * (0.53 - el) ** 3
+        return np.where(valid, 299_792_458.0 * obliquity * delay, np.nan)
+
+
+def _klobuchar_epoch(alpha, beta, lat, lon, azimuth, elevation, sow) -> np.ndarray:
+    """One receiver and time with short, equal-length angle vectors."""
+    return np.array(
+        [
+            _klobuchar_scalar(alpha, beta, lat, lon, az, el, sow)
+            for az, el in zip(azimuth.tolist(), elevation.tolist(), strict=True)
+        ]
+    )
+
+
+_Samples = float | np.ndarray
+
+
 def klobuchar(
     alpha: _Coefficients,
     beta: _Coefficients,
-    rx_lla: tuple[float, float, float],
-    sv_az_deg: float,
-    sv_el_deg: float,
-    gps_sec: float,
-) -> float:
+    rx_lla: tuple[_Samples, _Samples, _Samples] | np.ndarray,
+    sv_az_deg: _Samples,
+    sv_el_deg: _Samples,
+    gps_sec: _Samples,
+) -> float | np.ndarray:
     """GPS broadcast Klobuchar ionospheric delay in metres at L1.
 
     Parameters
@@ -511,7 +556,9 @@ def klobuchar(
         (``ION ALPHA`` and ``ION BETA``, or ``GPSA`` and ``GPSB``).
         All-zero coefficients retain the five-nanosecond zenith delay term.
     rx_lla:
-        Receiver geodetic position ``(lat_deg, lon_deg, alt_m)``.
+        Receiver geodetic position ``(lat_deg, lon_deg, alt_m)``. Supply
+        a tuple of scalars or arrays, as returned by ``ecef_to_lla``,
+        or an array with the three components along its final axis.
         The Klobuchar model does not use altitude.
     sv_az_deg, sv_el_deg:
         Satellite azimuth and elevation in degrees at the receiver.
@@ -520,20 +567,58 @@ def klobuchar(
 
     Returns
     -------
-    float
+    float or ndarray
         Delay to subtract from a code measurement. Invalid latitude,
         elevation outside 0 to 90 degrees or a non-finite angle or time
-        gives NaN.
+        gives NaN. Latitude, longitude, azimuth, elevation and time
+        broadcast together. For angles of shape ``(epochs, satellites)``
+        supply times as ``sow[:, None]`` and a fixed receiver or a track
+        of shape ``(epochs, 1, 3)``.
     """
-    return _klobuchar_scalar(
-        _klobuchar_coefficients(alpha),
-        _klobuchar_coefficients(beta),
-        float(rx_lla[0]),
-        float(rx_lla[1]),
-        float(sv_az_deg),
-        float(sv_el_deg),
-        float(gps_sec),
-    )
+    alpha = _klobuchar_coefficients(alpha)
+    beta = _klobuchar_coefficients(beta)
+    if isinstance(rx_lla, np.ndarray) and rx_lla.shape[-1:] != (3,):
+        raise ValueError("receiver coordinates need a final axis of length 3")
+    lat: _Samples
+    lon: _Samples
+    if isinstance(rx_lla, np.ndarray) and rx_lla.ndim > 1:
+        lat, lon = rx_lla[..., 0], rx_lla[..., 1]
+    else:
+        lat, lon = rx_lla[0], rx_lla[1]
+    if isinstance(lat, _SCALARS) and isinstance(lon, _SCALARS) and isinstance(gps_sec, _SCALARS):
+        if isinstance(sv_az_deg, _SCALARS) and isinstance(sv_el_deg, _SCALARS):
+            return _klobuchar_scalar(
+                alpha,
+                beta,
+                float(lat),
+                float(lon),
+                float(sv_az_deg),
+                float(sv_el_deg),
+                float(gps_sec),
+            )
+        # For one typical epoch the NumPy expression setup costs much
+        # more than the actual arithmetic for the visible satellites.
+        az, el = np.asarray(sv_az_deg, dtype=float), np.asarray(sv_el_deg, dtype=float)
+        if az.ndim == 1 and az.size <= 64 and az.shape == el.shape:
+            return _klobuchar_epoch(alpha, beta, float(lat), float(lon), az, el, float(gps_sec))
+
+    samples = (lat, lon, sv_az_deg, sv_el_deg, gps_sec)
+    inputs = np.broadcast_arrays(*(np.asarray(x, dtype=float) for x in samples))
+    block_size = 16_384
+    if inputs[0].size <= block_size:
+        return _klobuchar_block(alpha, beta, *inputs)
+
+    # Retain the output grid only. Orbit or receiver inputs can broadcast
+    # across millions of station, epoch and satellite combinations.
+    result = np.empty(inputs[0].size)
+    start = 0
+    for block in np.nditer(
+        inputs, flags=["buffered", "external_loop"], order="C", buffersize=block_size
+    ):
+        end = start + block[0].size
+        result[start:end] = _klobuchar_block(alpha, beta, *block)
+        start = end
+    return result.reshape(inputs[0].shape)
 
 
 def standard_atmosphere(
