@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import math
+from collections import Counter
 from collections.abc import Iterable, Iterator
 from datetime import datetime
 from pathlib import Path
@@ -54,6 +55,7 @@ def _clock_header(stream: IO[str], *, references: bool = False) -> dict[str, Any
     """Read legacy and widened clock headers, leaving the stream at the data."""
     width = 60
     refs: list[str] = []
+    solutions: list[str] = []
     header: dict[str, Any] = {"rinextype": "clk"}
     first = True
     for line in stream:
@@ -88,10 +90,14 @@ def _clock_header(stream: IO[str], *, references: bool = False) -> dict[str, Any
             header["time_system"] = line[:width].strip()
         if references and label in {"# OF CLK REF", "ANALYSIS CLK REF", "STATION CLK REF"}:
             refs.append(line.rstrip())
+        if references and label == "SOLN STA NAME / NUM":
+            solutions.append(line.rstrip())
     else:
         raise ValueError("missing END OF HEADER in RINEX clock file")
     if refs:
         header["reference_records"] = "\n".join(refs)
+    if solutions:
+        header["solution_station_records"] = "\n".join(solutions)
     return header
 
 
@@ -742,6 +748,8 @@ def load_receiver_clocks(
         jump is inferred. The ``time_system`` attribute, when present, is
         taken from the header. ``reference_records`` preserves all reported
         clock reference header lines and their validity periods.
+        Use :func:`clock_stations` to extract the solution station header
+        records, including stations excluded by the record filters.
 
     Raises
     ------
@@ -819,10 +827,112 @@ def load_clock_products(
     satellites = _clock_grid(sat_batches, include_auxiliary)
     del sat_batches
     receivers = _receiver_dataset(header, rx_batches)
-    # Only receiver products expose the complete clock reference history.
+    # Only receiver products expose the full reference and station tables.
     header.pop("reference_records", None)
+    header.pop("solution_station_records", None)
     satellites.attrs.update(header)
     return satellites, receivers
+
+
+def clock_stations(source: FileLike | xr.Dataset) -> xr.Dataset:
+    """Read the solution station table from a RINEX clock header.
+
+    Parameters
+    ----------
+    source:
+        Path, compressed product, text stream, or receiver dataset returned
+        by :func:`load_receiver_clocks` or :func:`load_clock_products`.
+        Reading a file directly stops at the end of the header.
+
+    Returns
+    -------
+    xarray.Dataset
+        Every reported ``station`` in header order with ``position(station,
+        ECEF)`` in metres. Missing or malformed coordinate fields are NaN.
+        ``monument`` preserves the supplied identifier, usually a DOMES
+        number, or the empty string if omitted. ``shared_monument`` flags
+        nonempty identifiers reported more than once. ``reference_frame``
+        and ``declared_stations`` attributes preserve the reported frame
+        description and station count when available.
+
+    Raises
+    ------
+    ValueError
+        For invalid station name columns or a dataset without the
+        receiver clock schema or the original station metadata.
+
+    Notes
+    -----
+    Table A15 of RINEX Clock 3.00, 3.02 and 3.04 allows a reference station
+    without body records. Filtering receiver measurements leaves this table
+    intact. Case, four- and nine-character IDs, and repeated rows are kept.
+    Several receivers can use the same monument. Check both identifiers
+    before comparing products. No reference frame transformation is applied.
+
+    Examples
+    --------
+    Inspect station positions before selecting records from a large file.
+
+    >>> from io import StringIO
+    >>> line = "ABMF 97103M001            2919785824 -5383744920  1774604925"
+    >>> source = StringIO(line + "SOLN STA NAME / NUM\\nEND OF HEADER\\n")
+    >>> stations = clock_stations(source)
+    >>> stations.position.sel(station="ABMF", ECEF="x").item()
+    2919785.824
+    """
+    if isinstance(source, xr.Dataset):
+        if "station" not in source.coords or "record" not in source.dims:
+            raise ValueError("expected a receiver clock dataset or CLK file")
+        header = source.attrs
+        if "SOLN STA NAME / NUM" in header and "solution_station_records" not in header:
+            raise ValueError("incomplete station metadata, read the original CLK file")
+    else:
+        with opener(source) as stream:
+            header = _clock_header(stream, references=True)
+        if isinstance(source, (str, Path)):
+            header["filename"] = Path(source).name
+
+    lines = header.get("solution_station_records", "").splitlines()
+    labels = []
+    monuments = []
+    position = np.full((len(lines), 3), np.nan)
+    for i, line in enumerate(lines):
+        # Table A15 uses A4 or A9, 1X, A20, I11, 1X, I11, 1X, I11.
+        # No gap separates the monument identifier from the first integer.
+        body = line.removesuffix("SOLN STA NAME / NUM")
+        name_width = len(body) - 56
+        if name_width not in (4, 9) or not body[:name_width].strip():
+            raise ValueError(f"invalid solution station header row {i + 1}")
+        labels.append(body[:name_width].strip())
+        monuments.append(body[name_width + 1 : -35].strip())
+        if body[-24] != " " or body[-12] != " ":
+            continue
+        for axis in range(3):
+            start = len(body) - 35 + 12 * axis
+            try:
+                position[i, axis] = int(body[start : start + 11]) / 1000
+            except ValueError:
+                continue
+    counts = Counter(monuments)
+    shared = [bool(name) and counts[name] > 1 for name in monuments]
+    attrs = {k: header[k] for k in ("filename", "version", "time_system") if k in header}
+    declaration = header.get("# OF SOLN STA / TRF", "")
+    if declaration[10:].strip():
+        attrs["reference_frame"] = declaration[10:].strip()
+    if declaration[:6].strip().isdigit():
+        attrs["declared_stations"] = int(declaration[:6])
+    return xr.Dataset(
+        {
+            "position": (("station", "ECEF"), position, {"units": "m"}),
+            "shared_monument": ("station", np.asarray(shared, bool)),
+        },
+        coords={
+            "station": np.asarray(labels, str),
+            "monument": ("station", np.asarray(monuments, str)),
+            "ECEF": ["x", "y", "z"],
+        },
+        attrs=attrs,
+    )
 
 
 def stitch_clk(
@@ -1062,6 +1172,7 @@ def interpolate_clocks(
 
 __all__ = [
     "clktime",
+    "clock_stations",
     "interpolate_clk",
     "interpolate_clocks",
     "load_clk",
