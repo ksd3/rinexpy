@@ -47,6 +47,62 @@ CHANNEL_MAX = 6
 
 
 _SLOT = re.compile(r"R([0-9]{2}| ?[0-9]) +([+-]?[0-9]{1,2})\s*")
+_BIAS_LABEL = "GLONASS COD/PHS/BIS"
+_BIAS_ATTR = "glonass_code_phase_bias_m"
+_BIAS_CODES = ("C1C", "C1P", "C2C", "C2P")
+
+
+def _bias_metres(value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating)):
+        raise ValueError(f"{_BIAS_LABEL} must contain numeric corrections in metres")
+    try:
+        bias = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{_BIAS_LABEL} must fit an F8.3 field") from exc
+    text = f"{bias:8.3f}"
+    if not np.isfinite(bias) or len(text) != 8 or float(text) != bias:
+        raise ValueError(f"{_BIAS_LABEL} must fit an F8.3 field")
+    return bias
+
+
+def _parse_code_phase_biases(raw: str) -> dict[str, float]:
+    """Parse already applied corrections in RINEX 3.05 section 5.2.16.
+
+    Some receivers omit the padding in the four F8.3 fields. A blank
+    payload leaves alignment unknown, unlike an explicit zero.
+    """
+    fields = raw.split()
+    if len(fields) % 2:
+        raise ValueError(f"incomplete {_BIAS_LABEL} record")
+    biases: dict[str, float] = {}
+    for code, field in zip(fields[::2], fields[1::2]):
+        if (
+            code not in _BIAS_CODES
+            or code in biases
+            or len(field) > 8
+            or not re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]{0,3})?|\.[0-9]{1,3})", field)
+        ):
+            raise ValueError(f"invalid {_BIAS_LABEL} pair {code!r} {field!r}")
+        biases[code] = _bias_metres(float(field))
+    return biases
+
+
+def _code_phase_biases(obs: xr.Dataset) -> dict[str, float | None]:
+    """Collect the common correction from each declared GLONASS code/phase pair."""
+    result: dict[str, float | None] = {}
+    variables = obs.variables
+    for code in _BIAS_CODES:
+        for name in (code, "L" + code[1:]):
+            if name not in variables or "R" not in variables[name].attrs.get("systems", "R"):
+                continue
+            result.setdefault(code, None)
+            raw = variables[name].attrs.get(_BIAS_ATTR)
+            if raw is not None:
+                value = _bias_metres(raw)
+                if result[code] is not None and value != result[code]:
+                    raise ValueError(f"conflicting {_BIAS_LABEL} for {code} and L{code[1:]}")
+                result[code] = value
+    return result
 
 
 def _format_slot_freq(slots: Mapping[str, int]) -> str:

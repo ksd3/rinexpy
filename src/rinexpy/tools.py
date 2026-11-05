@@ -29,7 +29,14 @@ from ._obs import (
 )
 from ._types import MeasSelection, SystemSelection, TimeLimit
 from .api import load
-from .glonass import _format_slot_freq, _parse_slot_freq
+from .glonass import (
+    _BIAS_ATTR,
+    _BIAS_CODES,
+    _BIAS_LABEL,
+    _code_phase_biases,
+    _format_slot_freq,
+    _parse_slot_freq,
+)
 from .headers import rinexheader, rinexinfo
 from .phase_shifts import _joined_shifts, _rename_bds_shifts
 
@@ -202,8 +209,9 @@ def concat_files(
         aliases 1I/Q/X become 2I/Q/X. Signal filters apply to source names.
         A missing signal strength unit leaves that Snn column unlabelled
         when other files use dB-Hz. Explicitly incompatible units raise.
-        If RINEX 3 phase alignment metadata changes, the affected phase
-        corrections are marked unknown without altering the observations.
+        If RINEX 3 phase alignment or GLONASS code/phase metadata changes,
+        the affected corrections are marked unknown without altering the
+        observations.
 
     Raises
     ------
@@ -517,6 +525,34 @@ def _merge_glonass_channels(combined: xr.Dataset, sources: list[_ObservationSour
     combined.attrs[key] = _format_slot_freq(merged)
 
 
+def _merge_glonass_biases(combined: xr.Dataset, sources: list[_ObservationSource]) -> None:
+    """Avoid carrying a correction over a receiver change or an undocumented day."""
+    if not sources:
+        return
+    inputs = [
+        _code_phase_biases(source.part)
+        for source in sources
+        if source.satellites is None or any(sv.startswith("R") for sv in source.satellites)
+    ]
+    keep = str(combined.attrs.get("version", "3")).startswith("3")
+    variables = combined.variables
+    for code in _BIAS_CODES:
+        found = {terms[code] for terms in inputs if code in terms}
+        if len(found) > 1 and keep:
+            log.warning(
+                "%s varies or is incomplete for %s. Leaving bias unknown.", _BIAS_LABEL, code
+            )
+        value = found.pop() if keep and len(found) == 1 else None
+        for name in (code, "L" + code[1:]):
+            if name not in variables:
+                continue
+            attrs = variables[name].attrs
+            if value is not None and "R" in attrs.get("systems", "R"):
+                attrs[_BIAS_ATTR] = value
+            else:
+                attrs.pop(_BIAS_ATTR, None)
+
+
 def _combine_products(
     parts: list[xr.Dataset], *, dim: str, strict: bool, source_svs: list[np.ndarray] | None = None
 ) -> xr.Dataset:
@@ -583,6 +619,7 @@ def _combine_products(
         _merge_signal_units(combined, sources)
         _merge_corrections(combined, sources)
         _merge_glonass_channels(combined, sources)
+        _merge_glonass_biases(combined, sources)
         if sources and any("phase_shifts" in part.attrs for part in parts):
             combined.attrs.pop("phase_shifts", None)
             if float(combined.attrs.get("version", 3)) < 4:

@@ -33,6 +33,7 @@ from ._obs3_blocks import BlockRows, Obs3Blocks, PackedEpochs
 from ._time import normalize_interval, normalize_tlim, observation_bounds, parse_obs3_epoch_ns
 from ._types import FileLike, MeasSelection, SystemSelection, TimeLimit
 from .crinex import _CompactRows
+from .glonass import _BIAS_LABEL
 from .headers import obsheader3
 from .phase_shifts import _SHIFT_LABELS
 
@@ -133,6 +134,10 @@ def rinexobs3(
         holds a constellation, program and source as in the RINEX header.
         In RINEX 3, ``phase_shifts`` records already applied shifts.
         Query them with :func:`rinexpy.phase_shift_cycles`.
+        A RINEX 3 GLONASS code/phase pair may also carry the
+        ``glonass_code_phase_bias_m`` variable attribute. This is the
+        separate correction in metres already applied to GLONASS phases
+        at recording time. Unknown corrections are left unlabelled.
 
     Raises
     ------
@@ -278,7 +283,7 @@ def _iter_obs3_epochs(
                     label = record[60:80].strip()
                     if label in _APPLIED_FIELDS or label == "SIGNAL STRENGTH UNIT":
                         raise ValueError(f"mid-file changes to {label} are unsupported")
-                    if label in _SHIFT_LABELS and hdr["version"] < 4:
+                    if (label in _SHIFT_LABELS or label == _BIAS_LABEL) and hdr["version"] < 4:
                         raise ValueError(f"mid-file changes to {label} are unsupported")
                     if "GLONASS SLOT / FRQ #" in record[60:80]:
                         raise ValueError("mid-file changes to GLONASS SLOT / FRQ # are unsupported")

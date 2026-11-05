@@ -32,7 +32,7 @@ from ._obs import (
     signal_strength_unit,
     storage_factors,
 )
-from .glonass import _parse_slot_freq
+from .glonass import _BIAS_LABEL, _code_phase_biases, _parse_slot_freq
 from .phase_shifts import _export_shifts
 
 _BLANK = " " * 16
@@ -231,6 +231,13 @@ def _header(
         for i in range(0, max(1, len(slots)), 8):
             prefix = f"{len(slots):3d}" if i == 0 else "   "
             yield _record("GLONASS SLOT / FRQ #", prefix + "".join(entries[i : i + 8]))
+    if version == 3 and fields.get("R"):
+        # A blank record is the prescribed unknown state. These offsets
+        # describe how the data were generated and are never applied again.
+        terms = _code_phase_biases(obs)
+        yield _record(
+            _BIAS_LABEL, "".join(f" {k} {v:8.3f}" for k, v in terms.items() if v is not None)
+        )
     yield _record("END OF HEADER")
 
 
@@ -571,7 +578,9 @@ def to_rinex_obs(
         them all unlabelled. A declaration of ``dB-Hz`` becomes ``DBHZ``.
         RINEX 3 preserves already applied ``phase_shifts`` for selected
         phase signals and satellites. A system-only record indicates
-        unknown alignment. RINEX 4 omits this deprecated field.
+        unknown alignment. RINEX 3 preserves ``glonass_code_phase_bias_m``
+        on retained GLONASS code/phase pairs. RINEX 4 omits both
+        deprecated records.
     fn:
         Destination path. A ``.gz``, ``.bz2`` or ``.zip`` suffix streams
         the output through the corresponding compressor. ZIP archives

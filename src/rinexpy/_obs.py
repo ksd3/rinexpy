@@ -11,7 +11,7 @@ import numpy as np
 import xarray as xr
 
 from . import _jit, _native
-from .glonass import _format_slot_freq
+from .glonass import _BIAS_ATTR, _format_slot_freq
 
 # RINEX 2 and 3/4 share exactly the same on-disk cell layout. An OBS2
 # continuation line starts a fresh group of five cells.
@@ -123,6 +123,12 @@ def attach_station_attrs(data: xr.Dataset, header: Mapping[Hashable, Any]) -> No
             data.attrs[key] = header[key]
     if "glonass_channels" in header:
         data.attrs["glonass_slot_freq"] = _format_slot_freq(header["glonass_channels"])
+    if _BIAS_ATTR in header:
+        variables = data.variables
+        for code, metres in header[_BIAS_ATTR].items():
+            for name in (code, "L" + code[1:]):
+                if name in variables and "R" in variables[name].attrs.get("systems", ""):
+                    variables[name].attrs[_BIAS_ATTR] = metres
     if "SIGNAL STRENGTH UNIT" in header:
         unit = signal_strength_unit(header["SIGNAL STRENGTH UNIT"][:20])
         if unit:

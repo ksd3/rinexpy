@@ -37,7 +37,7 @@ from ._version import (
     rinex_version,
 )
 from .clk import _clock_header
-from .glonass import _parse_slot_freq
+from .glonass import _BIAS_ATTR, _BIAS_LABEL, _parse_code_phase_biases, _parse_slot_freq
 from .met import _parse_header as _met_header
 from .netcdf import netcdf_info
 from .phase_shifts import _SHIFT_LABELS, _header_shifts
@@ -389,8 +389,9 @@ def obsheader3(
         ``dcbs_applied`` and ``pcvs_applied`` preserve correction records
         for the selected systems, one fixed-width payload per line.
         In RINEX 3, ``phase_shifts`` stores normalized SYS / PHASE SHIFT
-        payloads for selected phase signals. These corrections are already
-        included in the recorded values.
+        payloads for selected phase signals. ``glonass_code_phase_bias_m``
+        maps GLONASS signal identifiers to corresponding code/phase
+        corrections in metres. Both have already been applied.
     """
     if isinstance(f, (str, Path)):
         with opener(f, header=True) as h:
@@ -508,6 +509,17 @@ def obsheader3(
         selected_shifts = _header_shifts(shift_records, fields)
         if selected_shifts:
             hdr["phase_shifts"] = selected_shifts
+    if _BIAS_LABEL in hdr and hdr["version"] < 4 and "R" in fields:
+        try:
+            biases = {
+                code: value
+                for code, value in _parse_code_phase_biases(hdr[_BIAS_LABEL]).items()
+                if code in fields["R"] or "L" + code[1:] in fields["R"]
+            }
+            if biases:
+                hdr[_BIAS_ATTR] = biases
+        except ValueError as exc:
+            log.warning("ignoring invalid GLONASS code/phase metadata: %s", exc)
 
     hdr["fields"] = fields
     hdr["fields_ind"] = sys_ind

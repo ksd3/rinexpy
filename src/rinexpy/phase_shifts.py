@@ -281,6 +281,8 @@ def phase_shift_cycles(obs: xr.Dataset, signal: str) -> xr.DataArray:
     Subtracting a known correction undoes the reported converter shift.
     An explicit zero can mean the receiver had already aligned the signal.
     Receiver-internal corrections cannot be reconstructed from this field.
+    The GLONASS code/phase bias in metres is a separate variable attribute,
+    ``glonass_code_phase_bias_m``. It is excluded from this cycle correction.
     RINEX 2 lacks these records and RINEX 4 section 5.2.12 deprecates them.
     Both return unknown for declared signals.
     """
