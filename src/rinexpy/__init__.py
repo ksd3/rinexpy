@@ -106,6 +106,7 @@ from .phase_shifts import phase_shift_cycles
 from .positioning import spp_solve
 from .ppp import ppp_solve
 from .qc import code_multipath, detect_slips, hatch_filter, hatch_filter_divergence_free
+from .receiver_clock import apply_receiver_clock
 from .rtcm3 import RTCM3Decoder
 from .rtcm_obs import load_rtcm3, msm_lock_bounds, msm_time
 from .rtk_rinex import rtk_from_rinex
@@ -140,6 +141,7 @@ __all__ = [
     "aload",
     "aload_many",
     "apply_antex_pcv",
+    "apply_receiver_clock",
     "askne_nordius_zwd",
     "batch_convert",
     "broadcast_state",
