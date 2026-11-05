@@ -106,7 +106,7 @@ from .positioning import spp_solve
 from .ppp import ppp_solve
 from .qc import code_multipath, detect_slips, hatch_filter, hatch_filter_divergence_free
 from .rtcm3 import RTCM3Decoder
-from .rtcm_obs import msm_lock_bounds, msm_time
+from .rtcm_obs import load_rtcm3, msm_lock_bounds, msm_time
 from .rtk_rinex import rtk_from_rinex
 from .satellite_antenna import gps_antenna_corrections
 from .sinex import load_sinex, sinex_position
@@ -186,6 +186,7 @@ __all__ = [
     "load_nav4",
     "load_ocean_pole_grid",
     "load_receiver_clocks",
+    "load_rtcm3",
     "load_sinex",
     "load_sp3",
     "load_tro",

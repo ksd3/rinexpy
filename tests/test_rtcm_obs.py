@@ -64,3 +64,158 @@ def test_encoded_lock_time_is_an_interval(code, value, bounds):
 def test_invalid_lock_times(code, value):
     with pytest.raises(ValueError):
         rp.msm_lock_bounds(code, value)
+
+
+def _frame(message, tow, station=22, sv=1, signal=2, channel=0, lock=64, half=0):
+    from rinexpy.rtcm3 import crc24q
+
+    from .test_rtcm3_msm_family import _msm_header_fields, pack_bits
+
+    header = _msm_header_fields(message, sv - 1, signal - 1)
+    header[1] = (station, 12)
+    header[2] = (tow, 30)
+    kind = message % 10
+    if kind == 3:
+        fields = [(0, 10), (0, 15), (0, 22), (1, 4), (0, 1)]
+    elif kind == 4:
+        fields = [(70, 8), (512, 10), (0, 15), (0, 22), (lock, 4), (half, 1), (32, 6)]
+    else:
+        fields = [
+            (70, 8),
+            (channel + 7, 4),
+            (512, 10),
+            (-218, 14),
+            (0, 20),
+            (0, 24),
+            (lock, 10),
+            (half, 1),
+            (520, 10),
+            (-2097, 15),
+        ]
+    body = pack_bits(*(header + fields))
+    frame = b"\xd3" + len(body).to_bytes(2, "big") + body
+    return frame + crc24q(frame).to_bytes(3, "big")
+
+
+def test_rtcm3_cross_midnight_recording(tmp_path):
+    import gzip
+    from io import BytesIO
+
+    import xarray as xr
+
+    wire = b"".join(
+        [
+            _frame(1077, 344799000, sv=3),
+            _frame(1077, 344799000, sv=3, signal=16),
+            _frame(1087, 546851912, sv=6, channel=-4),
+            _frame(1097, 344799000, sv=2, signal=15),
+            _frame(1127, 344785000, sv=20),
+            _frame(1107, 344799000),
+            _frame(1117, 344799000),
+            _frame(1137, 344799000, signal=22),
+            _frame(1077, 346389000, sv=3),
+        ]
+    )
+    path = tmp_path / "capture"
+    path.write_bytes(gzip.compress(wire))
+    opts = {"reference_time": "2018-11-29", "strict": True}
+    data = rp.load_rtcm3(path, **opts)
+    binary = BytesIO(wire)
+    xr.testing.assert_identical(data, rp.load_rtcm3(binary, **opts))
+    assert not binary.closed
+    assert data.attrs["station_id"] == 22
+    assert data.attrs["glonass_slot_freq"] == "  1 R06 -4"
+    assert data.sv.values.tolist() == ["C20", "E02", "G03", "I01", "J01", "R06", "S20"]
+    assert str(data.time.values[-1]) == "2018-11-29T00:13:09.000000000"
+    assert data.L1C.attrs["systems"] == "GJRS"
+    for sv, code, freq in [
+        ("R06", "1C", 1599.75e6),
+        ("C20", "2I", 1561.098e6),
+        ("E02", "7Q", 1207.14e6),
+        ("G03", "2L", 1227.60e6),
+    ]:
+        series = data.sel(sv=sv).isel(time=0)
+        assert series["C" + code].item() == pytest.approx(70.5 * 299792.458)
+        assert series["L" + code].item() == pytest.approx(0.0705 * freq)
+        assert series["D" + code].item() == pytest.approx(218.2097 * freq / 299792458)
+        assert series["S" + code].item() == 32.5
+    output = rp.to_rinex_obs(data, tmp_path / "output.rnx")
+    check = rp.load(output, useindicators=True)
+    for key in data:
+        np.testing.assert_allclose(check[key], data[key], rtol=0, atol=0.00051)
+    part = rp.load_rtcm3(
+        [wire[:30], wire[30:]],
+        use="G",
+        meas=["C2", "L2"],
+        useindicators=False,
+        tlim=("2018-11-28T23:46:38.99999999", "2018-11-28T23:46:39"),
+        **opts,
+    )
+    assert part.sv.item() == "G03" and part.sizes["time"] == 1
+    assert set(part) == {"C2L", "L2L"}
+
+
+@pytest.mark.parametrize("seconds,first,last", [(5, 238, 258), (94, 251, 278), (209, 256, 274)])
+def test_increasing_lock_indicators_can_still_show_a_loss(seconds, first, last):
+    # Observed on G14 and G06 on 2018-11-28. The first lock interval
+    # plus elapsed time cannot overlap the next despite increasing codes.
+    data = _frame(1077, 1000, lock=first) + _frame(1077, 1000 + seconds * 1000, lock=last, half=1)
+    ds = rp.load_rtcm3(data, reference_time="2018-11-25")
+    np.testing.assert_equal(ds.L1Clli.values[:, 0], [np.nan, 3])
+
+
+def test_mixed_locks_can_be_continuous_at_different_resolutions():
+    data = (
+        _frame(1077, 1000, lock=64)
+        + _frame(1074, 2000, lock=6, half=1)
+        + _frame(1077, 3000, lock=224)
+    )
+    ds = rp.load_rtcm3(data, reference_time="2018-11-25")
+    np.testing.assert_equal(ds.L1Clli.values[:, 0], [np.nan, 2, np.nan])
+
+
+def test_glonass_needs_a_known_channel_for_phase():
+    data = _frame(1084, 10768000, lock=10)
+    options = {"reference_time": "2012-10-14"}
+    ds = rp.load_rtcm3(data, **options)
+    assert ds.attrs["missing_glonass_channels"] == "R01"
+    assert set(ds) == {"C1C", "S1C"}
+    with pytest.raises(ValueError, match="missing GLONASS"):
+        rp.load_rtcm3(data, strict=True, **options)
+    assigned = rp.load_rtcm3(data, glonass_channels={"R01": 3}, strict=True, **options)
+    assert assigned.L1C.item() == pytest.approx(0.0705 * (1602 + 3 * 0.5625) * 1e6)
+    with pytest.raises(ValueError, match="inconsistent GLONASS"):
+        rp.load_rtcm3(
+            data + _frame(1087, 10769000, channel=-4), glonass_channels={"R01": 3}, **options
+        )
+
+
+def test_stations_duplicates_unsupported_signals_and_frame_errors():
+    first = _frame(1077, 500)
+    other = _frame(1077, 1500, station=23)
+    options = {"reference_time": "2018-11-25"}
+    with pytest.raises(ValueError, match="multiple RTCM stations"):
+        rp.load_rtcm3(first + other, **options)
+    chosen = rp.load_rtcm3(first + other, station_id=23, **options)
+    assert chosen.time.values[0] == np.datetime64("2018-11-25T00:00:01.500")
+    with pytest.raises(ValueError, match="duplicate"):
+        rp.load_rtcm3(first + first, **options)
+    unknown = _frame(1077, 500, signal=1)
+    compact = _frame(1073, 500)
+    for bad in [unknown, compact, first[:-3], first[:-1] + bytes([first[-1] ^ 255])]:
+        with pytest.raises(ValueError):
+            rp.load_rtcm3(bad, strict=True, **options)
+        dataset = rp.load_rtcm3(bad, **options)
+        assert not dataset.data_vars
+        assert (
+            sum(
+                dataset.attrs[k]
+                for k in (
+                    "skipped_frames",
+                    "skipped_signals",
+                    "truncated_frames",
+                    "checksum_errors",
+                )
+            )
+            == 1
+        )

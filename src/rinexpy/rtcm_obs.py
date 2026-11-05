@@ -3,15 +3,24 @@
 from __future__ import annotations
 
 from bisect import bisect_right
-from collections.abc import Mapping
+from collections import defaultdict
+from collections.abc import Iterable, Mapping
+from contextlib import ExitStack
+from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import Any, Literal
+from pathlib import Path
+from typing import Any, BinaryIO, Literal
 
 import numpy as np
+import xarray as xr
 
-from ._types import TimeBound
+from ._io import _gzip_stream
+from ._signals import _frequencies
+from ._time import normalize_tlim, observation_bounds
+from ._types import MeasSelection, SystemSelection, TimeBound, TimeLimit
+from .glonass import C_M_PER_S, _check_channel, _format_slot_freq
 from .gpstime import GPS_EPOCH, LEAP_SECONDS, _datetime_ns
-from .rtcm3 import _MSM_SYSTEM_LETTER
+from .rtcm3 import _MSM_SYSTEM_LETTER, RTCM3Decoder, _iter_stream
 
 _GPS_MS = int(np.datetime64(GPS_EPOCH, "ms").astype(np.int64))
 _DAY_MS = 86_400_000
@@ -136,3 +145,381 @@ def msm_lock_bounds(msg_id: int, lock_time: int) -> tuple[float, float]:
         raise ValueError("invalid or reserved lock time indicator")
     index = int(lock_time)
     return table[index] / 1000.0, table[index + 1] / 1000.0
+
+
+# Standard MSM one-based signal IDs (DF395). Only map defined signals.
+# Each suffix supplies the frequency band and RINEX tracking attribute.
+_MSM_SIGNALS = {
+    "G": {
+        2: "1C",
+        3: "1P",
+        4: "1W",
+        8: "2C",
+        9: "2P",
+        10: "2W",
+        15: "2S",
+        16: "2L",
+        17: "2X",
+        22: "5I",
+        23: "5Q",
+        24: "5X",
+        30: "1S",
+        31: "1L",
+        32: "1X",
+    },
+    "R": {2: "1C", 3: "1P", 8: "2C", 9: "2P"},
+    "E": {
+        2: "1C",
+        3: "1A",
+        4: "1B",
+        5: "1X",
+        6: "1Z",
+        8: "6C",
+        9: "6A",
+        10: "6B",
+        11: "6X",
+        12: "6Z",
+        14: "7I",
+        15: "7Q",
+        16: "7X",
+        18: "8I",
+        19: "8Q",
+        20: "8X",
+        22: "5I",
+        23: "5Q",
+        24: "5X",
+    },
+    "S": {2: "1C", 22: "5I", 23: "5Q", 24: "5X"},
+    "J": {
+        2: "1C",
+        9: "6S",
+        10: "6L",
+        11: "6X",
+        15: "2S",
+        16: "2L",
+        17: "2X",
+        22: "5I",
+        23: "5Q",
+        24: "5X",
+        30: "1S",
+        31: "1L",
+        32: "1X",
+    },
+    "C": {
+        2: "2I",
+        3: "2Q",
+        4: "2X",
+        8: "6I",
+        9: "6Q",
+        10: "6X",
+        14: "7I",
+        15: "7Q",
+        16: "7X",
+        22: "5D",
+        23: "5P",
+        24: "5X",
+        25: "7D",
+        30: "1D",
+        31: "1P",
+        32: "1X",
+    },
+    "I": {22: "5A"},
+}
+_Source = BinaryIO | Iterable[bytes] | bytes
+_TrackRow = tuple[int, float, float, float, float, int, int]
+_LOCK_LO = np.array(_SHORT_LOCK[:-1] + _LONG_LOCK[:-1])
+_LOCK_HI = np.array(_SHORT_LOCK[1:] + _LONG_LOCK[1:])
+
+
+def _phase_flags(
+    ms: np.ndarray, phase: np.ndarray, lock: np.ndarray, half: np.ndarray
+) -> np.ndarray:
+    """Detect impossible continuity from lock intervals, also across MSM layouts."""
+    valid = np.isfinite(phase)
+    index = lock.astype(np.intp)
+    known = index >= 0
+    flags = half.astype(np.uint8) * 2
+    # The previous interval advances by delta-t under continuous tracking.
+    # A later lock that cannot be that old must have restarted. This also
+    # catches a repeated small counter after a long gap.
+    loss = (_LOCK_LO[index[:-1]] + np.diff(ms)) >= _LOCK_HI[index[1:]]
+    flags[1:] |= (~valid[:-1]) | (loss & known[:-1] & known[1:])
+    return np.where(valid & (flags != 0), flags, np.nan)
+
+
+@dataclass
+class _Recording:
+    station: int | None
+    strict: bool
+    channels: dict[str, int]
+    tracks: dict[tuple[str, str], list[_TrackRow]] = field(
+        default_factory=lambda: defaultdict(list)
+    )
+    positions: dict[int, set[tuple[float, float, float]]] = field(
+        default_factory=lambda: defaultdict(set)
+    )
+    epochs: set[int] = field(default_factory=set)
+    skipped_signals: int = 0
+    skipped_frames: int = 0
+
+    def channel(self, sv: str, number: int) -> None:
+        if -7 <= number <= 6 and self.channels.setdefault(sv, number) != number:
+            raise ValueError(f"inconsistent GLONASS channel assignments for {sv}")
+
+    def add(self, msg: dict[str, Any], system: str, stamp: int, prefixes: tuple[str, ...]) -> None:
+        if self.station is None:
+            self.station = msg["station_id"]
+        elif self.station != msg["station_id"]:
+            raise ValueError("multiple RTCM stations, select one with station_id")
+        self.epochs.add(stamp)
+        kind = msg["msg_id"] % 10
+        if system == "R" and kind in (5, 7):
+            for sat in msg["satellites"]:
+                self.channel(sat["sv"], sat["extended_info"] - 7)
+        signals = _MSM_SIGNALS[system]
+        for cell in msg["observations"]:
+            sv = cell["sv"]
+            index = cell["signal_index"] + 1
+            suffix = signals.get(index)
+            if suffix is None or (system == "S" and int(sv[1:]) > 39):
+                if self.strict:
+                    raise ValueError(f"unsupported RTCM signal {index} for {sv}")
+                self.skipped_signals += 1
+                continue
+            if prefixes and not any((p + suffix).startswith(prefixes) for p in "CLDS"):
+                continue
+            if system == "S":
+                # Mask position 1 is PRN 120, written as S20 in RINEX.
+                sv = f"S{int(sv[1:]) + 19:02d}"
+            lock = cell["lock_time"]
+            if kind >= 6:
+                if lock > 704 and self.strict:
+                    raise ValueError(f"reserved phase lock indicator {lock}")
+                lock = 16 + lock if lock <= 704 else -1
+            self.tracks[sv, suffix].append(
+                (
+                    stamp,
+                    cell["pseudorange_m"],
+                    cell["phase_m"],
+                    cell["phase_range_rate_mps"],
+                    cell["cnr_dbhz"],
+                    lock,
+                    cell["half_cycle_ambiguity"],
+                )
+            )
+
+    def dataset(
+        self, prefixes: tuple[str, ...], indicators: bool, marker: str | None
+    ) -> xr.Dataset:
+        times = np.array(sorted(self.epochs), dtype=np.int64)
+        svs = sorted({sv for sv, _ in self.tracks})
+        columns = {sv: j for j, sv in enumerate(svs)}
+        shape = len(times), len(svs)
+        arrays: dict[str, np.ndarray] = {}
+        systems: dict[str, set[str]] = defaultdict(set)
+        missing_channels: set[str] = set()
+
+        def store(
+            name: str, values: np.ndarray, target: tuple[np.ndarray, int], system: str
+        ) -> None:
+            if name not in arrays:
+                arrays[name] = np.full(shape, np.nan)
+            arrays[name][target] = values
+            systems[name].add(system)
+
+        for (sv, suffix), rows in self.tracks.items():
+            # At millisecond resolution the complete GPS calendar fits
+            # exactly in float64. Convert only the final index to ns.
+            data = np.asarray(rows, dtype=np.float64)
+            if (np.diff(data[:, 0]) < 0).any():
+                data = data[np.argsort(data[:, 0], kind="stable")]
+            ms, code, phase, rate, cnr, lock, half = data.T
+            if (np.diff(ms) == 0).any():
+                raise ValueError(f"duplicate RTCM measurements for {sv} {suffix} at one epoch")
+            target = np.searchsorted(times, ms), columns[sv]
+            freq = _frequencies(sv[0], 3.05, self.channels.get(sv)).get(suffix[0])
+
+            for prefix in "CLDS":
+                name = prefix + suffix
+                if prefixes and not name.startswith(prefixes):
+                    continue
+                if prefix == "C":
+                    store(name, code, target, sv[0])
+                elif prefix == "S":
+                    store(name, cnr, target, sv[0])
+                elif prefix == "D" and not np.isfinite(rate).any():
+                    continue
+                elif freq is None:
+                    if self.strict:
+                        raise ValueError(f"missing GLONASS frequency channel for {sv}")
+                    missing_channels.add(sv)
+                elif prefix == "L":
+                    store(name, phase * (freq / C_M_PER_S), target, sv[0])
+                    if indicators:
+                        store(name + "lli", _phase_flags(ms, phase, lock, half), target, sv[0])
+                else:
+                    store(name, rate * (-freq / C_M_PER_S), target, sv[0])
+
+        attrs: dict[str, Any] = {
+            "rinextype": "obs",
+            "version": 3.05,
+            "source_format": "RTCM3-MSM",
+            "time_system": "GPS",
+            "interval": float(np.median(np.diff(times))) / 1000 if times.size > 1 else np.nan,
+            "skipped_signals": self.skipped_signals,
+            "skipped_frames": self.skipped_frames,
+        }
+        if self.station is not None:
+            attrs["station_id"] = self.station
+            positions = self.positions[self.station]
+            if len(positions) > 1:
+                raise ValueError("reference antenna position changed within the recording")
+            if positions:
+                attrs["position"] = next(iter(positions))
+        if marker:
+            attrs["marker_name"] = marker
+        if slots := {sv: self.channels[sv] for sv in svs if sv in self.channels}:
+            attrs["glonass_slot_freq"] = _format_slot_freq(slots)
+        if missing_channels:
+            attrs["missing_glonass_channels"] = " ".join(sorted(missing_channels))
+        variables: dict[str, Any] = {}
+        for name, values in sorted(arrays.items()):
+            metadata = {"systems": "".join(sorted(systems[name]))}
+            if name.startswith("S"):
+                metadata["units"] = "dB-Hz"
+            variables[name] = (("time", "sv"), values, metadata)
+        labels = ((times + _GPS_MS) * 1_000_000).view("datetime64[ns]")
+        return xr.Dataset(
+            variables, coords={"time": labels, "sv": np.asarray(svs, dtype="U3")}, attrs=attrs
+        )
+
+
+def load_rtcm3(
+    source: str | Path | _Source,
+    *,
+    reference_time: TimeBound,
+    station_id: int | None = None,
+    use: SystemSelection = None,
+    meas: MeasSelection = None,
+    tlim: TimeLimit = None,
+    useindicators: bool = True,
+    glonass_channels: Mapping[str, int] | None = None,
+    beidou_time: _BeiDouTime = "BDT",
+    marker_name: str | None = None,
+    strict: bool = False,
+) -> xr.Dataset:
+    """Convert a finite RTCM3 recording of full-range MSM4 to MSM7 to observations.
+
+    Parameters
+    ----------
+    source:
+        Plain or gzip path, raw bytes, open binary stream or iterable of
+        chunks. For an ongoing connection feed a finite segment. Streams
+        belong to the caller and remain open.
+    reference_time:
+        A GPS calendar label within half a week of the first observation.
+        Later messages use the previous resolved time as their week anchor.
+    station_id:
+        Optional numeric reference station. A recording containing more
+        than one selected station requires an explicit choice.
+    use, meas, tlim:
+        Constellation letters, observation prefixes and inclusive GPS time
+        bounds as in :func:`rinexpy.load`.
+    useindicators:
+        Mark half-cycle ambiguity and evidence of lost phase lock.
+    glonass_channels:
+        Satellite-to-channel map (e.g. ``{"R06": -4}``) when neither
+        satellite extensions nor message 1020 supply the FDMA frequencies.
+        Unknown channels still allow code and strength measurements.
+    beidou_time:
+        See :func:`msm_time`. Defaults to BeiDou system time.
+    marker_name:
+        Optional name for the station header.
+    strict:
+        Reject checksum failures, unsupported or incomplete observations,
+        unresolved time tags and missing required GLONASS channels. Normally
+        skip and count them. Duplicate satellite signals, changing station
+        positions and inconsistent channel assignments always raise.
+
+    Returns
+    -------
+    xarray.Dataset
+        GPS calendar time and satellite-indexed RINEX 3.05 measurements.
+        MSM1 through MSM3 carry only fractional ranges and are skipped.
+        Station position is the antenna reference point in metres, when
+        available. Use :func:`rinexpy.to_rinex_obs` to write the result.
+    """
+    if station_id is not None and (
+        isinstance(station_id, bool)
+        or not isinstance(station_id, int)
+        or not 0 <= station_id <= 4095
+    ):
+        raise ValueError("station_id must be an integer in [0, 4095]")
+    if beidou_time not in {"BDT", "GPS"}:
+        raise ValueError("beidou_time must be 'BDT' or 'GPS'")
+    channels = dict(glonass_channels or {})
+    for name, number in channels.items():
+        if len(name) != 3 or name[0] != "R" or not name[1:].isdigit() or name == "R00":
+            raise ValueError("GLONASS channel keys must be satellite labels such as R06")
+        _check_channel(number)
+    anchor = _anchor(reference_time)
+    systems = {use} if isinstance(use, str) else set(use) if use is not None else set(_MSM_SIGNALS)
+    prefixes = (meas,) if isinstance(meas, str) else tuple(meas or ())
+    bounds = observation_bounds(normalize_tlim(tlim), resolution_ps=1_000_000_000)
+    selected = {i for i, s in _MSM_SYSTEM_LETTER.items() if s in systems}
+    selected.update((1005, 1006))
+    if "R" in systems:
+        selected.add(1020)
+    decoder = RTCM3Decoder(message_types=selected)
+    recording = _Recording(station_id, strict, channels)
+    with ExitStack() as stack:
+        stream: _Source
+        if isinstance(source, (str, Path)):
+            raw = stack.enter_context(Path(source).expanduser().open("rb"))
+            stream = (
+                stack.enter_context(_gzip_stream(raw)) if raw.peek(2)[:2] == b"\x1f\x8b" else raw
+            )
+        else:
+            stream = source
+        for message in _iter_stream(decoder, stream):
+            msg_id = message["msg_id"]
+            if msg_id == 1020:
+                recording.channel(message["sv"], message["freq_channel"])
+                continue
+            if message.get("payload_truncated"):
+                if strict:
+                    raise ValueError(f"truncated RTCM message {msg_id}")
+                recording.skipped_frames += 1
+                continue
+            if station_id is not None and message["station_id"] != station_id:
+                continue
+            if msg_id in (1005, 1006):
+                recording.positions[message["station_id"]].add(message["position"])
+                continue
+            if msg_id % 10 < 4:
+                if strict:
+                    raise ValueError(
+                        f"RTCM message {msg_id} has only fractional millisecond ranges"
+                    )
+                recording.skipped_frames += 1
+                continue
+            system = _MSM_SYSTEM_LETTER[msg_id]
+            try:
+                stamp = _epoch_ms(system, message["tow_ms"], anchor, beidou_time)
+                _stamp(stamp)
+            except ValueError:
+                if strict:
+                    raise
+                recording.skipped_frames += 1
+                continue
+            anchor = stamp
+            if bounds is not None and not bounds[0] <= stamp + _GPS_MS <= bounds[1]:
+                continue
+            recording.add(message, system, stamp, prefixes)
+    if strict and (decoder.checksum_errors or decoder.truncated_frames):
+        raise ValueError("RTCM checksum failure or incomplete frame")
+    data = recording.dataset(prefixes, useindicators, marker_name)
+    data.attrs.update(
+        checksum_errors=decoder.checksum_errors, truncated_frames=decoder.truncated_frames
+    )
+    return data
