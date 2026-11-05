@@ -11,6 +11,7 @@ import numpy as np
 import xarray as xr
 
 from . import _jit, _native
+from ._obs_decimal import numbers as _numbers
 from .glonass import _BIAS_ATTR, _format_slot_freq
 
 # RINEX 2 and 3/4 share exactly the same on-disk cell layout. An OBS2
@@ -173,24 +174,6 @@ def attach_epoch_coords(
     epoch_flags = np.asarray(flags, dtype=np.int8)
     if epoch_flags.any():
         data.coords["epoch_flag"] = ("time", epoch_flags)
-
-
-def _numbers(cells: np.ndarray) -> np.ndarray:
-    """Parse measurement fields without treating blank cells as zero."""
-    values = cells["value"].copy()
-    values[values == b" " * 14] = b"nan"
-    try:
-        return values.astype(np.float64)
-    except ValueError:
-        # A damaged field must not invalidate all other satellites in the
-        # batch, or shift subsequent measurements to a different column.
-        out = np.full(values.shape, np.nan)
-        for i, value in enumerate(values.flat):
-            try:
-                out.flat[i] = float(value)
-            except ValueError:
-                pass
-        return out
 
 
 class ObservationRows:
