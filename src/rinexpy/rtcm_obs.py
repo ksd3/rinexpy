@@ -92,3 +92,47 @@ def msm_time(
     if not isinstance(tag, (int, np.integer)) or isinstance(tag, bool):
         raise ValueError("expected an integer RTCM time tag")
     return _stamp(_epoch_ms(system, int(tag), _anchor(reference_time), beidou_time))
+
+
+def _lock_min(index: int) -> int:
+    """Minimum DF407 lock time in ms. Each new block doubles the resolution."""
+    if index < 64:
+        return index
+    block, offset = divmod(index, 32)
+    return (32 + offset) << (block - 1)
+
+
+# RTCM 10403.3 §3.5.16. The last lock interval has no upper bound.
+_SHORT_LOCK = (0,) + tuple(1 << (i + 4) for i in range(1, 16)) + (float("inf"),)
+_LONG_LOCK = tuple(_lock_min(i) for i in range(705)) + (float("inf"),)
+
+
+def msm_lock_bounds(msg_id: int, lock_time: int) -> tuple[float, float]:
+    """Convert a phase lock indicator into a range of possible durations.
+
+    Parameters
+    ----------
+    msg_id:
+        RTCM3 message ID for MSM2 through MSM7.
+    lock_time:
+        Encoded ``lock_time`` of one observation. MSM2 through MSM5 have four-bit
+        indicators, MSM6 and MSM7 use ten bits with a different scale.
+
+    Returns
+    -------
+    tuple of float
+        Inclusive minimum and exclusive maximum duration in seconds. A
+        saturated counter has an infinite upper bound. For example,
+        ``msm_lock_bounds(1074, 1)`` returns ``(0.032, 0.064)``.
+    """
+    if msg_id not in _MSM_SYSTEM_LETTER or msg_id % 10 == 1:
+        raise ValueError("expected an MSM2 through MSM7 message ID")
+    table = _LONG_LOCK if msg_id % 10 >= 6 else _SHORT_LOCK
+    if (
+        isinstance(lock_time, bool)
+        or not isinstance(lock_time, (int, np.integer))
+        or not 0 <= lock_time < len(table) - 1
+    ):
+        raise ValueError("invalid or reserved lock time indicator")
+    index = int(lock_time)
+    return table[index] / 1000.0, table[index + 1] / 1000.0

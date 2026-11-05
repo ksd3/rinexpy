@@ -42,3 +42,25 @@ def test_anchor_validation():
             rp.msm_time(message, reference)
     with pytest.raises(ValueError, match="beidou_time"):
         rp.msm_time(message, "2020-01-01", beidou_time="UTC")
+
+
+@pytest.mark.parametrize(
+    "code, value, bounds",
+    [
+        (1074, 0, (0.0, 0.032)),
+        (1085, 1, (0.032, 0.064)),
+        (1093, 15, (524.288, np.inf)),
+        (1107, 63, (0.063, 0.064)),
+        (1117, 64, (0.064, 0.066)),
+        (1126, 96, (0.128, 0.132)),
+        (1137, 704, (67108.864, np.inf)),
+    ],
+)
+def test_encoded_lock_time_is_an_interval(code, value, bounds):
+    assert rp.msm_lock_bounds(code, value) == bounds
+
+
+@pytest.mark.parametrize("code, value", [(1071, 1), (1087, -1), (1086, 705), (1074, 16), (1005, 0)])
+def test_invalid_lock_times(code, value):
+    with pytest.raises(ValueError):
+        rp.msm_lock_bounds(code, value)
