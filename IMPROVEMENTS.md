@@ -289,6 +289,7 @@
 109. **Build lazy indexes without decoding measurements.** The native RINEX 3/4 scanner can discover satellites with an empty measurement selection. CEBR indexing fell from 36.13 to 24.02 ms for full data and 17.20 to 10.22 ms for GPS C1C/L1C. CEDA gzip fell from 25.02 to 23.28 ms. Reproduce with `benchmarks/bench_observations.py --lazy-index`.
 110. **Parse runs of standard CLK epochs together.** Typical daily products repeat a fixed calendar layout tens of thousands of times. Checked calendar conversion with a scalar fallback cut a combined CODE 5-second day from 300 to 266 ms with native parsing and 477 to 445 ms in Python. Nine products agreed in 108 before/after checks including the separate station and satellite readers.
 111. **Speed up and validate the GPS Klobuchar correction.** Scalar trigonometry and Horner evaluation reduced 12,000 links from 29.58 to 10.50 ms with a maximum difference of 1.42 × 10⁻¹⁴ m from RTKLIB EX. The [GPS model](https://archive.gps.gov/technical/icwg/IS-GPS-200N.pdf#page=147) needs valid angles, time and coefficients. Missing or invalid geometry now yields NaN, so it cannot introduce an apparently valid nighttime delay.
+112. **Reuse clock jump detection to identify stations.** The same runs of compact identifiers recover labels and station metadata without another sort. All 107,959 receiver records in a CODE 5-second day now take 118 ms to read with native parsing, down from 143 ms. In Python they fell from 172 to 147 ms. Case, record type and source order remain intact.
 
 ## Correctness and interoperability
 

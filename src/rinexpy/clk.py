@@ -687,29 +687,63 @@ def load_clk(
     return ds
 
 
+def _receiver_labels(
+    batches: list[_ClockBatch], times: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[str]]:
+    """Mark repeated (station, type, time) groups without reordering the records."""
+    n = times.size
+    duplicate = np.zeros(n, bool)
+    if not n:
+        return np.empty(0, str), np.empty(0, "U2"), duplicate, []
+
+    # Fixed-width blocks already have compact ASCII labels. Sort these
+    # directly, decoding each station ID once even in a full day of data.
+    names = np.concatenate([batch.names for batch in batches])
+    raw_types = np.concatenate([batch.types for batch in batches if batch.types is not None])
+    single_type = np.all(raw_types == raw_types[0])
+    if single_type:
+        order = np.lexsort((times, names))
+        kinds = np.full(n, raw_types[0], "U2")
+    else:
+        order = np.lexsort((times, raw_types, names))
+        kinds = raw_types.astype("U2", copy=False)
+
+    labels = names[order]
+    first = np.empty(n, bool)
+    first[0] = True
+    first[1:] = labels[1:] != labels[:-1]
+
+    # The same AR row can appear before and after a clock jump. Mark
+    # both sides of every repeat, including non-adjacent groups of three.
+    left, right = order[:-1], order[1:]
+    repeated = ~first[1:] & (times[left] == times[right])
+    if not single_type:
+        repeated &= raw_types[left] == raw_types[right]
+    duplicate[left[repeated]] = True
+    duplicate[right[repeated]] = True
+
+    # Reuse the station runs for the sorted metadata and the inverse
+    # mapping into source order. A second unique/sort pass is unnecessary.
+    sites = labels[first].astype(str, copy=False)
+    inverse = np.empty(n, np.intp)
+    inverse[order] = np.cumsum(first, dtype=np.intp) - 1
+    return sites[inverse], kinds, duplicate, sites.tolist()
+
+
 def _receiver_dataset(header: dict[str, Any], batches: list[_ClockBatch]) -> xr.Dataset:
     """Assemble sparse receiver data without losing file or jump order."""
-    names = np.concatenate([b.names for b in batches]).astype(str) if batches else np.empty(0, str)
-    times = np.empty(names.size, np.int64)
-    kinds = np.empty(names.size, "U2")
-    arrays = {key: np.full(names.size, np.nan) for key, _ in _CLOCK_FIELDS}
+    n = sum(batch.names.size for batch in batches)
+    times = np.empty(n, np.int64)
+    arrays = {key: np.full(n, np.nan) for key, _ in _CLOCK_FIELDS}
     start = 0
     for batch in batches:
         stop = start + batch.names.size
         times[start:stop] = np.repeat(batch.epochs, batch.counts)
-        kinds[start:stop] = batch.types
         for (key, _), column in zip(_CLOCK_FIELDS, batch.columns):
             arrays[key][start:stop] = column
         start = stop
 
-    # A second AR row can report a receiver clock jump. Match non-adjacent
-    # records too and mark the entire group, preserving both measurements.
-    order = np.lexsort((times, kinds, names))
-    a, b = order[:-1], order[1:]
-    repeated = (times[a] == times[b]) & (names[a] == names[b]) & (kinds[a] == kinds[b])
-    duplicate = np.zeros(names.size, bool)
-    duplicate[a[repeated]] = True
-    duplicate[b[repeated]] = True
+    names, kinds, duplicate, sites = _receiver_labels(batches, times)
     ds = xr.Dataset(
         {key: ("record", arrays[key], {"units": units}) for key, units in _CLOCK_FIELDS},
         coords={
@@ -720,7 +754,7 @@ def _receiver_dataset(header: dict[str, Any], batches: list[_ClockBatch]) -> xr.
         },
     )
     ds.attrs.update(header)
-    ds.attrs["stations"] = np.unique(names).tolist()
+    ds.attrs["stations"] = sites
     return ds
 
 

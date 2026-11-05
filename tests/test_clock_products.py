@@ -148,3 +148,45 @@ def test_combined_clock_compression_and_selection_errors(tmp_path):
         clk.load_clock_products(path, types="AS")
     with pytest.raises(ValueError, match="END OF HEADER"):
         clk.load_clock_products(StringIO(body))
+
+
+@pytest.mark.parametrize("all_analysis", [False, True])
+@pytest.mark.parametrize("chunk", [13, 1 << 19])
+def test_station_labels_and_repeats_match_independent_groups(monkeypatch, all_analysis, chunk):
+    from collections import Counter
+
+    monkeypatch.setattr(clk, "_CLOCK_CHUNK_SIZE", chunk)
+    rng = np.random.default_rng(54321)
+    labels = ["ABMF", "ABMF00GLP", "abmf", "ABM1", "XYZ1", "XYZ100USA"]
+    kinds = ["AR"] if all_analysis else ["AR", "CR", "DR"]
+    records = [
+        ("ABMF", "AR", 9),
+        ("ABMF00GLP", "AR", 9),
+        ("ABMF", "AR", 9),
+        ("abmf", "AR", 9),
+        ("ABMF", "AR", 9),
+    ]
+    records.extend(
+        (labels[int(site)], kinds[int(kind)], int(epoch))
+        for site, kind, epoch in zip(
+            rng.integers(len(labels), size=256),
+            rng.integers(len(kinds), size=256),
+            rng.integers(30, size=256),
+            strict=True,
+        )
+    )
+    lines = []
+    for i, (station, kind, second) in enumerate(records):
+        if i % 11 == 0:
+            lines.append(f"{kind} {station} 2024 04 09 00 00 {second}.000000 1 {i}\n")
+        else:
+            legacy = len(station) <= 4 and bool(i % 2)
+            lines.append(_row(station, second, i, kind=kind, legacy=legacy))
+    receiver = clk.load_receiver_clocks(_product("".join(lines)))
+    counts = Counter(records)
+    expected = [counts[row] > 1 for row in records]
+    np.testing.assert_array_equal(receiver.repeated_epoch, expected)
+    np.testing.assert_array_equal(receiver.station, [row[0] for row in records])
+    np.testing.assert_array_equal(receiver.clock_type, [row[1] for row in records])
+    np.testing.assert_array_equal(receiver.bias, np.arange(len(records)))
+    assert receiver.attrs["stations"] == sorted(labels)
