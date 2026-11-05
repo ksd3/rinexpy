@@ -125,3 +125,13 @@ def test_receiver_tracks_invalid_samples_and_empty_orbits():
 def test_invalid_visibility_mask(mask):
     with pytest.raises(ValueError, match="elevation_mask_deg"):
         dop(_sky(), _RX, elevation_mask_deg=mask)
+
+
+def test_elevation_mask_includes_boundary():
+    sv = _sky([10, 51, 95, 138, 191, 290, 310, 342], [23, 35, 50, 12, 7, 60, 71, 7])
+    np.testing.assert_allclose(_values(sv, elevation_mask_deg=7), _values(sv), rtol=1e-14)
+    np.testing.assert_allclose(
+        _values(sv, elevation_mask_deg=7.000001),
+        _values(sv[[0, 1, 2, 3, 5, 6]]),
+        rtol=1e-14,
+    )

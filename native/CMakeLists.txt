@@ -47,6 +47,7 @@ nanobind_add_module(
     src/crc24q.cpp
     src/crinex_diff.cpp
     src/crinex_sv_decoder.cpp
+    src/dop.cpp
     src/format_obs_rows.cpp
     src/pack_obs3.cpp
     src/gpt2w_eval.cpp

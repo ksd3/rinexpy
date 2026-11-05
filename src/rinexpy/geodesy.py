@@ -301,8 +301,19 @@ _DOP_NAMES = ("GDOP", "PDOP", "HDOP", "VDOP", "TDOP")
 _DOP_BLOCK_LINKS = 32_768
 
 
-def _dop_svd(sv: np.ndarray, rx: np.ndarray, rotation: np.ndarray, min_up: float) -> np.ndarray:
+def _dop_block(sv: np.ndarray, rx: np.ndarray, rotation: np.ndarray, min_up: float) -> np.ndarray:
     """Obtain the diagonal of (G.T @ G)^-1 without forming normal equations."""
+    if _native.dop_qr is not None and sv.flags.aligned and rx.flags.aligned:
+        single = sv.ndim == 2
+        values = _native.dop_qr(
+            sv[None] if single else sv,
+            rx[None] if rx.ndim == 1 else rx,
+            rotation[None] if rotation.ndim == 2 else rotation,
+            min_up,
+        )
+        if values is not None:
+            return values[0] if single else values
+        # Marginal QR pivots require the full singular values below.
     if sv.shape[-2] < 4:
         return np.full((*sv.shape[:-2], 5), np.nan)
     with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
@@ -398,11 +409,13 @@ def dop(
         ):
             raise ValueError("elevation_mask_deg must be finite and between -90 and 90 degrees")
         if elevation_mask_deg > -90:
-            min_up = math.sin(math.radians(elevation_mask_deg))
+            # Keep the cutoff inclusive after ECEF normalization and
+            # rotation, each of which can introduce a few rounding bits.
+            min_up = math.sin(math.radians(elevation_mask_deg)) - 8 * math.ulp(1.0)
     fixed = rx.ndim == 1
     rotation = _dop_frame(rx) if fixed else None
     if sv.ndim == 2 and rotation is not None:
-        values = _dop_svd(sv, rx, rotation, min_up)
+        values = _dop_block(sv, rx, rotation, min_up)
         return dict(zip(_DOP_NAMES, values.tolist(), strict=True))
 
     shape = np.broadcast_shapes(sv.shape[:-2], rx.shape[:-1])
@@ -423,7 +436,7 @@ def dop(
             index = np.unravel_index(np.arange(start, stop), shape)
         receivers = rx if fixed else rx[index]
         frame = rotation if rotation is not None else _dop_frame(receivers)
-        result[start:stop] = _dop_svd(sv[index], receivers, frame, min_up)
+        result[start:stop] = _dop_block(sv[index], receivers, frame, min_up)
     return dict(zip(_DOP_NAMES, result.T.reshape(5, *shape), strict=True))
 
 

@@ -9,6 +9,7 @@
 #include "decode_clk.hpp"
 #include "decode_obs_batch.hpp"
 #include "decode_sp3.hpp"
+#include "dop.hpp"
 #include "format_obs_rows.hpp"
 #include "pack_obs3.hpp"
 #include "gpt2w_eval.hpp"
@@ -570,7 +571,43 @@ nb::tuple ppp_antenna_effects_py(
 
 using PppVector = nb::ndarray<const double, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
 using PppMatrix = nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu>;
+using GeometryBlock = nb::ndarray<const double, nb::ndim<3>, nb::c_contig, nb::device::cpu>;
 using PppFlags = nb::ndarray<const bool, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
+
+nb::object dop_qr_py(
+        GeometryBlock positions, PppMatrix receivers, GeometryBlock rotations, double min_up) {
+    const auto epochs = positions.shape(0), satellites = positions.shape(1);
+    const auto stations = receivers.shape(0);
+    constexpr auto limit = std::numeric_limits<std::ptrdiff_t>::max() / sizeof(double);
+    if (positions.shape(2) != 3 || receivers.shape(1) != 3 ||
+        (stations != 1 && stations != epochs) || rotations.shape(0) != stations ||
+        rotations.shape(1) != 3 || rotations.shape(2) != 3 ||
+        epochs > limit / 9 || satellites > limit / 4 ||
+        (epochs && satellites > limit / 3 / epochs)) {
+        throw std::invalid_argument("expected DOP position and receiver-frame blocks");
+    }
+    if (std::isnan(min_up) || min_up > 1.0)
+        throw std::invalid_argument("invalid DOP elevation threshold");
+    for (const auto* data : {positions.data(), receivers.data(), rotations.data()}) {
+        if (reinterpret_cast<std::uintptr_t>(data) % alignof(double))
+            throw std::invalid_argument("DOP arrays require aligned doubles");
+    }
+    std::vector<double> values(5 * epochs);
+    const auto compute = [&] {
+        return rinexpy_native::dop_qr(
+            positions.data(), receivers.data(), rotations.data(), epochs, satellites,
+            stations == 1, min_up, values.data());
+    };
+    bool success;
+    if (epochs * satellites >= 1024) {
+        nb::gil_scoped_release release;
+        success = compute();
+    } else {
+        success = compute();
+    }
+    if (!success) return nb::none();
+    return nb::cast(make_owned_2d(values, epochs, 5));
+}
 
 auto receiver_geometry_py(
         PppVector receiver, PppMatrix positions, PppMatrix rotation, PppVector offset) {
@@ -1323,6 +1360,11 @@ NB_MODULE(_ext, m) {
         nb::arg("azimuth"), nb::arg("elevation"), nb::arg("zen_axis"),
         nb::arg("az_axis"), nb::arg("grid"), nb::arg("noazi"),
         "Interpolate a receiver ANTEX pattern for angular queries in degrees, returning metres.");
+
+    m.def(
+        "dop_qr", &dop_qr_py,
+        nb::arg("positions"), nb::arg("receivers"), nb::arg("rotations"), nb::arg("min_up"),
+        "Compute local dilution of precision, or request an SVD for ill-conditioned blocks.");
 
     m.def(
         "receiver_geometry", &receiver_geometry_py,
