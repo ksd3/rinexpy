@@ -9,9 +9,11 @@ the source checkout use an isolated environment for the optional reader.
 
 Add --with path/to/rinexpy_native.whl or --with isal==1.9.1 before python
 to measure optional accelerators. Geoscience Australia's read_clk returns
-a single DataFrame of both satellite and station records. The rinexpy time
-therefore includes both public readers, including their separate I/O and
-the satellite uncertainty columns. Results have different in-memory shapes.
+a single DataFrame of both satellite and station records. By default time
+load_clock_products, which also returns both, including uncertainties. Use
+--separate to time load_clk and load_receiver_clocks with their separate I/O.
+Both modes must match exactly before timing. The two libraries use different
+in-memory shapes.
 
 Use products with whole-second epochs and up to two fields per record.
 Station samples must remain in source order. Satellite samples are matched
@@ -34,6 +36,7 @@ import pandas as pd
 import xarray as xr
 
 from rinexpy import _native, load_clk, load_receiver_clocks
+from rinexpy.clk import load_clock_products
 
 
 def _read_pair(path: Path) -> tuple[xr.Dataset, xr.Dataset]:
@@ -99,12 +102,16 @@ def check_clocks(frame: pd.DataFrame, satellites: xr.Dataset, sites: xr.Dataset)
     return largest
 
 
-def _compare(path: Path, repeat: int) -> None:
+def _compare(path: Path, repeat: int, separate: bool) -> None:
     from gnssanalysis.gn_io.clk import read_clk
 
     print(path.name)
     reference = read_clk(path)
-    satellites, sites = _read_pair(path)
+    satellites, sites = load_clock_products(path)
+    sat_ref, site_ref = _read_pair(path)
+    xr.testing.assert_identical(satellites, sat_ref)
+    xr.testing.assert_identical(sites, site_ref)
+    del sat_ref, site_ref
     delta = check_clocks(reference, satellites, sites)
     print(
         f"  checked {satellites.bias.count().item():,} satellite and {sites.bias.size:,}"
@@ -115,7 +122,7 @@ def _compare(path: Path, repeat: int) -> None:
 
     # Warm-up and validation above are untimed. Alternate read order and
     # release the previous result outside each timing interval.
-    readers = (read_clk, _read_pair)
+    readers = (read_clk, _read_pair if separate else load_clock_products)
     samples: tuple[list[float], list[float]] = ([], [])
     for trial in range(repeat):
         for i in (1, 0) if trial % 2 else (0, 1):
@@ -132,6 +139,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("inputs", nargs="+", type=Path)
     parser.add_argument("--repeat", type=int, default=5)
+    parser.add_argument(
+        "--separate", action="store_true", help="time two standalone readers instead of one pass"
+    )
     args = parser.parse_args()
     if args.repeat < 1:
         parser.error("--repeat must be positive")
@@ -151,10 +161,11 @@ def main() -> None:
         f"rinexpy native CLK fields {_native.decode_clk_fields is not None},"
         f" native rows {_native.scan_clk_rows is not None}, medians of {args.repeat} reads"
     )
+    print("rinexpy mode", "two separate reads" if args.separate else "single combined read")
     skipped = 0
     for path in args.inputs:
         try:
-            _compare(path, args.repeat)
+            _compare(path, args.repeat, args.separate)
         except (AssertionError, ValueError, OSError, KeyError, IndexError) as exc:
             print(f"  skipped {path.name} ({type(exc).__name__}) {str(exc)[:250]}")
             skipped += 1

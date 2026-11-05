@@ -175,71 +175,85 @@ def _portable_clock_numbers(fields: np.ndarray) -> np.ndarray:
         return np.frombuffer(raw_fields, fields.dtype).astype(float)
 
 
-def _fixed_clocks(
-    text: str,
-    query: _ClockQuery,
-    stations: set[bytes],
-) -> _ClockBatch | None:
-    """Decode equal-width AS/AR/CR/DR blocks from 2.00 to 3.04 (Table A16)."""
-    # The epoch shifts by five columns with the longer station identifier.
-    # Check the actual layout, since some centres use legacy data columns
-    # with a newer header. Any irregular block uses the tolerant parser.
-    start = 13 if text[13:17].isdigit() else 8
-    width = text.find("\n") + 1
-    if width < start + 52 or len(text) % width:
-        raise ValueError("variable CLK line lengths")
-    raw = text.encode("ascii")
-    n = len(raw) // width
+class _ClockRows:
+    """Shared layout and record classification for one equal-width block."""
 
-    def field(pos: int, size: int = 1) -> np.ndarray:
-        return np.ndarray(n, f"S{size}", buffer=raw, offset=pos, strides=(width,))
+    __slots__ = ("n", "raw", "satellite", "start", "width")
 
-    validated = None
-    if _native.scan_clk_rows is not None:
-        try:
-            validated = _native.scan_clk_rows(np.frombuffer(raw, "u1").reshape(n, width), start)
-        except ValueError:
-            # A station query may legitimately ignore an irregular AS
-            # record. Keep the same selective validation on older wheels.
-            pass
-    if validated is None and (
-        not np.all(field(width - 1) == b"\n")
-        or np.count_nonzero(np.frombuffer(raw, "u1") == 10) != n
-    ):
-        raise ValueError("misaligned CLK rows")
-    count = field(start + 26, 6)
-    check_rows: slice | np.ndarray = slice(None)
-    names: list[bytes] = []
-    if query.receiver_types is None:
-        if validated is None:
-            kinds = field(0, 3)
-            sat = kinds == b"AS "
-            if not np.all(sat | (kinds == b"AR ") | (kinds == b"CR ") | (kinds == b"DR ")):
-                raise ValueError("unsupported fixed CLK record")
-            if (
-                not np.all(field(start - 1) == b" ")
-                or not np.all(field(6, start - 6)[sat] == b" " * (start - 6))
-                or not np.all(~sat | ((field(3) > b" ") & (field(4) > b" ") & (field(5) > b" ")))
-            ):
-                raise ValueError("nonstandard CLK satellite columns")
-        else:
-            sat = validated
-        # The satellite product describes AR and CR labels across the
-        # entire file, even under time and constellation filters.
-        if not query.time_only and not sat.all():
-            sites = np.flatnonzero(~sat)
-            names = field(3, start - 3)[sites[field(0)[sites] != b"D"]].tolist()
-        if query.systems is not None:
-            sat &= np.isin(field(3), [s.encode() for s in query.systems])
-        selected = np.flatnonzero(sat)
-    else:
+    def __init__(self, text: str):
+        # The epoch shifts by five columns with the longer station ID.
+        # Some centres still use legacy data columns with newer headers.
+        self.start = 13 if text[13:17].isdigit() else 8
+        self.width = text.find("\n") + 1
+        if self.width < self.start + 52 or len(text) % self.width:
+            raise ValueError("variable CLK line lengths")
+        self.raw = text.encode("ascii")
+        self.n = len(self.raw) // self.width
+        self.satellite: np.ndarray | None = None
+        if _native.scan_clk_rows is not None:
+            try:
+                rows = np.frombuffer(self.raw, "u1").reshape(self.n, self.width)
+                self.satellite = _native.scan_clk_rows(rows, self.start)
+                return
+            except ValueError:
+                # Station queries may legitimately ignore an irregular AS.
+                pass
+        if not np.all(self.field(self.width - 1) == b"\n") or (
+            np.count_nonzero(np.frombuffer(self.raw, "u1") == 10) != self.n
+        ):
+            raise ValueError("misaligned CLK rows")
+
+    def field(self, pos: int, size: int = 1) -> np.ndarray:
+        return np.ndarray(self.n, f"S{size}", buffer=self.raw, offset=pos, strides=(self.width,))
+
+    def _check_primary(self, selected: np.ndarray | slice) -> None:
+        count = self.field(self.start + 26, 6)[selected]
+        if not np.all((count == b"  1   ") | (count == b"  2   ")):
+            raise ValueError("shifted CLK fields or continuation record")
+        if np.any(self.field(self.start + 51)[selected] > b" "):
+            raise ValueError("shifted CLK bias")
+
+    def _satellite_mask(self) -> np.ndarray:
+        if self.satellite is not None:
+            return self.satellite
+        field, start = self.field, self.start
+        kinds = field(0, 3)
+        sat = kinds == b"AS "
+        if not np.all(sat | (kinds == b"AR ") | (kinds == b"CR ") | (kinds == b"DR ")):
+            raise ValueError("unsupported fixed CLK record")
+        if (
+            not np.all(field(start - 1) == b" ")
+            or not np.all(field(3) > b" ")
+            or not np.all(field(6, start - 6)[sat] == b" " * (start - 6))
+            or not np.all(~sat | ((field(4) > b" ") & (field(5) > b" ")))
+        ):
+            raise ValueError("nonstandard CLK name columns")
+        self._check_primary(slice(None))
+        self.satellite = sat
+        return sat
+
+    def select(self, query: _ClockQuery, stations: set[bytes]) -> np.ndarray:
+        field, start = self.field, self.start
+        if query.receiver_types is None:
+            sat = self._satellite_mask()
+            # Retain every AR and CR label even under time or system filters.
+            # Trim each distinct padded form once at the end of the file.
+            if not query.time_only and not sat.all():
+                sites = np.flatnonzero(~sat)
+                stations.update(field(3, start - 3)[sites[field(0)[sites] != b"D"]].tolist())
+            if query.systems is not None:
+                # Never change the shared classification used by station queries.
+                sat = sat & np.isin(field(3), [s.encode() for s in query.systems])
+            return np.flatnonzero(sat)
+
         # High-rate AS records can outnumber station measurements by
         # thousands to one. Compare only possible AR, CR and DR rows.
         if not query.receiver_types:
-            return None
+            return np.empty(0, dtype=np.intp)
+        validated = self.satellite
         selected = np.flatnonzero(field(1) == b"R" if validated is None else ~validated)
         if not selected.size:
-            return None
+            return selected
         if validated is None or len(query.receiver_types) != 3:
             kinds = field(0, 2)[selected]
             selected = selected[np.isin(kinds, [s.encode() for s in query.receiver_types])]
@@ -257,21 +271,21 @@ def _fixed_clocks(
                 if 0 < len(s) <= width_name and s.strip() == s
             ]
             if not choices:
-                return None
+                return np.empty(0, dtype=np.intp)
             selected = selected[np.isin(field(3, width_name)[selected], choices)]
-        check_rows = selected
-    # On station queries validate only the remaining primary rows.
-    # A selected continuation or a shifted field takes the tolerant path.
-    if validated is None:
-        counts_field = count[check_rows]
-        if not np.all((counts_field == b"  1   ") | (counts_field == b"  2   ")):
-            raise ValueError("shifted CLK fields or continuation record")
-        if np.any(field(start + 51)[check_rows] > b" "):
-            raise ValueError("shifted CLK bias")
-    if names:
-        # Deduplicate raw identifiers here. Decode and trim each distinct
-        # form only once, after reading the entire product.
-        stations.update(names)
+        if validated is None:
+            self._check_primary(selected)
+        return selected
+
+
+def _fixed_clocks(
+    rows: _ClockRows,
+    query: _ClockQuery,
+    stations: set[bytes],
+) -> _ClockBatch | None:
+    """Decode equal-width AS/AR/CR/DR blocks from 2.00 to 3.04 (Table A16)."""
+    field, start, width = rows.field, rows.start, rows.width
+    selected = rows.select(query, stations)
     if not selected.size:
         return None
     bounds = query.bounds
@@ -305,22 +319,22 @@ def _fixed_clocks(
         raise ValueError("nonfinite CLK bias")
     columns: tuple[np.ndarray, ...] = (bias,)
     if query.auxiliary:
-        present = count[selected] == b"  2   "
+        present = field(start + 26, 6)[selected] == b"  2   "
         if present.any():
             # Clock 3.00 and 3.02 have one space after the bias.
             # Some legacy-width products use the 3.04 two-space gap.
             # Look at the actual end of the sigma before choosing either.
-            rows = selected[present]
+            sigma_rows = selected[present]
             if width < start + 72:
                 raise ValueError("short CLK sigma")
-            if start == 8 and np.all(field(start + 71)[rows] <= b" "):
+            if start == 8 and np.all(field(start + 71)[sigma_rows] <= b" "):
                 offset = start + 52
-            elif width >= start + 73 and np.all(field(start + 52)[rows] <= b" "):
+            elif width >= start + 73 and np.all(field(start + 52)[sigma_rows] <= b" "):
                 offset = start + 53
             else:
                 raise ValueError("shifted CLK sigma")
             sigma = np.full_like(bias, np.nan)
-            sigma[present] = _clock_numbers(field(offset, 19)[rows])
+            sigma[present] = _clock_numbers(field(offset, 19)[sigma_rows])
             sigma[~np.isfinite(sigma)] = np.nan
             columns = (bias, sigma)
     if query.receiver_types is not None:
@@ -531,15 +545,24 @@ def _clock_grid(batches: list[_ClockBatch], auxiliary: bool) -> xr.Dataset:
 
 
 def _clock_batches(
-    stream: IO[str], query: _ClockQuery, stations: set[bytes]
-) -> Iterator[_ClockBatch]:
-    for text in _clock_chunks(stream, query.auxiliary):
+    stream: IO[str], queries: tuple[_ClockQuery, ...], stations: set[bytes]
+) -> Iterator[tuple[int, _ClockBatch]]:
+    """Share the stream, binary layout and AS mask across requested products."""
+    for text in _clock_chunks(stream, any(q.auxiliary for q in queries)):
         try:
-            batch = _fixed_clocks(text, query, stations)
+            rows = _ClockRows(text)
         except (OverflowError, ValueError):
-            batch = _loose_clocks(text, query, stations)
-        if batch is not None:
-            yield batch
+            rows = None
+        for i, query in enumerate(queries):
+            if rows is None:
+                batch = _loose_clocks(text, query, stations)
+            else:
+                try:
+                    batch = _fixed_clocks(rows, query, stations)
+                except (OverflowError, ValueError):
+                    batch = _loose_clocks(text, query, stations)
+            if batch is not None:
+                yield i, batch
 
 
 def clktime(fn: FileLike, *, use: SystemSelection = None, tlim: TimeLimit = None) -> np.ndarray:
@@ -555,18 +578,22 @@ def clktime(fn: FileLike, *, use: SystemSelection = None, tlim: TimeLimit = None
     query = _ClockQuery(bounds, auxiliary=False, systems=systems, time_only=True)
     with opener(fn) as f:
         _clock_header(f)
-        times = [batch.epochs for batch in _clock_batches(f, query, set())]
+        times = [batch.epochs for _, batch in _clock_batches(f, (query,), set())]
     if not times:
         return np.empty(0, "datetime64[ns]")
     return np.unique(np.concatenate(times)).view("datetime64[ns]")
 
 
-def _collect_clocks(fn: FileLike, query: _ClockQuery) -> tuple[dict[str, Any], list[_ClockBatch]]:
+def _collect_clocks(
+    fn: FileLike, *queries: _ClockQuery
+) -> tuple[dict[str, Any], list[list[_ClockBatch]]]:
     stations: set[bytes] = set()
+    batches: list[list[_ClockBatch]] = [[] for _ in queries]
     with opener(fn) as f:
-        header = _clock_header(f, references=query.receiver_types is not None)
-        batches = list(_clock_batches(f, query, stations))
-    if query.receiver_types is None:
+        header = _clock_header(f, references=any(q.receiver_types is not None for q in queries))
+        for i, batch in _clock_batches(f, queries, stations):
+            batches[i].append(batch)
+    if any(q.receiver_types is None for q in queries):
         # Legacy and 3.04 rows can contain different padding for one ID.
         header["stations"] = sorted({name.decode().split()[0] for name in stations if name.strip()})
     if isinstance(fn, (str, Path)):
@@ -617,13 +644,13 @@ def load_clk(
     """
     bounds = observation_bounds(normalize_tlim(tlim), resolution_ps=1000)
     systems = set(use) if use else None
-    header, batches = _collect_clocks(fn, _ClockQuery(bounds, include_auxiliary, systems))
+    header, (batches,) = _collect_clocks(fn, _ClockQuery(bounds, include_auxiliary, systems))
     ds = _clock_grid(batches, include_auxiliary)
     ds.attrs.update(header)
     return ds
 
 
-def _receiver_dataset(batches: list[_ClockBatch]) -> xr.Dataset:
+def _receiver_dataset(header: dict[str, Any], batches: list[_ClockBatch]) -> xr.Dataset:
     """Assemble sparse receiver data without losing file or jump order."""
     names = np.concatenate([b.names for b in batches]).astype(str) if batches else np.empty(0, str)
     times = np.empty(names.size, np.int64)
@@ -646,7 +673,7 @@ def _receiver_dataset(batches: list[_ClockBatch]) -> xr.Dataset:
     duplicate = np.zeros(names.size, bool)
     duplicate[a[repeated]] = True
     duplicate[b[repeated]] = True
-    return xr.Dataset(
+    ds = xr.Dataset(
         {key: ("record", arrays[key], {"units": units}) for key, units in _CLOCK_FIELDS},
         coords={
             "time": ("record", times.view("datetime64[ns]")),
@@ -655,10 +682,26 @@ def _receiver_dataset(batches: list[_ClockBatch]) -> xr.Dataset:
             "repeated_epoch": ("record", duplicate),
         },
     )
+    ds.attrs.update(header)
+    ds.attrs["stations"] = np.unique(names).tolist()
+    return ds
 
 
 def _clock_labels(selection: str | Iterable[str]) -> set[str]:
     return {selection} if isinstance(selection, str) else set(selection)
+
+
+def _receiver_query(
+    bounds: tuple[int, int] | None,
+    stations: str | Iterable[str] | None,
+    types: str | Iterable[str] | None,
+) -> _ClockQuery:
+    allowed = {"AR", "CR", "DR"}
+    chosen = allowed if types is None else _clock_labels(types)
+    if chosen - allowed:
+        raise ValueError("receiver clock types must be AR, CR or DR")
+    sites = None if stations is None else _clock_labels(stations)
+    return _ClockQuery(bounds, auxiliary=True, receiver_types=chosen, sites=sites)
 
 
 def load_receiver_clocks(
@@ -712,18 +755,74 @@ def load_receiver_clocks(
     Epochs remain in the file's time system. In particular, Clock 3.04
     defines GLO clock tags as UTC(SU) plus three hours.
     """
-    allowed = {"AR", "CR", "DR"}
-    chosen = allowed if types is None else _clock_labels(types)
-    if chosen - allowed:
-        raise ValueError("receiver clock types must be AR, CR or DR")
-    sites = None if stations is None else _clock_labels(stations)
     bounds = observation_bounds(normalize_tlim(tlim), resolution_ps=1000)
-    query = _ClockQuery(bounds, auxiliary=True, receiver_types=chosen, sites=sites)
-    header, batches = _collect_clocks(fn, query)
-    ds = _receiver_dataset(batches)
-    ds.attrs.update(header)
-    ds.attrs["stations"] = np.unique(ds.station.values).tolist()
-    return ds
+    header, (batches,) = _collect_clocks(fn, _receiver_query(bounds, stations, types))
+    return _receiver_dataset(header, batches)
+
+
+def load_clock_products(
+    fn: FileLike,
+    *,
+    use: SystemSelection = None,
+    stations: str | Iterable[str] | None = None,
+    types: str | Iterable[str] | None = None,
+    tlim: TimeLimit = None,
+    include_auxiliary: bool = True,
+) -> tuple[xr.Dataset, xr.Dataset]:
+    r"""Read satellite and receiver clocks together in a single pass.
+
+    Use this when both products are needed from a compressed file or a
+    non-seekable text stream. Return the same two datasets as :func:`load_clk`
+    and :func:`load_receiver_clocks` with the corresponding options.
+
+    Parameters
+    ----------
+    fn:
+        RINEX CLK path, compressed product or text stream.
+    use:
+        System letters for satellite AS records only.
+    stations:
+        Exact station ID or collection of IDs for receiver records only.
+    types:
+        One or more of AR, CR and DR. The default retains all three.
+    tlim:
+        Shared inclusive epoch bounds in the file's own time system.
+    include_auxiliary:
+        Include satellite uncertainties and derivatives by default.
+        False keeps only the satellite bias. Receiver products always
+        retain all six fields, including any reported uncertainties.
+
+    Returns
+    -------
+    satellites, receivers : xarray.Dataset
+        Satellite values indexed by time and SV, followed by sparse
+        receiver records in source order. A product without matching
+        records has empty dimensions. The satellite station list covers
+        all AR and CR IDs in the file even under receiver filters.
+
+    Examples
+    --------
+    Read GPS satellite clocks plus AR observations at one station.
+
+    >>> from io import StringIO
+    >>> stream = StringIO("END OF HEADER\n"
+    ...                   "AS G01 2024 04 09 00 00 00.000000 1 1.2e-4\n"
+    ...                   "AR ABMF 2024 04 09 00 00 00.000000 1 2.0e-8\n")
+    >>> sat, sites = load_clock_products(stream, use="G", stations="ABMF", types="AR")
+    >>> sat.bias.item(), sites.bias.item()
+    (0.00012, 2e-08)
+    """
+    bounds = observation_bounds(normalize_tlim(tlim), resolution_ps=1000)
+    sat_query = _ClockQuery(bounds, include_auxiliary, set(use) if use else None)
+    rx_query = _receiver_query(bounds, stations, types)
+    header, (sat_batches, rx_batches) = _collect_clocks(fn, sat_query, rx_query)
+    satellites = _clock_grid(sat_batches, include_auxiliary)
+    del sat_batches
+    receivers = _receiver_dataset(header, rx_batches)
+    # Only receiver products expose the complete clock reference history.
+    header.pop("reference_records", None)
+    satellites.attrs.update(header)
+    return satellites, receivers
 
 
 def stitch_clk(
@@ -966,6 +1065,7 @@ __all__ = [
     "interpolate_clk",
     "interpolate_clocks",
     "load_clk",
+    "load_clock_products",
     "load_receiver_clocks",
     "stitch_clk",
 ]

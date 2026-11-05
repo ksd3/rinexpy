@@ -59,6 +59,7 @@ from .clk import (
     interpolate_clk,
     interpolate_clocks,
     load_clk,
+    load_clock_products,
     load_receiver_clocks,
     stitch_clk,
 )
@@ -176,6 +177,7 @@ __all__ = [
     "load",
     "load_antex",
     "load_clk",
+    "load_clock_products",
     "load_eop",
     "load_gpt2w_grid",
     "load_ionex",
