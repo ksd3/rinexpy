@@ -298,60 +298,133 @@ def _receiver_geometry(
 
 
 _DOP_NAMES = ("GDOP", "PDOP", "HDOP", "VDOP", "TDOP")
+_DOP_BLOCK_LINKS = 32_768
 
 
-def _dop_svd(sv: np.ndarray, rx: np.ndarray, rotation: np.ndarray) -> np.ndarray:
+def _dop_svd(sv: np.ndarray, rx: np.ndarray, rotation: np.ndarray, min_up: float) -> np.ndarray:
     """Obtain the diagonal of (G.T @ G)^-1 without forming normal equations."""
+    if sv.shape[-2] < 4:
+        return np.full((*sv.shape[:-2], 5), np.nan)
     with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-        delta = sv - rx
-        length = np.hypot(np.hypot(delta[:, 0], delta[:, 1]), delta[:, 2])
-        enu = (delta / length[:, None]) @ rotation.T
-    valid = np.isfinite(enu).all(axis=1) & (sv != 0).any(axis=1)
-    count = int(np.count_nonzero(valid))
-    if count < 4:
-        return np.full(5, np.nan)
-    design = np.ones((count, 4))
-    design[:, :3] = enu[valid]
+        delta = sv - rx[..., None, :]
+        length = np.hypot(np.hypot(delta[..., 0], delta[..., 1]), delta[..., 2])
+        enu = (delta / length[..., None]) @ rotation.swapaxes(-1, -2)
+    valid = np.isfinite(enu).all(axis=-1) & (sv != 0).any(axis=-1) & (enu[..., 2] >= min_up)
+    # A zero design row contributes no information and permits an entire
+    # block to use a single batched SVD despite different visible sets.
+    design = np.ones((*sv.shape[:-1], 4))
+    design[..., :3] = enu
+    design[~valid] = 0
     _, singular, right = np.linalg.svd(design, full_matrices=False)
-    if singular[-1] <= singular[0] * np.finfo(float).eps * count:
-        return np.full(5, np.nan)
+    count = np.count_nonzero(valid, axis=-1)
+    independent = (count >= 4) & (
+        singular[..., -1] > singular[..., 0] * np.finfo(float).eps * count
+    )
     # For G = U S V.T, the variance of each parameter is the squared
     # norm of the corresponding row of V S^-1. Lengths are nonnegative
     # even for nearly coplanar geometry.
-    east, north, up, clock = np.square(right / singular[:, None]).sum(axis=0)
-    horizontal = east + north
+    scale = np.where(independent[..., None], singular, np.nan)
+    variance = np.square(right / scale[..., None]).sum(axis=-2)
+    up, clock = variance[..., 2], variance[..., 3]
+    horizontal = variance[..., 0] + variance[..., 1]
     position = horizontal + up
-    return np.sqrt([position + clock, position, horizontal, up, clock])
+    return np.sqrt(np.stack((position + clock, position, horizontal, up, clock), axis=-1))
 
 
-def dop(sv_ecef: np.ndarray, rx_ecef: tuple[float, float, float] | np.ndarray) -> dict[str, float]:
+def _dop_frame(rx: np.ndarray) -> np.ndarray:
+    """Local frame for one fixed receiver or a block of moving receivers."""
+    if rx.ndim == 1:
+        lat, lon, _ = ecef_to_lla(*rx)
+        return _enu_rotation(math.radians(lat), math.radians(lon))
+    latitudes, longitudes, _ = ecef_to_lla(rx[:, 0], rx[:, 1], rx[:, 2])
+    phi, lam = np.radians(latitudes), np.radians(longitudes)
+    sp, cp = np.sin(phi), np.cos(phi)
+    sl, cl = np.sin(lam), np.cos(lam)
+    return np.stack(
+        (-sl, cl, np.zeros_like(phi), -sp * cl, -sp * sl, cp, cp * cl, cp * sl, sp),
+        axis=-1,
+    ).reshape(-1, 3, 3)
+
+
+def dop(
+    sv_ecef: np.ndarray,
+    rx_ecef: tuple[float, float, float] | np.ndarray,
+    *,
+    elevation_mask_deg: float | None = None,
+) -> dict[str, float] | dict[str, np.ndarray]:
     """Compute unweighted dilution of precision for a common receiver clock.
 
     Parameters
     ----------
     sv_ecef:
-        Satellite ECEF positions in metres, shape ``(n_sv, 3)``. Omit
-        non-finite positions, SP3 zero triplets and zero-length links.
-        All other directions contribute, including below the horizon.
+        Satellite ECEF positions in metres, shape ``(..., n_sv, 3)``.
+        Non-finite positions, SP3 zero triplets and zero-length links are ignored.
     rx_ecef:
-        Receiver ECEF coordinates in metres, shape ``(3,)``.
+        Fixed receiver ECEF coordinates in metres, shape ``(3,)``, or
+        moving receiver positions, shape ``(..., 3)``. Leading dimensions
+        broadcast against the leading dimensions of the satellite array.
+    elevation_mask_deg:
+        Optional minimum elevation between -90 and 90 degrees. With
+        no mask all valid directions contribute, including below the horizon.
 
     Returns
     -------
     dict
         Dimensionless ``GDOP``, ``PDOP``, ``HDOP``, ``VDOP`` and ``TDOP``
         for geometry, position, horizontal, vertical and clock uncertainty.
-        All five values are NaN with fewer than four independent directions.
-        Separate constellation clock offsets are not estimated.
+        A single epoch returns floats. A track returns arrays with the
+        broadcast leading dimensions. All five values are NaN at epochs
+        with fewer than four independent directions. Separate constellation
+        clock offsets are not estimated.
+
+    Examples
+    --------
+    To study a day's sky coverage at one station, pass the SP3 positions
+    in metres with dimensions ``(time, sv, ECEF)`` and impose a horizon mask::
+
+        sky = dop(positions_m, station_xyz_m, elevation_mask_deg=7)
+        visible_hours = np.count_nonzero(np.isfinite(sky["PDOP"])) * interval_s / 3600
     """
     sv = np.asarray(sv_ecef, dtype=float)
     rx = np.asarray(rx_ecef, dtype=float)
-    if sv.ndim != 2 or sv.shape[1] != 3 or rx.shape != (3,):
-        raise ValueError("expected (n_sv, 3) satellite and (3,) receiver ECEF coordinates")
-    lat, lon, _ = ecef_to_lla(*rx)
-    rotation = _enu_rotation(math.radians(lat), math.radians(lon))
-    values = _dop_svd(sv, rx, rotation)
-    return dict(zip(_DOP_NAMES, values.tolist(), strict=True))
+    if sv.ndim < 2 or sv.shape[-1] != 3 or rx.shape[-1:] != (3,):
+        raise ValueError("expected (..., n_sv, 3) satellite and (..., 3) receiver ECEF coordinates")
+    min_up = -math.inf
+    if elevation_mask_deg is not None:
+        if (
+            isinstance(elevation_mask_deg, bool)
+            or not isinstance(elevation_mask_deg, _SCALARS)
+            or not -90 <= elevation_mask_deg <= 90
+        ):
+            raise ValueError("elevation_mask_deg must be finite and between -90 and 90 degrees")
+        if elevation_mask_deg > -90:
+            min_up = math.sin(math.radians(elevation_mask_deg))
+    fixed = rx.ndim == 1
+    rotation = _dop_frame(rx) if fixed else None
+    if sv.ndim == 2 and rotation is not None:
+        values = _dop_svd(sv, rx, rotation, min_up)
+        return dict(zip(_DOP_NAMES, values.tolist(), strict=True))
+
+    shape = np.broadcast_shapes(sv.shape[:-2], rx.shape[:-1])
+    sv = np.broadcast_to(sv, (*shape, *sv.shape[-2:]))
+    if not fixed:
+        rx = np.broadcast_to(rx, (*shape, 3))
+    size = math.prod(shape)
+    result = np.empty((size, 5))
+    block = max(1, _DOP_BLOCK_LINKS // max(1, sv.shape[-2]))
+    # Avoid flattening a broadcast or transposed grid, which could first
+    # materialize all stations and epochs. Gather only the current block.
+    for start in range(0, size, block):
+        stop = min(start + block, size)
+        index: tuple[slice, ...] | tuple[np.ndarray, ...]
+        if len(shape) == 1:
+            index = (slice(start, stop),)
+        else:
+            index = np.unravel_index(np.arange(start, stop), shape)
+        receivers = rx if fixed else rx[index]
+        frame = rotation if rotation is not None else _dop_frame(receivers)
+        result[start:stop] = _dop_svd(sv[index], receivers, frame, min_up)
+    return dict(zip(_DOP_NAMES, result.T.reshape(5, *shape), strict=True))
 
 
 def klobuchar(

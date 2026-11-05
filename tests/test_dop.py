@@ -67,3 +67,61 @@ def test_weak_but_observable_geometry_keeps_large_dop():
 def test_invalid_coordinate_shapes(sv, rx):
     with pytest.raises(ValueError, match="ECEF"):
         dop(sv, rx)
+
+
+@pytest.mark.parametrize(
+    ("minimum", "expected"),
+    [
+        (7, [2.5434069554625784, 2.2337600851999153, 1.2600400420739735, 1.8444465865409476]),
+        (25, [6.078274528666571, 4.872620614473343, 2.2295526046717153, 4.332612010738112]),
+    ],
+)
+def test_cutoff_against_rtklib(minimum, expected):
+    # RTKLIB explorer c89aadd88, dops(), for two visibility masks.
+    actual = _values(_sky(), elevation_mask_deg=minimum)
+    np.testing.assert_allclose(actual[:4], expected, atol=2e-13, rtol=0)
+    assert np.isnan(_values(_sky(), elevation_mask_deg=45)).all()
+
+
+def test_station_network_broadcast_and_tracking_gaps(monkeypatch):
+    from rinexpy import geodesy
+
+    other = lla_to_ecef(16.2, -5.3, 250)
+    stations = np.array([_RX, other])[:, None, :]
+    sv = np.repeat(_sky()[:, None, :], 7, axis=1).transpose(1, 0, 2)
+    sv[1, :2] = np.nan
+    sv[2, :3] = 0
+    sv[3] = _sky(np.arange(0, 360, 45), np.full(8, 20))
+    sv[4, 3:] = np.nan
+    sv.flags.writeable = stations.flags.writeable = False
+    monkeypatch.setattr(geodesy, "_DOP_BLOCK_LINKS", 24)
+    with np.errstate(all="raise"):
+        tracks = dop(sv, stations, elevation_mask_deg=5)
+    assert np.isnan(tracks["GDOP"][0, 3])
+    assert np.isnan(tracks["GDOP"][:, 4]).all()
+    for site, (rx,) in enumerate(stations):
+        expected = [_values(epoch, rx, elevation_mask_deg=5) for epoch in sv]
+        for j, name in enumerate(_NAMES):
+            assert tracks[name].shape == (2, 7)
+            np.testing.assert_allclose(tracks[name][site], np.array(expected)[:, j], rtol=2e-13)
+
+
+def test_receiver_tracks_invalid_samples_and_empty_orbits():
+    track = _RX + np.arange(21).reshape(7, 3)
+    track[4, 0] = np.inf
+    with np.errstate(all="raise"):
+        values = dop(_sky(), track)
+    expected = [_values(_sky(), receiver) for receiver in track]
+    np.testing.assert_allclose(np.array(list(values.values())).T, expected, rtol=2e-13)
+    assert all(np.isnan(a[4]) for a in values.values())
+    empty = dop(np.empty((0, 8, 3)), _RX)
+    assert all(a.shape == (0,) for a in empty.values())
+    assert np.isnan(dop(np.empty((7, 0, 3)), track)["HDOP"]).all()
+    with pytest.raises(ValueError):
+        dop(np.empty((3, 8, 3)), track)
+
+
+@pytest.mark.parametrize("mask", [np.nan, -np.inf, 91, -91, True, np.array([5, 7])])
+def test_invalid_visibility_mask(mask):
+    with pytest.raises(ValueError, match="elevation_mask_deg"):
+        dop(_sky(), _RX, elevation_mask_deg=mask)
