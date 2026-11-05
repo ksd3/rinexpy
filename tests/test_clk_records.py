@@ -499,3 +499,73 @@ def test_unlabelled_legacy_clock_streams_and_station_only_products():
     assert not clk.clktime(StringIO(body)).size
     assert load_clk(StringIO(body)).attrs["stations"] == ["ABMF"]
     assert clk.load_receiver_clocks(StringIO(body)).bias.item() == 3e-6
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_many_fixed_clock_epochs_keep_exact_microseconds_across_dates(monkeypatch, legacy):
+    # The selected runs span the first and last representable whole
+    # microseconds, both sides of 1970, leap days and single digit fields.
+    from datetime import datetime
+
+    dates = [
+        datetime(1677, 9, 21, 0, 12, 43, 145225),
+        datetime(1969, 12, 31, 23, 59, 59, 999999),
+        datetime(1970, 1, 1),
+        datetime(2000, 2, 29, 0, 0, 1),
+        datetime(2262, 4, 11, 23, 47, 16, 854775),
+    ]
+    dates += [datetime(2024, 4, 9, 0, i // 60, i % 60, i * 5011) for i in range(128)]
+    rows = []
+    for i, dt in enumerate(dates):
+        stamp = dt.strftime("%Y %m %d %H %M %S.%f")
+        if legacy:
+            stamp = (
+                f"{dt.year:4} {dt.month:2} {dt.day:2} {dt.hour:2} {dt.minute:2} "
+                f"{dt.second:2}.{dt.microsecond:06}"
+            )
+        for label, kind in [("G01", "AS"), ("WSRT", "AR")]:
+            row = _row(label, 0, i, kind=kind, legacy=legacy)
+            rows.append(row.replace("2024 04 09 00 00 00.000000", stamp))
+    product = _product("".join(rows))
+
+    def unexpected(*args):
+        raise AssertionError("valid F9.6 timestamps should stay on the fixed-width path")
+
+    monkeypatch.setattr(clk, "_loose_clocks", unexpected)
+    sat, rx = clk.load_clock_products(product)
+    expected = np.array(dates, dtype="datetime64[ns]")
+    np.testing.assert_array_equal(sat.time, np.sort(expected))
+    np.testing.assert_array_equal(clk.clktime(product), np.sort(expected))
+    np.testing.assert_array_equal(sat.bias.values[:, 0], np.argsort(expected))
+    np.testing.assert_array_equal(rx.time, expected)
+    np.testing.assert_array_equal(rx.bias, np.arange(len(dates)))
+
+
+@pytest.mark.parametrize(
+    "stamp",
+    [
+        "1677 09 21 00 12 43.145224",
+        "2262 04 11 23 47 16.854776",
+        "1900 02 29 00 00 00.000000",
+        "2024 04 09 00 00 60.000000",
+        "2024 04 09 00 00   .000000",
+        "2024 04 09 00 00 00.00000X",
+        "2024 04 09 00 00 00X000000",
+        "2024-04 09 00 00 00.000000",
+    ],
+)
+def test_invalid_fixed_epoch_never_wraps_or_replaces_its_neighbor(stamp):
+    body = "".join(_row("G01", i, i) for i in range(30))
+    body += _row("G01", 0, 99).replace("2024 04 09 00 00 00.000000", stamp)
+    ds = clk.load_clk(_product(body))
+    np.testing.assert_array_equal(ds.bias.values[:, 0], np.arange(30))
+    np.testing.assert_array_equal(ds.time, clk.clktime(_product(body)))
+
+
+def test_many_nonstandard_fractional_epochs_keep_tenths_of_microseconds():
+    # One less integer digit and one extra fractional digit retain the
+    # same record width. Do not round these labels to F9.6.
+    body = "".join(_row("G01", 0, i).replace("00.000000", f"0.{i:07}") for i in range(24))
+    expected = np.datetime64("2024-04-09") + np.arange(24) * np.timedelta64(100, "ns")
+    np.testing.assert_array_equal(load_clk(_product(body)).time, expected)
+    np.testing.assert_array_equal(clk.clktime(_product(body)), expected)

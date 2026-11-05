@@ -51,6 +51,41 @@ def _clock_epoch_ns(parts: list[str]) -> int:
     return ns
 
 
+def _clock_run_epochs(stamps: np.ndarray) -> np.ndarray:
+    """Convert one fixed-width F9.6 timestamp per run to nanoseconds."""
+    n = stamps.size
+    if n < 8:
+        return np.fromiter(
+            (_clock_epoch_ns(stamp.decode().split()) for stamp in stamps), dtype=np.int64, count=n
+        )
+
+    # Standard CLK timestamps differ from ISO in five separators. Pad
+    # one-digit components only at their tens place. A blank field or a
+    # nonstandard seconds precision must go through the tolerant parser.
+    text = bytearray(stamps.tobytes())
+    blanks = b" " * n
+    if text[19::26] != b"." * n:
+        raise ValueError("nonstandard CLK seconds")
+    for column, separator in ((4, b"-"), (7, b"-"), (10, b"T"), (13, b":"), (16, b":")):
+        if text[column::26] != blanks:
+            raise ValueError("misaligned CLK timestamp")
+        text[column::26] = separator * n
+    if b" " in text:
+        for column in (5, 8, 11, 14, 17):
+            text[column::26] = text[column::26].replace(b" ", b"0")
+    if text.translate(None, b"0123456789") != b"--T::." * n:
+        raise ValueError("invalid CLK timestamp")
+
+    # Parse using datetime's checked calendar conversion. Some older
+    # NumPy string-to-datetime casts are unsafe on invalid calendar dates.
+    # fromiter raises on out-of-range integers. No whole microsecond can
+    # equal the reserved datetime64 NaT sentinel.
+    iso = text.decode("ascii")
+    parse = datetime.fromisoformat
+    epochs = [parse(iso[i : i + 26]) for i in range(0, len(iso), 26)]
+    return np.fromiter(map(datetime_to_ns, epochs), dtype=np.int64, count=n)
+
+
 def _clock_header(stream: IO[str], *, references: bool = False) -> dict[str, Any]:
     """Read legacy and widened clock headers, leaving the stream at the data."""
     width = 60
@@ -297,11 +332,7 @@ def _fixed_clocks(
     bounds = query.bounds
     stamps = field(start, 26)[selected]
     starts = np.r_[0, np.flatnonzero(stamps[1:] != stamps[:-1]) + 1]
-    epochs = np.fromiter(
-        (_clock_epoch_ns(stamp.decode().split()) for stamp in stamps[starts]),
-        dtype=np.int64,
-        count=starts.size,
-    )
+    epochs = _clock_run_epochs(stamps[starts])
     counts = np.diff(np.append(starts, stamps.size))
     if bounds is not None:
         keep = (bounds[0] <= epochs) & (epochs <= bounds[1])
