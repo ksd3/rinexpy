@@ -440,63 +440,100 @@ def dop(
     return dict(zip(_DOP_NAMES, result.T.reshape(5, *shape), strict=True))
 
 
+_Coefficients = tuple[float, float, float, float]
+
+
+def _klobuchar_coefficients(values) -> _Coefficients:
+    try:
+        a, b, c, d = map(float, values)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("expected four Klobuchar coefficients per set") from exc
+    if not (math.isfinite(a) and math.isfinite(b) and math.isfinite(c) and math.isfinite(d)):
+        raise ValueError("Klobuchar coefficients must be finite")
+    return a, b, c, d
+
+
+def _klobuchar_scalar(
+    alpha: _Coefficients,
+    beta: _Coefficients,
+    lat: float,
+    lon: float,
+    azimuth: float,
+    elevation: float,
+    sow: float,
+) -> float:
+    if not (
+        -90.0 <= lat <= 90.0
+        and 0.0 <= elevation <= 90.0
+        and math.isfinite(lon)
+        and math.isfinite(azimuth)
+        and math.isfinite(sow)
+    ):
+        return math.nan
+
+    # IS-GPS-200 §20.3.3.5.2.5. The subionospheric point and geomagnetic
+    # latitude are in semicircles. Trigonometric arguments are in radians.
+    el = elevation / 180.0
+    az = math.radians(azimuth)
+    psi = 0.0137 / (el + 0.11) - 0.022
+    phi = max(-0.416, min(0.416, lat / 180.0 + psi * math.cos(az)))
+    lam = lon / 180.0 + psi * math.sin(az) / math.cos(phi * math.pi)
+    phi += 0.064 * math.cos((lam - 1.617) * math.pi)
+    local = (43_200.0 * lam + sow) % 86_400.0
+
+    a, b, c, d = alpha
+    amp = a + phi * (b + phi * (c + phi * d))
+    a, b, c, d = beta
+    period = a + phi * (b + phi * (c + phi * d))
+    phase = math.tau * (local - 50_400.0) / max(72_000.0, period)
+    delay = 5e-9
+    if abs(phase) < 1.57 and amp > 0:
+        square = phase * phase
+        delay += amp * (1.0 + square * (-0.5 + square / 24.0))
+    obliquity = 1.0 + 16.0 * (0.53 - el) ** 3
+    return 299_792_458.0 * obliquity * delay
+
+
 def klobuchar(
-    alpha: tuple[float, float, float, float],
-    beta: tuple[float, float, float, float],
+    alpha: _Coefficients,
+    beta: _Coefficients,
     rx_lla: tuple[float, float, float],
     sv_az_deg: float,
     sv_el_deg: float,
     gps_sec: float,
 ) -> float:
-    """GPS broadcast Klobuchar ionospheric correction in meters at L1.
+    """GPS broadcast Klobuchar ionospheric delay in metres at L1.
 
     Parameters
     ----------
     alpha, beta:
-        4-coefficient broadcast iono parameters from the GPS NAV header
-        (``ION ALPHA``, ``ION BETA``). Units per ICD-GPS-200.
+        Four finite coefficients each from the GPS NAV header
+        (``ION ALPHA`` and ``ION BETA``, or ``GPSA`` and ``GPSB``).
+        All-zero coefficients retain the five-nanosecond zenith delay term.
     rx_lla:
         Receiver geodetic position ``(lat_deg, lon_deg, alt_m)``.
+        The Klobuchar model does not use altitude.
     sv_az_deg, sv_el_deg:
-        Satellite azimuth and elevation (degrees) at the receiver.
+        Satellite azimuth and elevation in degrees at the receiver.
     gps_sec:
-        GPS seconds-of-week at observation time.
+        GPS seconds of week at observation time.
 
     Returns
     -------
     float
-        L1 ionospheric delay in meters.
+        Delay to subtract from a code measurement. Invalid latitude,
+        elevation outside 0 to 90 degrees or a non-finite angle or time
+        gives NaN.
     """
-    phi_u = rx_lla[0] / 180.0  # in semi-circles
-    lambda_u = rx_lla[1] / 180.0
-    el = sv_el_deg / 180.0
-    a = sv_az_deg * np.pi / 180.0
-
-    psi = 0.0137 / (el + 0.11) - 0.022
-    phi_i = phi_u + psi * np.cos(a)
-    phi_i = max(min(phi_i, 0.416), -0.416)
-    lambda_i = lambda_u + psi * np.sin(a) / np.cos(phi_i * np.pi)
-    phi_m = phi_i + 0.064 * np.cos((lambda_i - 1.617) * np.pi)
-    t = 43200.0 * lambda_i + gps_sec
-    t %= 86400
-    if t < 0:
-        t += 86400
-
-    amp = sum(a_i * phi_m**i for i, a_i in enumerate(alpha))
-    per = sum(b_i * phi_m**i for i, b_i in enumerate(beta))
-    if amp < 0:
-        amp = 0.0
-    if per < 72000:
-        per = 72000.0
-
-    x = 2 * np.pi * (t - 50400) / per
-    f = 1.0 + 16.0 * (0.53 - el) ** 3
-    if abs(x) < 1.57:
-        delay = f * (5e-9 + amp * (1 - x**2 / 2 + x**4 / 24))
-    else:
-        delay = f * 5e-9
-    # Convert from seconds (GPS time delay) to meters via c.
-    return float(delay * 299_792_458.0)
+    return _klobuchar_scalar(
+        _klobuchar_coefficients(alpha),
+        _klobuchar_coefficients(beta),
+        float(rx_lla[0]),
+        float(rx_lla[1]),
+        float(sv_az_deg),
+        float(sv_el_deg),
+        float(gps_sec),
+    )
 
 
 def standard_atmosphere(
