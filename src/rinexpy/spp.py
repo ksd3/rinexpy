@@ -287,13 +287,18 @@ def spp_from_rinex(
         Code combination and ephemeris policy for :func:`gps_transmit_states`.
     elevation_mask_deg:
         Exclude satellites below this elevation after a preliminary fix.
+        With tropospheric correction the effective cutoff is at least
+        3 degrees. Near the horizon the classical slant approximation
+        can give a negative delay of unbounded magnitude. The result
+        attributes record both the requested and effective cutoffs.
     initial_guess:
         ECEF coordinates in metres to initialize the preliminary solve.
         Defaults to the RINEX approximate position, or the origin if absent.
     apply_tropo:
         Correct for the Saastamoinen slant delay in a standard atmosphere.
         This mode targets near-Earth receivers with coarse heights from
-        -2 to 20 km. Disable it above the atmosphere.
+        -2 to 20 km. At high altitudes links with a nonpositive model
+        delay are also dropped. Disable it above the atmosphere.
     apply_klobuchar:
         Use broadcast ionosphere coefficients. By default enabled for L1
         when a GPS alpha/beta header is available. True makes them mandatory.
@@ -325,6 +330,7 @@ def spp_from_rinex(
     """
     if not 0 <= elevation_mask_deg < 90:
         raise ValueError("elevation_mask_deg must be between 0 and 90 degrees, excluding 90")
+    effective_mask = max(elevation_mask_deg, 3.0) if apply_tropo else elevation_mask_deg
     if dual_frequency and apply_klobuchar:
         raise ValueError("cannot apply Klobuchar to an ionosphere-free code combination")
     if raim and (
@@ -410,19 +416,27 @@ def spp_from_rinex(
             azimuth, elevation = azimuth_elevation(receiver, rotated)
             angles[k, indices] = azimuth
             el[k, indices] = elevation
-            keep = np.flatnonzero((elevation >= elevation_mask_deg) & (elevation > 0.0))
+            keep = np.flatnonzero((elevation >= effective_mask) & (elevation > 0.0))
             if keep.size < minimum:
                 continue
+            visible = elevation[keep]
+            if apply_tropo:
+                delay = saastamoinen(visible, lla[2])
+                # At aircraft heights pressure may fall below tan²(z)
+                # even above the near-horizon cutoff.
+                physical = np.isfinite(delay) & (delay > 0)
+                if not physical.all():
+                    keep = keep[physical]
+                    if keep.size < minimum:
+                        continue
+                    visible, delay = visible[physical], delay[physical]
             indices = indices[keep]
             rotated = rotated[keep]
             pr = pr[keep]
-            elevation = elevation[keep]
             if apply_tropo:
-                pr -= saastamoinen(elevation, lla[2])
+                pr -= delay
             if iono is not None:
-                pr -= _klobuchar_epoch(
-                    *iono, lla[0], lla[1], azimuth[keep], elevation, float(sow[k])
-                )
+                pr -= _klobuchar_epoch(*iono, lla[0], lla[1], azimuth[keep], visible, float(sow[k]))
             sol = spp_solve(
                 rotated,
                 pr,
@@ -474,6 +488,8 @@ def spp_from_rinex(
         coords=data.coords,
         attrs={
             **data.attrs,
+            "elevation_mask_deg": float(elevation_mask_deg),
+            "effective_elevation_mask_deg": float(effective_mask),
             "klobuchar": int(iono is not None),
             "saastamoinen": int(apply_tropo),
             "raim": int(raim),
