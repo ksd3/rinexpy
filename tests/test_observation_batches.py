@@ -102,3 +102,54 @@ def test_observation_metadata_omits_blanks_without_shifting_equipment_type():
     ds = rp.load(StringIO("".join(content)))
     assert "marker_name" not in ds.attrs
     assert "receiver" not in ds.attrs
+
+
+@pytest.mark.parametrize("filename", ["demo.10o", "obs3.01gage.10o"])
+def test_grouped_arrays_are_independently_writable_and_copyable(monkeypatch, filename):
+    path = fixture(filename)
+    reference = rp.load(path, useindicators=True)
+    monkeypatch.setattr(_obs, "_GROUP_MIN_BYTES", 1)
+    grouped = rp.load(path, useindicators=True)
+    xr.testing.assert_identical(grouped, reference)
+    first, second, *_ = grouped.data_vars
+    left, right = grouped[first].values, grouped[second].values
+    assert left.base is right.base and left.base is not None
+    assert not np.shares_memory(left, right)
+    assert left.flags.c_contiguous and left.flags.writeable
+    retained = grouped[first].copy(deep=True)
+    assert retained.values.base is None
+    left.fill(1234.567)
+    np.testing.assert_array_equal(grouped[first], 1234.567)
+    xr.testing.assert_identical(grouped.drop_vars(first), reference.drop_vars(first))
+    xr.testing.assert_identical(retained, reference[first])
+
+
+def test_group_limits_bound_retained_neighbors_and_large_columns(monkeypatch):
+    monkeypatch.setattr(_obs, "_GROUP_MAX_BYTES", 128)
+    monkeypatch.setattr(_obs, "_GROUP_MIN_BYTES", 32)
+    labels = [f"L{i}" for i in range(14)]
+    arrays = _obs._signal_arrays(labels + labels[:2], (2, 1))
+    assert list(arrays) == labels
+    assert arrays["L0"].base is arrays["L4"].base
+    assert arrays["L0"].base is not arrays["L5"].base
+    for a in arrays.values():
+        assert a.base.nbytes <= 128 and a.base.shape[0] <= 5
+        assert np.isnan(a).all()
+    # Only two 48-byte columns fit under this cap.
+    arrays = _obs._signal_arrays(labels, (3, 2))
+    assert all(a.base.nbytes == 96 for a in arrays.values())
+    for shape in [(3, 4), (4, 5)]:
+        assert all(a.base is None for a in _obs._signal_arrays(labels, shape).values())
+
+
+def test_grouped_dask_read_preserves_selected_columns(monkeypatch):
+    pytest.importorskip("dask.array")
+    path = fixture("obs3.01gage.10o")
+    reference = rp.load(path)
+    monkeypatch.setattr(_obs, "_GROUP_MIN_BYTES", 1)
+    lazy = rp.load_lazy([path], strict=True, chunk_size=1)
+    actual = lazy[["L1C", "S1C"]].compute(scheduler="synchronous")
+    for name in actual.data_vars:
+        xr.testing.assert_identical(actual[name], reference[name])
+    actual.L1C.values.fill(0)
+    xr.testing.assert_identical(actual.S1C, reference.S1C)

@@ -83,6 +83,9 @@ def rinexobs2(
         coordinate gives seconds per epoch, with NaN for missing entries.
         The legacy ``attrs["time_offset"]`` list describes the original load.
         The optional ``epoch_flag`` coordinate marks power failures with 1.
+        Signals use disjoint writable arrays. Up to five signals may share
+        one allocation of at most 12 MiB. Use ``meas`` to limit the read or
+        ``data.C1.copy(deep=True)`` to keep one signal independently.
 
     Raises
     ------

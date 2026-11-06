@@ -246,7 +246,9 @@ def load_lazy(
     use, meas, tlim, interval, useindicators:
         Select observations as in :func:`rinexpy.load`. Decimation starts
         separately in each file. Supply signal prefixes here to avoid
-        decoding unwanted fields on workers.
+        decoding unwanted fields on workers. A computed signal can retain
+        up to four neighbors in a shared allocation of at most 12 MiB.
+        Use ``.compute().copy(deep=True)`` for independent storage.
     strict:
         Raise on unreadable files or conflicting station identifiers. By
         default indexing errors are logged and those inputs are skipped.

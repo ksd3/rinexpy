@@ -11,18 +11,21 @@ only when using the same chunk size.
 For lazy loading, install the lazy extra or run with ``uv run --with
 'dask[array]'`` and add ``--lazy-index``. This times indexing and graph
 construction and fingerprints the coordinates and signal names only.
+Use ``--input path.rnx.gz`` for another observation recording. Its
+decompression is timed. With ``--peak-rss``, run one case per process.
+The high-water mark includes imports, setup and warm-up.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import sys
 from pathlib import Path
 from statistics import median
 from tempfile import TemporaryDirectory
 from time import perf_counter
 
-import hatanaka
 import numpy as np
 
 import rinexpy as rp
@@ -108,6 +111,8 @@ def benchmark(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", choices=CASES, action="append")
+    parser.add_argument("--input", type=Path, action="append", help="another OBS path")
+    parser.add_argument("--peak-rss", action="store_true", help="report process peak RSS")
     parser.add_argument("--repeat", type=int, default=5)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--chunk-size", type=int, help="stream blocks of this many epochs")
@@ -117,6 +122,11 @@ def main() -> None:
         parser.error("--repeat must be positive")
     if args.chunk_size is not None and args.chunk_size < 1:
         parser.error("--chunk-size must be positive")
+    if args.peak_rss:
+        try:
+            import resource
+        except ImportError:
+            parser.error("--peak-rss requires the resource module")
     if args.lazy_index:
         try:
             import dask.array  # noqa: F401
@@ -133,14 +143,20 @@ def main() -> None:
         elif args.lazy_index:
             print("Lazy indexing and graph creation only, digest of coordinates and signal names")
         print("case                 epochs x SVs      median       SHA-256 prefix")
-        for name in args.case or CASES:
+        cases = []
+        for name in args.case or (() if args.input else CASES):
             file, options = CASES[name]
             if file in sources:
                 path = Path(tmp) / file
                 if not path.exists():
+                    import hatanaka
+
                     path.write_bytes(hatanaka.decompress(sources[file]))
             else:
                 path = DATA / file
+            cases.append((name, path, options))
+        cases.extend((path.name, path, {}) for path in args.input or ())
+        for name, path, options in cases:
             benchmark(
                 name,
                 path,
@@ -149,6 +165,10 @@ def main() -> None:
                 chunk_size=args.chunk_size,
                 lazy_index=args.lazy_index,
             )
+        if args.peak_rss:
+            peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            mib = peak / (2**20 if sys.platform == "darwin" else 1024)
+            print(f"Peak RSS {mib:.2f} MiB including startup, setup and all cases")
 
 
 if __name__ == "__main__":

@@ -155,6 +155,9 @@ def rinexobs3(
         ``glonass_code_phase_bias_m`` variable attribute. This is the
         separate correction in metres already applied to GLONASS phases
         at recording time. Unknown corrections are left unlabelled.
+        Signals use disjoint writable arrays. Up to five signals may share
+        one allocation of at most 12 MiB. Use ``meas`` to limit the read or
+        ``data.C1C.copy(deep=True)`` to keep one signal independently.
 
     Raises
     ------

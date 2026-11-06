@@ -20,6 +20,9 @@ _CELL = np.dtype([("value", "S14"), ("lli", "u1"), ("ssi", "u1")])
 _INDICATOR = np.full(256, np.nan)
 _INDICATOR[ord("0") : ord("9") + 1] = np.arange(10)
 _BATCH_BYTES = 1 << 20
+_GROUP_MIN_BYTES = 4 << 20
+_GROUP_MAX_BYTES = 12 << 20
+_GROUP_MAX_SIGNALS = 5
 
 _STATION_FIELDS = {
     "MARKER NAME": "marker_name",
@@ -361,6 +364,29 @@ class ObservationRows:
         self._batches.clear()
 
 
+def _signal_arrays(names: Sequence[str], shape: tuple[int, int]) -> dict[str, np.ndarray]:
+    """Initialize independent, writable time-by-satellite slices in bounded groups.
+
+    Several medium-sized arrays together can use large pages on systems
+    where NumPy requests them. Cap both the bytes and signal count because
+    keeping any view alive retains its whole allocation.
+    """
+    keys = list(dict.fromkeys(names))
+    size = math.prod(shape) * np.dtype(np.float64).itemsize
+    count = min(_GROUP_MAX_SIGNALS, _GROUP_MAX_BYTES // max(size, 1))
+    if count < 2 or size * min(count, len(keys)) < _GROUP_MIN_BYTES:
+        return {name: np.full(shape, np.nan) for name in keys}
+    arrays: dict[str, np.ndarray] = {}
+    for start in range(0, len(keys), count):
+        batch = keys[start : start + count]
+        if len(batch) == 1 or size * len(batch) < _GROUP_MIN_BYTES:
+            arrays.update((name, np.full(shape, np.nan)) for name in batch)
+        else:
+            block = np.full((len(batch), *shape), np.nan)
+            arrays.update(zip(batch, block, strict=True))
+    return arrays
+
+
 def assemble_observations(
     groups: Sequence[ObservationRows],
     times: list[int],
@@ -374,7 +400,7 @@ def assemble_observations(
     if not svs or not times:
         return xr.Dataset(coords=coords)
     indices = {sv: j for j, sv in enumerate(svs)}
-    variables = {name: np.full((len(times), len(svs)), np.nan) for name in dict.fromkeys(names)}
+    variables = _signal_arrays(names, (len(times), len(svs)))
     for group in groups:
         group.write(indices, variables)
     data_vars = {}
