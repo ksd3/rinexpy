@@ -10,6 +10,7 @@
 #include "decode_obs_batch.hpp"
 #include "decode_sp3.hpp"
 #include "dop.hpp"
+#include "klobuchar.hpp"
 #include "format_obs_rows.hpp"
 #include "pack_obs3.hpp"
 #include "gpt2w_eval.hpp"
@@ -31,6 +32,7 @@
 
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
+#include <nanobind/stl/array.h>
 #include <nanobind/stl/pair.h>
 #include <nanobind/stl/tuple.h>
 #include <nanobind/stl/vector.h>
@@ -607,6 +609,27 @@ nb::object dop_qr_py(
     }
     if (!success) return nb::none();
     return nb::cast(make_owned_2d(values, epochs, 5));
+}
+
+auto klobuchar_epoch_py(
+        std::array<double, 4> alpha, std::array<double, 4> beta, double lat, double lon,
+        PppVector azimuth, PppVector elevation, double sow) {
+    const auto n = azimuth.size();
+    if (n != elevation.size() ||
+        n > std::numeric_limits<std::ptrdiff_t>::max() / sizeof(double))
+        throw std::invalid_argument("expected equal-length Klobuchar angle vectors");
+    for (const auto* data : {azimuth.data(), elevation.data()}) {
+        if (reinterpret_cast<std::uintptr_t>(data) % alignof(double))
+            throw std::invalid_argument("Klobuchar angles require aligned doubles");
+    }
+    for (std::size_t i = 0; i < alpha.size(); ++i) {
+        if (!std::isfinite(alpha[i]) || !std::isfinite(beta[i]))
+            throw std::invalid_argument("Klobuchar coefficients must be finite");
+    }
+    std::vector<double> delays(n);
+    rinexpy_native::klobuchar_epoch(
+        alpha, beta, lat, lon, azimuth.data(), elevation.data(), sow, n, delays.data());
+    return make_owned_1d(delays);
 }
 
 auto receiver_geometry_py(
@@ -1365,6 +1388,12 @@ NB_MODULE(_ext, m) {
         "dop_qr", &dop_qr_py,
         nb::arg("positions"), nb::arg("receivers"), nb::arg("rotations"), nb::arg("min_up"),
         "Compute local dilution of precision, or request an SVD for ill-conditioned blocks.");
+
+    m.def(
+        "klobuchar_epoch", &klobuchar_epoch_py,
+        nb::arg("alpha"), nb::arg("beta"), nb::arg("latitude"), nb::arg("longitude"),
+        nb::arg("azimuth"), nb::arg("elevation"), nb::arg("sow"),
+        "Return GPS L1 code delays in metres for one station epoch.");
 
     m.def(
         "receiver_geometry", &receiver_geometry_py,

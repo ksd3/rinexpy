@@ -6,6 +6,7 @@ from datetime import datetime
 import numpy as np
 import pytest
 
+from rinexpy import _native
 from rinexpy.geodesy import klobuchar
 from rinexpy.positioning import apply_klobuchar_correction
 
@@ -152,3 +153,37 @@ def test_invalid_range_shapes_and_empty_epoch():
         with pytest.raises(ValueError, match="one satellite position"):
             apply_klobuchar_correction(ranges, np.ones((2, 3)), *args)
     assert apply_klobuchar_correction(np.array([]), np.empty((0, 3)), *args).size == 0
+
+
+def test_epoch_backend_parity_and_noncontiguous_input(monkeypatch):
+    rng = np.random.default_rng(209)
+    cases = []
+    for lat, lon, az, el, sow, _, _ in _REFERENCE:
+        azimuth = np.r_[az, np.nan, np.inf, rng.uniform(-180, 360, 17)]
+        elevation = np.r_[el, 5.0, 9.0, rng.uniform(-25, 92, 17)]
+        for coeffs in [(_ALPHA, _BETA), _SHORT]:
+            args = (*coeffs, (lat, lon, 0), azimuth[::-1], elevation[::-1], sow)
+            cases.append((args, klobuchar(*args)))
+    monkeypatch.setattr(_native, "klobuchar_epoch", None)
+    for args, accelerated in cases:
+        expected = klobuchar(*args)
+        np.testing.assert_allclose(accelerated, expected, rtol=0, atol=3e-13)
+
+
+def test_unaligned_angle_arrays():
+    buf = bytearray(97)
+    values = np.frombuffer(buf, offset=1, dtype=float)
+    values[:] = np.arange(12) * 5
+    out = klobuchar(_ALPHA, _BETA, (9, 80, 0), values, values, 12345)
+    expected = klobuchar(_ALPHA, _BETA, (9, 80, 0), values.copy(), values.copy(), 12345)
+    np.testing.assert_allclose(out, expected, rtol=0, atol=3e-13)
+
+
+@pytest.mark.skipif(_native.klobuchar_epoch is None, reason="optional native kernel")
+def test_native_klobuchar_rejects_inconsistent_inputs():
+    fn = _native.klobuchar_epoch
+    with pytest.raises(ValueError, match="length"):
+        fn(_ALPHA, _BETA, 0, 0, np.zeros(5), np.ones(4), 0)
+    with pytest.raises(ValueError, match="finite"):
+        fn((1.0, 2.0, 3.0, np.nan), _BETA, 0, 0, np.zeros(5), np.ones(5), 0)
+    assert np.isnan(fn(_ALPHA, _BETA, np.nan, 0, np.zeros(6), np.ones(6), 0)).all()

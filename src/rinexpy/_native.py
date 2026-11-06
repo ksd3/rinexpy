@@ -168,6 +168,11 @@ except ImportError:
     dop_qr = None
 
 try:
+    from rinexpy_native import klobuchar_epoch as klobuchar_epoch
+except ImportError:
+    klobuchar_epoch = None
+
+try:
     from rinexpy_native import receiver_geometry as receiver_geometry
 except ImportError:
     receiver_geometry = None

@@ -297,6 +297,7 @@
 112. **Reuse clock jump detection to identify stations.** The same runs of compact identifiers recover labels and station metadata without another sort. All 107,959 receiver records in a CODE 5-second day now take 118 ms to read with native parsing, down from 143 ms. In Python they fell from 172 to 147 ms. Case, record type and source order remain intact.
 113. **Read ordinary observation decimals in pairs in Python.** A damaged field once slowed down its entire batch. Early checks now isolate unusual decimals while seven byte-pair lookups decode a standard 14-column field. A lazily initialized table reserves 3.5 MiB. Portable CEBR took 103.0 ms instead of 145.5 ms, GPS only 34.5 instead of 51.2 ms and gzip CEDA 26.2 instead of 33.1 ms. Twelve file digests and 1,048,576 randomized cells agreed with expected results.
 114. **Apply broadcast ionosphere corrections in batches during positioning.** Parse coefficients once and correct the visible satellites together at each epoch. Across four station days the GPS single-frequency solver fell from 250–259 to 180–183 ms per day including the scalar Klobuchar improvement. All positions, residuals and decisions agreed for 11,520 epochs and 113,096 links.
+115. **Accelerate short satellite lists in GPS positioning.** An optional native Klobuchar kernel evaluates a 10-satellite epoch in 1.77 µs against 6.22 µs for Python. The combined ionosphere changes brought the four daily solves to 155–158 ms each from 247–259 ms. All decisions and positions were unchanged.
 
 ## Correctness and interoperability
 

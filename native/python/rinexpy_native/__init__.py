@@ -185,6 +185,13 @@ else:
     __all__.append("dop_qr")
 
 try:
+    from ._ext import klobuchar_epoch as klobuchar_epoch
+except ImportError:
+    pass
+else:
+    __all__.append("klobuchar_epoch")
+
+try:
     from ._ext import receiver_geometry as receiver_geometry
 except ImportError:
     pass

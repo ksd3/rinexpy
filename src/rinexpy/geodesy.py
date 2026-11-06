@@ -528,6 +528,8 @@ def _klobuchar_block(alpha, beta, lat, lon, azimuth, elevation, sow) -> np.ndarr
 
 def _klobuchar_epoch(alpha, beta, lat, lon, azimuth, elevation, sow) -> np.ndarray:
     """One receiver and time with short, equal-length angle vectors."""
+    if _native.klobuchar_epoch is not None and azimuth.flags.aligned and elevation.flags.aligned:
+        return _native.klobuchar_epoch(alpha, beta, lat, lon, azimuth, elevation, sow)
     return np.array(
         [
             _klobuchar_scalar(alpha, beta, lat, lon, az, el, sow)
