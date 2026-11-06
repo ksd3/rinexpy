@@ -1,11 +1,13 @@
 """Klobuchar L1 delays checked against an independent implementation."""
 
 import math
+from datetime import datetime
 
 import numpy as np
 import pytest
 
 from rinexpy.geodesy import klobuchar
+from rinexpy.positioning import apply_klobuchar_correction
 
 # IGS mixed navigation, day 200 of 2018. Expected delays in metres from
 # RTKLIB explorer c89aadd88, ionmodel(), week 2010. The last column uses
@@ -123,3 +125,30 @@ def test_one_station_satellites(count):
     actual = klobuchar(_ALPHA, _BETA, (50, 13, 0), az, el, 36000)
     assert actual.shape == (count,)
     np.testing.assert_allclose(actual, expected, rtol=0, atol=2e-13)
+
+
+@pytest.mark.parametrize("dtype", [int, np.float32, np.float64])
+def test_range_correction_retains_fractional_metres_and_skips_below_horizon(dtype):
+    rx = (6378137.0, 0.0, 0.0)
+    # Up is X, east is Y and north is Z. The UTC instant corresponds
+    # to GPS 14:00:00 with an 18 s GPS-UTC offset.
+    sv = np.array([[27e6, 0, 0], [0, 26e6, 0], [rx[0], 0, 25e6], [np.nan] * 3])
+    pr = np.array([24_000_000, 25_000_000, 26_000_000, 27_000_000], dtype=dtype)
+    original = pr.copy()
+    epoch = datetime(2018, 7, 19, 13, 59, 42)
+    out = apply_klobuchar_correction(pr, sv, rx, _ALPHA, _BETA, epoch)
+    assert out.dtype == np.float64
+    assert np.array_equal(pr, original)
+    assert out[1] == pr[1]
+    assert np.isnan(out[-1])
+    for i, elevation in [(0, 90), (2, 0)]:
+        delay = klobuchar(_ALPHA, _BETA, (0, 0, 0), 0, elevation, 50400.0)
+        assert out[i] == pytest.approx(float(pr[i]) - delay, abs=1e-8)
+
+
+def test_invalid_range_shapes_and_empty_epoch():
+    args = ((6378137.0, 0.0, 0.0), _ALPHA, _BETA, datetime(2018, 7, 19))
+    for ranges in [np.ones((2, 1)), np.ones(3)]:
+        with pytest.raises(ValueError, match="one satellite position"):
+            apply_klobuchar_correction(ranges, np.ones((2, 3)), *args)
+    assert apply_klobuchar_correction(np.array([]), np.empty((0, 3)), *args).size == 0

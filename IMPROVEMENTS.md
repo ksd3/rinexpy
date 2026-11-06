@@ -446,6 +446,7 @@
 146. **Reconcile applied phase shifts across station days.** Different converters can document the same aligned signal differently. The join keeps consistent and disjoint per-satellite entries, warns where corrections are missing or conflict and marks only those assignments unknown. The phase observations themselves are preserved.
 147. **Test the metadata of strength-only selections.** A direct `S1C` read excludes alignment metadata for phase variables. Plain xarray column selection keeps all dataset attributes. The regression test now checks the original GLONASS and SBAS declarations and verifies that only that unrelated metadata disappears.
 148. **Flag a satellite geometry that cannot separate height and receiver clock.** Eight evenly spaced satellites at one elevation returned a deceptively small horizontal dilution and an enormous finite geometric dilution. `geodesy.dop` now checks rank with singular values and drops nonfinite, zero and coincident positions. An SP3 missing-position triplet had improved one apparent GDOP from 2.404 to 1.149. Tetrahedron and RTKLIB checks cover the corrected calculation.
+149. **Keep sub-metre GPS corrections.** Applying ionospheric delay to integers truncated a corrected 23,999,997.011 m pseudorange. The public positioning helper now returns double precision for integer and single-precision input, checks shapes and leaves below-horizon measurements alone.
 
 ## Measurements and verification
 

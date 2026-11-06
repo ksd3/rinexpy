@@ -315,18 +315,20 @@ def apply_klobuchar_correction(
     Returns
     -------
     ndarray
-        Corrected pseudoranges (one per SV).
+        Corrected pseudoranges as float64 metres. Below-horizon links
+        retain their original measurements. A missing satellite position
+        gives NaN for that link. The input vector is unchanged.
     """
     from .geodesy import azimuth_elevation
 
+    out = np.array(pseudoranges, dtype=float, copy=True)
+    if out.ndim != 1 or np.shape(sv_ecef) != (out.size, 3):
+        raise ValueError("expected one satellite position per pseudorange")
     az, el = azimuth_elevation(rx_ecef, sv_ecef)
-    lat, lon, alt = ecef_to_lla(*rx_ecef)
+    lla = ecef_to_lla(*rx_ecef)
     _, sow = datetime_to_gps(epoch)
-    out = pseudoranges.copy()
-    for i in range(len(pseudoranges)):
-        if not np.isfinite(out[i]) or el[i] < 0:
-            continue
-        out[i] -= klobuchar(iono_alpha, iono_beta, (lat, lon, alt), float(az[i]), float(el[i]), sow)
+    delay = klobuchar(iono_alpha, iono_beta, lla, az, el, sow)
+    np.subtract(out, delay, out=out, where=np.isfinite(out) & ~(el < 0))
     return out
 
 
