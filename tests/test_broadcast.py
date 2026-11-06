@@ -409,3 +409,37 @@ def test_civil_parameters_use_their_own_ranges(message):
         nav.assign(DeltaNDot=1e-8),
     ):
         assert not broadcast_state(bad, "G13", time, message_type=message)["valid"]
+
+
+@pytest.mark.parametrize("policy,change", [("nearest", 3601), ("available", 3900)])
+def test_previous_message_for_velocity_across_upload(policy, change):
+    nav = _two_broadcasts()
+    nav.SVclockBias.values[1] += 0.0003
+    earlier = _EPOCH + np.timedelta64(change - 1, "s")
+    end = earlier + np.arange(1, 4).astype("timedelta64[s]")
+    pinned = broadcast_state(
+        nav, "G13", end, selection_time=earlier, selection=policy, velocity=True
+    )
+    normal = broadcast_state(nav, "G13", end, selection=policy, velocity=True)
+    first = broadcast_state(nav.isel(record=[0]), "G13", end, selection=policy, velocity=True)
+    for name in first:
+        np.testing.assert_array_equal(pinned[name], first[name])
+    assert np.all(pinned["tgd_s"] == 1e-9)
+    assert np.all(normal["tgd_s"] == 2e-9)
+
+
+def test_pinned_query_requires_both_epochs_within_age_limit():
+    nav = _two_broadcasts()
+    earlier = _EPOCH + np.array([-181, -180, 0, 0, "NaT"], dtype="timedelta64[s]")
+    end = _EPOCH + np.array([0, 0, 180, 181, 0], dtype="timedelta64[s]")
+    states = broadcast_state(
+        nav, ["G13", "G99"], end[:, None], selection_time=earlier[:, None], max_age_s=180
+    )
+    np.testing.assert_array_equal(states["valid"][:, 0], [False, True, True, False, False])
+    assert not states["valid"][:, 1].any()
+    with pytest.raises(ValueError, match="selection_time"):
+        broadcast_state(nav, "G13", _EPOCH, selection_time=end[2])
+    with pytest.raises(ValueError, match="require GPS time"):
+        broadcast_state(
+            nav, "G13", _EPOCH, selection_time=xr.DataArray(_EPOCH, attrs={"time_system": "UTC"})
+        )

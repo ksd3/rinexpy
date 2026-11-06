@@ -173,18 +173,7 @@ class _Ephemeris:
             self._indices[key] = _Index(self._sv, epoch, allowed)
         return self._indices[key]
 
-    def _select(
-        self,
-        sv: ArrayLike,
-        time: ArrayLike,
-        max_age_s: float,
-        healthy_only: bool,
-        selection: _Selection,
-    ) -> _Query:
-        if selection not in ("nearest", "available"):
-            raise ValueError("selection must be 'nearest' or 'available'")
-        if not np.isfinite(max_age_s) or max_age_s < 0:
-            raise ValueError("max_age_s must be finite and nonnegative")
+    def _times(self, time: ArrayLike) -> np.ndarray:
         if isinstance(time, (xr.DataArray, xr.Variable)):
             _check_time_system(self._system, time.attrs.get("time_system"))
             if isinstance(time, xr.DataArray) and "time_system" in time.coords:
@@ -195,7 +184,31 @@ class _Ephemeris:
         times = _datetime_ns(time, utc=self._system == "GLO", allow_iso=True).view("datetime64[ns]")
         if self._system == "GLO":
             times = np.asarray(utc_to_gpst(times))
-        labels, times = np.broadcast_arrays(np.asarray(sv, dtype=str), times)
+        return times
+
+    def _select(
+        self,
+        sv: ArrayLike,
+        time: ArrayLike,
+        max_age_s: float,
+        healthy_only: bool,
+        selection: _Selection,
+        selection_time: ArrayLike | None = None,
+    ) -> _Query:
+        if selection not in ("nearest", "available"):
+            raise ValueError("selection must be 'nearest' or 'available'")
+        if not np.isfinite(max_age_s) or max_age_s < 0:
+            raise ValueError("max_age_s must be finite and nonnegative")
+        times = self._times(time)
+        if selection_time is None:
+            labels, times = np.broadcast_arrays(np.asarray(sv, dtype=str), times)
+            keys = times
+        else:
+            labels, times, keys = np.broadcast_arrays(
+                np.asarray(sv, dtype=str), times, self._times(selection_time)
+            )
+            if np.any(keys > times):
+                raise ValueError("selection_time must be at or before the evaluation time")
         shape = times.shape
         labels, times = labels.ravel(), times.ravel()
         index = None if self._empty or not times.size else self._index(selection, healthy_only)
@@ -204,7 +217,10 @@ class _Ephemeris:
                 np.zeros(shape, dtype=bool), np.empty(0, dtype=np.intp), times[:0], np.empty(0)
             )
 
-        rows, valid = index.select(labels, times, selection)
+        rows, valid = index.select(labels, keys.ravel(), selection)
+        if selection_time is not None:
+            age = (keys.ravel() - self._reference[rows]) / np.timedelta64(1, "s")
+            valid &= np.abs(age) <= max_age_s
         dt = (times - self._reference[rows]) / np.timedelta64(1, "s")
         valid &= np.abs(dt) <= max_age_s
         return _Query(valid.reshape(shape), rows[valid], times[valid], dt[valid])
@@ -349,6 +365,7 @@ class BroadcastEphemeris(_Ephemeris):
         max_age_s: float = 7200.0,
         healthy_only: bool = True,
         selection: _Selection = "nearest",
+        selection_time: ArrayLike | None = None,
         velocity: bool = False,
     ) -> dict[str, np.ndarray]:
         """Evaluate GPS broadcasts at one or more GPST transmit times.
@@ -378,6 +395,12 @@ class BroadcastEphemeris(_Ephemeris):
             unknown transmission times. For identical search keys the
             first eligible row in input order wins. Both policies filter
             invalid or disallowed records before checking the selected age.
+        selection_time:
+            Optionally select a broadcast at a previous GPST timestamp,
+            then evaluate it at ``time``. Both must satisfy ``max_age_s``.
+            This keeps a time difference on one orbit and clock model
+            even if a new message arrives between the two observations.
+            Broadcasts with ``time`` and ``sv``.
         velocity:
             Return analytic ECEF velocity and the time derivative of the
             relativistic satellite clock model, using the same ephemeris.
@@ -399,7 +422,7 @@ class BroadcastEphemeris(_Ephemeris):
             second. Both rates are local to a single broadcast, so changes
             between messages do not produce velocity spikes.
         """
-        query = self._select(sv, time, max_age_s, healthy_only, selection)
+        query = self._select(sv, time, max_age_s, healthy_only, selection, selection_time)
         result = query.outputs("tgd_s", velocity=velocity)
         if self._message_type != "LNAV":
             result["isc_l1ca_s"] = np.full(query.valid.shape, np.nan)
@@ -438,6 +461,7 @@ def broadcast_state(
     max_age_s: float = 7200.0,
     healthy_only: bool = True,
     selection: _Selection = "nearest",
+    selection_time: ArrayLike | None = None,
     message_type: _GPSMessage = "LNAV",
     velocity: bool = False,
 ) -> dict[str, np.ndarray]:
@@ -456,6 +480,7 @@ def broadcast_state(
         max_age_s=max_age_s,
         healthy_only=healthy_only,
         selection=selection,
+        selection_time=selection_time,
         velocity=velocity,
     )
 
