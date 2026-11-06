@@ -214,3 +214,20 @@ def test_fixed_receiver_geometry_in_reception_frame(pair):
 def test_invalid_geometry_receiver(pair, bad):
     with pytest.raises(ValueError, match="receiver_ecef_m"):
         rp.gps_transmit_states(*pair, receiver_ecef_m=bad)
+
+
+def test_klobuchar_on_masked_satellites(pair):
+    # Reference from the scalar two-stage solve with each visible link's
+    # ionospheric correction evaluated independently by RTKLIB explorer
+    # c89aadd88 ionmodel(). This checks the angle and range indexing as
+    # the set of usable satellites changes across epochs.
+    result = rp.spp_from_rinex(*pair, elevation_mask_deg=18, apply_tropo=False)
+    np.testing.assert_array_equal(result.n_used, [4, 5, 5])
+    expected = [
+        [-4647153.83012714, 2562201.184502918, -3526633.010384491],
+        [-4647154.960752009, 2562202.6952979295, -3526632.679154024],
+        [-4647184.710298685, 2562229.1915786974, -3526642.8375272285],
+    ]
+    np.testing.assert_allclose(result.position, expected, rtol=0, atol=2e-6)
+    clocks = [-6.504536003117269e-5, -7.570782656384089e-5, -8.624928561020585e-5]
+    np.testing.assert_allclose(result.clock_bias_s, clocks, rtol=0, atol=1e-14)

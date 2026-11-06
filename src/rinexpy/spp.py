@@ -12,7 +12,7 @@ import xarray as xr
 
 from .api import rinexnav, rinexobs
 from .broadcast import BroadcastEphemeris
-from .geodesy import azimuth_elevation, dop, klobuchar, saastamoinen
+from .geodesy import _klobuchar_epoch, azimuth_elevation, dop, saastamoinen
 from .gpstime import _require_gps_time
 from .positioning import _OMEGA_EARTH, iono_free_pseudorange, spp_solve
 
@@ -347,9 +347,10 @@ def spp_from_rinex(
         iono = None
         if not dual_frequency and apply_klobuchar is not False:
             if coeffs is not None:
-                iono = np.asarray(coeffs, dtype=float)
-                if iono.shape != (8,) or not np.isfinite(iono).all():
+                parameters = np.asarray(coeffs, dtype=float)
+                if parameters.shape != (8,) or not np.isfinite(parameters).all():
                     raise ValueError("invalid GPS Klobuchar coefficients")
+                iono = tuple(parameters[:4].tolist()), tuple(parameters[4:].tolist())
             elif apply_klobuchar:
                 raise ValueError("navigation header has no GPS Klobuchar coefficients")
         data = gps_transmit_states(
@@ -415,12 +416,13 @@ def spp_from_rinex(
             indices = indices[keep]
             rotated = rotated[keep]
             pr = pr[keep]
+            elevation = elevation[keep]
             if apply_tropo:
-                pr -= saastamoinen(elevation[keep], lla[2])
+                pr -= saastamoinen(elevation, lla[2])
             if iono is not None:
-                alpha, beta = tuple(iono[:4]), tuple(iono[4:])
-                for i, j in enumerate(keep):
-                    pr[i] -= klobuchar(alpha, beta, lla, azimuth[j], elevation[j], sow[k])
+                pr -= _klobuchar_epoch(
+                    *iono, lla[0], lla[1], azimuth[keep], elevation, float(sow[k])
+                )
             sol = spp_solve(
                 rotated,
                 pr,
