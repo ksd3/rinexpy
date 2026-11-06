@@ -150,3 +150,56 @@ def test_partial_fix_changes_the_estimated_baseline():
     expected = amb[result["other_svs"]] - amb[result["reference_sv"]]
     np.testing.assert_array_equal(result["integer_ambiguities"][selected], expected[selected])
     assert np.linalg.norm(result["rover_position"] - rover) < 0.03
+
+
+def test_partial_history_matches_two_epoch_constrained_gls(monkeypatch):
+    """Two moving positions, two known integers and six shared unknowns."""
+    args, xyz, amb = _measurements(seed=348, noise=0.25)
+    sv, base = args[4:]
+    rng = np.random.default_rng(12)
+    moved = xyz + [14.5, -3.2, 0.3]
+    delta = np.linalg.norm(moved - sv, axis=1) - np.linalg.norm(xyz - sv, axis=1)
+    low_noise = 0.0025
+    second = (
+        np.linalg.norm(moved - sv, axis=1) + 12003.5 + rng.normal(0, 0.25, len(sv)),
+        np.linalg.norm(base - sv, axis=1) - 2031.7 + rng.normal(0, 0.25, len(sv)),
+        args[2] + delta / L1 + rng.normal(0, low_noise / L1, len(sv)),
+        args[3] + rng.normal(0, low_noise / L1, len(sv)),
+        sv,
+        base,
+    )
+    tracker = SequentialRTK(
+        base, wavelength=L1, sigma_pr=0.25, sigma_phase=low_noise, partial_history=True
+    )
+    start = tracker.update(range(len(sv)), *args[:5])
+    ref = start["reference_sv"]
+    integers = np.delete(amb - amb[ref], ref)
+
+    # Fix a known subset explicitly, isolating position propagation from the integer search.
+    def impose(mean, cov, fixed, eligible):
+        fixed[:2] = integers[:2]
+        return 0.0, None, False
+
+    monkeypatch.setattr(tracker, "_resolve", impose)
+    result = tracker.update(range(len(sv)), *second[:5])
+    assert result["partial_fixed"] and result["reference_sv"] == ref
+    blocks = []
+    observations = []
+    for step, (data, nominal) in enumerate([(args, xyz), (second, moved)]):
+        geometry = {"reference_sv_index": ref, "rover_position": nominal}
+        A, y, R = _dense_system(data, geometry, 0.25, low_noise)
+        # Each epoch gets its own position but both share the unfixed integers.
+        block = np.zeros((len(y), 12))
+        block[:, 3 * step : 3 * step + 3] = A[:, :3]
+        block[:, 6:] = A[:, 5:]
+        lower = np.linalg.cholesky(R)
+        blocks.append(np.linalg.solve(lower, block))
+        observations.append(np.linalg.solve(lower, y - A[:, 3:5] @ integers[:2]))
+    design = np.vstack(blocks)
+    fit = np.linalg.lstsq(design, np.concatenate(observations), rcond=None)[0]
+    covariance = np.linalg.inv(design.T @ design)
+    np.testing.assert_allclose(result["rover_position"], moved + fit[3:6], atol=2e-6, rtol=0)
+    np.testing.assert_allclose(result["position_covariance"], covariance[3:6, 3:6], atol=1e-7)
+    np.testing.assert_allclose(
+        result["position_covariance"], result["position_covariance"].T, atol=1e-14
+    )

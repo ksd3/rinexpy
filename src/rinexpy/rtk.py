@@ -210,6 +210,13 @@ class SequentialRTK:
     until lock loss, a detected slip or a failed consistency check. Use
     :meth:`reset` after an observation gap.
 
+    With `partial_history=True`, partially fixed positions also use the
+    accumulated float information on the remaining satellites. This
+    conditions the joint position and ambiguity estimate at the current
+    code linearization. The default refits a partial solution using just
+    the current measurements and held integers. Use history only for
+    continuous arcs with negligible time-varying differential delays.
+
     `base_position_ecef` is in metres, `wavelength` in metres per cycle
     and `sigma_pr`, `sigma_phase` are per-receiver standard deviations
     in metres. `min_lock_to_fix` counts consecutive valid epochs including
@@ -245,6 +252,7 @@ class SequentialRTK:
         min_lock_to_fix: int = 2,
         slip_sigma: float = 5.0,
         partial: bool = True,
+        partial_history: bool = False,
         min_likelihood_ratio: float = 1.0,
     ) -> None:
         self.base_position_ecef = tuple(_xyz(base_position_ecef, "base_position_ecef").tolist())
@@ -261,6 +269,7 @@ class SequentialRTK:
             raise ValueError("min_likelihood_ratio must be finite and at least 1")
         self.min_likelihood_ratio = min_likelihood_ratio
         self.partial = partial
+        self.partial_history = partial_history
         self.reset()
 
     def reset(self) -> None:
@@ -440,19 +449,24 @@ class SequentialRTK:
                 if np.isfinite(value):
                     integers[rows[sv]] = value
                     integer_amb[sv] = int(value)
+        if n_fixed and (not self.partial_history or n_fixed == len(valid) - 1 or len(common) <= 1):
             constrained = fit(
                 groups(epoch, self.sigma_pr, self.sigma_phase, integers), floating.position
             )
             position, position_cov = constrained.position, constrained.covariance
         elif len(common) > 1:
-            # Propagate the ambiguity update to the float rover without
-            # constraining its motion. Only the code-derived part of each
-            # ambiguity is correlated with the current float position.
+            # Retain the accumulated information from other satellites
+            # when only some ambiguities are fixed. The unconditioned
+            # float state remains available if a held integer is released.
+            posterior, posterior_cov = _condition(mean, cov, fixed) if n_fixed else (mean, cov)
+            # The prior constrains this epoch only via ambiguities. The
+            # position remains free to move between observations.
             jacobian = design[[rows[sv] for sv in ids[1:]]] - design[rows[ids[0]]]
             cross = -floating.covariance @ jacobian.T / self.wavelength
             gain = np.linalg.solve(measured_cov, cross.T).T
-            position = floating.position + gain @ (mean - measured)
-            position_cov = floating.covariance + gain @ (cov - measured_cov) @ gain.T
+            position = floating.position + gain @ (posterior - measured)
+            position_cov = floating.covariance + gain @ (posterior_cov - measured_cov) @ gain.T
+            position_cov = 0.5 * (position_cov + position_cov.T)
         else:
             position, position_cov = floating.position, floating.covariance
 

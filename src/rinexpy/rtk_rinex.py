@@ -339,6 +339,7 @@ def rtk_from_rinex(
     ratio_threshold: float = 3.0,
     min_likelihood_ratio: float = 10_000.0,
     min_lock_to_fix: int = 2,
+    partial_history: bool = False,
     apply_tropo: bool = True,
     apply_offsets: bool = True,
     antex: Path | str | list[dict[str, Any]] | None = None,
@@ -384,6 +385,11 @@ def rtk_from_rinex(
         The stricter gate can reduce fixed coverage. Neither gate guarantees
         correct integers. Multipath, unmodelled atmosphere, time-correlated
         errors and underestimated noise can all produce false fixes.
+    partial_history:
+        When fixing only a subset, also condition the position on past
+        float estimates of the other continuous ambiguities. This helps
+        with independent range noise but can propagate a changing
+        differential atmospheric bias along longer baselines.
     apply_tropo:
         Remove differential Saastamoinen delay using approximate heights
         and a standard atmosphere. The correction uses at least 3 degrees.
@@ -439,6 +445,7 @@ def rtk_from_rinex(
             ratio_threshold=ratio_threshold,
             min_likelihood_ratio=min_likelihood_ratio,
             min_lock_to_fix=min_lock_to_fix,
+            partial_history=partial_history,
         )
 
         labels, jr, jb = np.intersect1d(left.sv.values, right.sv.values, return_indices=True)
@@ -493,6 +500,7 @@ def rtk_from_rinex(
             "ratio_threshold": ratio_threshold,
             "min_likelihood_ratio": min_likelihood_ratio,
             "min_lock_to_fix": min_lock_to_fix,
+            "partial_history": int(partial_history),
             "apply_tropo": int(apply_tropo),
             "apply_offsets": int(apply_offsets),
             "antex": int(antex is not None),

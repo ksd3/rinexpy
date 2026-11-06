@@ -43,6 +43,9 @@ def main() -> None:
     parser.add_argument("--pair", action="append", choices=_PAIRS, help="select one or more pairs")
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--min-likelihood-ratio", type=float, default=10_000.0)
+    parser.add_argument(
+        "--partial-history", action="store_true", help="use float history for partial fixes"
+    )
     args = parser.parse_args()
     if args.repeat < 1:
         parser.error("--repeat must be positive")
@@ -70,6 +73,7 @@ def main() -> None:
                 base_position_ecef=known,
                 antex=antennas,
                 min_likelihood_ratio=args.min_likelihood_ratio,
+                partial_history=args.partial_history,
             )
             elapsed.append(time.perf_counter() - start)
         fixed = track.status.values == "fixed"
@@ -83,6 +87,11 @@ def main() -> None:
             f"   {partial:6d}       {median:.4f} / {p95:.4f} / {worst:.4f}"
             f"          {statistics.median(elapsed):.3f}"
         )
+        if partial:
+            mask = track.status.values == "partial"
+            error = np.linalg.norm(track.position.values[mask] - target, axis=1)
+            median, p95, worst = np.percentile(error, [50, 95, 100])
+            print(f"  Partial positions (m)  {median:.4f} / {p95:.4f} / {worst:.4f}")
 
 
 if __name__ == "__main__":

@@ -123,6 +123,7 @@ def compare(
     xyz: np.ndarray,
     *,
     sweep: bool = False,
+    partial_history: bool = False,
 ) -> None:
     """Report ECEF discrepancies in metres and the counts that produced them."""
     common = np.intersect1d(rover.time.values, base.time.values)
@@ -140,7 +141,9 @@ def compare(
         if threshold:
             r, b = (x.assign(C1C=x.C1C.where(threshold <= x.S1C)) for x in (rover, base))
         start = perf_counter()
-        track = rp.rtk_from_rinex(r, b, nav, elevation_mask_deg=elevation)
+        track = rp.rtk_from_rinex(
+            r, b, nav, elevation_mask_deg=elevation, partial_history=partial_history
+        )
         seconds = perf_counter() - start
         errors = np.linalg.norm(track.position.values[rows] - xyz[reference], axis=1)
         fixed = track.status.values[rows] == "fixed"
@@ -151,6 +154,9 @@ def compare(
             f"{_statistics(errors):24s} {_statistics(errors[fixed])}",
             flush=True,
         )
+        if not sweep:
+            partial = track.status.values[rows] == "partial"
+            print(f"Partial positions (m)  {_statistics(errors[partial])}")
 
 
 def main() -> None:
@@ -158,6 +164,9 @@ def main() -> None:
     parser.add_argument("archive", type=Path)
     parser.add_argument("--convbin", type=Path, required=True)
     parser.add_argument("--sweep", action="store_true", help="try 28 signal and elevation cutoffs")
+    parser.add_argument(
+        "--partial-history", action="store_true", help="use float history for partial fixes"
+    )
     args = parser.parse_args()
     with args.archive.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != _SHA256:
@@ -168,7 +177,7 @@ def main() -> None:
         (folder / "base.rtcm3").write_bytes(archive.read("base_f9_2346.rtcm3"))
         reference = _reference(archive.read("f9_post_2346.pos").decode("ascii"))
         data = _replay(args.convbin.resolve(), folder)
-        compare(*data, *reference, sweep=args.sweep)
+        compare(*data, *reference, sweep=args.sweep, partial_history=args.partial_history)
 
 
 if __name__ == "__main__":
