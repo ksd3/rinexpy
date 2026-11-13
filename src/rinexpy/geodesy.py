@@ -650,6 +650,25 @@ def standard_atmosphere(
     return T, P, e
 
 
+def _mapping_days(times: np.ndarray, *, vienna: bool) -> np.ndarray:
+    """Supply the fractional day argument on the observation GPS time scale."""
+    dates = times.astype("datetime64[D]")
+    fraction = (times - dates) / np.timedelta64(1, "D")
+    # Niell uses the calendar day of year. TU Wien vmf1_ht.f instead
+    # keeps a continuous seasonal cycle starting at MJD 44239.
+    if vienna:
+        days = dates - np.datetime64("1980-01-01")
+    else:
+        days = dates - dates.astype("datetime64[Y]")
+    return days.astype(float) + 1.0 + fraction
+
+
+def _zenith_hydrostatic_delay(pressure_hpa: float, lat_deg: float, altitude_m: float) -> float:
+    """Saastamoinen hydrostatic delay in metres with the Davis gravity correction."""
+    gravity = 1.0 - 0.00266 * math.cos(2 * math.radians(lat_deg)) - 0.00028e-3 * altitude_m
+    return 0.0022768 * float(pressure_hpa) / gravity
+
+
 # Niell (1996), tables 3 and 4, at 15, 30, 45, 60 and 75 degrees.
 # Three hydrostatic means, three seasonal amplitudes and three wet terms.
 _NIELL = np.array(

@@ -1,6 +1,7 @@
 """Atmospheric bounds for single-point fixes with low satellites."""
 
 import numpy as np
+import pytest
 import xarray as xr
 
 import rinexpy as rp
@@ -68,3 +69,41 @@ def test_too_few_satellites_after_atmospheric_screening(monkeypatch):
         assert not result.used.values.any()
         assert np.isnan(result.position.values).all()
         assert np.isfinite(result.elevation_deg.values).all()
+
+
+@pytest.mark.parametrize(
+    ("latitude", "height", "expected"),
+    [
+        (51.15, 712.0, [32.0576844185, 16.7057661424, 6.9827496885, 3.3889901868, 2.1821591395]),
+        (-34.6, 750.5, [32.0334174275, 16.6636477077, 6.9596532360, 3.3772740398, 2.1745540817]),
+        (86.8, 1300.0, [29.8129537435, 15.4789180463, 6.4610721194, 3.1350742245, 2.0185789345]),
+    ],
+)
+def test_niell_separate_dry_wet_mapping_against_rtklib(latitude, height, expected):
+    # RTKLIB explorer c89aadd88 tropmapf(), GPS week 2010, SOW 388800.
+    # Multiply each dry and wet factor by its own standard-atmosphere
+    # Saastamoinen zenith component, including latitude-dependent gravity.
+    elevation = np.array([3.0, 7.0, 18.0, 40.0, 90.0])
+    actual = spp._niell_standard(elevation, latitude, height, 200.5)
+    np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-9)
+
+
+def test_niell_option_records_model_and_obeys_mask(monkeypatch):
+    pair = _geometry(monkeypatch)
+    classic = rp.spp_from_rinex(*pair, elevation_mask_deg=0)
+    assert classic.attrs["tropo_mapping"] == "saastamoinen"
+    assert classic.identical(
+        rp.spp_from_rinex(*pair, elevation_mask_deg=0, tropo_mapping="saastamoinen")
+    )
+    niell = rp.spp_from_rinex(*pair, elevation_mask_deg=0, tropo_mapping="niell")
+    assert niell.attrs["tropo_mapping"] == "niell"
+    assert niell.attrs["effective_elevation_mask_deg"] == 3
+    assert niell.status.item() == "ok"
+    assert niell.used.equals(classic.used)
+    assert np.linalg.norm(classic.position.values - niell.position.values) > 0.1
+    raw = rp.spp_from_rinex(*pair, apply_tropo=False)
+    assert raw.attrs["tropo_mapping"] == "none"
+    with pytest.raises(ValueError, match="apply_tropo"):
+        rp.spp_from_rinex(*pair, apply_tropo=False, tropo_mapping="niell")
+    with pytest.raises(ValueError, match="tropo_mapping"):
+        rp.spp_from_rinex(*pair, tropo_mapping="undefined")

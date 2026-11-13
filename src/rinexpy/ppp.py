@@ -48,7 +48,9 @@ from .clk import interpolate_clocks
 from .dcb import BiasIndex
 from .geodesy import (
     _enu_rotation,
+    _mapping_days,
     _receiver_geometry,
+    _zenith_hydrostatic_delay,
     ecef_to_lla,
     niell_mapping,
     phase_wind_up_correction,
@@ -382,19 +384,6 @@ def _aligned_products(
             elif relativity:
                 clocks[i] -= (2 / _C**2) * np.einsum("ij,ij->i", coordinates, velocity[i])
             yield k, epoch, coordinates, clocks[i]
-
-
-def _mapping_days(times: np.ndarray, *, vienna: bool) -> np.ndarray:
-    """Supply the fractional day argument on the observation GPS time scale."""
-    dates = times.astype("datetime64[D]")
-    fraction = (times - dates) / np.timedelta64(1, "D")
-    # Niell uses the calendar day of year. TU Wien vmf1_ht.f instead
-    # keeps a continuous seasonal cycle starting at MJD 44239.
-    if vienna:
-        days = dates - np.datetime64("1980-01-01")
-    else:
-        days = dates - dates.astype("datetime64[Y]")
-    return days.astype(float) + 1.0 + fraction
 
 
 def _station_height(height_m: float) -> bool:
@@ -1208,8 +1197,7 @@ def ppp_solve(
             else:
                 pressure = standard_atmosphere(alt)[1] if pressures is None else pressures[k]
                 m_h, wet_mapping = niell_mapping(elev_deg, lat, alt, doy)
-            cos_2lat = np.cos(2 * np.deg2rad(lat))
-            zhd = float(0.0022768 * pressure / (1.0 - 0.00266 * cos_2lat - 0.00028e-3 * alt))
+            zhd = _zenith_hydrostatic_delay(pressure, lat, alt)
             tropo_m = m_h * zhd
             if not estimate_zwd:
                 tropo_m += wet_mapping * model_zwd

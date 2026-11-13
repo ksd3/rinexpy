@@ -12,7 +12,16 @@ import xarray as xr
 
 from .api import rinexnav, rinexobs
 from .broadcast import BroadcastEphemeris
-from .geodesy import _klobuchar_epoch, azimuth_elevation, dop, saastamoinen
+from .geodesy import (
+    _klobuchar_epoch,
+    _mapping_days,
+    _zenith_hydrostatic_delay,
+    azimuth_elevation,
+    dop,
+    niell_mapping,
+    saastamoinen,
+    standard_atmosphere,
+)
 from .gpstime import _require_gps_time
 from .positioning import _OMEGA_EARTH, iono_free_pseudorange, spp_solve
 
@@ -253,6 +262,17 @@ def _source_data(
     return obs, nav
 
 
+def _niell_standard(
+    elevation: np.ndarray, latitude: float, height: float, day: float
+) -> np.ndarray:
+    """Map standard-atmosphere zenith hydrostatic and wet delays separately."""
+    temperature, pressure, vapor = standard_atmosphere(height)
+    zhd = _zenith_hydrostatic_delay(pressure, latitude, height)
+    zwd = 0.002277 * (1255.0 / temperature + 0.05) * vapor
+    dry, wet = niell_mapping(elevation, latitude, height, day)
+    return dry * zhd + wet * zwd
+
+
 def spp_from_rinex(
     obs: xr.Dataset | Path | str,
     nav: xr.Dataset | Path | str,
@@ -265,6 +285,7 @@ def spp_from_rinex(
     max_age_s: float = 7200.0,
     selection: _Selection = "nearest",
     apply_tropo: bool = True,
+    tropo_mapping: Literal["saastamoinen", "niell"] = "saastamoinen",
     apply_klobuchar: bool | None = None,
     raim: bool = False,
     sigma_pr: float = 5.0,
@@ -299,6 +320,13 @@ def spp_from_rinex(
         This mode targets near-Earth receivers with coarse heights from
         -2 to 20 km. At high altitudes links with a nonpositive model
         delay are also dropped. Disable it above the atmosphere.
+    tropo_mapping:
+        Use the classical Saastamoinen slant formula by default. With
+        ``"niell"``, map hydrostatic and wet zenith delays separately
+        using Niell (1996), latitude and fractional GPS day of year.
+        Both modes use standard atmospheric conditions. The preliminary
+        ellipsoidal height approximates height above sea level for Niell.
+        This option needs no weather file.
     apply_klobuchar:
         Use broadcast ionosphere coefficients. By default enabled for L1
         when a GPS alpha/beta header is available. True makes them mandatory.
@@ -331,6 +359,10 @@ def spp_from_rinex(
     if not 0 <= elevation_mask_deg < 90:
         raise ValueError("elevation_mask_deg must be between 0 and 90 degrees, excluding 90")
     effective_mask = max(elevation_mask_deg, 3.0) if apply_tropo else elevation_mask_deg
+    if tropo_mapping not in ("saastamoinen", "niell"):
+        raise ValueError("tropo_mapping must be 'saastamoinen' or 'niell'")
+    if tropo_mapping == "niell" and not apply_tropo:
+        raise ValueError("tropo_mapping='niell' requires apply_tropo=True")
     if dual_frequency and apply_klobuchar:
         raise ValueError("cannot apply Klobuchar to an ionosphere-free code combination")
     if raim and (
@@ -383,6 +415,7 @@ def spp_from_rinex(
     dops = {key: np.full(n, np.nan) for key in ("GDOP", "PDOP", "HDOP", "VDOP", "TDOP")}
     minimum = 5 if raim else 4
     times = data.time.values.astype("datetime64[ns]", copy=False)
+    days = _mapping_days(times, vienna=False) if tropo_mapping == "niell" else None
     sow = (times - np.datetime64("1980-01-06", "ns")) / np.timedelta64(1, "s") % 604800
     for k in np.flatnonzero(valid.sum(axis=1) >= minimum):
         indices = np.flatnonzero(valid[k])
@@ -421,7 +454,10 @@ def spp_from_rinex(
                 continue
             visible = elevation[keep]
             if apply_tropo:
-                delay = saastamoinen(visible, lla[2])
+                if days is None:
+                    delay = saastamoinen(visible, lla[2])
+                else:
+                    delay = _niell_standard(visible, lla[0], lla[2], float(days[k]))
                 # At aircraft heights pressure may fall below tan²(z)
                 # even above the near-horizon cutoff.
                 physical = np.isfinite(delay) & (delay > 0)
@@ -492,6 +528,7 @@ def spp_from_rinex(
             "effective_elevation_mask_deg": float(effective_mask),
             "klobuchar": int(iono is not None),
             "saastamoinen": int(apply_tropo),
+            "tropo_mapping": tropo_mapping if apply_tropo else "none",
             "raim": int(raim),
         },
     )
