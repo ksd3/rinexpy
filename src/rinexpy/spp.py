@@ -227,13 +227,23 @@ def gps_transmit_states(
 
 
 def _receive_frame(position: np.ndarray, receiver: np.ndarray) -> np.ndarray:
-    """Rotate transmit-time ECEF using geometric flight time, excluding receiver clock."""
+    """Rotate transmit-time ECEF to reception using geometric flight time.
+
+    Supply satellite triples in metres with shape (n, 3) and either a
+    fixed receiver (3,) or a receiver track (n, 3) in metres. Each row
+    uses its own geometric flight time, excluding the receiver clock.
+    """
+    position = np.asarray(position, dtype=float)
+    receiver = np.asarray(receiver, dtype=float)
+    if position.ndim != 2 or position.shape[1] != 3 or receiver.shape not in ((3,), position.shape):
+        raise ValueError("expected (n, 3) positions and a (3,) or (n, 3) receiver")
     x, y, z = position.T
+    rx, ry = receiver.T[:2]
     factor = _OMEGA_EARTH / _C
     # Correct the first geometric range for Earth rotation before
     # computing the final angle. This avoids an extra rotation per link.
     distance = np.linalg.norm(position - receiver, axis=-1)
-    angle = factor * (distance + factor * (x * receiver[1] - y * receiver[0]))
+    angle = factor * (distance + factor * (x * ry - y * rx))
     cosine, sine = np.cos(angle), np.sin(angle)
     return np.column_stack((cosine * x + sine * y, -sine * x + cosine * y, z))
 
