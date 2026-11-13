@@ -10,6 +10,7 @@ https://www.gps.gov/sites/default/files/2025-07/IS-GPS-200N.pdf
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Literal
 
 import numpy as np
@@ -339,4 +340,109 @@ def compare_orbits(
     )
 
 
-__all__ = ["compare_orbits"]
+def sisre(
+    differences: xr.Dataset,
+    *,
+    weights: Literal["gps_2deg"] | Mapping[str, tuple[float, float]],
+) -> xr.Dataset:
+    """Estimate signal-in-space range error from matched orbit and clock differences.
+
+    Implements the epoch-wise global-average approximation in Equation (4)
+    of Montenbruck and Steigenberger (2025), GPS Solutions 29:33.
+    https://doi.org/10.1007/s10291-024-01793-6
+
+    Parameters
+    ----------
+    differences:
+        Output of :func:`compare_orbits`. Positions must refer to the same
+        spacecraft point and both sets of clocks must already include the
+        appropriate signal group-delay corrections. In particular, convert
+        broadcast antenna phase centers and precise centers of mass to a
+        common reference before drawing conclusions about broadcast accuracy.
+    weights:
+        Use ``"gps_2deg"`` for the paper's nominal GPS orbits with a
+        two-degree elevation mask. The dimensionless pair is (0.980, 0.141).
+        Otherwise provide a mapping from each constellation letter to
+        its own (w1, w2) for the chosen orbit height and elevation mask.
+        For systems with multiple orbit classes compare each class with
+        its appropriate weights.
+
+    Returns
+    -------
+    xarray.Dataset
+        ``orbit_only`` and ``sisre`` in metres per epoch and satellite.
+        The weights used are recorded as ``w1`` and ``w2``. Missing orbit
+        components invalidate both estimates. Missing clocks or an
+        unavailable clock datum invalidate only the combined estimate.
+
+    Notes
+    -----
+    Let R, A and C denote the radial, along-track and cross-track
+    differences. Let D be the clock difference in metres less its
+    epoch-wise constellation mean. The approximation is
+
+    ``SISRE² = w1² (R - D)² + w2² (A² + C²)``.
+
+    The radial weight applies to the entire radial-minus-clock term.
+    This function always removes the mean recorded by :func:`compare_orbits`,
+    even if its ``clock_difference`` was left unadjusted. Select satellites
+    before comparison to change the reference population. Selecting them
+    afterward keeps the original datum. The orbit-only calculation uses
+    D = 0. Results describe disagreement with the chosen reference and
+    omit atmospheric, receiver and multipath errors.
+    """
+    if "system" not in differences.coords or differences.system.dims != ("sv",):
+        raise ValueError("expected compare_orbits output with a system per satellite")
+    groups = differences.system.values
+    systems, inverse = np.unique(groups, return_inverse=True)
+    if isinstance(weights, str):
+        if weights != "gps_2deg" or np.any(systems != "G"):
+            raise ValueError("the gps_2deg weights apply to GPS satellites only")
+        parameters: Mapping[str, tuple[float, float]] = {"G": (0.980, 0.141)}
+    elif isinstance(weights, Mapping):
+        parameters = weights
+    else:
+        raise ValueError("weights must be gps_2deg or a mapping of constellation letters to pairs")
+    if not systems.size or any(system not in parameters for system in systems):
+        raise ValueError("specify a weight pair for each compared constellation")
+    pairs = np.asarray([parameters[key] for key in systems], dtype=float)
+    if (
+        pairs.shape != (len(systems), 2)
+        or not np.all(np.isfinite(pairs))
+        or np.any((pairs <= 0) | (pairs > 1))
+    ):
+        raise ValueError("expected two finite positive weights no greater than one per system")
+    w1, w2 = pairs[inverse].T
+
+    def metres(name: str) -> np.ndarray:
+        if name not in differences or differences[name].attrs.get("units") != "m":
+            raise ValueError(f"expected {name} in metres")
+        field = differences[name]
+        if name == "clock_mean":
+            field = field.sel(constellation=differences.system)
+        return field.transpose("time", "sv").values
+
+    transverse = w2 * np.hypot(metres("along_track"), metres("cross_track"))
+    radial = metres("radial")
+    clock = metres("clock_raw") - metres("clock_mean")
+    return xr.Dataset(
+        {
+            "orbit_only": _metres(np.hypot(w1 * radial, transverse)),
+            "sisre": _metres(np.hypot(w1 * (radial - clock), transverse)),
+            "w1": ("sv", w1),
+            "w2": ("sv", w2),
+        },
+        coords={
+            "time": differences.time,
+            "sv": differences.sv,
+            "system": differences.system,
+        },
+        attrs={
+            **differences.attrs,
+            "clock_alignment": "constellation",
+            "model": "Montenbruck and Steigenberger (2025), Eq. (4)",
+        },
+    )
+
+
+__all__ = ["compare_orbits", "sisre"]

@@ -12,7 +12,7 @@ above. Use an isolated environment for Geoscience Australia's gnssanalysis
 
     PYTHONPATH=src OPENBLAS_NUM_THREADS=1 uv run --no-project --isolated --python 3.13 \
         --with numpy==2.4.4 --with xarray==2026.4.0 --with gnssanalysis==0.0.60 \
-        python benchmarks/compare_orbits.py --check-gnssanalysis \
+        python benchmarks/compare_orbits.py --check-gnssanalysis --gps-sisre \
         IGS0OPSFIN*.SP3.gz IGS0OPSRAP*.SP3.gz
 
 Both comparisons operate on already-loaded positions, without Helmert
@@ -22,6 +22,11 @@ a cubic spline and a different along-track convention. Convert its
 outputs to the same orthogonal frame in an untimed verification step.
 The reported differences measure agreement between solutions. They
 cannot establish either product's absolute accuracy.
+
+Use --gps-sisre only for like-referenced GPS satellite centers and clocks.
+This follows Montenbruck and Steigenberger (2025), Eq. (4), at a two-degree
+mask. It gives a weighted discrepancy against the chosen reference.
+https://doi.org/10.1007/s10291-024-01793-6
 """
 
 from __future__ import annotations
@@ -36,7 +41,7 @@ import numpy as np
 import xarray as xr
 
 from rinexpy import load_sp3
-from rinexpy.orbit_comparison import compare_orbits
+from rinexpy.orbit_comparison import compare_orbits, sisre
 
 
 def _orthogonal_rtn(rac: np.ndarray, position: np.ndarray, velocity: np.ndarray) -> np.ndarray:
@@ -57,10 +62,12 @@ def _orthogonal_rtn(rac: np.ndarray, position: np.ndarray, velocity: np.ndarray)
     return np.column_stack((r, (-negative_v - a * r) / b, -negative_n / b))
 
 
-def _independent(paths: list[Path], result: xr.Dataset):
+def _independent(paths: list[Path], result: xr.Dataset, errors: xr.Dataset | None):
     from gnssanalysis import gn_transform
     from gnssanalysis.gn_io import sp3
 
+    if np.any(result.system.values != "G"):
+        raise ValueError("the independent check is designed for complete GPS grids")
     start = np.datetime64("2000-01-01T12:00:00", "ns")
     offsets = result.time.values - start
     if np.any(offsets.astype("timedelta64[s]") != offsets):
@@ -98,6 +105,13 @@ def _independent(paths: list[Path], result: xr.Dataset):
     np.testing.assert_allclose(result.clock_raw, clocks, rtol=0, atol=1e-9)
     np.testing.assert_allclose(result.clock_difference, aligned, rtol=0, atol=1e-9)
     np.testing.assert_allclose(measured, expected, rtol=0, atol=1e-6)
+    if errors is not None:
+        r, a, c = expected.T
+        horizontal = 0.141**2 * (a * a + c * c)
+        orbit = np.sqrt((0.98 * r) ** 2 + horizontal)
+        combined = np.sqrt(0.98**2 * (r - aligned.ravel()) ** 2 + horizontal)
+        np.testing.assert_allclose(errors.orbit_only.values.ravel(), orbit, rtol=0, atol=1e-6)
+        np.testing.assert_allclose(errors.sisre.values.ravel(), combined, rtol=0, atol=1e-6)
     worst = np.max(np.abs(measured - expected), axis=0)
     print(f"Checked {len(rac):,} samples against gnssanalysis, maximum RTN discrepancy {worst} m")
     return compare
@@ -124,6 +138,9 @@ def main() -> None:
     parser.add_argument("reference", type=Path)
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--check-gnssanalysis", action="store_true")
+    parser.add_argument(
+        "--gps-sisre", action="store_true", help="apply the GPS two-degree SISRE model"
+    )
     parser.add_argument("--repeat", type=int, default=5)
     args = parser.parse_args()
     paths = [args.reference, args.candidate]
@@ -150,10 +167,14 @@ def main() -> None:
         "clock_difference",
     ):
         _report(name, result[name])
+    errors = sisre(result, weights="gps_2deg") if args.gps_sisre else None
+    if errors is not None:
+        for name in ("orbit_only", "sisre"):
+            _report(name, errors[name])
     methods = {"rinexpy compare_orbits": run}
     if args.check_gnssanalysis:
         try:
-            methods["gnssanalysis diff_sp3_rac"] = _independent(paths, result)
+            methods["gnssanalysis diff_sp3_rac"] = _independent(paths, result, errors)
         except ImportError:
             parser.error(
                 "install the optional gnssanalysis dependency using the documented uv command"
