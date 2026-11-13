@@ -247,15 +247,20 @@ class ObservationRows:
         if len(self._lines) >= self._batch_size:
             self._flush()
 
-    def append_packed(self, labels: list[str], positions: bytes, cells: bytes) -> None:
-        """Accept one native OBS3 block with its own satellite numbering."""
+    def append_packed(
+        self, labels: list[str], positions: bytes | np.ndarray, cells: bytes | np.ndarray
+    ) -> None:
+        """Accept one OBS3 block with its own satellite numbering."""
         if not labels:
             return
         local = np.asarray([self.satellites.setdefault(sv, len(self.satellites)) for sv in labels])
         if not self._fields:
             return
         pairs = np.frombuffer(positions, dtype=np.int64).reshape(-1, 2)
-        values = self._decode_packed(np.frombuffer(cells, dtype=np.uint8), len(pairs))
+        if self._use_native or self._use_jit:
+            values = self._decode_packed(np.frombuffer(cells, dtype=np.uint8), len(pairs))
+        else:
+            values = self._decode_numpy(np.frombuffer(cells, dtype=_CELL).reshape(len(pairs), -1))
         self._retain(pairs[:, 0], local[pairs[:, 1]], values)
 
     def _decode_packed(self, packed: np.ndarray, n: int) -> np.ndarray:
@@ -308,11 +313,13 @@ class ObservationRows:
 
         if self._use_native or self._use_jit:
             return self._decode_packed(cells.view(np.uint8).reshape(-1), n)
+        return self._decode_numpy(cells)
 
+    def _decode_numpy(self, cells: np.ndarray) -> np.ndarray:
         values = _numbers(cells)
         if not self._indicators:
             return values
-        out = np.empty((n, len(self.names)))
+        out = np.empty((len(cells), len(self.names)))
         if self._triples:
             out[:, ::3] = values
             out[:, 1::3] = _INDICATOR[cells["lli"]]

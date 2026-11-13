@@ -8,7 +8,7 @@ from typing import IO, NamedTuple
 
 import numpy as np
 
-from . import _native
+from . import _native, _obs3_numpy
 from ._obs import ObservationRows
 
 log = logging.getLogger(__name__)
@@ -99,9 +99,16 @@ class Obs3Blocks:
 class PackedEpochs:
     """Group selected epochs from one block and pack just the requested fields."""
 
-    def __init__(self, groups: list[ObservationRows], layouts: list[tuple[str, list[int]]]) -> None:
+    def __init__(
+        self,
+        groups: list[ObservationRows],
+        layouts: list[tuple[str, list[int]]],
+        *,
+        native: bool = True,
+    ) -> None:
         self._groups = groups
         self._layouts = layouts
+        self._pack = _native.pack_obs3_rows if native else _obs3_numpy.pack_obs3_rows
         self._satellite_index: set[str] | None = None
         self._width = max(1, max((len(fields) for _, fields in layouts), default=0))
         self._block = b""
@@ -129,8 +136,8 @@ class PackedEpochs:
     def flush(self) -> None:
         if not self._epochs:
             return
-        assert _native.pack_obs3_rows is not None
-        packed, truncated = _native.pack_obs3_rows(
+        assert self._pack is not None
+        packed, truncated = self._pack(
             self._block, np.asarray(self._epochs, dtype=np.int64), self._layouts
         )
         for index in truncated:

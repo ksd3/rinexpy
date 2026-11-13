@@ -43,7 +43,10 @@ def _iter_obs3_chunks(
             tlim=normalize_tlim(tlim),
             interval=normalize_interval(interval),
             compact=compact,
-            buffered=chunk_size > 1 and _can_pack_rows(fn, f, hdr, native, compact),
+            buffered=chunk_size > 1
+            and _can_pack_rows(
+                fn, f, hdr, native, compact, portable=chunk_size >= 128 and interval is None
+            ),
         )
         while True:
             # One iterator owns the decimation state for the entire file.

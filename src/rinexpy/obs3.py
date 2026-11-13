@@ -42,6 +42,7 @@ log = logging.getLogger(__name__)
 # Width of one OBS3 numeric field (14 cols + 1 LLI + 1 SSI = 16).
 _FIELD_WIDTH = 14
 _CELL_WIDTH = 16  # value + LLI + SSI
+_NUMPY_MIN_BYTES = 1 << 18
 
 
 def _can_read_blocks(source: FileLike, stream: IO[str]) -> bool:
@@ -55,15 +56,22 @@ def _can_pack_rows(
     hdr: Mapping[Hashable, Any],
     native: bool,
     compact: _CompactRows | None,
+    *,
+    portable: bool = False,
 ) -> bool:
     """Keep borrowed streams, differential records and older wheels on the line reader."""
-    return (
-        native
-        and _native.pack_obs3_rows is not None
-        and _can_read_blocks(source, stream)
-        and compact is None
-        and hdr["Fmax"] <= 999
-    )
+    if not _can_read_blocks(source, stream) or compact is not None or hdr["Fmax"] > 999:
+        return False
+    if native:
+        return _native.pack_obs3_rows is not None
+    # For short files, setting up vector operations per system costs
+    # more than reading individual lines. The size is only a hint.
+    if portable and isinstance(source, (str, Path)):
+        try:
+            return Path(source).expanduser().stat().st_size >= _NUMPY_MIN_BYTES
+        except OSError:
+            pass
+    return False
 
 
 def rinexobs3(
@@ -208,7 +216,7 @@ def rinexobs3(
             interval=interval,
             verbose=verbose,
             compact=compact,
-            buffered=_can_pack_rows(fn, f, hdr, native, compact),
+            buffered=_can_pack_rows(fn, f, hdr, native, compact, portable=interval is None),
         )
         data = _assemble_obs3(
             epochs,
@@ -419,7 +427,7 @@ def _assemble_obs3(
         flags.append(flag)
         if isinstance(raws, BlockRows):
             if packed is None:
-                packed = PackedEpochs(list(systems.values()), layouts)
+                packed = PackedEpochs(list(systems.values()), layouts, native=use_native)
             packed.append(i, raws)
             continue
         for sv, raw in zip(svs, raws):
