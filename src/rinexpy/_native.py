@@ -173,6 +173,11 @@ except ImportError:
     klobuchar_epoch = None
 
 try:
+    from rinexpy_native import receive_frame as receive_frame
+except ImportError:
+    receive_frame = None
+
+try:
     from rinexpy_native import receiver_geometry as receiver_geometry
 except ImportError:
     receiver_geometry = None

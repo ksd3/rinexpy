@@ -19,6 +19,24 @@ inline double range(const double* point, const double* receiver) {
 }
 }  // namespace
 
+void receive_frame(
+        const double* transmit, const double* receiver, std::size_t n,
+        bool moving, double* output) {
+    constexpr double factor = OMEGA / C;
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto* sat = transmit + 3*i;
+        const auto* rx = moving ? receiver + 3*i : receiver;
+        const double distance = range(sat, rx);
+        // First-order range correction before computing the final
+        // rotation. No satellite or receiver clock enters the angle.
+        const double angle = factor * (distance + factor * (sat[0]*rx[1] - sat[1]*rx[0]));
+        const double c = std::cos(angle), s = std::sin(angle);
+        output[3*i]   = c*sat[0] + s*sat[1];
+        output[3*i+1] = c*sat[1] - s*sat[0];
+        output[3*i+2] = sat[2];
+    }
+}
+
 void receiver_geometry(
         const double* receiver, const double* positions, const double* rotation,
         const double* offset_enu, std::size_t n, double* output) {

@@ -192,6 +192,13 @@ else:
     __all__.append("klobuchar_epoch")
 
 try:
+    from ._ext import receive_frame as receive_frame
+except ImportError:
+    pass
+else:
+    __all__.append("receive_frame")
+
+try:
     from ._ext import receiver_geometry as receiver_geometry
 except ImportError:
     pass

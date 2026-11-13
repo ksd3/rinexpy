@@ -632,6 +632,38 @@ auto klobuchar_epoch_py(
     return make_owned_1d(delays);
 }
 
+auto receive_frame_py(
+        PppMatrix positions,
+        nb::ndarray<const double, nb::c_contig, nb::device::cpu> receiver) {
+    const auto n = positions.shape(0);
+    const bool fixed = receiver.ndim() == 1 && receiver.shape(0) == 3;
+    const bool moving = receiver.ndim() == 2 && receiver.shape(0) == n &&
+                        receiver.shape(1) == 3;
+    if (positions.shape(1) != 3 || (!fixed && !moving) ||
+        n > std::numeric_limits<std::ptrdiff_t>::max() / (3 * sizeof(double)))
+        throw std::invalid_argument("expected (n, 3) positions and a (3,) or (n, 3) receiver");
+    for (const auto* data : {receiver.data(), positions.data()}) {
+        if (reinterpret_cast<std::uintptr_t>(data) % alignof(double))
+            throw std::invalid_argument("receive frame arrays require aligned doubles");
+    }
+    std::unique_ptr<double[]> result(new double[n ? n*3 : 1]);
+    const auto compute = [&] {
+        rinexpy_native::receive_frame(positions.data(), receiver.data(), n, moving, result.get());
+    };
+    if (n >= 1024) {
+        nb::gil_scoped_release release;
+        compute();
+    } else {
+        compute();
+    }
+    nb::capsule owner(result.get(), [](void* p) noexcept {
+        delete[] static_cast<double*>(p);
+    });
+    const std::size_t shape[2] = {n, 3};
+    return nb::ndarray<nb::numpy, double, nb::ndim<2>, nb::device::cpu>(
+        result.release(), 2, shape, owner);
+}
+
 auto receiver_geometry_py(
         PppVector receiver, PppMatrix positions, PppMatrix rotation, PppVector offset) {
     const auto n = positions.shape(0);
@@ -1394,6 +1426,10 @@ NB_MODULE(_ext, m) {
         nb::arg("alpha"), nb::arg("beta"), nb::arg("latitude"), nb::arg("longitude"),
         nb::arg("azimuth"), nb::arg("elevation"), nb::arg("sow"),
         "Return GPS L1 code delays in metres for one station epoch.");
+
+    m.def(
+        "receive_frame", &receive_frame_py, nb::arg("positions"), nb::arg("receiver"),
+        "Rotate ECEF transmit positions to a fixed or moving receiver's frame in metres.");
 
     m.def(
         "receiver_geometry", &receiver_geometry_py,

@@ -8,6 +8,12 @@ struct PrefitLimits {
     double lowest_phase, highest_phase, max_code_change;
 };
 
+// Rotate n transmit ECEF positions to their receive frame using geometric
+// signal travel time. A moving receiver supplies one XYZ per position.
+void receive_frame(
+    const double* transmit, const double* receiver, std::size_t n,
+    bool moving, double* output);
+
 // Project ECEF lines of sight into a common ENU frame. Output rows are
 // azimuth and elevation in degrees and optionally antenna offset in m.
 void receiver_geometry(

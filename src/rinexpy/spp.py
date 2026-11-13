@@ -10,6 +10,7 @@ from typing import Literal
 import numpy as np
 import xarray as xr
 
+from . import _native
 from .api import rinexnav, rinexobs
 from .broadcast import BroadcastEphemeris
 from .geodesy import (
@@ -237,6 +238,8 @@ def _receive_frame(position: np.ndarray, receiver: np.ndarray) -> np.ndarray:
     receiver = np.asarray(receiver, dtype=float)
     if position.ndim != 2 or position.shape[1] != 3 or receiver.shape not in ((3,), position.shape):
         raise ValueError("expected (n, 3) positions and a (3,) or (n, 3) receiver")
+    if _native.receive_frame is not None and position.flags.aligned and receiver.flags.aligned:
+        return _native.receive_frame(position, receiver)
     x, y, z = position.T
     rx, ry = receiver.T[:2]
     factor = _OMEGA_EARTH / _C
