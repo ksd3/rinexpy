@@ -101,6 +101,7 @@ from .nav4 import iter_nav4_records, load_nav4, navtime4, rinexnav4
 from .nav_writer import write_nav3
 from .obs2 import obstime2, rinexobs2
 from .obs3 import obstime3, rinexobs3
+from .orbit_comparison import compare_orbits
 from .otl import ocean_tide_loading_displacement, ocean_tide_loading_ecef, read_blq
 from .phase_shifts import phase_shift_cycles
 from .positioning import spp_solve
@@ -151,6 +152,7 @@ __all__ = [
     "clock_stations",
     "code_leveled_tec",
     "code_multipath",
+    "compare_orbits",
     "detect_slips",
     "estimate_receiver_dcb",
     "find_antenna",

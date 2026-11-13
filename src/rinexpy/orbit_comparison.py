@@ -1,0 +1,342 @@
+"""Compare co-registered GNSS orbits and satellite clocks at exact common epochs.
+
+The reference orbit defines the radial, transverse and normal frame (RTN).
+See CCSDS 500.0-G-2 section 4.3.6.4, Figure 4-4
+https://ccsds.org/Pubs/500x0g2s.pdf
+
+The Earth rotation rate follows IS-GPS-200N Table 20-IV
+https://www.gps.gov/sites/default/files/2025-07/IS-GPS-200N.pdf
+"""
+
+from __future__ import annotations
+
+from typing import Literal
+
+import numpy as np
+import xarray as xr
+
+from .clk import _SECONDS
+from .gpstime import _datetime_ns
+from .keplerian import _OMEGA_E
+from .sp3 import _satellite_id, _xyz_order
+
+_C = 299_792_458.0
+_POSITION = {"m": 1.0, "km": 1000.0}
+_VELOCITY = {"m/s": 1.0, "dm/s": 0.1, "km/s": 1000.0}
+
+
+def _alignment(reference: xr.Dataset, candidate: xr.Dataset, key: str, assume_aligned: bool) -> str:
+    tags = []
+    for ds in reference, candidate:
+        label = str(ds.attrs.get(key) or "").strip().upper()
+        if key == "time_system" and label == "GPST":
+            label = "GPS"
+        if not label and not assume_aligned:
+            raise ValueError(f"missing {key}, confirm the products are aligned before comparison")
+        if label:
+            tags.append(label)
+    if len(set(tags)) > 1:
+        raise ValueError(f"incompatible {key}: {tags}")
+    return tags[0] if tags else ""
+
+
+def _axes(ds: xr.Dataset) -> tuple[np.ndarray, np.ndarray]:
+    if (
+        "position" not in ds
+        or "time" not in ds.coords
+        or "sv" not in ds.coords
+        or ds.time.dims != ("time",)
+        or ds.sv.dims != ("sv",)
+        or ds.sizes.get("ECEF") != 3
+    ):
+        raise ValueError("orbit products require position, time, sv and three ECEF components")
+    times = _datetime_ns(ds.time.values, utc=False)
+    if np.any(times == np.iinfo(np.int64).min) or np.unique(times).size != times.size:
+        raise ValueError("orbit times must be unique and cannot contain NaT")
+    labels = np.asarray([_satellite_id(s) for s in ds.sv.values.astype(str)], dtype=str)
+    if np.unique(labels).size != labels.size:
+        raise ValueError("duplicate satellite after SP3 ID normalization")
+    return times, labels
+
+
+def _values(ds: xr.Dataset, name: str, scales: dict[str, float]) -> np.ndarray:
+    field = ds[name]
+    units = str(field.attrs.get("units", "")).strip()
+    if units not in scales:
+        raise ValueError(f"missing or unsupported {name} units {units!r}")
+    dims = ("time", "sv") if name == "clock" else ("time", "sv", "ECEF")
+    values = field.transpose(*dims).values.astype(float, copy=True)
+    if name == "clock":
+        # Both the six-digit and fractional SP3 placeholders are common.
+        if scales[units] == 1e-6:
+            values[(values >= 999999) & (values < 1000000)] = np.nan
+        values[~np.isfinite(values)] = np.nan
+    else:
+        missing = ~np.isfinite(values).all(axis=-1)
+        if name == "position" or ds.attrs.get("rinextype") == "sp3":
+            missing |= (values == 0).all(axis=-1)
+        values[missing] = np.nan
+    values *= scales[units]
+    return values
+
+
+def _rotate(vectors: np.ndarray, angle: np.ndarray) -> np.ndarray:
+    """Rotate ECEF vectors about Z into the axes of a neighboring epoch."""
+    c = np.cos(angle)[:, None]
+    s = np.sin(angle)[:, None]
+    rotated = np.empty_like(vectors)
+    x, y = vectors[..., 0], vectors[..., 1]
+    rotated[..., 0] = c * x - s * y
+    rotated[..., 1] = s * x + c * y
+    rotated[..., 2] = vectors[..., 2]
+    return rotated
+
+
+def _unit(vectors: np.ndarray) -> np.ndarray:
+    length = np.linalg.norm(vectors, axis=-1, keepdims=True)
+    valid = np.isfinite(length) & (length > 0)
+    return np.divide(vectors, length, out=np.full_like(vectors, np.nan), where=valid)
+
+
+def _normal(
+    ref: xr.Dataset,
+    position: np.ndarray,
+    times: np.ndarray,
+    max_gap_s: float | None,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Compute the normal to each instantaneous inertial orbit plane."""
+    # Sorted timestamps. Unsigned subtraction also represents gaps across
+    # 1970 longer than the largest signed nanosecond interval.
+    steps = np.diff(times.astype(np.uint64)).astype(float) / 1e9
+    if max_gap_s is None:
+        nominal = float(ref.attrs.get("interval", 0))
+        if not np.isfinite(nominal) or nominal <= 0:
+            nominal = float(np.median(steps)) if steps.size else 1800.0
+        max_gap_s = min(1800.0, nominal * 1.5)
+    elif not np.isfinite(max_gap_s) or max_gap_s <= 0:
+        raise ValueError("max_gap_s must be positive and finite")
+
+    source = np.zeros(position.shape[:-1], np.uint8)
+    momentum = np.full_like(position, np.nan)
+    if "velocity" in ref:
+        velocity = _values(ref, "velocity", _VELOCITY)
+        # Inertial velocity expressed on the ECEF axes at this epoch.
+        velocity[..., 0] -= _OMEGA_E * position[..., 1]
+        velocity[..., 1] += _OMEGA_E * position[..., 0]
+        momentum = np.cross(position, velocity)
+        source[np.isfinite(momentum).all(axis=-1) & np.any(momentum != 0, axis=-1)] = 1
+    if steps.size and not source.all():
+        # Express adjacent positions in a common inertial orientation.
+        # r_i x ((r_next - r_i) / dt) reduces to r_i x r_next / dt.
+        # The same chord supplies the backward estimate in the next axes.
+        angle = _OMEGA_E * steps
+        forward = np.cross(position[:-1], _rotate(position[1:], angle))
+        forward /= steps[:, None, None]
+        forward[steps > max_gap_s] = np.nan
+        if "orbit_maneuver" in ref:
+            maneuver = ref.orbit_maneuver.transpose("time", "sv").values
+            forward[maneuver[1:].astype(bool)] = np.nan
+        backward = _rotate(forward, -angle)
+        good = np.asarray(np.isfinite(forward).all(axis=-1))
+
+        # Use unequal-step central differences inside each continuous
+        # arc, and a one-sided chord at either end.
+        both = good[:-1] & good[1:] & (source[1:-1] == 0)
+        if both.any():
+            weight = (steps[:-1] / (steps[:-1] + steps[1:]))[:, None, None]
+            centered = forward[1:] * weight + backward[:-1] * (1.0 - weight)
+            momentum[1:-1][both] = centered[both]
+            source[1:-1][both] = 2
+        for side, estimate in ((slice(None, -1), forward), (slice(1, None), backward)):
+            needed = good & (source[side] == 0)
+            momentum[side][needed] = estimate[needed]
+            source[side][needed] = 3
+    normal = _unit(momentum)
+    source[~np.isfinite(normal).all(axis=-1)] = 0
+    return normal, source, max_gap_s
+
+
+def _clocks(
+    reference: xr.Dataset,
+    candidate: xr.Dataset,
+    groups: np.ndarray,
+    systems: np.ndarray,
+    align_clock: str,
+    minimum: int,
+) -> dict[str, xr.DataArray]:
+    """Compare satellite clock offsets in metres with a visible per-system datum."""
+    if align_clock not in ("none", "constellation"):
+        raise ValueError("align_clock must be 'none' or 'constellation'")
+    if not isinstance(minimum, (int, np.integer)) or isinstance(minimum, bool) or minimum < 2:
+        raise ValueError("min_clock_satellites must be an integer of at least two")
+
+    raw = np.full((reference.sizes["time"], groups.size), np.nan)
+    if "clock" in reference and "clock" in candidate:
+        raw = (_values(candidate, "clock", _SECONDS) - _values(reference, "clock", _SECONDS)) * _C
+    adjusted = raw.copy()
+    means = np.full((raw.shape[0], systems.size), np.nan)
+    counts = np.empty(means.shape, np.int64)
+    for i, system in enumerate(systems):
+        columns = groups == system
+        values = raw[:, columns]
+        counts[:, i] = count = np.isfinite(values).sum(axis=1)
+        np.divide(np.nansum(values, axis=1), count, out=means[:, i], where=count >= minimum)
+        if align_clock == "constellation":
+            adjusted[:, columns] = values - means[:, [i]]
+    return {
+        "clock_raw": _metres(raw),
+        "clock_difference": _metres(adjusted),
+        "clock_mean": xr.DataArray(means, dims=("time", "constellation"), attrs={"units": "m"}),
+        "clock_count": xr.DataArray(counts, dims=("time", "constellation")),
+    }
+
+
+def _metres(values: np.ndarray) -> xr.DataArray:
+    dims = ("time", "sv") if values.ndim == 2 else ("time", "sv", "ECEF")
+    return xr.DataArray(values, dims=dims, attrs={"units": "m"})
+
+
+def compare_orbits(
+    reference: xr.Dataset,
+    candidate: xr.Dataset,
+    *,
+    align_clock: Literal["none", "constellation"] = "none",
+    min_clock_satellites: int = 2,
+    max_gap_s: float | None = None,
+    assume_aligned: bool = False,
+) -> xr.Dataset:
+    """Compare two GNSS orbit products on their exact common times and satellites.
+
+    All differences are candidate minus reference. The reference orbit
+    defines the local radial, along-track and cross-track axes.
+
+    Parameters
+    ----------
+    reference, candidate:
+        Datasets such as :func:`rinexpy.load_sp3` results. Both require
+        ``position(time, sv, ECEF)`` in m or km. Optional reference velocity
+        is Earth-fixed in m/s, dm/s or km/s. Optional ``clock(time, sv)``
+        can be in s, ms, us, ns or ps. Declare units on each variable.
+        Numeric SP3-a labels are treated as GPS. Axis order is flexible.
+    align_clock:
+        ``"none"`` preserves raw clock differences. ``"constellation"``
+        removes the arithmetic mean of finite clock differences at each
+        epoch separately for each constellation. Both products must use
+        compatible clock and signal bias conventions.
+    min_clock_satellites:
+        Minimum common clocks per epoch and constellation to estimate a
+        mean. At least two are required. Insufficient groups have NaN
+        means and NaN adjusted differences when alignment is enabled.
+    max_gap_s:
+        Largest adjacent reference interval for inferring the orbit plane
+        when velocity is absent. Default is 1.5 times the reference
+        interval (or median spacing) capped at 1800 seconds. Inference
+        never bridges missing positions or a reported orbit maneuver.
+    assume_aligned:
+        Allow missing ``coord_sys`` and ``time_system`` attributes when the
+        caller has independently confirmed both. Conflicting labels always
+        raise. No terrestrial frame transformation, time conversion,
+        interpolation, antenna offset or group delay correction is applied.
+
+    Returns
+    -------
+    xarray.Dataset
+        ``ecef_difference``, its norm ``orbit_error``, ``radial``,
+        ``along_track``, ``cross_track``, ``clock_raw`` and the requested
+        ``clock_difference`` are in metres. ``clock_mean`` and ``clock_count``
+        describe the clock datum per time and constellation. Missing
+        values remain NaN. ``frame_source`` identifies how the reference
+        orbit plane was determined. Its codes are 0 for unavailable, 1
+        for velocity, 2 for centered and 3 for one-sided differences.
+        A radial difference remains available without a valid plane.
+
+    Notes
+    -----
+    Uses the CCSDS 500.0-G-2 section 4.3.6.4 radial, transverse and
+    normal frame. Radial points outward, normal follows inertial angular
+    momentum, and along-track is normal cross radial. Earth rotation uses
+    a constant rate about Z. Polar motion and variations in day length
+    are ignored. Reported predictions and clock events are included.
+    Orbit and clock errors are independent comparisons. A satellite with
+    missing orbit data can still contribute to the clock mean.
+
+    Examples
+    --------
+    Compare IGS rapid and final GPS products with a separate clock datum
+    at each epoch. See benchmarks/compare_orbits.py for a full example.
+
+    >>> from rinexpy import load_sp3
+    >>> delta = compare_orbits(load_sp3("final.sp3.gz"),  # doctest: +SKIP
+    ...                        load_sp3("rapid.sp3.gz"), align_clock="constellation")
+    >>> (delta.radial ** 2).mean().item() ** 0.5  # doctest: +SKIP
+    """
+    frame = _alignment(reference, candidate, "coord_sys", assume_aligned)
+    scale = _alignment(reference, candidate, "time_system", assume_aligned)
+    ref_times, ref_labels = _axes(reference)
+    test_times, test_labels = _axes(candidate)
+    order = np.argsort(ref_times)
+    ref_times = ref_times[order]
+    times, left, right = np.intersect1d(
+        ref_times, test_times, return_indices=True, assume_unique=True
+    )
+    svs, a, b = np.intersect1d(ref_labels, test_labels, return_indices=True, assume_unique=True)
+    if not times.size or not svs.size:
+        raise ValueError("orbit products have no common epochs or satellites")
+
+    # Derive frames at the full cadence of the reference, even if the
+    # candidate includes only sparse epochs or a single instant.
+    ref = _xyz_order(reference.isel(time=order, sv=a))
+    test = _xyz_order(candidate.isel(time=right, sv=b))
+    position = _values(ref, "position", _POSITION)
+    normal, source, limit = _normal(ref, position, ref_times, max_gap_s)
+    position = position[left]
+    normal = normal[left]
+    radial = _unit(position)
+    along = np.cross(normal, radial)
+    delta = _values(test, "position", _POSITION) - position
+
+    def project(axis: np.ndarray) -> xr.DataArray:
+        return _metres(np.einsum("...i,...i->...", delta, axis))
+
+    groups = svs.astype("U1")
+    systems = np.unique(groups)
+    clocks = _clocks(ref.isel(time=left), test, groups, systems, align_clock, min_clock_satellites)
+    return xr.Dataset(
+        {
+            "ecef_difference": _metres(delta),
+            "orbit_error": _metres(np.linalg.norm(delta, axis=-1)),
+            "radial": project(radial),
+            "along_track": project(along),
+            "cross_track": project(normal),
+            "frame_source": (
+                ("time", "sv"),
+                source[left],
+                {
+                    "flag_values": np.arange(4, dtype=np.uint8),
+                    "flag_meanings": "unavailable velocity centered one_sided",
+                },
+            ),
+            **clocks,
+        },
+        coords={
+            "time": times.view("datetime64[ns]"),
+            "sv": svs,
+            "ECEF": ["x", "y", "z"],
+            "system": ("sv", groups),
+            "constellation": systems,
+        },
+        attrs={
+            "coord_sys": frame,
+            "time_system": scale,
+            "difference": "candidate minus reference",
+            "orbit_frame": "CCSDS RTN",
+            "clock_alignment": align_clock,
+            "min_clock_satellites": min_clock_satellites,
+            "max_gap_s": limit,
+            "reference_agency": str(reference.attrs.get("agency", "")).strip(),
+            "candidate_agency": str(candidate.attrs.get("agency", "")).strip(),
+        },
+    )
+
+
+__all__ = ["compare_orbits"]
