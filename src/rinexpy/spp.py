@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from contextlib import ExitStack
 from pathlib import Path
@@ -14,12 +15,15 @@ from . import _native
 from .api import rinexnav, rinexobs
 from .broadcast import BroadcastEphemeris
 from .geodesy import (
+    _DOP_NAMES,
+    _dop_block,
+    _enu_rotation,
     _klobuchar_epoch,
     _mapping_days,
+    _receiver_geometry,
     _troposphere_mask,
     _zenith_hydrostatic_delay,
     azimuth_elevation,
-    dop,
     niell_mapping,
     saastamoinen,
     standard_atmosphere,
@@ -426,17 +430,18 @@ def spp_from_rinex(
     angles, el = (np.full_like(corrected, np.nan) for _ in range(2))
     n_iter = np.zeros(n, dtype=np.int16)
     status = np.full(n, "insufficient_satellites", dtype="U24")
-    dops = {key: np.full(n, np.nan) for key in ("GDOP", "PDOP", "HDOP", "VDOP", "TDOP")}
+    dops = np.full((n, len(_DOP_NAMES)), np.nan)
+    prior_xyz = tuple(prior)
     minimum = 5 if raim else 4
     times = data.time.values.astype("datetime64[ns]", copy=False)
     days = _mapping_days(times, vienna=False) if tropo_mapping == "niell" else None
     sow = (times - np.datetime64("1980-01-06", "ns")) / np.timedelta64(1, "s") % 604800
     for k in np.flatnonzero(valid.sum(axis=1) >= minimum):
-        indices = np.flatnonzero(valid[k])
+        indices = valid[k].nonzero()[0]
         satellites = xyz[k, indices]
         pr = corrected[k, indices]
         try:
-            rough = spp_solve(satellites, pr, initial_guess=tuple(prior))
+            rough = spp_solve(satellites, pr, initial_guess=prior_xyz)
             # A single code offset of one light-millisecond can put the
             # preliminary height hundreds of km above the station. Recover
             # the geometry first. Reconsider all ranges in the final fit.
@@ -444,7 +449,7 @@ def spp_from_rinex(
                 rough = spp_solve(
                     satellites,
                     pr,
-                    initial_guess=tuple(prior),
+                    initial_guess=prior_xyz,
                     raim=True,
                     sigma_pr=max(sigma_pr, 100.0),
                     p_fa=p_fa,
@@ -456,14 +461,18 @@ def spp_from_rinex(
                     continue
             receiver = np.asarray(rough["position"])
             lla = rough["lla"]
-            if not np.isfinite(lla).all() or (apply_tropo and not -2000 <= lla[2] <= 20_000):
+            if not all(map(math.isfinite, lla)) or (apply_tropo and not -2000 <= lla[2] <= 20_000):
                 status[k] = "invalid_coarse_fix"
                 continue
             rotated = _receive_frame(satellites, receiver)
-            azimuth, elevation = azimuth_elevation(receiver, rotated)
+            # The coarse solve already produced geodetic coordinates.
+            # Reuse them for atmospheric corrections and visibility only.
+            frame = _enu_rotation(math.radians(lla[0]), math.radians(lla[1]))
+            azimuth, elevation, _ = _receiver_geometry(receiver, rotated, frame)
             angles[k, indices] = azimuth
             el[k, indices] = elevation
-            keep = np.flatnonzero((elevation >= effective_mask) & (elevation > 0.0))
+            above = elevation >= effective_mask if effective_mask > 0 else elevation > 0
+            keep = above.nonzero()[0]
             if keep.size < minimum:
                 continue
             visible = elevation[keep]
@@ -512,10 +521,13 @@ def spp_from_rinex(
             continue
         status[k] = "ok"
         position[k] = sol["position"]
-        geodetic[k] = sol["lla"]
+        final_lla = sol["lla"]
+        geodetic[k] = final_lla
         clocks[k] = sol["clock_bias"]
-        for name, value in dop(rotated, sol["position"]).items():
-            dops[name][k] = value
+        # DOP uses the final position and retained satellites, including
+        # any exclusions from RAIM. The visibility mask was applied above.
+        frame = _enu_rotation(math.radians(final_lla[0]), math.radians(final_lla[1]))
+        dops[k] = _dop_block(rotated, position[k], frame, -math.inf)
 
     dims = ("time", "sv")
     return xr.Dataset(
@@ -533,7 +545,7 @@ def spp_from_rinex(
             "azimuth_deg": (dims, angles, {"units": "degrees"}),
             "elevation_deg": (dims, el, {"units": "degrees"}),
             "residual_m": (dims, residuals, {"units": "m"}),
-            **{key: ("time", values) for key, values in dops.items()},
+            **{key: ("time", dops[:, i]) for i, key in enumerate(_DOP_NAMES)},
         },
         coords=data.coords,
         attrs={

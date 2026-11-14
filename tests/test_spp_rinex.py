@@ -231,3 +231,32 @@ def test_klobuchar_on_masked_satellites(pair):
     np.testing.assert_allclose(result.position, expected, rtol=0, atol=2e-6)
     clocks = [-6.504536003117269e-5, -7.570782656384089e-5, -8.624928561020585e-5]
     np.testing.assert_allclose(result.clock_bias_s, clocks, rtol=0, atol=1e-14)
+
+
+@pytest.mark.parametrize("raim", [False, True])
+def test_coarse_visibility_and_final_dop_use_their_own_frames(pair, raim):
+    from rinexpy.geodesy import azimuth_elevation, dop
+    from rinexpy.positioning import spp_solve
+    from rinexpy.spp import _receive_frame
+
+    obs, nav = pair
+    # A moderate code error leaves the preliminary geometry usable and
+    # exercises a distinct final frame after RAIM excludes the bad link.
+    obs.C1.loc[{"sv": "G03"}] += 180.0
+    fix = rp.spp_from_rinex(obs, nav, raim=raim)
+    raw = rp.gps_transmit_states(obs, nav)
+    assert (fix.status.values == "ok").any()
+    if raim:
+        assert fix.excluded.values.any()
+    for k in np.flatnonzero(fix.status.values == "ok"):
+        idx = np.flatnonzero(raw.valid.values[k])
+        sv = raw.position.values[k, idx]
+        pr = raw.corrected_range_m.values[k, idx]
+        coarse = spp_solve(sv, pr, initial_guess=tuple(obs.attrs["position"]))["position"]
+        rotated = _receive_frame(sv, np.asarray(coarse))
+        az, el = azimuth_elevation(coarse, rotated)
+        np.testing.assert_allclose(fix.azimuth_deg.values[k, idx], az, rtol=0, atol=1e-12)
+        np.testing.assert_allclose(fix.elevation_deg.values[k, idx], el, rtol=0, atol=1e-12)
+        expected = dop(rotated[fix.used.values[k, idx]], fix.position.values[k])
+        for name, value in expected.items():
+            assert fix[name].values[k] == pytest.approx(value, abs=1e-12)
