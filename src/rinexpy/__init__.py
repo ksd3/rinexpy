@@ -117,6 +117,7 @@ from .sp3 import load_sp3, sp3_range_sigma, sp3time, stitch_sp3, write_sp3
 from .spp import gps_transmit_states, spp_from_rinex
 from .stability import clock_stability
 from .streaming import iter_obs3_epochs, iter_obs_chunks
+from .tdcp import tdcp_from_rinex
 from .tec import code_leveled_tec, estimate_receiver_dcb
 from .tides import (
     load_ocean_pole_grid,
@@ -250,6 +251,7 @@ __all__ = [
     "spp_solve",
     "stitch_clk",
     "stitch_sp3",
+    "tdcp_from_rinex",
     "to_datetime",
     "to_rinex_obs",
     "to_zarr",
