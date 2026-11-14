@@ -144,7 +144,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_spp.add_argument("--raim", action="store_true", help="Test and exclude faulty ranges")
     p_spp.add_argument("--sigma-pr", type=float, default=5.0, help="Range noise in metres for RAIM")
     p_spp.add_argument(
-        "--elevation-mask", type=float, default=7.0, help="Minimum elevation in degrees"
+        "--elevation-mask",
+        type=float,
+        default=7.0,
+        help="Minimum elevation in degrees (default 7, at least 3 with tropospheric modelling)",
+    )
+    p_spp.add_argument(
+        "--tropo-mapping",
+        choices=["saastamoinen", "niell", "none"],
+        default="saastamoinen",
+        help="Standard-atmosphere slant model, or none to leave delays uncorrected",
     )
     p_spp.add_argument("--selection", choices=["nearest", "available"], default="nearest")
 
@@ -431,13 +440,22 @@ def _cmd_spp(ns: argparse.Namespace) -> int:
         raim=ns.raim,
         sigma_pr=ns.sigma_pr,
         elevation_mask_deg=ns.elevation_mask,
+        apply_tropo=ns.tropo_mapping != "none",
+        tropo_mapping="niell" if ns.tropo_mapping == "niell" else "saastamoinen",
         selection=ns.selection,
     )
     fix = track.isel(time=0)
+    cutoff = fix.attrs["effective_elevation_mask_deg"]
     if fix.status.item() != "ok":
-        raise ValueError(f"no GPS fix at epoch {ns.epoch} ({fix.status.item()})")
+        raise ValueError(
+            f"no GPS fix at epoch {ns.epoch} ({fix.status.item()}, minimum elevation {cutoff:g} deg)"
+        )
     used = fix.sv.values[fix.used.values]
     print(f"{fix.time.values} GPS, {used.size} satellites  {' '.join(used)}")
+    requested = f" (requested {ns.elevation_mask:g} deg)" if cutoff != ns.elevation_mask else ""
+    print(
+        f"troposphere  {fix.attrs['tropo_mapping']}  minimum elevation  {cutoff:g} deg{requested}"
+    )
     _print_position(
         fix.position.values,
         (fix.latitude_deg.item(), fix.longitude_deg.item(), fix.height_m.item()),

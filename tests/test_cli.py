@@ -167,6 +167,17 @@ def test_spp_reports_unsolved_or_unsupported_requests(capsys):
         assert "position ECEF" not in capsys.readouterr().out
 
 
+def test_spp_troposphere_option_and_effective_cutoff(capsys):
+    args = ["spp", str(fixture("14601736.18o")), str(fixture("14601736.18n"))]
+    assert main([*args, "--tropo-mapping", "niell", "--elevation-mask", "1"]) == 0
+    output = capsys.readouterr().out
+    assert "troposphere  niell  minimum elevation  3 deg (requested 1 deg)" in output
+    assert main([*args, "--tropo-mapping", "none", "--elevation-mask", "1"]) == 0
+    output = capsys.readouterr().out
+    assert "troposphere  none  minimum elevation  1 deg" in output
+    assert "requested" not in output
+
+
 def test_ppp_on_archive_of_matched_products(tmp_path, capsys, caplog):
     pytest.importorskip("netCDF4")
     from rinexpy.netcdf import write_dataset
