@@ -25,7 +25,9 @@ cannot establish either product's absolute accuracy.
 
 Use --gps-sisre only for like-referenced GPS satellite centers and clocks.
 This follows Montenbruck and Steigenberger (2025), Eq. (4), at a two-degree
-mask. It gives a weighted discrepancy against the chosen reference.
+mask. To compute unrounded weights for a single orbit class, use e.g.
+--geometry 26559800 2 (nominal GPS) or --geometry 42164000 5 (GEO).
+It gives a weighted discrepancy against the chosen reference.
 https://doi.org/10.1007/s10291-024-01793-6
 """
 
@@ -41,7 +43,7 @@ import numpy as np
 import xarray as xr
 
 from rinexpy import load_sp3
-from rinexpy.orbit_comparison import compare_orbits, sisre
+from rinexpy.orbit_comparison import compare_orbits, sisre, sisre_weights
 
 
 def _orthogonal_rtn(rac: np.ndarray, position: np.ndarray, velocity: np.ndarray) -> np.ndarray:
@@ -107,9 +109,10 @@ def _independent(paths: list[Path], result: xr.Dataset, errors: xr.Dataset | Non
     np.testing.assert_allclose(measured, expected, rtol=0, atol=1e-6)
     if errors is not None:
         r, a, c = expected.T
-        horizontal = 0.141**2 * (a * a + c * c)
-        orbit = np.sqrt((0.98 * r) ** 2 + horizontal)
-        combined = np.sqrt(0.98**2 * (r - aligned.ravel()) ** 2 + horizontal)
+        w1, w2 = errors.w1.values[0], errors.w2.values[0]
+        horizontal = w2**2 * (a * a + c * c)
+        orbit = np.sqrt((w1 * r) ** 2 + horizontal)
+        combined = np.sqrt(w1**2 * (r - aligned.ravel()) ** 2 + horizontal)
         np.testing.assert_allclose(errors.orbit_only.values.ravel(), orbit, rtol=0, atol=1e-6)
         np.testing.assert_allclose(errors.sisre.values.ravel(), combined, rtol=0, atol=1e-6)
     worst = np.max(np.abs(measured - expected), axis=0)
@@ -138,8 +141,16 @@ def main() -> None:
     parser.add_argument("reference", type=Path)
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--check-gnssanalysis", action="store_true")
-    parser.add_argument(
+    model = parser.add_mutually_exclusive_group()
+    model.add_argument(
         "--gps-sisre", action="store_true", help="apply the GPS two-degree SISRE model"
+    )
+    model.add_argument(
+        "--geometry",
+        nargs=2,
+        type=float,
+        metavar=("ORBIT_RADIUS_M", "ELEVATION_DEG"),
+        help="derive spherical weights for a single orbit class",
     )
     parser.add_argument("--repeat", type=int, default=5)
     args = parser.parse_args()
@@ -167,8 +178,17 @@ def main() -> None:
         "clock_difference",
     ):
         _report(name, result[name])
-    errors = sisre(result, weights="gps_2deg") if args.gps_sisre else None
+    errors = None
+    if args.geometry is not None:
+        if result.constellation.size != 1:
+            parser.error("--geometry requires products with a single constellation")
+        radius, mask = args.geometry
+        pair = sisre_weights(radius, elevation_deg=mask)
+        errors = sisre(result, weights={result.constellation.item(): pair})
+    elif args.gps_sisre:
+        errors = sisre(result, weights="gps_2deg")
     if errors is not None:
+        print(f"SISRE weights {errors.w1.values[0]:.9f} and {errors.w2.values[0]:.9f}")
         for name in ("orbit_only", "sisre"):
             _report(name, errors[name])
     methods = {"rinexpy compare_orbits": run}

@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 import xarray as xr
 
-from rinexpy.orbit_comparison import compare_orbits, sisre
+from rinexpy.orbit_comparison import compare_orbits, sisre, sisre_weights
 
 from .test_orbit_comparison import _C, _pair
 
@@ -76,3 +76,72 @@ def test_sisre_rejects_unlabeled_values():
     differences.radial.attrs["units"] = "km"
     with pytest.raises(ValueError, match="radial in metres"):
         sisre(differences, weights="gps_2deg")
+
+
+def test_analytical_weights_match_independent_surface_projection_quadrature():
+    # Numerical integration at actual ground locations, using Cartesian
+    # line-of-sight vectors rather than integrating the production expression.
+    nodes, weights = np.polynomial.legendre.leggauss(96)
+    azimuth = np.linspace(0, 2 * np.pi, 16, endpoint=False)
+    for radius, mask, earth in (
+        (6_771_000, 0, 6_371_000),
+        (6_771_000, 10, 6_371_000),
+        (25_508_000, 5, 6_378_137),
+        (26_559_800, 2, 6_371_000),
+        (29_600_000, 5, 6_371_000),
+        (42_164_000, 0, 6_371_000),
+        (42_164_000, 85, 6_371_000),
+    ):
+        e = np.deg2rad(mask)
+        cutoff = np.arccos(earth / radius * np.cos(e)) - e
+        # The surface area element in polar coordinates is sin(theta) dtheta dphi.
+        theta = (nodes + 1) * cutoff / 2
+        area = np.sin(theta) * weights
+        area /= np.sum(area)
+        transverse = earth * np.sin(theta[:, None])
+        sites = np.stack(
+            np.broadcast_arrays(
+                earth * np.cos(theta[:, None]),
+                transverse * np.cos(azimuth),
+                transverse * np.sin(azimuth),
+            ),
+            axis=-1,
+        )
+        los = [radius, 0, 0] - sites
+        los /= np.linalg.norm(los, axis=-1, keepdims=True)
+        expected = np.sqrt(area @ (los**2).mean(axis=1))
+        w1, w2 = sisre_weights(radius, elevation_deg=mask, earth_radius_m=earth)
+        np.testing.assert_allclose([w1, w2, w2], expected, rtol=2e-12)
+        assert w1**2 + 2 * w2**2 == pytest.approx(1, abs=1e-15)
+
+
+def test_geometry_recovers_gps_weights_without_preset_or_rounding():
+    gps = sisre_weights(26_559_800, elevation_deg=2)
+    assert tuple(round(w, 3) for w in gps) == (0.980, 0.141)
+    np.testing.assert_allclose(gps, [0.9797818675176493, 0.14146994748643152], rtol=1e-14)
+    near_zenith = sisre_weights(26_559_800, elevation_deg=89.999999)
+    assert near_zenith[0] == pytest.approx(1)
+    assert 0 < near_zenith[1] < 1e-8
+    comparison = compare_orbits(*_pair())
+    numerical = sisre(comparison, weights={"G": gps})
+    assert numerical.w2.item() == gps[1]
+    assert numerical.w2.item() != sisre(comparison, weights="gps_2deg").w2.item()
+
+
+@pytest.mark.parametrize(
+    ("orbit", "earth", "mask"),
+    [
+        (100, 100, 5),
+        (90, 100, 0),
+        (np.inf, 100, 10),
+        (np.nan, 100, 10),
+        (10, 0, 5),
+        (10, np.nan, 5),
+        (100, 10, -1),
+        (100, 10, 90),
+        (100, 10, np.nan),
+    ],
+)
+def test_invalid_spherical_geometry(orbit, earth, mask):
+    with pytest.raises(ValueError):
+        sisre_weights(orbit, earth_radius_m=earth, elevation_deg=mask)

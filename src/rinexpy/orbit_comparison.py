@@ -10,6 +10,7 @@ https://www.gps.gov/sites/default/files/2025-07/IS-GPS-200N.pdf
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from typing import Literal
 
@@ -363,6 +364,82 @@ def compare_orbits(
     )
 
 
+def sisre_weights(
+    orbit_radius_m: float, *, elevation_deg: float, earth_radius_m: float = 6_371_000.0
+) -> tuple[float, float]:
+    """Compute orbit-error weights for uniformly distributed ground users.
+
+    Integrate squared line-of-sight projections over the visible part of
+    a spherical Earth. This implements the global averaging described
+    around Eq. (4) of Montenbruck and Steigenberger (2025)
+    https://doi.org/10.1007/s10291-024-01793-6
+
+    Parameters
+    ----------
+    orbit_radius_m:
+        Distance from Earth's center to the satellite in metres. Add the
+        Earth radius to an altitude before calling.
+    elevation_deg:
+        Minimum satellite elevation at the receiver in degrees, from
+        zero inclusive to ninety exclusive.
+    earth_radius_m:
+        Radius of the spherical user surface. The default rounds the
+        mean radius to 6371 km.
+        https://ssd.jpl.nasa.gov/planets/phys_par.html
+
+    Returns
+    -------
+    w1, w2 : float
+        RMS projection of a radial error and either orthogonal transverse
+        error. These dimensionless weights satisfy w1² + 2 w2² = 1. Use
+        them in :func:`sisre` for the selected orbit class and elevation
+        mask. Actual users may be distributed unevenly or see local obstructions.
+
+    Examples
+    --------
+    The nominal GPS radius in GPS SPS PS (2020), Table 3.2-3, and the
+    paper's two-degree mask recover the published weights at three decimals.
+    https://www.gps.gov/sites/default/files/2025-07/2020-SPS-performance-standard.pdf#page=50
+
+    >>> gps = sisre_weights(26_559_800, elevation_deg=2)
+    >>> tuple(round(x, 3) for x in gps)
+    (0.98, 0.141)
+    >>> leo = sisre_weights(6_371_000 + 400_000, elevation_deg=5)
+    >>> geo = sisre_weights(42_164_000, elevation_deg=5)
+    >>> leo[1] > gps[1] > geo[1]
+    True
+    """
+    radius, earth = float(orbit_radius_m), float(earth_radius_m)
+    if not math.isfinite(radius) or not 0 < earth < radius:
+        raise ValueError("require finite orbit_radius_m > earth_radius_m > 0")
+    if not 0 <= elevation_deg < 90:
+        raise ValueError("elevation_deg must be in [0, 90)")
+    angle = math.radians(elevation_deg)
+    c, s = math.cos(angle), math.sin(angle)
+    k = earth / radius
+    h = (radius - earth) / radius
+
+    # Surface area is uniform in u = 1 - cos(geocentric angle). Its upper
+    # limit is U = 1 - cos(acos(k cos(e)) - e). Rationalize to avoid
+    # cancellation at high masks and low orbit heights.
+    denominator = h + k * s * s + s * math.sqrt(h * (1 + k) + (k * s) ** 2)
+    cap = (h * c) ** 2 / denominator
+    z = 2 * k * c * c / denominator  # 2 k U / h²
+
+    # The squared transverse projection, summed over both axes, is
+    # k² u(2-u)/(h²+2ku). Integrate from 0 to U, divide by U, and split
+    # equally by azimuthal symmetry. For small z the equivalent power
+    # series avoids subtracting two nearly equal quantities.
+    if z < 0.01:
+        series = 0.0
+        for i in reversed(range(8)):
+            series = 1 / (i + 2) - cap / (2 * (i + 3)) - z * series
+        transverse = k * z * series
+    else:
+        transverse = k / 2 * ((2 + cap / z) * (1 - math.log1p(z) / z) - cap / 2)
+    return math.sqrt(1 - transverse), math.sqrt(transverse / 2)
+
+
 def sisre(
     differences: xr.Dataset,
     *,
@@ -387,8 +464,8 @@ def sisre(
         two-degree elevation mask. The dimensionless pair is (0.980, 0.141).
         Otherwise provide a mapping from each constellation letter to
         its own (w1, w2) for the chosen orbit height and elevation mask.
-        For systems with multiple orbit classes compare each class with
-        its appropriate weights.
+        See :func:`sisre_weights` for orbit-specific values. For systems
+        with multiple orbit classes compare each class with its own weights.
 
     Returns
     -------
@@ -468,4 +545,4 @@ def sisre(
     )
 
 
-__all__ = ["compare_orbits", "sisre"]
+__all__ = ["compare_orbits", "sisre", "sisre_weights"]

@@ -101,7 +101,7 @@ from .nav4 import iter_nav4_records, load_nav4, navtime4, rinexnav4
 from .nav_writer import write_nav3
 from .obs2 import obstime2, rinexobs2
 from .obs3 import obstime3, rinexobs3
-from .orbit_comparison import compare_orbits, sisre
+from .orbit_comparison import compare_orbits, sisre, sisre_weights
 from .otl import ocean_tide_loading_displacement, ocean_tide_loading_ecef, read_blq
 from .phase_shifts import phase_shift_cycles
 from .positioning import spp_solve
@@ -242,6 +242,7 @@ __all__ = [
     "rtk_from_rinex",
     "sinex_position",
     "sisre",
+    "sisre_weights",
     "slant_tec",
     "snr_to_sea_height",
     "solid_earth_tides",
