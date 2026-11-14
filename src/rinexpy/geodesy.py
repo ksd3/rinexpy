@@ -650,6 +650,16 @@ def standard_atmosphere(
     return T, P, e
 
 
+def _troposphere_mask(requested: float, apply_tropo: bool) -> float:
+    """Apply a lower bound for ground observations with tropospheric modelling.
+
+    Niell (1996) describes data down to 3 degrees. The classical slant
+    formula can even change sign closer to the horizon. An explicit
+    negative cutoff in PPP retains synthetic, non-terrestrial geometry.
+    """
+    return max(float(requested), 3.0) if apply_tropo and requested >= 0 else float(requested)
+
+
 def _mapping_days(times: np.ndarray, *, vienna: bool) -> np.ndarray:
     """Supply the fractional day argument on the observation GPS time scale."""
     dates = times.astype("datetime64[D]")

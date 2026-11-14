@@ -50,6 +50,7 @@ from .geodesy import (
     _enu_rotation,
     _mapping_days,
     _receiver_geometry,
+    _troposphere_mask,
     _zenith_hydrostatic_delay,
     ecef_to_lla,
     niell_mapping,
@@ -631,7 +632,12 @@ def ppp_solve(
         1.0 m and 5 mm.
     elevation_mask_deg:
         Minimum elevation for an SV to be used. SVs below this are
-        masked out per-epoch. Default 7 deg.
+        masked out per epoch. Default 7 degrees. With tropospheric
+        modelling, nonnegative masks have an effective minimum of
+        3 degrees. Near-horizon slant delay estimates are unreliable
+        and can cause apparent clock or carrier jumps. Negative masks
+        bypass the minimum for synthetic geometry and are unsuitable
+        for atmospheric corrections on real observations.
     max_epochs:
         Cap on number of obs epochs to process (debugging knob).
         Default None (= every epoch).
@@ -805,6 +811,8 @@ def ppp_solve(
         "n_epochs": int, "trace": list[dict], "obs_codes": tuple,
         "obs_codes_by_sv": dict, "filter": StaticPPPFilter | StaticPPPFilterZTD}``.
         ``obs_codes`` reports the first selected tuple for compatibility.
+        ``elevation_mask_deg`` and ``effective_elevation_mask_deg``
+        record the requested and applied elevation cutoffs.
         Consult ``obs_codes_by_sv`` for the exact per-satellite choices. Each entry
         of ``trace`` contains ``epoch``, ``position``, ``clock_bias_s`` and
         ``n_used`` (satellites contributing measurements), plus
@@ -861,6 +869,7 @@ def ppp_solve(
         raise ValueError("max_phase_residual_m must be positive and finite or None")
     if not np.isfinite(elevation_mask_deg) or not -90 <= elevation_mask_deg <= 90:
         raise ValueError("elevation_mask_deg must be finite and between -90 and 90 degrees")
+    effective_mask = _troposphere_mask(elevation_mask_deg, apply_tropo)
     kind = str(sp3.attrs.get("orbit_type", "")).strip().upper()
     if satellite_antennas is not None and (ssr is not None or kind == "BCT"):
         raise ValueError("satellite_antennas requires precise centre-of-mass orbits")
@@ -1205,9 +1214,13 @@ def ppp_solve(
             tropo_m = saastamoinen(elev_deg, alt)
         else:
             tropo_m = np.zeros(n_sv)
-        if not estimate_zwd:
+        if effective_mask < 0 and not estimate_zwd:
             # Negative elevation masks are useful for synthetic geometry.
             tropo_m[elev_deg <= 0] = 0.0
+        elif apply_tropo and mapping_days is None:
+            # At high altitudes the classical slant pressure term may
+            # change sign even for elevations above the cutoff.
+            tropo_m[tropo_m <= 0] = np.nan
 
         prior_clock = flt.x[3]
         if isinstance(flt, StaticPPPFilterZTD):
@@ -1217,7 +1230,7 @@ def ppp_solve(
             wet, zwd = _EMPTY_DELAY, 0.0
         consecutive = k == last_index + 1
         rows, low, high, code_change = _prefit(
-            rx_guess, sv_ecef, range_targets, elev_deg, elevation_mask_deg, sat_clock_s,
+            rx_guess, sv_ecef, range_targets, elev_deg, effective_mask, sat_clock_s,
             tropo_m, wet, zwd, pr_if, ph_if, flt.ambiguities_m,
             tracking if consecutive else _EMPTY_TRACKING,
             starts[k], prior_clock,
@@ -1350,6 +1363,8 @@ def ppp_solve(
         raise ValueError("static PPP solution diverged: invalid final station height")
     return {
         "initial_position_source": source,
+        "elevation_mask_deg": float(elevation_mask_deg),
+        "effective_elevation_mask_deg": effective_mask,
         "position": tuple(float(x) for x in pos),
         "lla": lla,
         "clock_bias_s": float(flt.clock_bias_s),

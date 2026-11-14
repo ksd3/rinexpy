@@ -16,6 +16,7 @@ from .broadcast import BroadcastEphemeris
 from .geodesy import (
     _klobuchar_epoch,
     _mapping_days,
+    _troposphere_mask,
     _zenith_hydrostatic_delay,
     azimuth_elevation,
     dop,
@@ -371,7 +372,7 @@ def spp_from_rinex(
     """
     if not 0 <= elevation_mask_deg < 90:
         raise ValueError("elevation_mask_deg must be between 0 and 90 degrees, excluding 90")
-    effective_mask = max(elevation_mask_deg, 3.0) if apply_tropo else elevation_mask_deg
+    effective_mask = _troposphere_mask(elevation_mask_deg, apply_tropo)
     if tropo_mapping not in ("saastamoinen", "niell"):
         raise ValueError("tropo_mapping must be 'saastamoinen' or 'niell'")
     if tropo_mapping == "niell" and not apply_tropo:
