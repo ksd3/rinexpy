@@ -21,7 +21,7 @@ from ._types import MeasSelection, SystemSelection, TimeLimit
 from .api import load
 from .headers import obsheader2, obsheader3, rinexinfo
 from .obs2 import _iter_obs2_chunks
-from .obs3 import _add_residuals, _attach_obs3_attrs, _can_pack_rows, _iter_obs3_epochs
+from .obs3 import _add_residuals, _attach_obs3_attrs, _iter_obs3_epochs, _read_mode
 from .streaming import _iter_obs3_chunks
 from .tools import _combine_products, concat_files
 
@@ -79,16 +79,20 @@ def _scan_modern(path: Path, options: dict[str, Any]) -> tuple[xr.Dataset, _Sche
     with opener(path) as stream:
         header = obsheader3(stream, use=systems, meas=options["meas"])
         compact = numeric_rows(stream, path, header["fields"], False)
-        buffered = _can_pack_rows(path, stream, header, _native.is_enabled(), compact)
-        packed = PackedEpochs.for_index(header["fields"], svs) if buffered else None
+        native = _native.is_enabled()
+        spacing = normalize_interval(options["interval"])
+        mode = _read_mode(path, stream, header, native, compact, spacing)
+        packed = (
+            PackedEpochs.for_index(header["fields"], svs, native=native) if mode == "pack" else None
+        )
         epochs = _iter_obs3_epochs(
             stream,
             header,
             tlim=normalize_tlim(options["tlim"]),
-            interval=normalize_interval(options["interval"]),
+            interval=spacing,
             compact=compact,
             index_only=True,
-            buffered=buffered,
+            mode=mode,
         )
         for time_ns, labels, rows, offset, remainder, flag in epochs:
             if packed is not None:

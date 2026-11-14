@@ -104,7 +104,7 @@ class PackedEpochs:
         groups: list[ObservationRows],
         layouts: list[tuple[str, list[int]]],
         *,
-        native: bool = True,
+        native: bool,
     ) -> None:
         self._groups = groups
         self._layouts = layouts
@@ -116,9 +116,11 @@ class PackedEpochs:
         self._cells = 0
 
     @classmethod
-    def for_index(cls, systems: Iterable[str], satellites: set[str]) -> PackedEpochs:
+    def for_index(
+        cls, systems: Iterable[str], satellites: set[str], *, native: bool
+    ) -> PackedEpochs:
         """Request distinct labels only, without positions or measurement buffers."""
-        index = cls([], [(system, []) for system in systems])
+        index = cls([], [(system, []) for system in systems], native=native)
         index._satellite_index = satellites
         return index
 

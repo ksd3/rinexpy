@@ -80,7 +80,10 @@ def pack_obs3_rows(
             continue
         offsets = starts[rows]
         codes = (data[offsets + 1].astype(np.uint16) << 8) | data[offsets + 2]
-        unique, inverse = np.unique(codes, return_inverse=True)
+        if indices:
+            unique, inverse = np.unique(codes, return_inverse=True)
+        else:
+            unique = np.unique(codes)
         labels = [
             system + (chr(key >> 8) + chr(key & 255)).replace(" ", "0") for key in unique.tolist()
         ]

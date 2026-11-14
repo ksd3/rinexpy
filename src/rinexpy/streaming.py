@@ -16,7 +16,7 @@ from ._time import normalize_interval, normalize_tlim
 from ._types import FileLike, MeasSelection, SystemSelection, TimeLimit
 from .headers import obsheader3, rinexinfo
 from .obs2 import _iter_obs2_chunks
-from .obs3 import _assemble_obs3, _attach_obs3_attrs, _can_pack_rows, _iter_obs3_epochs
+from .obs3 import _assemble_obs3, _attach_obs3_attrs, _iter_obs3_epochs, _read_mode
 
 
 def _iter_obs3_chunks(
@@ -37,16 +37,14 @@ def _iter_obs3_chunks(
         if hdr["rinextype"] != "obs" or int(hdr["version"]) not in (3, 4):
             raise ValueError("expected a RINEX 3 or 4 observation file")
         compact = numeric_rows(f, fn, hdr["fields"], useindicators) if not jit else None
+        spacing = normalize_interval(interval)
         epochs = _iter_obs3_epochs(
             f,
             hdr,
             tlim=normalize_tlim(tlim),
-            interval=normalize_interval(interval),
+            interval=spacing,
             compact=compact,
-            buffered=chunk_size > 1
-            and _can_pack_rows(
-                fn, f, hdr, native, compact, portable=chunk_size >= 128 and interval is None
-            ),
+            mode=_read_mode(fn, f, hdr, native, compact, spacing, chunk_size=chunk_size),
         )
         while True:
             # One iterator owns the decimation state for the entire file.

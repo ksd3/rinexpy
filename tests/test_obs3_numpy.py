@@ -11,10 +11,11 @@ import xarray as xr
 
 import rinexpy as rp
 from rinexpy import _native, _obs3_blocks, _obs3_numpy, obs3
+from rinexpy.tools import concat_files
 
 from .conftest import fixture
 from .test_obs3_blocks import _epoch, _header, _text
-from .test_observation_scales import _cell
+from .test_observation_scales import _cell, _record
 
 
 @pytest.mark.parametrize("size", [1, 180, 1 << 20])
@@ -125,3 +126,82 @@ def test_borrowed_streams_and_tiny_chunks_keep_the_line_reader(monkeypatch, tmp_
     path = tmp_path / "tiny.rnx"
     path.write_text(_text())
     assert next(rp.iter_obs_chunks(path, chunk_size=2)).sizes["time"] == 2
+
+
+@pytest.mark.parametrize("size", [1, 90, 1 << 20])
+@pytest.mark.parametrize("interval", [1, 2, 2.01, 3, 60])
+def test_cadence_changes_scan_strategy_without_changing_observations(
+    monkeypatch, tmp_path, size, interval
+):
+    path = tmp_path / "decimated.rnx"
+    path.write_text(_text())
+    monkeypatch.setattr(_obs3_blocks, "_BLOCK_CHARS", size)
+    options = {"use_native": False, "use_jit": False, "useindicators": True, "interval": interval}
+    expected = rp.rinexobs3(path, **options)
+    monkeypatch.setattr(obs3, "_NUMPY_MIN_BYTES", 0)
+    calls = []
+    read = _obs3_blocks.Obs3Blocks.next_header
+    pack = _obs3_numpy.pack_obs3_rows
+
+    def read_marker(scanner):
+        calls.append("marker")
+        return read(scanner)
+
+    def pack_block(*args):
+        calls.append("pack")
+        return pack(*args)
+
+    monkeypatch.setattr(_obs3_blocks.Obs3Blocks, "next_header", read_marker)
+    monkeypatch.setattr(_obs3_numpy, "pack_obs3_rows", pack_block)
+    xr.testing.assert_identical(rp.rinexobs3(path, **options), expected)
+    assert "marker" in calls
+    assert ("pack" in calls) == (interval <= 2)
+
+
+def test_marker_scan_validates_layout_events_between_accepted_epochs(monkeypatch, tmp_path):
+    path = tmp_path / "changed.rnx"
+    path.write_text(
+        _header() + _epoch(0, 0) + _epoch(1, 1, 4) + _record("G  100   1 L1C"), encoding="ascii"
+    )
+    monkeypatch.setattr(obs3, "_NUMPY_MIN_BYTES", 0)
+    monkeypatch.setattr(_obs3_blocks, "_BLOCK_CHARS", 1)
+    with pytest.raises(ValueError, match="mid-file changes to SYS / SCALE FACTOR"):
+        rp.rinexobs3(path, use_native=False, interval=900)
+
+
+@pytest.mark.parametrize("interval", [None, 2, 3])
+def test_numpy_lazy_index_never_materializes_signal_cells(monkeypatch, tmp_path, interval):
+    pytest.importorskip("dask.array")
+    path = tmp_path / "lazy.rnx"
+    path.write_text(_text())
+    monkeypatch.setenv("RINEXPY_USE_NATIVE", "0")
+    monkeypatch.setenv("RINEXPY_USE_JIT", "0")
+    expected = concat_files([path], interval=interval, strict=True)
+    monkeypatch.setattr(obs3, "_NUMPY_MIN_BYTES", 0)
+    calls = []
+    pack = _obs3_numpy.pack_obs3_rows
+
+    def capture(block, epochs, layouts):
+        calls.extend(epochs[:, 0].tolist())
+        assert all(not indices for system, indices in layouts)
+        return pack(block, epochs, layouts)
+
+    with monkeypatch.context() as index:
+        index.setattr(_obs3_numpy, "_fields", lambda *a: pytest.fail("decoded observations"))
+        index.setattr(_obs3_numpy, "pack_obs3_rows", capture)
+        actual = rp.load_lazy([path], interval=interval, strict=True)
+    assert calls == ([] if interval == 3 else list(range(expected.sizes["time"])))
+    xr.testing.assert_identical(actual.compute(scheduler="synchronous"), expected)
+
+
+def test_sparse_selection_spans_streaming_chunks(monkeypatch):
+    monkeypatch.setenv("RINEXPY_USE_NATIVE", "0")
+    path = fixture("CEDA00USA_R_20182100000_23H_15S_MO.rnx.gz")
+    options = {"chunk_size": 128, "interval": 120, "useindicators": True}
+    monkeypatch.setattr(obs3, "_NUMPY_MIN_BYTES", 1 << 30)
+    expected = list(rp.iter_obs_chunks(path, **options))
+    assert len(expected) > 2
+    monkeypatch.setattr(obs3, "_NUMPY_MIN_BYTES", 0)
+    actual = rp.iter_obs_chunks(path, **options)
+    for loaded, reference in zip(actual, expected, strict=True):
+        xr.testing.assert_identical(loaded, reference)

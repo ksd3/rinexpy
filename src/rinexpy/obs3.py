@@ -12,7 +12,7 @@ import logging
 from collections.abc import Hashable, Iterable, Iterator, Mapping, Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Any, Literal
 
 import numpy as np
 import xarray as xr
@@ -43,6 +43,7 @@ log = logging.getLogger(__name__)
 _FIELD_WIDTH = 14
 _CELL_WIDTH = 16  # value + LLI + SSI
 _NUMPY_MIN_BYTES = 1 << 18
+_ReadMode = Literal["lines", "markers", "pack"]
 
 
 def _can_read_blocks(source: FileLike, stream: IO[str]) -> bool:
@@ -50,28 +51,45 @@ def _can_read_blocks(source: FileLike, stream: IO[str]) -> bool:
     return isinstance(source, (str, Path)) and isinstance(stream, io.TextIOWrapper)
 
 
-def _can_pack_rows(
+def _read_mode(
     source: FileLike,
     stream: IO[str],
     hdr: Mapping[Hashable, Any],
     native: bool,
     compact: _CompactRows | None,
+    interval: timedelta | None,
     *,
-    portable: bool = False,
-) -> bool:
-    """Keep borrowed streams, differential records and older wheels on the line reader."""
-    if not _can_read_blocks(source, stream) or compact is not None or hdr["Fmax"] > 999:
-        return False
+    chunk_size: int | None = None,
+) -> _ReadMode:
+    """Select line reads, marker scans or packing without changing epoch selection."""
+    if (
+        not _can_read_blocks(source, stream)
+        or compact is not None
+        or hdr["Fmax"] > 999
+        or chunk_size == 1
+    ):
+        return "lines"
     if native:
-        return _native.pack_obs3_rows is not None
+        return "pack" if _native.pack_obs3_rows is not None else "lines"
     # For short files, setting up vector operations per system costs
     # more than reading individual lines. The size is only a hint.
-    if portable and isinstance(source, (str, Path)):
-        try:
-            return Path(source).expanduser().stat().st_size >= _NUMPY_MIN_BYTES
-        except OSError:
-            pass
-    return False
+    if chunk_size is not None and chunk_size < 128:
+        return "lines"
+    assert isinstance(source, (str, Path))
+    try:
+        if Path(source).expanduser().stat().st_size < _NUMPY_MIN_BYTES:
+            return "lines"
+    except OSError:
+        return "lines"
+    if interval is not None:
+        # After heavy decimation a block may contribute just one or two
+        # epochs. Scan past rejected rows and read those few lines directly.
+        nominal = hdr.get("interval")
+        if nominal is None or not 0 < nominal < float("inf"):
+            return "lines"
+        if interval.total_seconds() > 2 * nominal:
+            return "markers"
+    return "pack"
 
 
 def rinexobs3(
@@ -216,7 +234,7 @@ def rinexobs3(
             interval=interval,
             verbose=verbose,
             compact=compact,
-            buffered=_can_pack_rows(fn, f, hdr, native, compact, portable=interval is None),
+            mode=_read_mode(fn, f, hdr, native, compact, interval),
         )
         data = _assemble_obs3(
             epochs,
@@ -253,7 +271,7 @@ def _iter_obs3_epochs(
     interval: timedelta | None = None,
     verbose: bool = False,
     compact: _CompactRows | None = None,
-    buffered: bool = False,
+    mode: _ReadMode = "lines",
     index_only: bool = False,
 ) -> Iterator[_Epoch]:
     """Yield the observation records shared by the bulk and streaming readers.
@@ -269,7 +287,7 @@ def _iter_obs3_epochs(
     bounds = observation_bounds(tlim, resolution_ps=1)
     spacing = (interval // timedelta(microseconds=1)) * 1_000_000 if interval else 0
     last_kept: int | None = None
-    blocks = Obs3Blocks(f) if buffered else None
+    blocks = Obs3Blocks(f) if mode != "lines" else None
     read_header = blocks.next_header if blocks else f.readline
     read_record = blocks.readline if blocks else f.readline
     pending = ""
@@ -348,14 +366,15 @@ def _iter_obs3_epochs(
                 labels, values = compact.read()
                 yield t_ns, labels, values, offset, residual, int(flag)
             continue
-        if blocks is not None:
+        if mode == "pack":
+            assert blocks is not None
             yield t_ns, [], blocks.rows(count), offset, residual, int(flag)
             continue
 
         svs: list[str] = []
         raws: list[str] = []
         for _ in range(count):
-            row = f.readline()
+            row = read_record()
             if not row or row[0] == ">":
                 log.warning("truncated OBS3 epoch: %r", line[:80])
                 pending = row
