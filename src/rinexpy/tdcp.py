@@ -189,13 +189,14 @@ def _changes(
     rotation: np.ndarray,
     height: np.ndarray,
     continuous: np.ndarray,
+    lag: int,
     phase: np.ndarray,
     selection: _Selection,
     max_age_s: float,
     elevation_mask_deg: float,
     apply_tropo: bool,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Prepare the corrected adjacent phase changes on a common broadcast."""
+    """Prepare the corrected phase changes on a common broadcast."""
     ranges = signal_values(obs, pairs, "p1")
     source = xr.Dataset({"C1": (("time", "sv"), ranges)}, coords={"time": obs.time, "sv": obs.sv})
     if "time_residual_ps" in obs:
@@ -203,9 +204,9 @@ def _changes(
     data = gps_transmit_states(source, nav, selection=selection, max_age_s=max_age_s)
     tx = data.transmit_time.values
     usable = continuous.copy()
-    usable[1:] &= (tx[1:] > tx[:-1]) & np.isfinite(receiver[:-1]).all(axis=1)[:, None]
+    usable[lag:] &= (tx[lag:] > tx[:-lag]) & np.isfinite(receiver[:-lag]).all(axis=1)[:, None]
     rows, cols = np.nonzero(usable)
-    previous = rows - 1
+    previous = rows - lag
     sv = obs.sv.values[cols]
     t0 = tx[previous, cols]
     t1 = tx[rows, cols]
@@ -269,6 +270,7 @@ def tdcp_from_rinex(
     *,
     receiver_ecef_m: ArrayLike | None = None,
     code: str | None = None,
+    lag: int = 1,
     max_gap_s: float | None = None,
     elevation_mask_deg: float = 10.0,
     max_age_s: float = 7200.0,
@@ -278,7 +280,7 @@ def tdcp_from_rinex(
     apply_tropo: bool = True,
     slip_masks: Mapping[str, np.ndarray | xr.DataArray] | None = None,
 ) -> xr.Dataset:
-    """Estimate displacement and mean velocity from adjacent GPS L1 phases.
+    """Estimate displacement and mean velocity from GPS L1 phases.
 
     Parameters
     ----------
@@ -294,8 +296,14 @@ def tdcp_from_rinex(
     code
         GPS L1 code, e.g. ``"C1C"``. By default choose the code and matching
         phase with the most adjacent valid samples for each satellite.
+    lag
+        Interval length in samples. For example, ``lag=5`` on a 5 Hz receiver
+        gives overlapping one-second averages every 0.2 seconds. A break
+        anywhere inside an interval invalidates that satellite. Longer
+        differences can reduce noise but smooth rapid motion.
     max_gap_s
-        Largest allowed time step. Defaults to 1.5 times the median step.
+        Largest allowed adjacent time step even when lag exceeds one.
+        Defaults to 1.5 times the median step.
     elevation_mask_deg
         Require both endpoint elevations to meet this mask. Atmospheric
         corrections require at least 3 degrees.
@@ -322,7 +330,7 @@ def tdcp_from_rinex(
         Each time labels the interval ending there. ECEF displacement
         and receiver clock change are estimated jointly. ECEF and local
         east, north, up velocities are means over the interval, in m/s.
-        Failed intervals and the first observation have NaN estimates.
+        Failed intervals and the first ``lag`` observations have NaN estimates.
         Inspect ``status``, ``used``, ``excluded`` and ``residual_m``.
 
     Notes
@@ -368,6 +376,13 @@ def tdcp_from_rinex(
         steps = epoch_steps(obs)
         if not steps.size:
             raise ValueError("TDCP requires at least two epochs")
+        if (
+            isinstance(lag, bool)
+            or not isinstance(lag, (int, np.integer))
+            or not 1 <= lag <= len(steps)
+        ):
+            raise ValueError("lag must be a positive integer smaller than the epoch count")
+        lag = int(lag)
         masks = validated_slip_masks(obs, slip_masks)
         obs = obs.isel(sv=gps)
         pairs = _l1_pairs(obs, code)
@@ -383,6 +398,11 @@ def tdcp_from_rinex(
             if reset.dims != ("time",) or not np.isin(reset.values, [0, 1]).all():
                 raise ValueError("receiver_clock_reset must be Boolean along time")
             continuous[reset.values.astype(bool)] = False
+        if lag > 1:
+            # Prefix counts make this linear even when the lag is large.
+            breaks = np.cumsum(~continuous, axis=0)
+            continuous[lag:] = breaks[lag:] == breaks[:-lag]
+            continuous[:lag] = False
         receiver = _receiver(obs, nav, receiver_ecef_m, selection, max_age_s)
         rotation, height = _frame(receiver)
         cutoff = max(3.0, elevation_mask_deg) if apply_tropo else elevation_mask_deg
@@ -394,6 +414,7 @@ def tdcp_from_rinex(
             rotation,
             height,
             continuous,
+            lag,
             phase,
             selection,
             max_age_s,
@@ -406,13 +427,22 @@ def tdcp_from_rinex(
     result, residual, used, excluded, status = _solve(
         lines, changes, distances, max_residual_m, max_exclusions
     )
-    status[0] = "no_previous_epoch"
-    status[1:][~np.isfinite(receiver[:-1]).all(axis=1)] = "no_receiver_position"
-    status[1:][steps > gap] = "gap"
-    dt = np.r_[np.nan, steps]
+    status[:lag] = "no_previous_epoch"
+    status[lag:][~np.isfinite(receiver[:-lag]).all(axis=1)] = "no_receiver_position"
+    gaps = np.cumsum(np.r_[False, steps > gap])
+    status[lag:][gaps[lag:] != gaps[:-lag]] = "gap"
+    # Subtract endpoints directly. Subtracting sums of floating point
+    # intervals loses picosecond residuals towards the end of a long arc.
+    ns = time.astype("datetime64[ns]", copy=False)
+    interval = (ns[lag:] - ns[:-lag]).astype(np.float64)
+    if extra is not None:
+        ps = extra.values.astype(np.int64)
+        interval += (ps[lag:] - ps[:-lag]) * 1e-3
+    dt = np.full(len(time), np.nan)
+    dt[lag:] = interval / 1e9
     velocity = result[:, :3] / dt[:, None]
     local = np.full_like(velocity, np.nan)
-    local[1:] = np.einsum("ijk,ik->ij", rotation[:-1], velocity[1:])
+    local[lag:] = np.einsum("ijk,ik->ij", rotation[:-lag], velocity[lag:])
     dims = ("time", "sv")
     out = xr.Dataset(
         {
@@ -441,6 +471,7 @@ def tdcp_from_rinex(
             "time_system": "GPS",
             "selection": selection,
             "max_gap_s": gap,
+            "lag": lag,
             "effective_elevation_mask_deg": cutoff,
             "saastamoinen": int(apply_tropo),
             "max_exclusions": max_exclusions,

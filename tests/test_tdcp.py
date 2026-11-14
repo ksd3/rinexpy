@@ -182,3 +182,25 @@ def test_tdcp_uses_one_clock_at_a_message_handover():
     )
     assert motion.n_used.values[3] == 6
     np.testing.assert_allclose(motion.displacement_m[3], xyz[3] - xyz[2], rtol=0, atol=2e-6)
+
+
+def test_longer_lag_maintains_intermediate_lock_and_true_span():
+    obs, nav, xyz = _track()
+    obs.L1Clli.values[4, 0] = 1
+    obs.L1C.values[4:, 0] += 400
+    out = rp.tdcp_from_rinex(obs, nav, receiver_ecef_m=xyz, apply_tropo=False, lag=3)
+    np.testing.assert_array_equal(out.n_used, [0, 0, 0, 6, 5, 5, 5, 6, 6, 6, 6])
+    np.testing.assert_allclose(out.displacement_m[3:], xyz[3:] - xyz[:-3], atol=2e-6, rtol=0)
+    np.testing.assert_allclose(out.velocity_m_s[3:], (xyz[3:] - xyz[:-3]) / 3, atol=2e-6, rtol=0)
+    shortened = np.delete(np.arange(len(xyz)), 7)
+    trimmed = obs.isel(time=shortened)
+    gap = rp.tdcp_from_rinex(trimmed, nav, lag=3, receiver_ecef_m=xyz[shortened], apply_tropo=False)
+    assert (gap.status.values[-3:] == "gap").all()
+    np.testing.assert_array_equal(gap.interval_s.values[-3:], [4, 4, 4])
+    allowed = rp.tdcp_from_rinex(
+        trimmed, nav, lag=3, max_gap_s=2, receiver_ecef_m=xyz[shortened], apply_tropo=False
+    )
+    np.testing.assert_allclose(allowed.velocity_m_s.values[-1], [5.5, -22.25, 8], atol=2e-6)
+    for bad in (0, -1, True, 2.3, len(xyz)):
+        with pytest.raises(ValueError, match="lag"):
+            rp.tdcp_from_rinex(obs, nav, lag=bad)
