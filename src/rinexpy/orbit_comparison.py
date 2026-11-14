@@ -21,6 +21,7 @@ from .gpstime import _datetime_ns
 from .keplerian import _OMEGA_E
 from .sp3 import _satellite_id, _xyz_order
 
+_Variable = tuple[tuple[str, ...], np.ndarray, dict[str, str]]
 _C = 299_792_458.0
 _POSITION = {"m": 1.0, "km": 1000.0}
 _VELOCITY = {"m/s": 1.0, "dm/s": 0.1, "km/s": 1000.0}
@@ -60,13 +61,29 @@ def _axes(ds: xr.Dataset) -> tuple[np.ndarray, np.ndarray]:
     return times, labels
 
 
+def _subset(ds: xr.Dataset, times: np.ndarray, satellites: np.ndarray) -> xr.Dataset:
+    """Skip copies for aligned daily grids and omit unused covariance fields."""
+    indexers = {}
+    for axis, keep in (("time", times), ("sv", satellites)):
+        # Indices are unique and in bounds, so an increasing permutation
+        # of the full axis is exactly the identity.
+        if keep.size != ds.sizes[axis] or np.any(keep[1:] < keep[:-1]):
+            indexers[axis] = keep
+    if not indexers:
+        return _xyz_order(ds)
+    fields = [key for key in ("position", "velocity", "clock", "orbit_maneuver") if key in ds]
+    return _xyz_order(ds[fields].isel(indexers))
+
+
 def _values(ds: xr.Dataset, name: str, scales: dict[str, float]) -> np.ndarray:
     field = ds[name]
     units = str(field.attrs.get("units", "")).strip()
     if units not in scales:
         raise ValueError(f"missing or unsupported {name} units {units!r}")
     dims = ("time", "sv") if name == "clock" else ("time", "sv", "ECEF")
-    values = field.transpose(*dims).values.astype(float, copy=True)
+    if field.dims != dims:
+        field = field.transpose(*dims)
+    values = field.values.astype(float, copy=True)
     if name == "clock":
         # Both the six-digit and fractional SP3 placeholders are common.
         if scales[units] == 1e-6:
@@ -164,16 +181,19 @@ def _clocks(
     systems: np.ndarray,
     align_clock: str,
     minimum: int,
-) -> dict[str, xr.DataArray]:
+) -> dict[str, _Variable]:
     """Compare satellite clock offsets in metres with a visible per-system datum."""
     if align_clock not in ("none", "constellation"):
         raise ValueError("align_clock must be 'none' or 'constellation'")
     if not isinstance(minimum, (int, np.integer)) or isinstance(minimum, bool) or minimum < 2:
         raise ValueError("min_clock_satellites must be an integer of at least two")
 
-    raw = np.full((reference.sizes["time"], groups.size), np.nan)
     if "clock" in reference and "clock" in candidate:
-        raw = (_values(candidate, "clock", _SECONDS) - _values(reference, "clock", _SECONDS)) * _C
+        raw = _values(candidate, "clock", _SECONDS)
+        raw -= _values(reference, "clock", _SECONDS)
+        raw *= _C
+    else:
+        raw = np.full((candidate.sizes["time"], groups.size), np.nan)
     adjusted = raw.copy()
     means = np.full((raw.shape[0], systems.size), np.nan)
     counts = np.empty(means.shape, np.int64)
@@ -187,14 +207,14 @@ def _clocks(
     return {
         "clock_raw": _metres(raw),
         "clock_difference": _metres(adjusted),
-        "clock_mean": xr.DataArray(means, dims=("time", "constellation"), attrs={"units": "m"}),
-        "clock_count": xr.DataArray(counts, dims=("time", "constellation")),
+        "clock_mean": (("time", "constellation"), means, {"units": "m"}),
+        "clock_count": (("time", "constellation"), counts, {}),
     }
 
 
-def _metres(values: np.ndarray) -> xr.DataArray:
+def _metres(values: np.ndarray) -> _Variable:
     dims = ("time", "sv") if values.ndim == 2 else ("time", "sv", "ECEF")
-    return xr.DataArray(values, dims=dims, attrs={"units": "m"})
+    return dims, values, {"units": "m"}
 
 
 def compare_orbits(
@@ -286,22 +306,25 @@ def compare_orbits(
 
     # Derive frames at the full cadence of the reference, even if the
     # candidate includes only sparse epochs or a single instant.
-    ref = _xyz_order(reference.isel(time=order, sv=a))
-    test = _xyz_order(candidate.isel(time=right, sv=b))
+    ref = _subset(reference, order, a)
+    test = _subset(candidate, right, b)
     position = _values(ref, "position", _POSITION)
     normal, source, limit = _normal(ref, position, ref_times, max_gap_s)
-    position = position[left]
-    normal = normal[left]
+    if times.size != ref_times.size:
+        position, normal, source = position[left], normal[left], source[left]
+        if "clock" in ref:
+            ref = ref[["clock"]].isel(time=left)
     radial = _unit(position)
     along = np.cross(normal, radial)
-    delta = _values(test, "position", _POSITION) - position
+    delta = _values(test, "position", _POSITION)
+    delta -= position
 
-    def project(axis: np.ndarray) -> xr.DataArray:
+    def project(axis: np.ndarray) -> _Variable:
         return _metres(np.einsum("...i,...i->...", delta, axis))
 
     groups = svs.astype("U1")
     systems = np.unique(groups)
-    clocks = _clocks(ref.isel(time=left), test, groups, systems, align_clock, min_clock_satellites)
+    clocks = _clocks(ref, test, groups, systems, align_clock, min_clock_satellites)
     return xr.Dataset(
         {
             "ecef_difference": _metres(delta),
@@ -311,7 +334,7 @@ def compare_orbits(
             "cross_track": project(normal),
             "frame_source": (
                 ("time", "sv"),
-                source[left],
+                source,
                 {
                     "flag_values": np.arange(4, dtype=np.uint8),
                     "flag_meanings": "unavailable velocity centered one_sided",

@@ -221,3 +221,39 @@ def test_results_keep_units_and_provenance_through_netcdf(tmp_path):
     assert restored.attrs["reference_agency"] == "REF"
     assert restored.attrs["candidate_agency"] == "TEST"
     assert restored.clock_difference.attrs["units"] == "m"
+
+
+def test_aligned_comparison_does_not_gather_other_fields_or_change_inputs(monkeypatch):
+    reference, candidate = _pair(labels=("G01", "G02"))
+    for i, ds in enumerate((reference, candidate)):
+        ds["clock"] = (("time", "sv"), np.full((5, 2), 40.0 + i), {"units": "us"})
+        ds["position_sigma"] = (("time", "sv", "ECEF"), np.ones((5, 2, 3)))
+    originals = [ds.copy(deep=True) for ds in (reference, candidate)]
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("identical axes should not be gathered")
+
+    monkeypatch.setattr(xr.Dataset, "isel", unexpected)
+    result = compare_orbits(reference, candidate)
+    np.testing.assert_allclose(result.clock_raw, _C * 1e-6)
+    result.ecef_difference.values[:] = 0
+    result.clock_raw.values[:] = 0
+    xr.testing.assert_identical(reference, originals[0])
+    xr.testing.assert_identical(candidate, originals[1])
+
+
+def test_sparse_clock_matches_after_sorting_both_products_and_trimming_satellites():
+    reference, candidate = _pair(labels=("R02", "G03", "G01"), velocity=False)
+    base = np.arange(15, dtype=float).reshape(5, 3)
+    reference["clock"] = (("time", "sv"), base, {"units": "us"})
+    candidate["clock"] = (("time", "sv"), base + np.array([0, 2, 1]), {"units": "us"})
+    ref = reference.isel(time=[1, 3, 0, 4, 2])
+    test = candidate.isel(time=[4, 2], sv=[2, 1])
+    result = compare_orbits(ref, test)
+    np.testing.assert_array_equal(result.sv, ["G01", "G03"])
+    np.testing.assert_array_equal(result.time, reference.time.values[[2, 4]])
+    np.testing.assert_array_equal(result.frame_source, [[2, 2], [3, 3]])
+    np.testing.assert_allclose(result.clock_raw, _C * 1e-6 * np.array([[1, 2], [1, 2]]))
+    missing = compare_orbits(ref.drop_vars("clock"), test)
+    assert missing.clock_raw.shape == result.clock_raw.shape
+    assert missing.clock_raw.isnull().all()
