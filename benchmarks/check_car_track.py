@@ -159,6 +159,34 @@ def compare(
             print(f"Partial positions (m)  {_statistics(errors[partial])}")
 
 
+def compare_velocity(
+    rover: xr.Dataset, nav: xr.Dataset, epochs: np.ndarray, xyz: np.ndarray, lags: list[int]
+) -> None:
+    """Compare interval means with the same two published fixed endpoints."""
+    _, rows, reference = np.intersect1d(rover.time.values, epochs, return_indices=True)
+    track = rp.spp_from_rinex(rover, nav)
+    target = np.full_like(track.position.values, np.nan, dtype=float)
+    target[rows] = xyz[reference]
+    print("Mean velocity discrepancy in mm/s for identical reference intervals")
+    print("Steps  valid  common  TDCP (n median P95 max)    differenced code positions")
+    for lag in lags:
+        result = rp.tdcp_from_rinex(rover, nav, lag=lag, receiver_ecef_m=track.position)
+        dt = result.interval_s.values[lag:, None]
+        expected = (target[lag:] - target[:-lag]) / dt
+        code = (track.position.values[lag:] - track.position.values[:-lag]) / dt
+        tdcp = result.velocity_m_s.values[lag:]
+        errors = np.linalg.norm(tdcp - expected, axis=1) * 1000
+        baseline = np.linalg.norm(code - expected, axis=1) * 1000
+        common = np.isfinite(errors) & np.isfinite(baseline)
+        valid = int(np.isfinite(tdcp).all(axis=1).sum())
+        if not common.any():
+            raise ValueError(f"no complete reference intervals at lag {lag}")
+        print(
+            f"{lag:5d}  {valid:5d}  {common.sum():6d}  "
+            f"{_statistics(errors[common]):30s} {_statistics(baseline[common])}"
+        )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
@@ -167,7 +195,12 @@ def main() -> None:
     parser.add_argument(
         "--partial-history", action="store_true", help="use float history for partial fixes"
     )
+    parser.add_argument(
+        "--velocity-lags", nargs="+", type=int, help="also compare velocity over these step counts"
+    )
     args = parser.parse_args()
+    if args.velocity_lags and min(args.velocity_lags) < 1:
+        parser.error("velocity step counts must be positive")
     with args.archive.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != _SHA256:
             parser.error("unexpected ZIP checksum, use the RTK Explorer November 2018 drive")
@@ -178,6 +211,8 @@ def main() -> None:
         reference = _reference(archive.read("f9_post_2346.pos").decode("ascii"))
         data = _replay(args.convbin.resolve(), folder)
         compare(*data, *reference, sweep=args.sweep, partial_history=args.partial_history)
+        if args.velocity_lags:
+            compare_velocity(data[0], data[2], *reference, args.velocity_lags)
 
 
 if __name__ == "__main__":
