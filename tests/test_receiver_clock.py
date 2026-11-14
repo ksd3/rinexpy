@@ -165,3 +165,39 @@ def test_alignment_refuses_conflicts():
 def test_alignment_invalid(interval, limit):
     with pytest.raises(ValueError, match=r"interval_s|max_offset_s"):
         rp.align_receiver_clock(_grid_observations(), interval, max_offset_s=limit)
+
+
+def test_join_clock_drift_and_reset_decisions_after_overlap():
+    from rinexpy.tools import _combine_products
+
+    obs = _observations().assign_attrs(rinextype="obs")
+    with_rate = rp.apply_receiver_clock(obs, drift_s_s=[1e-9, 2e-9])
+    with_rate.coords["receiver_clock_reset"] = ("time", [True, False])
+    without = rp.apply_receiver_clock(obs)
+    before = without.copy(deep=True)
+    join = _combine_products([without, with_rate], dim="time", strict=True)
+    assert "receiver_clock_drift" not in join.coords
+    np.testing.assert_array_equal(join.receiver_clock_reset, False)
+    np.testing.assert_array_equal(join.D1C, without.D1C)
+    xr.testing.assert_identical(without, before)
+    early = with_rate.isel(time=[0])
+    late = with_rate.isel(time=[1]).drop_vars("receiver_clock_reset")
+    join = _combine_products([late, early], dim="time", strict=True)
+    np.testing.assert_array_equal(join.receiver_clock_reset, [True, False])
+    np.testing.assert_array_equal(join.receiver_clock_drift, [1e-9, 2e-9])
+    np.testing.assert_allclose(rp.apply_receiver_clock(join, undo=True).D1C, obs.D1C, atol=1e-12)
+    with pytest.raises(ValueError, match="drift corrections"):
+        _combine_products([early, without], dim="time", strict=False)
+
+
+def test_join_clock_rate_metadata_from_netcdf(tmp_path):
+    pytest.importorskip("netCDF4")
+    from rinexpy.tools import concat_files
+
+    obs = _observations().assign_attrs(rinextype="obs")
+    first = rp.apply_receiver_clock(obs.isel(time=[0]), drift_s_s=1e-8)
+    second = rp.apply_receiver_clock(obs.isel(time=[1]))
+    first.to_netcdf(tmp_path / "first.nc")
+    second.to_netcdf(tmp_path / "second.nc")
+    with pytest.raises(ValueError, match="drift corrections"):
+        concat_files([tmp_path / "first.nc", tmp_path / "second.nc"])

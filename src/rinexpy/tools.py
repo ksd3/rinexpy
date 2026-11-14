@@ -217,7 +217,8 @@ def concat_files(
     ------
     ValueError
         If no file was successfully parsed, or if a time join would mix
-        receiver clock states or incompatible bias or antenna corrections
+        receiver clock states (including differing drift correction records
+        in corrected observation files) or incompatible bias or antenna corrections
         for the same observed constellation, or different GLONASS channels
         for one observed satellite. Split the time series at a change,
         even when using ``strict=False``.
@@ -448,6 +449,19 @@ def _merge_corrections(combined: xr.Dataset, sources: list[_ObservationSource]) 
         if clock in source.attrs:
             combined.attrs[clock] = int(value)
 
+    # Check only the days that actually supplied epochs. A wholly
+    # overlapped input cannot change the retained Doppler convention.
+    drift = "receiver_clock_drift"
+    if drift in combined.coords:
+        states = {drift in source.part.coords for source in sources}
+        if flag and len(states) > 1:
+            raise ValueError(
+                "conflicting receiver clock drift corrections. "
+                "Split corrected observations or supply consistent Doppler drift metadata."
+            )
+        if True not in states:
+            del combined.coords[drift]
+
     for label, key in _APPLIED_FIELDS.items():
         combined.attrs.pop(key, None)
         if not any(key in source.attrs for source in sources):
@@ -570,23 +584,32 @@ def _combine_products(
 
     # Optional coordinates must exist on each segment before xarray can join
     # them. Absent clock offsets are unknown. An omitted flag means normal.
+    aligned = parts
     if dim == "time":
         if len(parts) > 1:
             parts = _align_obs_versions(parts)
+        # Preserve the source declarations until after duplicate removal.
+        # Do not attach synthesized coordinates to caller-owned datasets.
+        aligned = parts.copy()
         for name, fill in (
             ("time_residual_ps", 0),
             ("epoch_flag", 0),
+            ("receiver_clock_reset", False),
             ("receiver_clock_offset", np.nan),
+            ("receiver_clock_drift", np.nan),
         ):
             template = next((p[name] for p in parts if name in p.coords), None)
             if template is not None:
-                for part in parts:
+                for i, part in enumerate(aligned):
                     if name not in part.coords:
-                        values = np.full(part.sizes["time"], fill, dtype=template.dtype)
-                        part.coords[name] = ("time", values, template.attrs)
+                        dtype = template.dtype
+                        if np.isnan(fill) and dtype.kind not in "fc":
+                            dtype = np.dtype(float)
+                        values = np.full(part.sizes["time"], fill, dtype=dtype)
+                        aligned[i] = part.assign_coords({name: ("time", values, template.attrs)})
 
     combined = xr.concat(
-        parts,
+        aligned,
         dim=dim,
         join="outer",
         combine_attrs="drop_conflicts",
