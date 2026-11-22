@@ -4,6 +4,7 @@ Subcommands:
 
 - ``read``    — read a single file and print/save the dataset.
 - ``ubx``     — convert receiver observations to RINEX or NetCDF.
+- ``rtcm3``   — convert a station recording to RINEX or NetCDF.
 - ``times``   — print just the epoch timestamps.
 - ``info``    — print the parsed header.
 - ``convert`` — batch-convert a directory to NetCDF.
@@ -31,6 +32,28 @@ from .headers import rinexheader
 from .netcdf import check_destination, write_dataset
 
 log = logging.getLogger(__name__)
+
+
+def _receiver_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("file", help="binary recording, optionally gzip compressed")
+    parser.add_argument(
+        "-o", "--out", required=True, help="new .rnx, .crx, .rnx.gz, .crx.gz or .nc file"
+    )
+    parser.add_argument("--marker", help="station name to include in the output")
+    parser.add_argument("-u", "--use", nargs="+", choices=list("CEGIJRS"), help="constellations")
+    parser.add_argument("-m", "--meas", nargs="+", help="measurement prefixes such as C1 L1")
+    parser.add_argument("-t", "--tlim", nargs=2, metavar=("START", "STOP"), help="GPS time bounds")
+    parser.add_argument(
+        "--version", type=int, choices=(3, 4), help="RINEX major version (default 3)"
+    )
+    parser.add_argument(
+        "--strict", action="store_true", help="fail on damaged or unsupported measurements"
+    )
+    parser.add_argument(
+        "--wrap-phase",
+        action="store_true",
+        help="shift overflowing phases by whole cycles in RINEX and mark discontinuities",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -76,10 +99,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     ubx = sub.add_parser("ubx", help="convert UBX-RXM-RAWX to RINEX or NetCDF observations")
-    ubx.add_argument("file", help="u-blox recording, optionally gzip compressed")
-    ubx.add_argument(
-        "-o", "--out", required=True, help="new .rnx, .crx, .rnx.gz, .crx.gz or .nc file"
-    )
+    _receiver_options(ubx)
     ubx.add_argument(
         "--align-clock",
         type=float,
@@ -87,18 +107,28 @@ def build_parser() -> argparse.ArgumentParser:
         metavar=("INTERVAL_S", "MAX_OFFSET_S"),
         help="correct clock offsets from a known sampling grid, in seconds",
     )
-    ubx.add_argument("--marker", help="station name to include in the output")
-    ubx.add_argument("-u", "--use", nargs="+", choices=list("CEGIJRS"), help="constellations")
-    ubx.add_argument("-m", "--meas", nargs="+", help="measurement prefixes such as C1 L1")
-    ubx.add_argument("-t", "--tlim", nargs=2, metavar=("START", "STOP"), help="GPS time bounds")
-    ubx.add_argument("--version", type=int, choices=(3, 4), help="RINEX major version (default 3)")
-    ubx.add_argument(
-        "--strict", action="store_true", help="fail on damaged or unsupported RAWX records"
+
+    rtcm = sub.add_parser("rtcm3", help="convert RTCM3 MSM4-7 to RINEX or NetCDF observations")
+    _receiver_options(rtcm)
+    rtcm.add_argument(
+        "--reference-time",
+        required=True,
+        metavar="GPST",
+        help="GPS calendar date or timestamp within half a week of the first observation",
     )
-    ubx.add_argument(
-        "--wrap-phase",
-        action="store_true",
-        help="shift overflowing phases by whole cycles in RINEX and mark discontinuities",
+    rtcm.add_argument("--station-id", type=int, help="choose one station ID (0 to 4095)")
+    rtcm.add_argument(
+        "--glonass-channel",
+        action="append",
+        nargs=2,
+        metavar=("SV", "CHANNEL"),
+        help="supply a missing channel, e.g. --glonass-channel R06 -4 (repeatable)",
+    )
+    rtcm.add_argument(
+        "--beidou-time",
+        choices=("BDT", "GPS"),
+        default="BDT",
+        help="time scale of BeiDou counters, GPS for some early recordings",
     )
 
     stability = sub.add_parser("stability", help="compare two receiver clocks as a CSV table")
@@ -266,8 +296,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if ns.cmd == "read":
             return _cmd_read(ns)
-        if ns.cmd == "ubx":
-            return _cmd_ubx(ns)
+        if ns.cmd in ("ubx", "rtcm3"):
+            return _cmd_receiver(ns)
         if ns.cmd == "stability":
             return _cmd_stability(ns)
         if ns.cmd == "times":
@@ -313,8 +343,9 @@ def _cmd_read(ns: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_ubx(ns: argparse.Namespace) -> int:
+def _cmd_receiver(ns: argparse.Namespace) -> int:
     """Export one receiver recording, preserving full precision for NetCDF."""
+    from .rtcm_obs import load_rtcm3
     from .ubx_obs import load_ubx
     from .writer import to_rinex_obs
 
@@ -328,28 +359,52 @@ def _cmd_ubx(ns: argparse.Namespace) -> int:
     name = out.with_suffix("") if out.suffix.lower() in {".gz", ".bz2", ".zip"} else out
     if not netcdf and name.suffix.lower() not in {".rnx", ".crx"}:
         raise ValueError("choose .rnx or .crx with optional compression, or .nc")
-    data = load_ubx(
-        ns.file,
-        use=ns.use,
-        meas=ns.meas,
-        marker_name=ns.marker,
-        tlim=tuple(ns.tlim) if ns.tlim else None,
-        strict=ns.strict,
-    )
-    if not data.data_vars:
-        raise ValueError("no supported RXM-RAWX measurements in the requested selection")
-    if ns.align_clock:
-        from .receiver_clock import align_receiver_clock
+    bounds = tuple(ns.tlim) if ns.tlim else None
+    if ns.cmd == "rtcm3":
+        channels: dict[str, int] = {}
+        for sv, value in ns.glonass_channel or ():
+            channel = int(value)
+            if channels.setdefault(sv, channel) != channel:
+                raise ValueError(f"conflicting frequency channels for {sv}")
+        data = load_rtcm3(
+            ns.file,
+            reference_time=ns.reference_time,
+            station_id=ns.station_id,
+            use=ns.use,
+            meas=ns.meas,
+            tlim=bounds,
+            marker_name=ns.marker,
+            beidou_time=ns.beidou_time,
+            glonass_channels=channels,
+            strict=ns.strict,
+        )
+    else:
+        data = load_ubx(
+            ns.file, use=ns.use, meas=ns.meas, marker_name=ns.marker, tlim=bounds, strict=ns.strict
+        )
+        if ns.align_clock:
+            from .receiver_clock import align_receiver_clock
 
-        interval, limit = ns.align_clock
-        data = align_receiver_clock(data, interval, max_offset_s=limit)
+            interval, limit = ns.align_clock
+            data = align_receiver_clock(data, interval, max_offset_s=limit)
+    if not data.data_vars:
+        source = "RTCM3 MSM" if ns.cmd == "rtcm3" else "RXM-RAWX"
+        raise ValueError(f"no supported {source} measurements in the requested selection")
     if netcdf:
         write_dataset(data, out, group="OBS")
     else:
         to_rinex_obs(data, out, version=ns.version, wrap_phase=ns.wrap_phase)
     print(f"wrote {out} from {data.sizes['time']} epochs and {data.sizes['sv']} satellites")
-    for key in ("skipped_epochs", "skipped_measurements", "checksum_errors", "truncated_frames"):
-        if count := data.attrs[key]:
+    for key in (
+        "skipped_epochs",
+        "skipped_measurements",
+        "skipped_frames",
+        "skipped_signals",
+        "missing_glonass_channels",
+        "checksum_errors",
+        "truncated_frames",
+    ):
+        if count := data.attrs.get(key):
             print(f"{key}={count}", file=sys.stderr)
     return 0
 

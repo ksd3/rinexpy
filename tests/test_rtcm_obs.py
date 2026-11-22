@@ -231,3 +231,44 @@ def test_malformed_station_metadata_before_valid_measurements(msg_id):
     assert ds.sizes["time"] == 1 and np.isfinite(ds.C1C.item())
     with pytest.raises(ValueError, match=f"truncated RTCM message {msg_id}"):
         rp.load_rtcm3(source, reference_time="2018-11-28", strict=True)
+
+
+def test_cli_rtcm3_selects_station_and_preserves_labels(tmp_path, caplog):
+    from rinexpy.cli import main
+
+    source = tmp_path / "base.rtcm3"
+    source.write_bytes(
+        _frame(1077, 344799000, station=22)
+        + _frame(1084, 546851912, lock=4)
+        + _frame(1077, 344799000, station=31)
+    )
+    path = tmp_path / "base.rnx.gz"
+    args = ["rtcm3", str(source), "--reference-time", "2018-11-29", "-o", str(path)]
+    assert main(args) == 1 and not path.exists()
+    selection = [*args, "--station-id", "22", "--marker", "BASE", "--strict"]
+    assert main(selection) == 1 and not path.exists()
+    selection.extend(["--glonass-channel", "R01", "-4"])
+    assert main([*selection, "--glonass-channel", "R01", "1"]) == 1 and not path.exists()
+    assert main(selection) == 0
+    data = rp.load(path)
+    assert data.time.values[0] == np.datetime64("2018-11-28T23:46:39")
+    assert data.attrs["marker_name"] == "BASE"
+    np.testing.assert_array_equal(data.sv, ["G01", "R01"])
+    assert np.isfinite(data.L1C.values).all()
+    assert main(selection) == 1
+    assert "already exists" in caplog.text
+
+
+def test_cli_rtcm3_netcdf_and_missing_channels(tmp_path, capsys):
+    pytest.importorskip("netCDF4")
+    from rinexpy.cli import main
+
+    source = tmp_path / "base.rtcm3"
+    source.write_bytes(_frame(1084, 546851912, lock=4))
+    path = tmp_path / "base.nc"
+    args = ["rtcm3", str(source), "--reference-time", "2018-11-29", "-o", str(path)]
+    assert main([*args, "-m", "L"]) == 1 and not path.exists()
+    assert main(args) == 0
+    assert "missing_glonass_channels=R01" in capsys.readouterr().err
+    with rp.load(path) as data:
+        assert data.attrs["station_id"] == 22 and "C1C" in data and "L1C" not in data
