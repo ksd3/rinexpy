@@ -81,7 +81,7 @@ def test_only_unfinished_tail_retained_on_noisy_input():
 def test_message_selection_checks_crc_before_skipping_unrelated_payloads():
     corrupt = bytearray(_frame(3020))
     corrupt[-1] ^= 0xFF
-    # Decoding a two-byte 1005 as a station record would raise IndexError.
+    # A two-byte 1005 would be marked as a truncated station record.
     # The CRC is valid, so the whole frame should be skipped without dispatch.
     data = _frame(1005) + _frame(3050, _frame(3000)) + corrupt + _frame(3000) + b"\xd3"
     decoder = RTCM3Decoder(message_types=(i for i in [3000]))
@@ -92,3 +92,14 @@ def test_message_selection_checks_crc_before_skipping_unrelated_payloads():
     assert not decoder.finish() and decoder.truncated_frames == 1
     assert len(list(iter_messages(data, message_types={3000}, check_crc=True))) == 1
     assert list(iter_messages([data], message_types=())) == []
+
+
+@pytest.mark.parametrize(
+    "msg_id",
+    [1004, 1005, 1006, 1019, 1020, 1029, 1033, 1042, 1045, 1046, 1057, 1068, 1230, 1242, 4076],
+)
+def test_short_but_crc_valid_payload_does_not_discard_following_frames(msg_id):
+    data = _frame(msg_id) + _frame(3000, b"complete")
+    first, second = iter_messages(data)
+    assert first["msg_id"] == msg_id and first["payload_truncated"]
+    assert second["msg_id"] == 3000

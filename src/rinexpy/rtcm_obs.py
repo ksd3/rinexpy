@@ -483,13 +483,13 @@ def load_rtcm3(
             stream = source
         for message in _iter_stream(decoder, stream):
             msg_id = message["msg_id"]
-            if msg_id == 1020:
-                recording.channel(message["sv"], message["freq_channel"])
-                continue
             if message.get("payload_truncated"):
                 if strict:
                     raise ValueError(f"truncated RTCM message {msg_id}")
                 recording.skipped_frames += 1
+                continue
+            if msg_id == 1020:
+                recording.channel(message["sv"], message["freq_channel"])
                 continue
             if station_id is not None and message["station_id"] != station_id:
                 continue

@@ -40,6 +40,10 @@ from . import _native
 PREAMBLE = 0xD3
 
 
+class _TruncatedField(IndexError):
+    """A declared RTCM field crosses the end of its payload."""
+
+
 def _bits(buf: bytes, start_bit: int, n_bits: int, *, signed: bool = False) -> int:
     """Read ``n_bits`` from ``buf`` starting at bit ``start_bit`` (MSB-first).
 
@@ -48,7 +52,7 @@ def _bits(buf: bytes, start_bit: int, n_bits: int, *, signed: bool = False) -> i
     """
     end = start_bit + n_bits
     if start_bit < 0 or n_bits < 1 or end > len(buf) * 8:
-        raise IndexError("RTCM bit field outside payload")
+        raise _TruncatedField("RTCM bit field outside payload")
     if n_bits == 1 and not signed:
         return (buf[start_bit >> 3] >> (7 - (start_bit & 7))) & 1
     if _native.have_read_bits() and n_bits <= 64:
@@ -255,18 +259,20 @@ def decode_message(msg_id: int, body: bytes) -> dict[str, Any]:
     """Dispatch ``body`` to the right decoder for ``msg_id``.
 
     Unknown message types come back as
-    ``{"msg_id": N, "payload_bytes": body}``.
+    ``{"msg_id": N, "payload_bytes": body}``. If a required field is
+    missing, ``payload_truncated=True`` identifies the incomplete message.
+    This can occur even when frame length and CRC are both correct.
     """
     handler = _DECODERS.get(msg_id)
-    if handler is not None:
-        return handler(body)
-    # SSR family (RTCM 10403.3): 1057-1068 + 1240-1263 across GPS,
-    # GLONASS, Galileo, QZSS, SBAS, BeiDou.
-    if msg_id in _SSR_DISPATCH:
-        return _dispatch_ssr(msg_id, body)
-    # IGS-SSR (proprietary MT 4076).
-    if msg_id == 4076:
-        return _decode_igs_ssr_4076(body)
+    try:
+        if handler is not None:
+            return handler(body)
+        if msg_id in _SSR_DISPATCH:
+            return _dispatch_ssr(msg_id, body)
+        if msg_id == 4076:
+            return _decode_igs_ssr_4076(body)
+    except _TruncatedField:
+        return {"msg_id": msg_id, "payload_truncated": True}
     # MSM1..MSM7 family per RTCM 10403.3 §3.5.16. Same header for all
     # types; per-satellite and per-cell layouts vary by msm_kind.
     # Per-constellation 10-block ranges: GPS 107X, GLO 108X, GAL 109X,

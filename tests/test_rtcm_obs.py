@@ -219,3 +219,15 @@ def test_stations_duplicates_unsupported_signals_and_frame_errors():
             )
             == 1
         )
+
+
+@pytest.mark.parametrize("msg_id", [1005, 1006, 1020])
+def test_malformed_station_metadata_before_valid_measurements(msg_id):
+    from .test_rtcm3_framing import _frame as damaged
+
+    source = damaged(msg_id) + _frame(1077, 3000)
+    ds = rp.load_rtcm3(source, reference_time="2018-11-28")
+    assert ds.attrs["skipped_frames"] == 1 and ds.attrs["checksum_errors"] == 0
+    assert ds.sizes["time"] == 1 and np.isfinite(ds.C1C.item())
+    with pytest.raises(ValueError, match=f"truncated RTCM message {msg_id}"):
+        rp.load_rtcm3(source, reference_time="2018-11-28", strict=True)
