@@ -895,6 +895,16 @@ def vmf1(
     return _mapping_pair(el_deg, altitude_m, (a_h, 0.0029, c_h), (a_w, 0.00146, 0.04391))
 
 
+def _slant_delay(elevation: float, zenith: float) -> float:
+    if elevation <= 0:
+        return math.inf
+    if not math.isfinite(elevation):
+        return math.nan
+    z = math.radians(90.0 - elevation)
+    tangent = math.tan(z)
+    return 0.002277 / math.cos(z) * (zenith - tangent * tangent)
+
+
 @overload
 def saastamoinen(
     el_deg: float,
@@ -943,7 +953,7 @@ def saastamoinen(
     -------
     float or ndarray
         Slant tropospheric delay in meters. Returns ``inf`` for elevations
-        at or below the horizon (the cot z term blows up).
+        at or below the horizon.
 
     Notes
     -----
@@ -951,22 +961,27 @@ def saastamoinen(
 
         d = (0.002277 / cos z) * [P + (1255/T + 0.05) * e - tan^2 z]
 
-    Here z = 90 - el. This approximation degenerates near the
-    horizon. Consider Niell or VMF1 for low-elevation observations.
+    Here z = 90 - el. Near the horizon the tangent term can dominate
+    pressure and produce a negative, unphysical delay. This function
+    evaluates the classical expression directly. The positioning drivers
+    apply their own elevation cutoffs.
     """
     t0, p0, e0 = standard_atmosphere(altitude_m)
     pressure = pressure_hpa if pressure_hpa is not None else p0
     temperature = temperature_k if temperature_k is not None else t0
     vapor = humidity_e_hpa if humidity_e_hpa is not None else e0
     zenith = pressure + (1255.0 / temperature + 0.05) * vapor
-    if isinstance(el_deg, (int, float, np.integer, np.floating)):
-        if el_deg <= 0:
-            return math.inf
-        zenith_rad = math.radians(90.0 - float(el_deg))
-        return float(0.002277 / math.cos(zenith_rad) * (zenith - math.tan(zenith_rad)**2))
+    if isinstance(el_deg, _SCALARS):
+        return _slant_delay(float(el_deg), float(zenith))
     angles = np.asarray(el_deg, dtype=float)
-    z = np.deg2rad(np.where(angles <= 0, 0.0, 90.0 - angles))
-    delays = 0.002277 / np.cos(z) * (zenith - np.tan(z)**2)
+    if angles.ndim == 1 and isinstance(zenith, _SCALARS):
+        if _native.saastamoinen_slant is not None and angles.flags.aligned:
+            return _native.saastamoinen_slant(angles, float(zenith))
+        if angles.size <= 20:
+            coefficient = float(zenith)
+            return np.array([_slant_delay(el, coefficient) for el in angles.tolist()])
+    z = np.deg2rad(np.where(np.isfinite(angles), 90.0 - angles, np.nan))
+    delays = 0.002277 / np.cos(z) * (zenith - np.tan(z) ** 2)
     return np.where(angles <= 0, np.inf, delays)
 
 

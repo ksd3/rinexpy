@@ -158,6 +158,11 @@ except ImportError:  # pragma: no cover
     ppp_antenna_effects = None
 
 try:
+    from rinexpy_native import saastamoinen_slant as saastamoinen_slant
+except ImportError:
+    saastamoinen_slant = None
+
+try:
     from rinexpy_native import troposphere_mapping as troposphere_mapping
 except ImportError:
     troposphere_mapping = None

@@ -698,6 +698,30 @@ auto receiver_geometry_py(
         result.release(), 2, shape, owner);
 }
 
+auto saastamoinen_slant_py(PppVector elevation, double zenith_hpa) {
+    const auto n = elevation.size();
+    if (reinterpret_cast<std::uintptr_t>(elevation.data()) % alignof(double) ||
+        n > std::numeric_limits<std::ptrdiff_t>::max() / sizeof(double)) {
+        throw std::invalid_argument("expected aligned, addressable elevation array");
+    }
+    std::unique_ptr<double[]> result(new double[n ? n : 1]);
+    const auto compute = [&] {
+        rinexpy_native::saastamoinen_slant(elevation.data(), n, zenith_hpa, result.get());
+    };
+    if (n >= 1024) {
+        nb::gil_scoped_release release;
+        compute();
+    } else {
+        compute();
+    }
+    nb::capsule owner(result.get(), [](void* p) noexcept {
+        delete[] static_cast<double*>(p);
+    });
+    const std::size_t shape[1] = {n};
+    return nb::ndarray<nb::numpy, double, nb::ndim<1>, nb::device::cpu>(
+        result.release(), 1, shape, owner);
+}
+
 auto troposphere_mapping_py(
         PppVector elevation, double altitude, double ah, double bh, double ch,
         double aw, double bw, double cw) {
@@ -1403,6 +1427,11 @@ NB_MODULE(_ext, m) {
         nb::arg("rx_x"), nb::arg("rx_y"), nb::arg("previous"), nb::arg("index"),
         nb::arg("offsets"), nb::arg("angle"), nb::arg("variations"),
         "Correct satellite phase centres and compute wind-up, sharing nominal yaw axes.");
+
+    m.def(
+        "saastamoinen_slant", &saastamoinen_slant_py,
+        nb::arg("elevation"), nb::arg("zenith_hpa"),
+        "Evaluate classical slant delays for a station's pressure and wet term in hPa.");
 
     m.def(
         "troposphere_mapping", &troposphere_mapping_py,

@@ -169,3 +169,37 @@ def test_native_mapping_matches_numpy_near_horizon(monkeypatch, lat):
                 expected = func(el)
             assert all(m.shape == el.shape for m in actual)
             np.testing.assert_allclose(actual, expected, atol=1e-12, rtol=2e-14)
+
+
+@pytest.mark.parametrize("n", [0, 1, 12, 20, 21, 33, 2000])
+def test_saastamoinen_short_epochs_and_long_tracks(monkeypatch, n):
+    from rinexpy import _native
+
+    angles = np.random.default_rng(6543).uniform(3, 90, size=n)[::-1]
+    if n > 6:
+        angles[:6] = [-5.0, 0, np.nan, 1e-6, 90.0, np.inf]
+    angles.flags.writeable = False
+    for conditions in ({}, {"pressure_hpa": 928, "temperature_k": 291, "humidity_e_hpa": 6}):
+        with np.errstate(all="raise"):
+            actual = saastamoinen(angles, 810.5, **conditions)
+            with monkeypatch.context() as patch:
+                patch.setattr(_native, "saastamoinen_slant", None)
+                portable = saastamoinen(angles, 810.5, **conditions)
+            scalar = [saastamoinen(e, 810.5, **conditions) for e in angles]
+        assert actual.shape == angles.shape
+        np.testing.assert_allclose(actual, scalar, rtol=2e-14, atol=1e-12)
+        np.testing.assert_allclose(portable, scalar, rtol=2e-14, atol=1e-12)
+
+
+def test_unaligned_angles_and_time_varying_pressure():
+    angles = np.frombuffer(bytearray(161), dtype=float, offset=1)
+    angles[:] = np.linspace(5.0, 90.0, len(angles))
+    np.testing.assert_allclose(
+        saastamoinen(angles, 500), saastamoinen(angles.copy(), 500), rtol=2e-14, atol=1e-12
+    )
+    pressure = np.linspace(950, 962, len(angles))
+    expected = [
+        saastamoinen(e, 500, pressure_hpa=p) for e, p in zip(angles, pressure, strict=True)
+    ]
+    actual = saastamoinen(angles.copy(), 500, pressure_hpa=pressure)
+    np.testing.assert_allclose(actual, expected, rtol=2e-14, atol=1e-12)

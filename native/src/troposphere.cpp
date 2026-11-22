@@ -17,6 +17,20 @@ struct Fraction {
 
 }  // namespace
 
+void saastamoinen_slant(
+        const double* elevation_deg, std::size_t n, double zenith_hpa, double* output) {
+    constexpr double radians = 3.14159265358979323846 / 180.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (elevation_deg[i] <= 0.0) {
+            output[i] = std::numeric_limits<double>::infinity();
+            continue;
+        }
+        const double z = (90.0 - elevation_deg[i]) * radians;
+        const double tangent = std::tan(z);
+        output[i] = (0.002277 / std::cos(z)) * (zenith_hpa - tangent*tangent);
+    }
+}
+
 void troposphere_mapping(
         const double* elevation_deg, std::size_t n, double altitude_m,
         double ah, double bh, double ch, double aw, double bw, double cw,

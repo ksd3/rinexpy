@@ -171,6 +171,13 @@ else:
     __all__.append("gpt2w_surface")
 
 try:
+    from ._ext import saastamoinen_slant as saastamoinen_slant
+except ImportError:
+    pass
+else:
+    __all__.append("saastamoinen_slant")
+
+try:
     from ._ext import troposphere_mapping as troposphere_mapping
 except ImportError:
     pass

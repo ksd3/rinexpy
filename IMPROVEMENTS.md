@@ -317,6 +317,7 @@
 119. **Skip redundant orbit alignment and covariance copies.** Many final and rapid products already share the same grid. Reusing axes and selecting only needed fields reduced the IGS 96 × 32 comparison from 5.05 to 2.72 ms. A CODE 289 × 79 product against a controlled offset copy went from 24.20 to 11.03 ms. Results matched the earlier implementation exactly.
 120. **Choose a scanner based on requested observation cadence.** For sparse portable reads the header selects a cheaper scan while full precision timestamps decide which epochs to retain. CEBR at 1 minute fell from 57.0 to 45.7 ms, at 15 minutes from 13.3 to 8.4 ms and hourly from 12.2 to 6.3 ms. The full Dask index fell from 34.6 to 29.9 ms. Measurement and timestamp parity included 500 generated damaged or decimated cases.
 121. **Reuse the geodetic coordinates already solved for each position.** Avoiding two extra ECEF conversions per successful epoch brought ordinary single-point positioning to 98–102 ms per day, down from 128–134 ms. RAIM fell to 125–130 ms and dual-frequency Niell to 89–92 ms. Twelve whole-dataset comparisons across four stations matched exactly.
+122. **Reduce short atmospheric correction overhead.** The Saastamoinen calculation for ten satellites fell from 4.52 µs to 0.80 µs with native code and 1.86 µs in Python. At four sites, default daily positions took 83–86 ms instead of 96–101 ms. RAIM took 109–113 ms instead of 123–127 ms. Tests cover user-supplied weather, missing data and array views.
 
 ## Correctness and interoperability
 
