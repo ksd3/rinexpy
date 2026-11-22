@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable, Iterator
-from typing import IO, NamedTuple
+from collections.abc import Iterator, Sequence
+from typing import IO, NamedTuple, Protocol
 
 import numpy as np
 
 from . import _native, _obs3_numpy
-from ._obs import ObservationRows
 
 log = logging.getLogger(__name__)
 _BLOCK_CHARS = 1 << 19
@@ -96,12 +95,18 @@ class Obs3Blocks:
         return BlockRows(self._encoded, self.position, count)
 
 
+class _PackedTarget(Protocol):
+    def append_packed(
+        self, labels: list[str], positions: bytes | np.ndarray, cells: bytes | np.ndarray
+    ) -> None: ...
+
+
 class PackedEpochs:
     """Group selected epochs from one block and pack just the requested fields."""
 
     def __init__(
         self,
-        groups: list[ObservationRows],
+        groups: Sequence[_PackedTarget],
         layouts: list[tuple[str, list[int]]],
         *,
         native: bool,
@@ -109,20 +114,10 @@ class PackedEpochs:
         self._groups = groups
         self._layouts = layouts
         self._pack = _native.pack_obs3_rows if native else _obs3_numpy.pack_obs3_rows
-        self._satellite_index: set[str] | None = None
         self._width = max(1, max((len(fields) for _, fields in layouts), default=0))
         self._block = b""
         self._epochs: list[tuple[int, int, int]] = []
         self._cells = 0
-
-    @classmethod
-    def for_index(
-        cls, systems: Iterable[str], satellites: set[str], *, native: bool
-    ) -> PackedEpochs:
-        """Request distinct labels only, without positions or measurement buffers."""
-        index = cls([], [(system, []) for system in systems], native=native)
-        index._satellite_index = satellites
-        return index
 
     def append(self, i: int, rows: BlockRows) -> None:
         # Even a short text file can declare hundreds of missing fields.
@@ -144,11 +139,7 @@ class PackedEpochs:
         )
         for index in truncated:
             log.warning("truncated OBS3 epoch at index %d", self._epochs[index][0])
-        if self._satellite_index is not None:
-            for labels, _, _ in packed:
-                self._satellite_index.update(labels)
-        else:
-            for group, (labels, positions, cells) in zip(self._groups, packed, strict=True):
-                group.append_packed(labels, positions, cells)
+        for group, (labels, positions, cells) in zip(self._groups, packed, strict=True):
+            group.append_packed(labels, positions, cells)
         self._epochs.clear()
         self._cells = 0

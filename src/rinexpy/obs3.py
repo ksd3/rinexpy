@@ -44,6 +44,7 @@ _FIELD_WIDTH = 14
 _CELL_WIDTH = 16  # value + LLI + SSI
 _NUMPY_MIN_BYTES = 1 << 18
 _ReadMode = Literal["lines", "markers", "pack"]
+_NONPHASE_LLI = "Raw digit in the non-phase LLI position"
 
 
 def _can_read_blocks(source: FileLike, stream: IO[str]) -> bool:
@@ -386,6 +387,14 @@ def _iter_obs3_epochs(
         yield t_ns, svs, raws, offset, residual, int(flag)
 
 
+def _field_indices(hdr: Mapping[Hashable, Any], system: str) -> list[int]:
+    """Return the on-disk column of each selected observation type."""
+    mask = hdr["fields_ind"][system]
+    if isinstance(mask, np.ndarray):
+        return np.flatnonzero(mask[::3]).tolist()
+    return list(range(len(hdr["fields"][system])))
+
+
 def _assemble_obs3(
     epochs: Iterable[_Epoch],
     hdr: Mapping[Hashable, Any],
@@ -404,9 +413,8 @@ def _assemble_obs3(
     ssi: list[str] = []
     nonphase: set[str] = set()
     for system, labels in sorted(hdr["fields"].items()):
-        mask = hdr["fields_ind"][system]
-        indices = np.flatnonzero(mask[::3]) if isinstance(mask, np.ndarray) else range(len(labels))
-        layouts.append((system, [int(j) for j in indices]))
+        indices = _field_indices(hdr, system)
+        layouts.append((system, indices))
         indicators: dict[str, int] = {}
         optional: set[str] = set()
         measurements.extend(labels)
@@ -467,7 +475,7 @@ def _assemble_obs3(
         list(systems.values()), times, measurements + lli + ssi, systems=declared_by
     )
     for name in nonphase - missing:
-        data.variables[name].attrs["long_name"] = "Raw digit in the non-phase LLI position"
+        data.variables[name].attrs["long_name"] = _NONPHASE_LLI
     attach_epoch_coords(data, offsets, flags)
     _add_residuals(data, residuals)
     return data

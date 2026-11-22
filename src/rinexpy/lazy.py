@@ -6,7 +6,7 @@ import logging
 from collections.abc import Iterable
 from datetime import timedelta
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, cast
 
 import numpy as np
 import xarray as xr
@@ -14,21 +14,28 @@ import xarray as xr
 from . import _native
 from ._crinex_io import numeric_rows
 from ._io import opener
-from ._obs import attach_epoch_coords
+from ._obs import _CELL, attach_epoch_coords
 from ._obs3_blocks import BlockRows, PackedEpochs
 from ._time import normalize_interval, normalize_tlim
 from ._types import MeasSelection, SystemSelection, TimeLimit
 from .api import load
 from .headers import obsheader2, obsheader3, rinexinfo
 from .obs2 import _iter_obs2_chunks
-from .obs3 import _add_residuals, _attach_obs3_attrs, _iter_obs3_epochs, _read_mode
-from .streaming import _iter_obs3_chunks
+from .obs3 import (
+    _NONPHASE_LLI,
+    _add_residuals,
+    _attach_obs3_attrs,
+    _field_indices,
+    _iter_obs3_epochs,
+    _read_mode,
+)
 from .tools import _combine_products, concat_files
 
 log = logging.getLogger(__name__)
 
 _Stamp = tuple[int, int, int, int]
 _Schema = dict[str, dict[str, Any]]
+_COMPACT_BATCH_BYTES = 1 << 18
 
 
 def _stamp(path: Path) -> _Stamp:
@@ -67,23 +74,90 @@ class _FileIndex(NamedTuple):
     schema: _Schema
 
 
+class _LabelIndex:
+    """Find satellites and optional non-phase LLI digits without dense signal arrays."""
+
+    def __init__(
+        self,
+        satellites: set[str],
+        present: set[str],
+        fields: list[tuple[str, int]],
+    ) -> None:
+        self.satellites = satellites
+        self.present = present
+        self.indices = [position for _, position in fields]
+        self._names = [code + "lli" for code, _ in fields]
+        self._offsets = [(16 * j + 14, name) for j, name in zip(self.indices, self._names)]
+        self._compact: list[bytes] = []
+
+    def append_packed(
+        self, labels: list[str], positions: bytes | np.ndarray, cells: bytes | np.ndarray
+    ) -> None:
+        self.satellites.update(labels)
+        if labels and self._names:
+            lli = np.frombuffer(cells, dtype=_CELL)["lli"].reshape(-1, len(self._names))
+            seen = ((lli >= ord("0")) & (lli <= ord("9"))).any(axis=0)
+            self.present.update(self._names[i] for i in np.flatnonzero(seen))
+
+    def append_text(self, raw: str) -> None:
+        for i, name in self._offsets:
+            if i < len(raw) and "0" <= raw[i] <= "9":
+                self.present.add(name)
+
+    def append_compact(self, raw: bytes) -> None:
+        """Compact indicator state depends on previous rows, even across gaps."""
+        if not self._names or not raw:
+            return
+        if self._compact and len(self._compact[0]) != len(raw):
+            self.flush_compact()
+        self._compact.append(raw)
+        if len(self._compact) * len(raw) >= _COMPACT_BATCH_BYTES:
+            self.flush_compact()
+
+    def flush_compact(self) -> None:
+        if not self._compact:
+            return
+        # These rows already contain native float64 triples. Read just
+        # the selected LLI entries, allowing for short signal counts.
+        rows = np.frombuffer(b"".join(self._compact), dtype=np.float64)
+        lli = rows.reshape(len(self._compact), -1)[:, 1::3]
+        columns = [i for i in self.indices if i < lli.shape[1]]
+        seen = np.isfinite(lli[:, columns]).any(axis=0)
+        self.present.update(self._names[i] for i in np.flatnonzero(seen))
+        self._compact.clear()
+
+
 def _scan_modern(path: Path, options: dict[str, Any]) -> tuple[xr.Dataset, _Schema]:
-    """Scan epoch headers and satellite IDs for value-only OBS3/4 reads."""
+    """Scan OBS3/4 epoch headers, satellite IDs and any optional flag columns."""
     use = options["use"]
     systems = {use} if isinstance(use, str) else set(use) if use is not None else None
     svs: set[str] = set()
+    indicators = options["useindicators"]
+    present: set[str] = set()
     times: list[int] = []
     offsets = []
     residuals = []
     flags = []
     with opener(path) as stream:
         header = obsheader3(stream, use=systems, meas=options["meas"])
-        compact = numeric_rows(stream, path, header["fields"], False)
+        compact = numeric_rows(stream, path, header["fields"], indicators)
         native = _native.is_enabled()
         spacing = normalize_interval(options["interval"])
         mode = _read_mode(path, stream, header, native, compact, spacing)
+        groups = {}
+        layouts = []
+        for system, codes in header["fields"].items():
+            # Phase LLI and all SSI columns are known from the header.
+            # Only non-phase LLI columns depend on the observation text.
+            fields = []
+            if indicators:
+                indices = _field_indices(header, system)
+                fields = [(c, i) for c, i in zip(codes, indices) if not c.startswith("L")]
+            group = _LabelIndex(svs, present, fields)
+            groups[system] = group
+            layouts.append((system, group.indices))
         packed = (
-            PackedEpochs.for_index(header["fields"], svs, native=native) if mode == "pack" else None
+            PackedEpochs(list(groups.values()), layouts, native=native) if mode == "pack" else None
         )
         epochs = _iter_obs3_epochs(
             stream,
@@ -91,7 +165,7 @@ def _scan_modern(path: Path, options: dict[str, Any]) -> tuple[xr.Dataset, _Sche
             tlim=normalize_tlim(options["tlim"]),
             interval=spacing,
             compact=compact,
-            index_only=True,
+            index_only=not indicators,
             mode=mode,
         )
         for time_ns, labels, rows, offset, remainder, flag in epochs:
@@ -100,12 +174,21 @@ def _scan_modern(path: Path, options: dict[str, Any]) -> tuple[xr.Dataset, _Sche
                 packed.append(len(times), rows)
             else:
                 svs.update(labels)
+                if indicators and compact is not None:
+                    for label, row in zip(labels, cast(list[bytes], rows)):
+                        groups[label[0]].append_compact(row)
+                elif indicators:
+                    for label, raw in zip(labels, cast(list[str], rows)):
+                        groups[label[0]].append_text(raw)
             times.append(time_ns)
             offsets.append(offset)
             residuals.append(remainder)
             flags.append(flag)
         if packed is not None:
             packed.flush()
+        if indicators and compact is not None:
+            for group in groups.values():
+                group.flush_compact()
 
     # Use scalar placeholders so the bulk attribute helper can annotate
     # shared and scaled signals without allocating a time-by-SV array.
@@ -114,33 +197,35 @@ def _scan_modern(path: Path, options: dict[str, Any]) -> tuple[xr.Dataset, _Sche
         for system, codes in sorted(header["fields"].items()):
             for code in dict.fromkeys(codes):
                 declared[code] = declared.get(code, "") + system
+        if indicators:
+            measurements = declared.copy()
+            for code, declared_by in measurements.items():
+                if code.startswith("L") or code + "lli" in present:
+                    declared[code + "lli"] = declared_by
+            for code, declared_by in measurements.items():
+                declared[code + "ssi"] = declared_by
     ds = xr.Dataset(
         {key: ((), np.nan, {"systems": value}) for key, value in declared.items()},
         coords={"sv": sorted(svs), "time": np.asarray(times, dtype="datetime64[ns]")},
     )
     attach_epoch_coords(ds, offsets, flags)
     _add_residuals(ds, residuals)
+    for key in present:
+        ds.variables[key].attrs["long_name"] = _NONPHASE_LLI
     _attach_obs3_attrs(ds, header, fn=path)
     schema = {key: ds.variables[key].attrs for key in declared}
     return ds.drop_vars(list(declared)), schema
 
 
-def _scan_chunks(path: Path, version: int, options: dict[str, Any]) -> tuple[xr.Dataset, _Schema]:
-    """Index selected epochs in bounded batches, retaining no signal arrays.
-
-    OBS2 removes all-empty rows and columns. Indicator columns in either
-    format can also depend on the last satellite of the last epoch.
-    """
-    reader = _iter_obs2_chunks if version < 3 else _iter_obs3_chunks
+def _scan_chunks(path: Path, options: dict[str, Any]) -> tuple[xr.Dataset, _Schema]:
+    """Index OBS2 in bounded batches because it removes all-empty rows and columns."""
     svs: set[str] = set()
     schema: _Schema = {}
     times: list[np.ndarray] = []
     offsets: list[np.ndarray] = []
     flags: list[np.ndarray] = []
-    residuals: list[np.ndarray] = []
-    present = False
     attrs: dict[str, Any] = {}
-    for block in reader(path, chunk_size=256, **options):
+    for block in _iter_obs2_chunks(path, chunk_size=256, **options):
         if not times:
             attrs = block.attrs.copy()
             attrs.pop("time_offset", None)
@@ -155,18 +240,8 @@ def _scan_chunks(path: Path, version: int, options: dict[str, Any]) -> tuple[xr.
             else np.full(n, np.nan)
         )
         flags.append(block.epoch_flag.values if "epoch_flag" in block.coords else np.zeros(n, "i1"))
-        # The first-line probe reports CRINEX 3.1 for a compact RINEX
-        # 4.02 file. Only the decoded observation version identifies
-        # whether equal nanosecond labels can be distinct instants.
-        if attrs["version"] >= 4.02:
-            present |= "time_residual_ps" in block.coords
-            residuals.append(
-                block.time_residual_ps.values
-                if "time_residual_ps" in block.coords
-                else np.zeros(n, "i2")
-            )
     if not times:
-        # Preserve the bulk reader's empty schema, which differs between versions.
+        # Preserve the bulk reader's empty schema.
         empty = load(path, **options)
         return empty.drop_vars(list(empty.data_vars)), {
             str(k): v.attrs.copy() for k, v in empty.data_vars.items()
@@ -175,23 +250,21 @@ def _scan_chunks(path: Path, version: int, options: dict[str, Any]) -> tuple[xr.
     if len(times) > 1:
         # A missing INTERVAL header is inferred from the complete selected
         # time axis. The first block alone can have a different cadence.
-        header = obsheader2(path) if version < 3 else obsheader3(path)
+        header = obsheader2(path)
         if "interval" not in header:
             ds.attrs["interval"] = float(
                 np.median(np.diff(ds.time.values) / np.timedelta64(1, "s"))
             )
     attach_epoch_coords(ds, np.concatenate(offsets), np.concatenate(flags))
-    if present:
-        ds.coords["time_residual_ps"] = ("time", np.concatenate(residuals), {"units": "ps"})
     return ds, schema
 
 
 def _file_index(path: Path, version: int, options: dict[str, Any]) -> _FileIndex:
     stamp = _stamp(path)
-    if version in (3, 4) and not options["useindicators"]:
+    if version in (3, 4):
         index, schema = _scan_modern(path, options)
     else:
-        index, schema = _scan_chunks(path, version, options)
+        index, schema = _scan_chunks(path, options)
     _check(path, stamp)
     return _FileIndex(path, stamp, index, schema)
 
@@ -266,10 +339,12 @@ def load_lazy(
         Time-sorted and deduplicated, keeping the first input at exact ties.
         Mixed revisions follow :func:`rinexpy.tools.concat_files`, including
         the RINEX 3.02 BeiDou B1 signal rename after source filtering.
-        OBS3/4 indexing scans epochs and satellite IDs. Compact signals are
-        decoded and validated at compute time. Older formats and indicator
-        selections need bounded measurement batches to discover empty
-        columns. Time slices can skip other files. Non-observation
+        OBS3/4 indexing scans epochs, satellite IDs and any requested
+        optional indicator positions. Compact signals are decoded and
+        validated at compute time unless indicators are requested.
+        Compact indicator selections restore differential state during
+        indexing. Older formats need bounded measurement batches to
+        discover empty columns. Time slices can skip other files. Non-observation
         inputs retain eager loading followed by chunking. Without the
         ``lazy`` extra the result is a regular eager dataset.
 

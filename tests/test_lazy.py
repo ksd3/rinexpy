@@ -170,6 +170,110 @@ def test_chunked_scan_keeps_metadata_from_later_blocks(tmp_path, synchronous):
     xr.testing.assert_identical(ds.compute(), concat_files([path], useindicators=True))
 
 
+@pytest.mark.parametrize("backend", ["line", "numpy", "native"])
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"use": "G", "meas": ["C1C", "D"]},
+        {"meas": "L"},
+        {"meas": "L9"},
+        {"interval": 2},
+        {"interval": 3},
+        {"tlim": ("2018-07-19T00:00:02", "2018-07-19T00:00:03")},
+    ],
+)
+def test_indicator_index_only_scans_optional_positions(
+    tmp_path, synchronous, monkeypatch, backend, options
+):
+    from rinexpy import _native, _obs, _obs3_blocks, _obs3_numpy, obs3
+
+    from .test_obs3_indicators import _station
+    from .test_observation_scales import _record
+
+    if backend == "native" and _native.pack_obs3_rows is None:
+        pytest.skip("native packer unavailable")
+    path = tmp_path / "indicators.rnx"
+    text = _station().replace(
+        _record("", "END OF HEADER"),
+        _record("     1.000", "INTERVAL") + _record("", "END OF HEADER"),
+    )
+    # A receiver can supply a digit even when the value itself is blank.
+    assert "  21404111.35906" in text
+    path.write_text(text.replace("  21404111.35906", " " * 14 + "06"))
+    monkeypatch.setenv("RINEXPY_USE_NATIVE", "0")
+    monkeypatch.setenv("RINEXPY_USE_JIT", "0")
+    expected = concat_files([path], useindicators=True, strict=True, **options)
+    monkeypatch.setenv("RINEXPY_USE_NATIVE", str(int(backend == "native")))
+    monkeypatch.setattr(obs3, "_NUMPY_MIN_BYTES", 1 << 20 if backend == "line" else 0)
+    monkeypatch.setattr(_obs3_blocks, "_BLOCK_CHARS", 1)
+    packer = _native if backend == "native" else _obs3_numpy
+    kernel = packer.pack_obs3_rows
+
+    def no_measurements(*args, **kwargs):
+        pytest.fail("converted a measurement during indexing")
+
+    def check_positions(block, epochs, layouts):
+        for system, columns in layouts:
+            # L1C and L2W indicators are mandatory, skip their cells.
+            assert set(columns) <= ({0, 2, 4, 5} if system == "G" else {0})
+        return kernel(block, epochs, layouts)
+
+    with monkeypatch.context() as index:
+        index.setattr(lazy, "_scan_chunks", no_measurements)
+        index.setattr(_obs, "_numbers", no_measurements)
+        index.setattr(obs3, "_assemble_obs3", no_measurements)
+        index.setattr(packer, "pack_obs3_rows", check_positions)
+        actual = rp.load_lazy([path], useindicators=True, strict=True, **options)
+    assert list(actual.data_vars) == list(expected.data_vars)
+    xr.testing.assert_identical(actual.compute(), expected)
+
+
+@pytest.mark.parametrize("decoder", ["auto", "python"])
+@pytest.mark.parametrize(
+    "limits, present",
+    [
+        (None, True),
+        (("2019-07-19T00:00:01", "2019-07-19T00:00:02"), True),
+        (("2019-07-19T00:00:03", "2019-07-19T00:00:05"), False),
+    ],
+)
+def test_compact_indicator_index_follows_flag_differences_over_blanks(
+    tmp_path, monkeypatch, synchronous, decoder, limits, present
+):
+    from rinexpy import _io, _native
+
+    from .test_crinex_records import _gap_indicators
+
+    if decoder == "python":
+        monkeypatch.setattr(_native, "CrinexSVDecoder", None)
+        monkeypatch.setattr(_io, "find_spec", lambda name: None)
+    path = tmp_path / "flags.crx"
+    path.write_text(_gap_indicators())
+    monkeypatch.setattr(lazy, "_COMPACT_BATCH_BYTES", 48)
+    monkeypatch.setattr(lazy, "_scan_chunks", lambda *args: pytest.fail("created dense arrays"))
+    actual = rp.load_lazy([path], strict=True, tlim=limits, useindicators=True)
+    assert ("C1Clli" in actual) == present
+    reference = concat_files([path], strict=True, tlim=limits, useindicators=True)
+    xr.testing.assert_identical(actual.compute(), reference)
+
+
+def test_compact_index_reads_on_disk_positions_after_sparse_selection(tmp_path, synchronous):
+    from .test_crinex_records import compact3
+
+    source = compact3(
+        "> 2019 07 19 00 00 00.0000000  0  1      G01\n\n3&1000 3&2000 3&3000 &51207\n"
+    )
+    path = tmp_path / "multi.crx"
+    path.write_text(source.replace(f"{'G    1 C1C':60}", f"{'G    3 C1C L1C C2W':60}"))
+    actual = rp.load_lazy([path], strict=True, useindicators=True, meas=["C"])
+    assert "C1Clli" not in actual
+    loaded = actual.compute()
+    assert loaded.C2Wlli.item() == 0
+    reference = concat_files([path], strict=True, useindicators=True, meas=["C"])
+    xr.testing.assert_identical(loaded, reference)
+
+
 def test_mixed_product_conflict_still_raises(synchronous):
     with pytest.raises(ValueError, match="rinextype"):
         rp.load_lazy([fixture("demo.10o"), fixture("demo.10n")])

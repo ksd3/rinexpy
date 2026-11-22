@@ -12,7 +12,8 @@ For lazy loading, install the lazy extra or run with ``uv run --with
 'dask[array]'`` and add ``--lazy-index``. This times indexing and graph
 construction and fingerprints the coordinates and signal names only.
 Use ``--input path.rnx.gz`` for another observation recording. Its
-decompression is timed. With ``--peak-rss``, run one case per process.
+decompression is timed. Add ``--indicators`` to include tracking flags.
+With ``--peak-rss``, run one case per process.
 The high-water mark includes imports, setup and warm-up.
 """
 
@@ -115,6 +116,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", choices=CASES, action="append")
     parser.add_argument("--input", type=Path, action="append", help="another OBS path")
+    parser.add_argument("--indicators", action="store_true", help="include flags in all cases")
     parser.add_argument("--peak-rss", action="store_true", help="report process peak RSS")
     parser.add_argument("--repeat", type=int, default=5)
     modes = parser.add_mutually_exclusive_group()
@@ -160,6 +162,8 @@ def main() -> None:
             cases.append((name, path, options))
         cases.extend((path.name, path, {}) for path in args.input or ())
         for name, path, options in cases:
+            if args.indicators:
+                options = {**options, "useindicators": True}
             benchmark(
                 name,
                 path,
