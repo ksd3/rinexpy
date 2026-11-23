@@ -461,50 +461,113 @@ _GPS_F2 = 1227.60e6
 _GAMMA_L2 = (_GPS_F1 / _GPS_F2) ** 2
 
 
-def tgd_from_nav(nav, epoch, *, field: str = "TGD") -> dict[str, float]:
-    """Extract per-SV group-delay TGD values from a NAV dataset.
+def _group_delay_rows(nav, field: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Gather finite NAV cells by physical PRN, respecting Galileo signal validity."""
+    from .keplerian import _nav_field, _NavRows
 
-    For each SV, picks the latest broadcast record with ``time <= epoch``.
-    SVs without a valid record at the query epoch (or with a NaN TGD) are
-    omitted from the result.
+    if field not in nav:
+        return np.empty(0, "U3"), np.empty(0, "datetime64[ns]"), np.empty(0)
+    if "sv" not in nav or "time" not in nav:
+        raise ValueError("group delay selection requires NAV sv and time coordinates")
+    variable = _nav_field(nav, field)
+    data = np.asarray(variable.values, dtype=float)
+    rows = _NavRows(nav, variable, np.isfinite(data), None)
+    values = np.atleast_1d(data[rows.index])
+    if field not in ("BGDe5a", "BGDe5b"):
+        return rows.sv, rows.toc, values
+
+    # RINEX 3.05 Table A8. I/NAV supplies both BGDs. F/NAV only
+    # supplies E5a/E1, even when zero is written into the other slot.
+    if rows.message is not None:
+        message = rows.message.astype(str, copy=False)
+        inav, fnav = message == "INAV", message == "FNAV"
+    elif "DataSrc" in nav:
+        source = rows.get("DataSrc")
+        valid = (
+            np.isfinite(source) & (source >= 0) & (source < 2**31) & (source == np.floor(source))
+        )
+        bits = np.where(valid, source, 0).astype(np.int64) & 7
+        inav, fnav = ((bits & 5) != 0) & ((bits & 2) == 0), bits == 2
+    else:
+        # Preselected tables without source metadata retain their
+        # original meaning: every finite entry is an eligible delay.
+        return rows.sv, rows.toc, values
+
+    # Put F/NAV first at equal epochs for E5a/E1, the combination used
+    # by the F/NAV clock. Keep input order within each message family.
+    order = np.flatnonzero(inav)
+    if field == "BGDe5a":
+        order = np.concatenate((np.flatnonzero(fnav), order))
+    return rows.sv[order], rows.toc[order], values[order]
+
+
+def _group_delay_age(max_age_s: float | None) -> int | None:
+    if max_age_s is None:
+        return None
+    if (
+        isinstance(max_age_s, bool)
+        or not isinstance(max_age_s, (int, float, np.integer, np.floating))
+        or not math.isfinite(max_age_s)
+        or max_age_s < 0
+    ):
+        raise ValueError("max_age_s must be finite and nonnegative")
+    # No two datetime64[ns] calendar labels can be further apart.
+    if max_age_s >= 2**64 / 1e9:
+        return None
+    return math.floor(float(max_age_s) * 1e9)
+
+
+def tgd_from_nav(
+    nav, epoch, *, field: str = "TGD", max_age_s: float | None = None
+) -> dict[str, float]:
+    """Return the latest finite group delay in seconds for each physical satellite.
+
+    Both dense and ``records=True`` NAV datasets are supported. The
+    cutoff is the clock reference epoch (``time <= epoch``), independent
+    of input order. This is a field lookup and does not screen satellite
+    health or establish when a message was received.
 
     Parameters
     ----------
     nav:
-        ``xarray.Dataset`` from ``rinexnav`` containing ``TGD`` (GPS),
-        ``TGD1``/``TGD2`` (BeiDou), or ``BGDe5a``/``BGDe5b`` (Galileo).
+        NAV dataset with satellite and time coordinates. Simultaneous
+        records such as ``E01_1`` belong to PRN ``E01``. Ties use the
+        first eligible row. With Galileo message type or data-source
+        bits, only I/NAV supplies ``BGDe5b``. F/NAV takes precedence
+        over I/NAV for ``BGDe5a`` at the same epoch.
     epoch:
-        Query epoch (``datetime`` or ``numpy.datetime64``).
+        Datetime, numpy.datetime64 or ISO reading in the NAV field's
+        native time scale (e.g. BDT for BeiDou). Explicit offsets are
+        normalized to UTC clock readings. No leap seconds are applied.
     field:
-        Which broadcast field to pull. Default ``"TGD"`` for GPS.
-
-    Returns
-    -------
-    dict
-        ``{sv_label: tgd_seconds}``. Only entries with a valid record.
+        ``TGD`` for GPS by default. Other examples include Galileo
+        ``BGDe5a`` and ``BGDe5b`` and legacy BeiDou ``TGD1`` (B1I)
+        and ``TGD2`` (B2I), both referenced to B3I. Values retain the
+        broadcast sign and have no frequency scaling applied.
+    max_age_s:
+        Optional maximum age from the clock epoch in seconds, inclusive.
+        Zero requires an exact timestamp. The default allows all past epochs.
     """
-    epoch_ns = (
-        epoch if isinstance(epoch, np.datetime64) else np.datetime64(epoch, "ns")
-    )
-    out: dict[str, float] = {}
-    if field not in nav:
-        return out
-    arr = nav[field]
-    for sv in nav.sv.values:
-        try:
-            sv_arr = arr.sel(sv=sv).dropna(dim="time")
-        except (KeyError, ValueError):
-            continue
-        if sv_arr.time.size == 0:
-            continue
-        valid = sv_arr.time.values <= epoch_ns
-        if not valid.any():
-            continue
-        idx = int(np.flatnonzero(valid)[-1])
-        v = float(sv_arr.values[idx])
-        if np.isfinite(v):
-            out[str(sv)] = v
-    return out
+    from .gpstime import _datetime_ns
+
+    stamp = _datetime_ns(epoch, utc=True, allow_iso=True)
+    if stamp.ndim or stamp == np.iinfo(np.int64).min:
+        raise ValueError("epoch must be one valid calendar reading")
+    age = _group_delay_age(max_age_s)
+    labels, times, values = _group_delay_rows(nav, field)
+    ns = times.view(np.int64)
+    valid = ~np.isnat(times) & (ns <= stamp)
+    if age is not None:
+        valid &= ns >= max(np.iinfo(np.int64).min, int(stamp) - age)
+    idx = np.flatnonzero(valid)
+    if not idx.size:
+        return {}
+    # Stable tie handling and no sorted-input assumption. Sorting only
+    # candidates keeps sparse mixed-constellation grids inexpensive.
+    order = idx[np.lexsort((-ns[idx], labels[idx]))]
+    names = labels[order]
+    first = order[np.r_[True, names[1:] != names[:-1]]]
+    return dict(zip(labels[first].tolist(), values[first].tolist(), strict=True))
 
 
 def apply_tgd_correction(
