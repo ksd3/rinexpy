@@ -316,6 +316,16 @@ def _write_products(
 def _encode_product(ds: xr.Dataset, path: Path, *, group: str | None, append: bool) -> None:
     """Encode one product in a private staging file."""
 
+    # Some xarray releases default to scipy even when h5netcdf is
+    # available. Only a NetCDF4 writer supports groups and compression.
+    engines = xr.backends.list_engines()
+    if "netcdf4" in engines:
+        engine = "netcdf4"
+    elif "h5netcdf" in engines:
+        engine = "h5netcdf"
+    else:
+        raise ValueError("NetCDF export requires netCDF4 or h5netcdf. Install rinexpy[netcdf]")
+
     # Pandas >= 0.25 forces datetime64[ns]; xarray respects that when writing.
     if "time" in ds.coords and ds.time.dtype != "datetime64[ns]":
         ds = ds.assign_coords(time=ds.time.astype("datetime64[ns]"))
@@ -331,7 +341,14 @@ def _encode_product(ds: xr.Dataset, path: Path, *, group: str | None, append: bo
         }
         ds.attrs["rinexpy_clock_metadata"] = json.dumps(special)
     enc = dict.fromkeys(ds.data_vars, ENC)
-    ds.to_netcdf(path, group=group, mode="a" if append else "w", encoding=enc, format="NETCDF4")
+    ds.to_netcdf(
+        path,
+        group=group,
+        mode="a" if append else "w",
+        encoding=enc,
+        format="NETCDF4",
+        engine=engine,
+    )
 
 
 __all__ = ["ENC", "write_dataset"]

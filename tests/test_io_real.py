@@ -109,7 +109,7 @@ def test_streaming_matches_bulk_reader_on_first_epoch():
             assert b == s, f"{sv}: bulk={b} stream={s}"
 
 
-def test_batch_convert_processes_multi_files(tmp_path):
+def test_batch_convert_processes_multi_files(tmp_path, caplog):
     """batch_convert on a 1-element glob should produce a NetCDF output."""
     out = rp.batch_convert(
         "tests/data",
@@ -118,10 +118,20 @@ def test_batch_convert_processes_multi_files(tmp_path):
         verbose=False,
     )
     assert isinstance(out, list)
-    assert len(out) >= 1
-    # The output is a NetCDF; load_with_plugins / rp.load can read it back.
-    nc = rp.load(str(out[0]))
-    assert isinstance(nc, xr.Dataset)
+    if not {"netcdf4", "h5netcdf"}.intersection(xr.backends.list_engines()):
+        assert not out and "rinexpy[netcdf]" in caplog.text
+        assert not list(tmp_path.iterdir())
+        return
+    assert len(out) == 1
+    with rp.load(out[0]) as nc:
+        xr.testing.assert_equal(nc, rp.load("tests/data/demo.10o"))
+
+
+def test_grouped_export_rejects_netcdf3_only_before_publication(tmp_path, monkeypatch):
+    monkeypatch.setattr(xr.backends, "list_engines", lambda: {"scipy": object()})
+    with pytest.raises(ValueError, match="netCDF4 or h5netcdf"):
+        rp.load("tests/data/demo.10o", out=tmp_path / "demo.nc")
+    assert not list(tmp_path.iterdir())
 
 
 def test_load_dispatch_detects_file_type():
