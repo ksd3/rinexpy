@@ -268,6 +268,11 @@ _NULLABLE = frozenset(
         "TransTime",
         "MessageFrameTime",
         "TGD",
+        "TGD1",
+        "TGD2",
+        "BGDe5a",
+        "BGDe5b",
+        "DataSrc",
     }
 )
 
@@ -322,8 +327,9 @@ def rinexnav3(
     Missing or malformed orbit elements, reference epochs, Cartesian
     states and clock coefficients remain NaN. This prevents a blank
     coefficient from being used as an actual zero in orbit propagation.
-    The same applies to health, transmission time and ``TGD``. Numeric
-    unknown codes are retained verbatim. Missing optional trailing fields
+    The same applies to health, transmission time, group delays and
+    Galileo data-source bits. Numeric unknown codes are retained verbatim.
+    Missing optional trailing fields
     such as GPS ``FitIntvl`` retain the historical zero default.
 
     RINEX 3.05 adds GLONASS ``StatusFlags``, ``DeltaTauN`` (seconds),

@@ -441,3 +441,31 @@ def test_missing_orbit_column_remains_unknown_across_nav3_write(tmp_path):
     disk = rp.rinexnav(write_nav3(source, tmp_path / "gaps.rnx"))
     assert np.isnan(disk.M0.values).all() and np.isnan(disk.SVclockDrift.values).all()
     assert not rp.broadcast_state(disk, "G13", disk.time.values)["valid"].any()
+
+
+@pytest.mark.parametrize("version", [3.05, 4.02])
+@pytest.mark.parametrize("records", [False, True])
+@pytest.mark.parametrize(
+    ("sv", "message", "fields"),
+    [
+        ("E07", "INAV", ("BGDe5a", "BGDe5b")),
+        ("E08", "FNAV", ("BGDe5a", "BGDe5b")),
+        ("C07", "D1", ("TGD1", "TGD2")),
+    ],
+)
+def test_nav_group_delay_blanks_are_distinct_from_transmitted_zero(
+    version, records, sv, message, fields
+):
+    def source(first, second):
+        row = _orbit(sv, *([[1, 2, 3, 4]] * 4), [20, None, 655, 0], [2, 0, first, second], [40])
+        if version >= 4:
+            row = f"> EPH {sv} {message}\n{row}"
+        return row
+
+    for record in (source(None, None), source(4.1, None).replace(" 4.100000000000E+00", "x" * 19)):
+        ds = rp.load(_nav_text(record, version=version), records=records)
+        assert all(np.isnan(ds[field].item()) for field in fields)
+        if sv.startswith("E"):
+            assert np.isnan(ds.DataSrc.item())
+    zero = rp.load(_nav_text(source(0, 0), version=version), records=records)
+    assert all(zero[field].item() == 0 for field in fields)
