@@ -50,6 +50,22 @@ def _catalog(path: Path) -> dict[str, tuple[str | None, dict]]:
     try:
         import netCDF4
     except ImportError:
+        # Opening one xarray Dataset per candidate group decodes the
+        # coordinates twice, even for a simple header query.
+        if "h5netcdf" in xr.backends.list_engines():
+            with path.open("rb") as raw:
+                is_hdf5 = raw.read(8) == b"\x89HDF\r\n\x1a\n"
+            if is_hdf5:
+                import h5netcdf
+
+                with h5netcdf.File(path, mode="r") as file:
+                    kind = str(file.attrs.get("rinextype", "")).upper()
+                    if kind in _GROUPS and file.variables:
+                        entries[kind.lower()] = (None, dict(file.attrs))
+                    for name in _GROUPS:
+                        if name in file.groups:
+                            entries[name.lower()] = (name, dict(file.groups[name].attrs))
+                return entries
         # Keep supporting installations with only an alternative xarray
         # engine, including ungrouped NetCDF3 products.
         with xr.open_dataset(path) as root:

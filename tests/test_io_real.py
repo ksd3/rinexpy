@@ -144,3 +144,25 @@ def test_load_dispatch_detects_file_type():
     assert any(v.startswith("L") for v in obs.data_vars)
     assert "SVclockBias" in nav.data_vars
     assert "position" in sp3.data_vars
+
+
+def test_h5netcdf_only_catalog_reads_groups_once(tmp_path, monkeypatch):
+    import sys
+
+    pytest.importorskip("h5netcdf")
+    from rinexpy.netcdf import netcdf_info
+
+    path = tmp_path / "archive.nc"
+    obs = rp.load("tests/data/demo.10o")
+    nav = rp.load("tests/data/demo.10n")
+    obs.to_netcdf(path, engine="h5netcdf")
+    nav.to_netcdf(path, group="NAV", mode="a", engine="h5netcdf")
+    monkeypatch.setitem(sys.modules, "netCDF4", None)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("metadata lookup should not decode the coordinate arrays")
+
+    monkeypatch.setattr(xr, "open_dataset", unexpected)
+    info = netcdf_info(path)
+    assert info["rinextype"] == ["obs", "nav"]
+    assert float(info["version"]) == nav.attrs["version"]
