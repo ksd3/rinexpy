@@ -6,12 +6,49 @@ import xarray as xr
 
 import rinexpy as rp
 from rinexpy import GroupDelayIndex
-from rinexpy.positioning import tgd_from_nav
+from rinexpy.positioning import apply_tgd_correction, spp_solve, tgd_from_nav
 
 from .conftest import fixture
 from .test_nav3 import _nav_text, _orbit
 
 _T = np.datetime64("2026-05-29T02:00:00", "ns")
+
+
+def test_apply_group_delay_to_grid_by_column():
+    labels = xr.DataArray(["G03", "G01", "G02", "G04"], dims="sv")
+    observations = np.arange(24).reshape(2, 3, 4) + 20_000_000
+    delays = {"G01": 5e-9, "G02": np.inf, "G03": -2e-9}
+    actual = apply_tgd_correction(observations, labels, delays)
+    expected = observations - 299_792_458.0 * np.array([-2e-9, 5e-9, 0, 0])
+    np.testing.assert_array_equal(actual, expected)
+    assert not np.shares_memory(actual, observations)
+
+
+@pytest.mark.parametrize("labels", [["G01"], ["G01"] * 3, [["G01", "G02"]], None])
+def test_group_delay_requires_one_label_per_satellite(labels):
+    with pytest.raises(ValueError, match="sv_labels"):
+        apply_tgd_correction([20e6, 21e6], labels, {"G01": 1e-9})
+    with pytest.raises(ValueError, match="sv_labels"):
+        spp_solve(np.zeros((2, 3)), np.ones(2), sv_labels=labels, tgd_map={})
+
+
+@pytest.mark.parametrize("gamma", [np.inf, np.nan, [1.0]])
+def test_group_delay_invalid_scale(gamma):
+    with pytest.raises(ValueError, match="gamma"):
+        apply_tgd_correction([20e6], ["G01"], {}, gamma=gamma)
+
+
+def test_spp_with_numpy_labels_and_individual_delays():
+    rx = np.array([2e6, -4e6, 4.5e6])
+    sv = 1e6 * np.array([[22, 1, 14], [1, -23, 8], [7, 2, 25], [-13, 1, 22], [18, -19, 2]])
+    labels = np.array(["G01", "G05", "G06", "G02", "G03"])
+    delays = np.array([0.0, -2e-9, 1e-8, 3e-9, -5e-9])
+    ranges = np.linalg.norm(sv - rx, axis=1) + 299_792_458.0 * delays
+    original = ranges.copy()
+    mapping = dict(zip(labels, delays, strict=True))
+    solution = spp_solve(sv, ranges, sv_labels=labels, tgd_map=mapping)
+    np.testing.assert_allclose(solution["position"], rx, atol=1e-6, rtol=0)
+    np.testing.assert_array_equal(ranges, original)
 
 
 def _mixed(version, records):

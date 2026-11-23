@@ -96,7 +96,7 @@ def spp_solve(
     sigma_pr: float = 5.0,
     p_fa: float = 1e-4,
     max_exclusions: int = 2,
-    sv_labels: list[str] | None = None,
+    sv_labels: ArrayLike | None = None,
     dcb_records: list[dict] | BiasIndex | None = None,
     dcb_obs_code: str = "",
     dcb_station: str = "",
@@ -128,7 +128,7 @@ def spp_solve(
     sigma_pr, p_fa, max_exclusions:
         Forwarded to :func:`spp_solve_raim` when ``raim=True``.
     sv_labels:
-        Optional ``(n_sv,)`` list of RINEX-3 satellite identifiers
+        Optional ``(n_sv,)`` array of RINEX-3 satellite identifiers
         (e.g. ``["G01", "G05", ...]``) parallel to ``sv_ecef`` /
         ``pseudoranges``. Required when applying SINEX DCB or
         broadcast TGD corrections.
@@ -177,12 +177,15 @@ def spp_solve(
     """
     # Pre-correct pseudoranges by DCB / TGD if either was supplied.
     if dcb_records is not None or tgd_map is not None:
-        pseudoranges = np.asarray(pseudoranges, dtype=float).copy()
+        labels = np.asarray(sv_labels, dtype=str)
+        if labels.ndim != 1 or labels.shape != np.shape(pseudoranges):
+            raise ValueError("dcb_records and tgd_map require matching sv_labels")
         if dcb_records is not None:
-            if sv_labels is None or pseudoranges.shape != (len(sv_labels),) or not dcb_obs_code:
-                raise ValueError("dcb_records requires matching sv_labels and dcb_obs_code")
+            if not dcb_obs_code:
+                raise ValueError("dcb_records requires dcb_obs_code")
             biases = dcb_records if isinstance(dcb_records, BiasIndex) else BiasIndex(dcb_records)
-            for i, sv_id in enumerate(sv_labels):
+            pseudoranges = np.array(pseudoranges, dtype=float, copy=True)
+            for i, sv_id in enumerate(labels):
                 pseudoranges[i] = correct_pseudorange(
                     pseudoranges[i],
                     prn=sv_id,
@@ -192,10 +195,8 @@ def spp_solve(
                     station=dcb_station,
                 )
         if tgd_map is not None:
-            if not sv_labels:
-                raise ValueError("tgd_map requires sv_labels")
             pseudoranges = apply_tgd_correction(
-                pseudoranges, sv_labels, tgd_map, gamma=tgd_gamma,
+                pseudoranges, labels, tgd_map, gamma=tgd_gamma,
             )
 
     if raim:
@@ -647,8 +648,8 @@ def tgd_from_nav(
 
 
 def apply_tgd_correction(
-    pseudoranges: np.ndarray,
-    sv_labels: list[str],
+    pseudoranges: ArrayLike,
+    sv_labels: ArrayLike,
     tgd_by_sv: dict[str, float],
     *,
     gamma: float = 1.0,
@@ -663,10 +664,12 @@ def apply_tgd_correction(
     Parameters
     ----------
     pseudoranges:
-        ``(n_sv,)`` pseudoranges in meters.
+        ``(..., n_sv)`` pseudoranges in meters. All epochs must use
+        the same delay map. For time-varying delays use
+        :meth:`GroupDelayIndex.sample` and apply the formula above.
     sv_labels:
-        SV identifiers, parallel to ``pseudoranges``. Entries missing from
-        ``tgd_by_sv`` are passed through unchanged.
+        One-dimensional SV identifiers along the final axis. Missing
+        and non-finite delays leave that satellite unchanged.
     tgd_by_sv:
         ``{sv_label: tgd_seconds}`` map, typically from :func:`tgd_from_nav`.
     gamma:
@@ -678,14 +681,17 @@ def apply_tgd_correction(
     ndarray
         Corrected pseudoranges (a copy).
     """
-    out = np.asarray(pseudoranges, dtype=float).copy()
+    labels = np.asarray(sv_labels, dtype=str)
+    if labels.ndim != 1 or np.shape(pseudoranges)[-1:] != labels.shape:
+        raise ValueError("sv_labels must match the last axis of pseudoranges")
+    if not isinstance(gamma, (float, int, np.floating, np.integer)) or not math.isfinite(gamma):
+        raise ValueError("gamma must be a finite scalar")
+    out = np.array(pseudoranges, dtype=float, copy=True)
     if gamma == 0.0:
         return out
-    for i, sv in enumerate(sv_labels):
-        tgd = tgd_by_sv.get(sv)
-        if tgd is None or not np.isfinite(tgd):
-            continue
-        out[i] -= _C * gamma * tgd
+    delays = np.array([tgd_by_sv.get(sv, 0.0) for sv in labels], dtype=float)
+    delays[~np.isfinite(delays)] = 0.0
+    out -= _C * gamma * delays
     return out
 
 
