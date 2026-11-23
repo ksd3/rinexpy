@@ -41,7 +41,6 @@ from pathlib import Path
 from statistics import median
 from typing import Any
 
-import hatanaka
 import numpy as np
 import xarray as xr
 
@@ -233,6 +232,13 @@ def compare(name: str | Path, args: argparse.Namespace, directory: Path) -> None
         filename, plain = CASES[case]
         source = DATA / filename
     if args.expanded or args.reader == "pyrinex":
+        # Use an independent expander for both readers, outside timing.
+        # Checks on already decoded data need no compression dependency.
+        try:
+            import hatanaka
+        except ImportError as error:
+            raise ImportError("add --with hatanaka to uv run to prepare plain files") from error
+
         path = directory / plain
         if not path.exists():
             path.write_bytes(hatanaka.decompress(source))
