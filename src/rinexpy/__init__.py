@@ -104,7 +104,7 @@ from .obs3 import obstime3, rinexobs3
 from .orbit_comparison import compare_orbits, sisre, sisre_weights
 from .otl import ocean_tide_loading_displacement, ocean_tide_loading_ecef, read_blq
 from .phase_shifts import phase_shift_cycles
-from .positioning import spp_solve
+from .positioning import GroupDelayIndex, spp_solve
 from .ppp import ppp_solve
 from .qc import code_multipath, detect_slips, hatch_filter, hatch_filter_divergence_free
 from .receiver_clock import align_receiver_clock, apply_receiver_clock
@@ -136,6 +136,7 @@ __all__ = [
     "BiasIndex",
     "BroadcastEphemeris",
     "GlonassEphemeris",
+    "GroupDelayIndex",
     "RTCM3Decoder",
     "UBXDecoder",
     "__version__",

@@ -5,6 +5,7 @@ import pytest
 import xarray as xr
 
 import rinexpy as rp
+from rinexpy import GroupDelayIndex
 from rinexpy.positioning import tgd_from_nav
 
 from .conftest import fixture
@@ -90,3 +91,53 @@ def test_unknown_source_bits_and_time_do_not_create_bgd():
 def test_invalid_max_age(bad):
     with pytest.raises(ValueError, match="max_age_s"):
         tgd_from_nav(_gps(), _T, max_age_s=bad)
+
+
+def test_bulk_over_block_boundaries_and_reversed_time():
+    nav = _gps()
+    index = GroupDelayIndex(nav)
+    epoch = _T + np.arange(-1, 15_001)[::-1] * np.timedelta64(1, "ms")
+    with np.errstate(all="raise"):
+        values = index.sample(["G02", "G01", "R01"], epoch[:, None], max_age_s=1)
+    assert values.shape == (len(epoch), 3)
+    assert np.isnan(values[:, 2]).all()
+    for i in [0, 5, 10922, 10923, 11000, 12000, 12001, 12999, 13000, 13999, 14000, 15000, 15001]:
+        expected = tgd_from_nav(nav, epoch[i], max_age_s=1)
+        assert index.at(epoch[i], max_age_s=1) == expected
+        row = [expected.get(sv, np.nan) for sv in ("G02", "G01", "R01")]
+        np.testing.assert_array_equal(values[i], row)
+
+
+@pytest.mark.parametrize("field", ["TGD1", "TGD2", "BGDe5a", "BGDe5b", "TGD"])
+@pytest.mark.parametrize("records", [False, True])
+def test_index_preserves_physical_label_and_snapshot(field, records):
+    nav = _mixed(4.02, records)
+    idx = GroupDelayIndex(nav, field=field)
+    expected = tgd_from_nav(nav, _T, field=field)
+    if field in nav:
+        nav[field].values[:] = 1.0
+    assert idx.at(_T) == expected
+    assert idx.at(_T + np.timedelta64(1, "s"), max_age_s=0) == {}
+    values = idx.sample(["E01_1", "E02", "C08"], _T)
+    np.testing.assert_array_equal(
+        values, [expected.get(sv, np.nan) for sv in ("E01", "E02", "C08")]
+    )
+    assert idx.sample("E01", _T).shape == ()
+    assert idx.sample([], _T).shape == (0,)
+    assert np.isnan(idx.sample("E01", np.datetime64("NaT")))
+
+
+def test_index_age_does_not_wrap_for_long_archives():
+    first = np.datetime64("1700-01-01", "ns")
+    last = np.datetime64("2150-01-01", "ns")
+    nav = xr.Dataset(
+        {"TGD": ("record", [2e-9, -4e-9])},
+        coords={"time": ("record", [first, last]), "sv": ("record", ["G02", "G02"])},
+    )
+    idx = GroupDelayIndex(nav)
+    with np.errstate(all="raise"):
+        assert idx.sample("G02", first, max_age_s=0).item() == 2e-9
+        assert idx.sample("G02", last, max_age_s=0).item() == -4e-9
+        assert np.isnan(idx.sample("G02", last - np.timedelta64(1, "ns"), max_age_s=7200))
+    with pytest.raises(ValueError, match="max_age_s"):
+        idx.sample("G02", last, max_age_s=np.nan)

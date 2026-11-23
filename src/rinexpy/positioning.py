@@ -25,7 +25,7 @@ from numpy.typing import ArrayLike
 from . import _native
 from .dcb import BiasIndex, correct_pseudorange
 from .geodesy import ecef_to_lla, klobuchar
-from .gpstime import datetime_to_gps
+from .gpstime import _datetime_ns, datetime_to_gps
 
 log = logging.getLogger(__name__)
 
@@ -517,6 +517,85 @@ def _group_delay_age(max_age_s: float | None) -> int | None:
     return math.floor(float(max_age_s) * 1e9)
 
 
+def _delay_epoch(epoch) -> np.ndarray:
+    stamp = _datetime_ns(epoch, utc=True, allow_iso=True)
+    if stamp.ndim or stamp == np.iinfo(np.int64).min:
+        raise ValueError("epoch must be one valid calendar reading")
+    return stamp
+
+
+class GroupDelayIndex:
+    """Prepare one NAV group-delay field for repeated snapshots or grids.
+
+    The input can be a dense or compact navigation dataset. Selection
+    follows :func:`tgd_from_nav`, including simultaneous Galileo messages.
+    Time arguments use the native calendar labels of the chosen field
+    (e.g. BDT for legacy BeiDou). The index is a snapshot. Rebuild it
+    after changing the source data.
+
+    For an OBS dataset in the same time system, the following returns
+    seconds in ``(time, sv)`` order, with NaN for unavailable delays.
+
+    >>> delays = GroupDelayIndex(nav, field="TGD")  # doctest: +SKIP
+    >>> seconds = delays.sample(obs.sv.values, obs.time.values[:, None])  # doctest: +SKIP
+    """
+
+    def __init__(self, nav, *, field: str = "TGD") -> None:
+        from .broadcast import _Index
+
+        self.field = field
+        labels, self._times, self._values = _group_delay_rows(nav, field)
+        self._index = _Index(labels, self._times, np.ones(labels.size, dtype=bool))
+        self._labels = np.unique(labels)
+
+    def at(self, epoch, *, max_age_s: float | None = None) -> dict[str, float]:
+        """Return a delay dictionary at one epoch, omitting missing and expired values."""
+        time = _delay_epoch(epoch).view("datetime64[ns]")
+        values = self.sample(self._labels, time, max_age_s=max_age_s)
+        valid = np.isfinite(values)
+        return dict(zip(self._labels[valid].tolist(), values[valid].tolist(), strict=True))
+
+    def sample(
+        self, sv: ArrayLike, time: ArrayLike, *, max_age_s: float | None = None
+    ) -> np.ndarray:
+        """Return delays in seconds with ``sv`` and ``time`` broadcast together.
+
+        Missing satellites, NaT times, future-only broadcasts or records
+        older than ``max_age_s`` produce NaN. The age limit is inclusive
+        and defaults to unlimited. The result has the broadcast shape,
+        including a zero-dimensional array for one scalar lookup.
+        """
+        from .keplerian import _physical_prns
+
+        age = _group_delay_age(max_age_s)
+        labels = np.asarray(sv, dtype=str)
+        labels = _physical_prns(labels.ravel()).reshape(labels.shape)
+        times = _datetime_ns(time, utc=True, allow_iso=True).view("datetime64[ns]")
+        shape = np.broadcast_shapes(labels.shape, times.shape)
+        if not self._index.rows.size:
+            return np.full(shape, np.nan)
+        result = np.empty(shape)
+
+        # Broadcast small input vectors without expanding an entire
+        # station day into arrays of repeated labels and search keys.
+        with np.nditer(
+            (labels, times, result),
+            flags=["external_loop", "buffered", "zerosize_ok"],
+            op_flags=[["readonly"], ["readonly"], ["writeonly"]],
+            order="C",
+            buffersize=32_768,
+        ) as blocks:
+            for names, epochs, output in blocks:
+                rows, valid = self._index.select(names, epochs, "available")
+                if age is not None:
+                    # Valid ages are nonnegative. Unsigned subtraction
+                    # also supports archives spanning more than 292 years.
+                    delta = epochs.view(np.uint64) - self._times[rows].view(np.uint64)
+                    valid &= delta <= age
+                output[:] = np.where(valid, self._values[rows], np.nan)
+        return result
+
+
 def tgd_from_nav(
     nav, epoch, *, field: str = "TGD", max_age_s: float | None = None
 ) -> dict[str, float]:
@@ -525,7 +604,8 @@ def tgd_from_nav(
     Both dense and ``records=True`` NAV datasets are supported. The
     cutoff is the clock reference epoch (``time <= epoch``), independent
     of input order. This is a field lookup and does not screen satellite
-    health or establish when a message was received.
+    health or establish when a message was received. Use
+    :class:`GroupDelayIndex` for repeated lookups and grids.
 
     Parameters
     ----------
@@ -548,11 +628,7 @@ def tgd_from_nav(
         Optional maximum age from the clock epoch in seconds, inclusive.
         Zero requires an exact timestamp. The default allows all past epochs.
     """
-    from .gpstime import _datetime_ns
-
-    stamp = _datetime_ns(epoch, utc=True, allow_iso=True)
-    if stamp.ndim or stamp == np.iinfo(np.int64).min:
-        raise ValueError("epoch must be one valid calendar reading")
+    stamp = _delay_epoch(epoch)
     age = _group_delay_age(max_age_s)
     labels, times, values = _group_delay_rows(nav, field)
     ns = times.view(np.int64)
