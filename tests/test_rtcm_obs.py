@@ -272,3 +272,16 @@ def test_cli_rtcm3_netcdf_and_missing_channels(tmp_path, capsys):
     assert "missing_glonass_channels=R01" in capsys.readouterr().err
     with rp.load(path) as data:
         assert data.attrs["station_id"] == 22 and "C1C" in data and "L1C" not in data
+
+
+def test_filtered_tracks_keep_sorted_epochs_and_distinguish_unknown_signals():
+    opts = {"reference_time": "2018-11-25", "meas": ["D2", "S2L"]}
+    wire = _frame(1077, 3000, signal=16) + _frame(1077, 1000) + _frame(1077, 2000, signal=16)
+    data = rp.load_rtcm3(wire, strict=True, **opts)
+    assert set(data) == {"D2L", "S2L"}
+    assert data.attrs["skipped_signals"] == 0
+    np.testing.assert_equal(data.S2L.values[:, 0], [np.nan, 32.5, 32.5])
+    extra = _frame(1077, 4000, signal=1)
+    assert rp.load_rtcm3(wire + extra, **opts).attrs["skipped_signals"] == 1
+    with pytest.raises(ValueError, match="unsupported RTCM signal 1 for G01"):
+        rp.load_rtcm3(wire + extra, strict=True, **opts)

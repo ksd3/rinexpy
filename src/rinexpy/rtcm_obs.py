@@ -9,6 +9,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
+from struct import Struct
 from typing import Any, BinaryIO, Literal
 
 import numpy as np
@@ -226,9 +227,25 @@ _MSM_SIGNALS = {
     "I": {22: "5A"},
 }
 _Source = BinaryIO | Iterable[bytes] | bytes
-_TrackRow = tuple[int, float, float, float, float, int, int]
+# Seven float64s per row. GPS calendar milliseconds fit exactly, as
+# do the lock and ambiguity flags. Keep no Python objects per observation.
+_pack_row = Struct("=7d").pack
 _LOCK_LO = np.array(_SHORT_LOCK[:-1] + _LONG_LOCK[:-1])
 _LOCK_HI = np.array(_SHORT_LOCK[1:] + _LONG_LOCK[1:])
+
+
+def _select_signals(prefixes: tuple[str, ...]) -> dict[str, dict[int, str]]:
+    if not prefixes:
+        return _MSM_SIGNALS
+    # Keep excluded signals distinct from reserved slots. Only the
+    # latter count as skipped and cause strict mode to reject the file.
+    return {
+        system: {
+            i: suffix if any((p + suffix).startswith(prefixes) for p in "CLDS") else ""
+            for i, suffix in signals.items()
+        }
+        for system, signals in _MSM_SIGNALS.items()
+    }
 
 
 def _phase_flags(
@@ -252,9 +269,8 @@ class _Recording:
     station: int | None
     strict: bool
     channels: dict[str, int]
-    tracks: dict[tuple[str, str], list[_TrackRow]] = field(
-        default_factory=lambda: defaultdict(list)
-    )
+    signals: dict[str, dict[int, str]]
+    tracks: dict[tuple[str, str], bytearray] = field(default_factory=lambda: defaultdict(bytearray))
     positions: dict[int, set[tuple[float, float, float]]] = field(
         default_factory=lambda: defaultdict(set)
     )
@@ -266,7 +282,7 @@ class _Recording:
         if -7 <= number <= 6 and self.channels.setdefault(sv, number) != number:
             raise ValueError(f"inconsistent GLONASS channel assignments for {sv}")
 
-    def add(self, msg: dict[str, Any], system: str, stamp: int, prefixes: tuple[str, ...]) -> None:
+    def add(self, msg: dict[str, Any], system: str, stamp: int) -> None:
         if self.station is None:
             self.station = msg["station_id"]
         elif self.station != msg["station_id"]:
@@ -276,7 +292,7 @@ class _Recording:
         if system == "R" and kind in (5, 7):
             for sat in msg["satellites"]:
                 self.channel(sat["sv"], sat["extended_info"] - 7)
-        signals = _MSM_SIGNALS[system]
+        signals = self.signals[system]
         for cell in msg["observations"]:
             sv = cell["sv"]
             index = cell["signal_index"] + 1
@@ -286,7 +302,7 @@ class _Recording:
                     raise ValueError(f"unsupported RTCM signal {index} for {sv}")
                 self.skipped_signals += 1
                 continue
-            if prefixes and not any((p + suffix).startswith(prefixes) for p in "CLDS"):
+            if not suffix:
                 continue
             if system == "S":
                 # Mask position 1 is PRN 120, written as S20 in RINEX.
@@ -296,8 +312,8 @@ class _Recording:
                 if lock > 704 and self.strict:
                     raise ValueError(f"reserved phase lock indicator {lock}")
                 lock = 16 + lock if lock <= 704 else -1
-            self.tracks[sv, suffix].append(
-                (
+            self.tracks[sv, suffix].extend(
+                _pack_row(
                     stamp,
                     cell["pseudorange_m"],
                     cell["phase_m"],
@@ -328,9 +344,7 @@ class _Recording:
             systems[name].add(system)
 
         for (sv, suffix), rows in self.tracks.items():
-            # At millisecond resolution the complete GPS calendar fits
-            # exactly in float64. Convert only the final index to ns.
-            data = np.asarray(rows, dtype=np.float64)
+            data = np.frombuffer(rows, dtype="=f8").reshape(-1, 7)
             if (np.diff(data[:, 0]) < 0).any():
                 data = data[np.argsort(data[:, 0], kind="stable")]
             ms, code, phase, rate, cnr, lock, half = data.T
@@ -471,7 +485,7 @@ def load_rtcm3(
     if "R" in systems:
         selected.add(1020)
     decoder = RTCM3Decoder(message_types=selected)
-    recording = _Recording(station_id, strict, channels)
+    recording = _Recording(station_id, strict, channels, _select_signals(prefixes))
     with ExitStack() as stack:
         stream: _Source
         if isinstance(source, (str, Path)):
@@ -515,7 +529,7 @@ def load_rtcm3(
             anchor = stamp
             if bounds is not None and not bounds[0] <= stamp + _GPS_MS <= bounds[1]:
                 continue
-            recording.add(message, system, stamp, prefixes)
+            recording.add(message, system, stamp)
     if strict and (decoder.checksum_errors or decoder.truncated_frames):
         raise ValueError("RTCM checksum failure or incomplete frame")
     data = recording.dataset(prefixes, useindicators, marker_name)
