@@ -5,9 +5,10 @@ from __future__ import annotations
 import os
 import subprocess
 import warnings
-from collections.abc import Iterator
-from contextlib import ExitStack
+from collections.abc import Generator, Iterator
+from contextlib import ExitStack, closing
 from importlib import resources
+from itertools import islice
 from threading import Event, Thread
 from typing import IO
 
@@ -15,6 +16,27 @@ from .crinex import _LINE_LIMIT, _iter_crinex
 
 _INPUT_BLOCK = 32768
 _DIAGNOSTICS = 16384
+_BODY_BYTES = b"0123456789 -+&>GRECJSI\r\n"
+_MARKER = ord(">")
+_NEWLINE = ord("\n")
+
+
+class _Replay(Exception):
+    """Finish through the in-tree decoder when RNXCMP cannot preserve the records."""
+
+
+def _needs_strict_parser(payload: bytes) -> bool:
+    """Use a single bulk check for ordinary blocks of integer differences."""
+    if not payload.translate(None, _BODY_BYTES):
+        return False
+    for line in payload.splitlines():
+        if not line.translate(None, _BODY_BYTES):
+            continue
+        # Full epochs include a decimal point. Station receivers can
+        # also insert free-form comments each hour.
+        if not line.startswith((b">", b"&")) and line[60:80].strip() != b"COMMENT":
+            return True
+    return False
 
 
 def reference_records(source: IO[str]) -> Iterator[str]:
@@ -24,6 +46,11 @@ def reference_records(source: IO[str]) -> Iterator[str]:
     indefinitely for more data, so those always read in the calling thread.
     No process is started until the first decoded line is requested.
     """
+    if not source.seekable():
+        yield from _iter_crinex(source)
+        return
+    start = source.tell()
+    emitted = 0
     with ExitStack() as stack:
         try:
             name = "crx2rnx.exe" if os.name == "nt" else "crx2rnx"
@@ -42,10 +69,23 @@ def reference_records(source: IO[str]) -> Iterator[str]:
             # executable can fall back without repeating any records.
             yield from _iter_crinex(source)
             return
-        yield from _pipe_records(source, process)
+        records = stack.enter_context(closing(_pipe_records(source, process)))
+        try:
+            for line in records:
+                emitted += 1
+                yield line
+        except _Replay:
+            pass
+        else:
+            return
+
+    # Reap the subprocess and join its input pump before rewinding. Rebuild
+    # differential state in order and skip only complete lines already sent.
+    source.seek(start)
+    yield from islice(_iter_crinex(source), emitted, None)
 
 
-def _pipe_records(source: IO[str], process: subprocess.Popen[bytes]) -> Iterator[str]:
+def _pipe_records(source: IO[str], process: subprocess.Popen[bytes]) -> Generator[str, None, None]:
     """Pump all three pipes concurrently with bounded buffers.
 
     Reading only stdout in this thread avoids a deadlock when the child
@@ -61,8 +101,25 @@ def _pipe_records(source: IO[str], process: subprocess.Popen[bytes]) -> Iterator
     def send_input() -> None:
         try:
             with stdin:
+                header = True
                 while not stop.is_set() and (block := source.read(_INPUT_BLOCK)):
-                    stdin.write(block.encode("ascii"))
+                    if not block.endswith("\n"):
+                        block += source.readline(_LINE_LIMIT + 1)
+                    raw = block.encode("ascii")
+                    payload = raw
+                    if header:
+                        end = raw.find(b"END OF HEADER")
+                        if end < 0:
+                            stdin.write(raw)
+                            continue
+                        header = False
+                        payload = raw[raw.find(b"\n", end) + 1 :]
+                    # Some helper versions silently accept words like
+                    # "invalid" as zero differences. Unexpected bytes,
+                    # including free-form events, need the strict parser.
+                    if _needs_strict_parser(payload):
+                        raise _Replay
+                    stdin.write(raw)
         except BrokenPipeError:
             # On malformed data the executable can exit before consuming
             # its input. Its status and diagnostics are checked below.
@@ -81,9 +138,19 @@ def _pipe_records(source: IO[str], process: subprocess.Popen[bytes]) -> Iterator
             thread = Thread(target=target, name=f"rinexpy-crx-{target.__name__}")
             thread.start()
             started.append(thread)
+        modern = False
         while line := stdout.readline(_LINE_LIMIT + 1):
             if len(line) > _LINE_LIMIT:
                 raise ValueError("overlong RNXCMP output line")
+            # RNXCMP can stop an epoch at an uninitialized indicator.
+            # The next marker then appears in the preceding measurement,
+            # or the final line arrives without a terminator.
+            if line[0] == _MARKER:
+                modern = True
+            elif modern and _MARKER in line:
+                raise _Replay
+            if line[-1] != _NEWLINE:
+                raise _Replay
             yield line.decode("ascii").replace("\r\n", "\n")
         status = process.wait()
     finally:

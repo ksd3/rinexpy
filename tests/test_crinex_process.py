@@ -5,8 +5,11 @@ from __future__ import annotations
 import subprocess
 import threading
 import zipfile
+from io import StringIO
 
+import numpy as np
 import pytest
+import xarray as xr
 
 import rinexpy as rp
 from rinexpy import _native
@@ -30,7 +33,9 @@ def processes(monkeypatch):
 
     def track(*args, **kwargs):
         child = create(*args, **kwargs)
-        opened.append(child)
+        # Optional xarray/Dask imports can launch unrelated platform probes.
+        if str(child.args[0]).endswith(("crx2rnx", "crx2rnx.exe")):
+            opened.append(child)
         return child
 
     monkeypatch.setattr(_native, "CrinexSVDecoder", None)
@@ -120,3 +125,58 @@ def test_unavailable_executable_uses_python(monkeypatch):
     monkeypatch.setattr(subprocess, "Popen", denied)
     with rp.opener(fixture(_P433)) as f:
         assert f.read() == crx2rnx(fixture(_P433).read_text())
+
+
+@pytest.mark.parametrize("later_epoch", [False, True])
+def test_omitted_initial_indicators_do_not_merge_records(tmp_path, processes, later_epoch):
+    # RNXCMP 4.1 can end its output buffer at the first uninitialized
+    # indicator. This drops the second satellite and possibly the newline.
+    body = (
+        "> 2019 07 19 00 00 00.0000000  0  1      G01\n\n3&1000 07\n"
+        "> 2019 07 19 00 00 01.0000000  0  2      G01G02\n\n3&2000\n3&3000\n"
+    )
+    if later_epoch:
+        body += "                    2\n\n100\n200\n"
+    raw = compact3(body)
+    path = tmp_path / "single.crx"
+    path.write_text(raw)
+    with rp.opener(path) as f:
+        assert f.read() == crx2rnx(raw)
+    expected = rp.load(StringIO(raw), useindicators=True)
+    actual = rp.load(path, useindicators=True)
+    xr.testing.assert_equal(actual, expected)
+    np.testing.assert_equal(actual.C1C.values[1], [2, 3])
+    assert actual.sizes["time"] == 2 + int(later_epoch)
+    chunks = rp.iter_obs_chunks(path, useindicators=True, chunk_size=1)
+    assert [chunk.time.item() for chunk in chunks] == expected.time.values.astype("i8").tolist()
+    assert processes
+
+
+@pytest.mark.parametrize("delta", ["invalid", "1.5", "1_0", "23x"])
+def test_non_integer_differences_are_not_coerced_by_the_executable(tmp_path, processes, delta):
+    raw = compact3(
+        "> 2019 07 19 00 00 00.0000000  0  1      G01\n\n3&1000 &7\n"
+        f"                    1\n\n{delta}\n"
+    )
+    path = tmp_path / "bad.crx"
+    path.write_text(raw)
+    with pytest.raises(ValueError, match="invalid CRINEX integer"):
+        rp.load(path)
+    assert len(processes) == 1
+
+
+def test_modern_lazy_index_defers_compact_measurements_with_external_extra(tmp_path, processes):
+    pytest.importorskip("dask.array")
+    raw = compact3(
+        "> 2019 07 19 00 00 00.0000000  0  1      G01\n3&-2\n3&1000\n"
+        "                    1\n3\n100\n"
+        "                    2\n2\ninvalid\n"
+    )
+    path = tmp_path / "lazy.crx"
+    path.write_text(raw)
+    data = rp.load_lazy([path], strict=True, interval=2)
+    np.testing.assert_equal(data.receiver_clock_offset.values, [-2e-12, 6e-12])
+    assert not processes
+    with pytest.raises(ValueError, match="invalid CRINEX integer"):
+        data.compute(scheduler="synchronous")
+    assert len(processes) == 1

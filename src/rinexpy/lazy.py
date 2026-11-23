@@ -13,7 +13,7 @@ import xarray as xr
 
 from . import _native
 from ._crinex_io import numeric_rows
-from ._io import opener
+from ._io import _index_stream, opener
 from ._obs import _CELL, attach_epoch_coords
 from ._obs3_blocks import BlockRows, PackedEpochs
 from ._time import normalize_interval, normalize_tlim
@@ -138,7 +138,8 @@ def _scan_modern(path: Path, options: dict[str, Any]) -> tuple[xr.Dataset, _Sche
     offsets = []
     residuals = []
     flags = []
-    with opener(path) as stream:
+    open_index = opener if indicators else _index_stream
+    with open_index(path) as stream:
         header = obsheader3(stream, use=systems, meas=options["meas"])
         compact = numeric_rows(stream, path, header["fields"], indicators)
         native = _native.is_enabled()

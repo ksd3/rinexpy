@@ -201,6 +201,21 @@ def opener(fn: FileLike, *, header: bool = False) -> Iterator[IO[str]]:
 
 
 @contextmanager
+def _index_stream(fn: FileLike) -> Iterator[IO[str]]:
+    """Use the in-tree compact decoder for observation metadata scans.
+
+    The executable would reconstruct all signals, including malformed
+    measurements that a lazy reader must validate at compute time.
+    """
+    if isinstance(fn, (str, Path)):
+        with opener(fn, header=True) as raw, opener(raw) as decoded:
+            yield decoded
+    else:
+        with opener(fn) as decoded:
+            yield decoded
+
+
+@contextmanager
 def probe_source(fn: FileLike, *, header: bool = False) -> Iterator[FileLike]:
     """Keep a one-way source alive across format detection and the actual read."""
     if isinstance(fn, (str, Path)) or getattr(fn, "seekable", lambda: False)():
