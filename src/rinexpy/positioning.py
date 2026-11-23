@@ -706,12 +706,14 @@ def apply_light_time_and_earth_rotation(
     *,
     order: int = 10,
     max_iter: int = 3,
+    extrapolate: bool = True,
+    max_gap: float | None = None,
 ) -> np.ndarray:
     """Interpolate an SV's ECEF position at signal-emission time.
 
     A GPS signal takes ~70 ms to travel from satellite to receiver. During
     that interval the satellite moves ~300 m along its orbit and the Earth
-    rotates ~5 m at the equator. For sub-meter positioning, both effects
+    rotates ~32 m at the equator. For sub-meter positioning, both effects
     are corrected by an iterative fixed-point loop:
 
     1. Compute the range from ``rx_ecef`` to the satellite at receive time.
@@ -720,16 +722,18 @@ def apply_light_time_and_earth_rotation(
     4. Rotate the resulting position around the Earth's z-axis by
        ``-Omega_e * light_time`` so the ECEF frame at emission lines up
        with the ECEF frame at receive.
-    5. Repeat until the light-time changes by less than a microsecond,
+    5. Repeat until the light-time changes by less than a nanosecond,
        which happens within 2-3 iterations.
 
     Parameters
     ----------
     sp3:
-        SP3 dataset from :func:`rinexpy.load_sp3`. Position units must be
-        km (the standard SP3 convention).
+        Dataset with positions in km or m, indicated by
+        ``sp3.position.attrs["units"]``. Untagged positions retain the
+        historical SP3 convention of km.
     receive_time:
-        ``numpy.datetime64`` epoch when the signal arrived at the receiver.
+        Epoch when the signal arrived, in the product's time system.
+        This geometric calculation assumes a clock-corrected receive time.
     rx_ecef:
         Receiver ECEF position in meters. A reasonable initial guess is
         good enough; the iteration converges from any non-zero start.
@@ -739,28 +743,54 @@ def apply_light_time_and_earth_rotation(
         Lagrange interpolation order for the SP3 lookup. Default 10.
     max_iter:
         Cap on the fixed-point iteration. Default 3 is plenty.
+    extrapolate, max_gap:
+        As in :func:`rinexpy.interpolate_sp3`, for both receive and
+        transmission times. Extrapolation is enabled by default to allow
+        transmission shortly before the first product epoch. Use False
+        to require full product coverage.
 
     Returns
     -------
     ndarray
-        ``(3,)`` corrected satellite ECEF position in meters.
+        ``(3,)`` corrected satellite ECEF position in meters. Missing
+        positions, NaT and unavailable interpolation windows yield NaN.
     """
     from .interp import interpolate_sp3
+    from .sp3 import _xyz_order
 
+    if isinstance(max_iter, bool) or not isinstance(max_iter, (int, np.integer)) or max_iter < 1:
+        raise ValueError("max_iter must be a positive integer")
     rx = np.asarray(rx_ecef, dtype=float)
-    # Initial position: SP3 at receive time. interpolate_sp3 returns position
-    # in the same units as the source SP3 (km).
-    pos_km = interpolate_sp3(sp3, np.array([receive_time]), order=order)
-    pos = pos_km.position.sel(sv=sv_label).isel(time=0).values * 1000.0
+    receive_time = _datetime_ns(receive_time, utc=True, allow_iso=True).view("datetime64[ns]")
+    if rx.shape != (3,) or receive_time.ndim:
+        raise ValueError("expected a single receive_time and rx_ecef shape (3,)")
+    position = _xyz_order(sp3["position"].sel(sv=[sv_label])).transpose("time", "sv", "ECEF")
+    unit = position.attrs.get("units", "km")
+    if unit not in ("km", "m"):
+        raise ValueError("SP3 position units must be km or m")
+    xyz = np.array(position.values, dtype=float, copy=True)
+    # Missing SP3 samples must not draw neighbouring orbits toward Earth.
+    xyz[(xyz == 0).all(axis=-1) | ~np.isfinite(xyz).all(axis=-1)] = np.nan
+    orbit = position.copy(data=xyz).to_dataset()
+    scale = 1000.0 if unit == "km" else 1.0
+
+    def sample(time):
+        point = interpolate_sp3(
+            orbit, time, order=order, extrapolate=extrapolate, max_gap=max_gap
+        )
+        return point.position.values[0] * scale
+
+    pos = sample(receive_time)
     prev_dt = 0.0
     for _ in range(max_iter):
         rng = float(np.linalg.norm(pos - rx))
         dt = rng / _C
+        if not math.isfinite(dt):
+            return np.full(3, np.nan)
         if abs(dt - prev_dt) < 1e-9:
             break
-        emission = receive_time - np.timedelta64(int(dt * 1e9), "ns")
-        interp = interpolate_sp3(sp3, np.array([emission]), order=order)
-        pos = interp.position.sel(sv=sv_label).isel(time=0).values * 1000.0
+        emission = receive_time - np.timedelta64(round(dt * 1e9), "ns")
+        pos = sample(emission)
         # Earth-rotation correction: rotate the satellite ECEF backwards by
         # Omega_e * dt so the receive-time ECEF frame matches.
         angle = _OMEGA_EARTH * dt
