@@ -55,3 +55,16 @@ def test_compare_msm_checks_reserved_values_and_unknown_labels():
     message["observations"][0]["phase_range_rate_mps"] = float("nan")
     totals = compare_message(message, expected)
     assert totals["invalid_rate"] == 1 and totals["unknown_signal"] == 1
+
+
+def test_comparison_enforces_crc_during_parity_and_timing(monkeypatch):
+    from benchmarks import compare_msm
+
+    wire = _frame(1077, 1000)
+    broken = wire[:-1] + bytes([wire[-1] ^ 1])
+    msg = _reference()
+    msg.ismsm = True
+    # The reference reader drops the bad frame. Every timed run must
+    # use the same policy or the total frame counts diverge.
+    monkeypatch.setattr(compare_msm, "_reader", lambda data: [(wire, msg)])
+    assert compare_msm.compare(broken + wire, 1)["frames"] == 1

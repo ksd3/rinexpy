@@ -107,7 +107,9 @@ def compare(raw: bytes, repeats: int) -> Counter[str]:
             actual = rtcm3.decode_message(int(msg.identity), frame[3:-3])
             counts.update(compare_message(actual, msg))
     assert counts["msm"] > 0, "no MSM messages found"
-    actual_counts = Counter(message["msg_id"] for message in rtcm3.iter_messages(raw))
+    actual_counts = Counter(
+        message["msg_id"] for message in rtcm3.iter_messages(raw, check_crc=True)
+    )
     msm = sum(
         n for key, n in actual_counts.items() if 107 <= key // 10 <= 113 and 1 <= key % 10 <= 7
     )
@@ -118,7 +120,7 @@ def compare(raw: bytes, repeats: int) -> Counter[str]:
         for j in (0, 1) if i % 2 == 0 else (1, 0):
             start = perf_counter()
             if j == 0:
-                n = sum(1 for _ in rtcm3.iter_messages(raw))
+                n = sum(1 for _ in rtcm3.iter_messages(raw, check_crc=True))
             else:
                 n = sum(1 for _, msg in _reader(raw) if msg is not None)
             times[j].append(1000 * (perf_counter() - start))
