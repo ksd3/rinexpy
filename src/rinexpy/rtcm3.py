@@ -139,15 +139,15 @@ class RTCM3Decoder:
 
     def feed(self, data: bytes | bytearray | memoryview) -> list[dict[str, Any]]:
         """Decode newly completed messages. An empty input is a no-op."""
-        return list(self._scan(data, final=False))
+        return [decode_message(code, body) for code, body in self._scan(data, final=False)]
 
     def finish(self) -> list[dict[str, Any]]:
         """Recover complete messages after a damaged prefix and reset the buffer."""
-        return list(self._scan(b"", final=True))
+        return [decode_message(code, body) for code, body in self._scan(b"", final=True)]
 
     def _scan(
         self, data: bytes | bytearray | memoryview, *, final: bool
-    ) -> Iterator[dict[str, Any]]:
+    ) -> Iterator[tuple[int, bytes]]:
         if not isinstance(data, (bytes, bytearray, memoryview)):
             raise TypeError("RTCM chunks must be bytes-like")
         buf = self._pending + bytes(data)
@@ -189,7 +189,7 @@ class RTCM3Decoder:
                 continue
             payload = buf[pos + 3:end - 3]
             pos = end
-            yield decode_message(msg_id, payload)
+            yield msg_id, payload
         if not final:
             self._pending = buf[pos:]
 
@@ -223,12 +223,14 @@ def iter_messages(
         include the original ``payload_bytes``.
     """
     decoder = RTCM3Decoder(check_crc=check_crc, message_types=message_types)
-    yield from _iter_stream(decoder, stream)
+    for msg_id, body in _iter_frames(decoder, stream):
+        yield decode_message(msg_id, body)
 
 
-def _iter_stream(
+def _iter_frames(
     decoder: RTCM3Decoder, stream: BinaryIO | Iterable[bytes] | bytes
-) -> Iterator[dict[str, Any]]:
+) -> Iterator[tuple[int, bytes]]:
+    """Share framing and checksum policy between message and observation readers."""
     if isinstance(stream, (bytes, bytearray, memoryview)):
         yield from decoder._scan(stream, final=True)
         return
@@ -252,7 +254,7 @@ def _iter_stream(
     else:
         for block in stream:
             yield from decoder._scan(block, final=False)
-    yield from decoder.finish()
+    yield from decoder._scan(b"", final=True)
 
 
 def decode_message(msg_id: int, body: bytes) -> dict[str, Any]:

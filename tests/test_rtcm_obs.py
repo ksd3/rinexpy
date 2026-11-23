@@ -285,3 +285,67 @@ def test_filtered_tracks_keep_sorted_epochs_and_distinguish_unknown_signals():
     assert rp.load_rtcm3(wire + extra, **opts).attrs["skipped_signals"] == 1
     with pytest.raises(ValueError, match="unsupported RTCM signal 1 for G01"):
         rp.load_rtcm3(wire + extra, strict=True, **opts)
+
+
+@pytest.mark.parametrize("meas", [None, ["S", "L1"], ["C2L"]])
+def test_recording_paths_agree_across_signals_channels_and_selection(meas, monkeypatch):
+    import xarray as xr
+
+    from rinexpy import _native
+
+    wire = b"".join(
+        [
+            _frame(1077, 1000, signal=32, sv=64),
+            _frame(1077, 1000, signal=16, sv=4),
+            _frame(1077, 2000, signal=16, sv=4, lock=705),
+            _frame(1077, 3000, signal=16, sv=4, half=1),
+            _frame(1077, 3000, signal=1),
+            _frame(1107, 3000, sv=39),
+            _frame(1107, 3000, sv=40),
+            _frame(1087, 10786000, sv=6, channel=-7),
+            _frame(1087, 10787000, sv=7, channel=6),
+            _frame(1087, 10788000, sv=6, channel=6, station=26),
+            _frame(1077, 7000, signal=16, sv=4),
+        ]
+    )
+    opts = {
+        "reference_time": "2018-11-25",
+        "station_id": 22,
+        "tlim": ("2018-11-25", "2018-11-25T00:00:05"),
+        "meas": meas,
+    }
+    actual = rp.load_rtcm3([wire[i : i + 13] for i in range(0, len(wire), 13)], **opts)
+    assert actual.attrs["skipped_signals"] == 2
+    if meas is None:
+        np.testing.assert_equal(actual.sv.values, ["G04", "G64", "R06", "R07", "S58"])
+        assert actual.attrs["glonass_slot_freq"] == "  2 R06 -7 R07  6"
+        with pytest.raises(ValueError, match="reserved phase lock indicator 705"):
+            rp.load_rtcm3(wire, strict=True, **opts)
+    with monkeypatch.context() as disabled:
+        disabled.setattr(_native, "MsmTracks", None)
+        xr.testing.assert_identical(actual, rp.load_rtcm3(wire, **opts))
+        disabled.setattr(_native, "have_decode_msm", lambda: False)
+        xr.testing.assert_identical(actual, rp.load_rtcm3(wire, **opts))
+
+
+def test_native_track_builder_rejects_invalid_layout_and_stale_frames():
+    from rinexpy import _native
+
+    if _native.MsmTracks is None:
+        pytest.skip("optional native RTCM track builder")
+    for mask in ("", "0" * 223, "3" * 224):
+        with pytest.raises(ValueError, match="selection"):
+            _native.MsmTracks(mask, False)
+    builder = _native.MsmTracks("2" * 224, False)
+    valid = _frame(1077, 1000)[3:-3]
+    with pytest.raises(ValueError, match="MSM4 through MSM7"):
+        builder.stage(1073, valid)
+    builder.stage(1077, valid)
+    assert builder.stage(1077, valid[:10])["payload_truncated"]
+    with pytest.raises(ValueError, match="staged"):
+        builder.append(1000)
+    builder.stage(1077, valid)
+    assert builder.append(1000) == 0
+    with pytest.raises(ValueError, match="staged"):
+        builder.append(1000)
+    assert len(builder.take()) == 1 and builder.take() == []

@@ -20,6 +20,7 @@
 #include "lagrange_sp3.hpp"
 #include "lambda_ils.hpp"
 #include "msm_decode.hpp"
+#include "msm_tracks.hpp"
 #include "nav_subframes.hpp"
 #include "ppp_antenna.hpp"
 #include "ppp_geometry.hpp"
@@ -1385,6 +1386,40 @@ NB_MODULE(_ext, m) {
         "block, and parallel arrays of per-cell observations).");
     // Distinguish the corrected compact and no-rate layouts on older wheels.
     m.attr("decode_msm_standard") = m.attr("decode_msm");
+    using Tracks = rinexpy_native::MsmTracks;
+    nb::class_<Tracks>(m, "_MsmTracks")
+        .def(nb::init<std::string, bool>())
+        .def("stage", [](Tracks& tracks, int id, nb::bytes body) {
+            const auto& frame = tracks.stage(
+                reinterpret_cast<const std::uint8_t*>(body.c_str()), body.size(), id);
+            nb::dict result;
+            result["station_id"] = frame.station_id;
+            result["tow_ms"] = frame.tow_ms;
+            if (frame.payload_truncated) {
+                result["payload_truncated"] = true;
+            } else if (id == 1085 || id == 1087) {
+                nb::list channels;
+                for (int i = 0; i < frame.n_sv; ++i) {
+                    channels.append(nb::make_tuple(frame.sv_indices[i], frame.extended_info[i] - 7));
+                }
+                result["channels"] = channels;
+            }
+            return result;
+        })
+        .def("append", &Tracks::append)
+        .def("take", [](Tracks& tracks) {
+            nb::list result;
+            auto rows = tracks.take();
+            // Release each track as it is transferred to Python.
+            while (!rows.empty()) {
+                auto node = rows.extract(rows.begin());
+                const int key = node.key();
+                const auto& data = node.mapped();
+                result.append(nb::make_tuple(key / 2048, (key / 32) % 64, key % 32 + 1,
+                    nb::bytes(data.data(), data.size() * sizeof(Tracks::Row))));
+            }
+            return result;
+        });
     m.def("decode_msm_message", &decode_msm_message_py, nb::arg("body"), nb::arg("msg_id"),
           "Decode an RTCM3 multi-signal payload directly into Python records.");
 

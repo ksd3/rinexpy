@@ -15,17 +15,19 @@ from typing import Any, BinaryIO, Literal
 import numpy as np
 import xarray as xr
 
+from . import _native
 from ._io import _gzip_stream
 from ._signals import _frequencies
 from ._time import normalize_tlim, observation_bounds
 from ._types import MeasSelection, SystemSelection, TimeBound, TimeLimit
 from .glonass import C_M_PER_S, _check_channel, _format_slot_freq
 from .gpstime import GPS_EPOCH, LEAP_SECONDS, _datetime_ns
-from .rtcm3 import _MSM_SYSTEM_LETTER, RTCM3Decoder, _iter_stream
+from .rtcm3 import _MSM_SYSTEM_LETTER, RTCM3Decoder, _iter_frames, _msm_labels, decode_message
 
 _GPS_MS = int(np.datetime64(GPS_EPOCH, "ms").astype(np.int64))
 _DAY_MS = 86_400_000
 _WEEK_MS = 7 * _DAY_MS
+_MSM_ORDER = "GRESJCI"
 _UTC_LEAPS = tuple((stamp - GPS_EPOCH) // timedelta(milliseconds=1) for stamp, _ in LEAP_SECONDS)
 _BeiDouTime = Literal["BDT", "GPS"]
 
@@ -277,6 +279,28 @@ class _Recording:
     epochs: set[int] = field(default_factory=set)
     skipped_signals: int = 0
     skipped_frames: int = 0
+    packed: Any = field(init=False, default=None)
+
+    def __post_init__(self) -> None:
+        if _native.MsmTracks is not None and _native.have_decode_msm():
+            # One status for each of 32 DF395 slots per constellation.
+            mask = "".join(
+                "0" if suffix is None else "2" if suffix else "1"
+                for system in _MSM_ORDER
+                for i in range(1, 33)
+                for suffix in (self.signals[system].get(i),)
+            )
+            self.packed = _native.MsmTracks(mask, self.strict)
+
+    def finish_tracks(self) -> Mapping[tuple[str, str], bytes | bytearray]:
+        if self.packed is None:
+            return self.tracks
+        tracks = {}
+        for sys, slot, signal, rows in self.packed.take():
+            system = _MSM_ORDER[sys]
+            sv = _msm_labels(system)[slot + 19 if system == "S" else slot]
+            tracks[sv, self.signals[system][signal]] = rows
+        return tracks
 
     def channel(self, sv: str, number: int) -> None:
         if -7 <= number <= 6 and self.channels.setdefault(sv, number) != number:
@@ -288,6 +312,13 @@ class _Recording:
         elif self.station != msg["station_id"]:
             raise ValueError("multiple RTCM stations, select one with station_id")
         self.epochs.add(stamp)
+        if self.packed is not None:
+            if system == "R" and "channels" in msg:
+                labels = _msm_labels("R")
+                for slot, channel in msg["channels"]:
+                    self.channel(labels[slot], channel)
+            self.skipped_signals += self.packed.append(stamp)
+            return
         kind = msg["msg_id"] % 10
         if system == "R" and kind in (5, 7):
             for sat in msg["satellites"]:
@@ -328,7 +359,8 @@ class _Recording:
         self, prefixes: tuple[str, ...], indicators: bool, marker: str | None
     ) -> xr.Dataset:
         times = np.array(sorted(self.epochs), dtype=np.int64)
-        svs = sorted({sv for sv, _ in self.tracks})
+        tracks = self.finish_tracks()
+        svs = sorted({sv for sv, _ in tracks})
         columns = {sv: j for j, sv in enumerate(svs)}
         shape = len(times), len(svs)
         arrays: dict[str, np.ndarray] = {}
@@ -343,7 +375,7 @@ class _Recording:
             arrays[name][target] = values
             systems[name].add(system)
 
-        for (sv, suffix), rows in self.tracks.items():
+        for (sv, suffix), rows in tracks.items():
             data = np.frombuffer(rows, dtype="=f8").reshape(-1, 7)
             if (np.diff(data[:, 0]) < 0).any():
                 data = data[np.argsort(data[:, 0], kind="stable")]
@@ -495,8 +527,11 @@ def load_rtcm3(
             )
         else:
             stream = source
-        for message in _iter_stream(decoder, stream):
-            msg_id = message["msg_id"]
+        for msg_id, body in _iter_frames(decoder, stream):
+            if recording.packed is not None and msg_id in _MSM_SYSTEM_LETTER and msg_id % 10 >= 4:
+                message = recording.packed.stage(msg_id, body)
+            else:
+                message = decode_message(msg_id, body)
             if message.get("payload_truncated"):
                 if strict:
                     raise ValueError(f"truncated RTCM message {msg_id}")

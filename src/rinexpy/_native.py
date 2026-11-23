@@ -103,6 +103,11 @@ try:
 except ImportError:
     decode_msm_message = None
 
+try:
+    from rinexpy_native._ext import _MsmTracks as MsmTracks
+except ImportError:
+    MsmTracks = None
+
 # interpolate_sp3_lagrange follows decode_msm.
 try:
     from rinexpy_native import (  # type: ignore[attr-defined]
