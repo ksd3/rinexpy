@@ -262,6 +262,63 @@ def test_civil_health_and_alert_bits(message, health, flags, valid):
     assert eph.state("G13", t, healthy_only=False)["valid"]
 
 
+@pytest.mark.parametrize(
+    ("bands", "allowed"),
+    [
+        ("L1", [0, 1, 2, 3]),
+        ("L2", [0, 1, 4, 5]),
+        ("L5", [0, 2, 4, 6]),
+        (("L1", "L2"), [0, 1]),
+        (("L2", "L5"), [0, 4]),
+        (("L5", "L1"), [0, 2]),
+        (["L2", "L1", "L5"], [0]),
+    ],
+)
+def test_select_cnav_carrier_health(bands, allowed):
+    # RINEX 4.02 Table A10. The health field contains three bits.
+    health = [*range(8), -1, 8, 0.5, np.nan, 0]
+    labels = [f"G{i + 1:02d}" for i in range(len(health))]
+    nav = _civil("CNAV").isel(record=[0] * len(health)).assign_coords(sv=("record", labels))
+    nav["health"] = "record", health
+    nav["CNAVFlags"] = "record", [0] * (len(health) - 1) + [4]  # final row has an alert
+    t = nav.time.values[0]
+    result = broadcast_state(nav, labels, t, message_type="CNAV", cnav_health_bands=bands)
+    np.testing.assert_array_equal(np.flatnonzero(result["valid"]), allowed)
+    eph = BroadcastEphemeris(nav, message_type="CNAV", cnav_health_bands=bands)
+    assert eph.state(labels, t, healthy_only=False)["valid"].all()
+
+
+@pytest.mark.parametrize(
+    ("message", "bands"),
+    [("LNAV", "L2"), ("CNV2", "L1"), ("CNAV", ()), ("CNAV", ["L2", "L6"])],
+)
+def test_cnav_health_selection_validates_even_on_empty_inputs(message, bands):
+    with pytest.raises(ValueError, match="cnav_health_bands"):
+        BroadcastEphemeris(xr.Dataset(), message_type=message, cnav_health_bands=bands)
+
+
+@pytest.mark.parametrize("message", ["CNAV", "CNV2"])
+def test_civil_biases_follow_the_selected_upload(message):
+    nav = _civil(message).isel(record=[0, 0])
+    t = nav.time.values[0]
+    # Corrections from BRD400DLR day 100/2024, then a synthetic update.
+    nav["ISC_L2C"] = "record", [-2.270098775625e-9, 0.0]
+    nav["ISC_L5I5"] = "record", [6.926711648703e-9, np.nan]
+    nav["ISC_L5Q5"] = "record", [6.810296326876e-9, 1e-9]
+    nav["TransTime"] = "record", nav.TransTime.values + [0, 10]
+    transmission = np.datetime64("1999-09-02T18:00:00")  # 410400 s of GPS week 1024
+    times = transmission + np.array([-1, 0, 10], dtype="timedelta64[s]")
+    result = broadcast_state(nav, "G13", times, message_type=message, selection="available")
+    np.testing.assert_array_equal(result["valid"], [False, True, True])
+    for field in ("ISC_L2C", "ISC_L5I5", "ISC_L5Q5"):
+        np.testing.assert_array_equal(
+            result[field.lower() + "_s"], np.r_[np.nan, nav[field].values]
+        )
+    missing = broadcast_state(_civil(message), "G13", t, message_type=message)
+    assert missing["valid"] and np.isnan(missing["isc_l2c_s"])
+    assert np.isnan(missing["isc_l5i5_s"]) and np.isnan(missing["isc_l5q5_s"])
+
+
 def test_message_selection_keeps_simultaneous_uploads_separate():
     legacy = rinexnav2(fixture("demo.10n"), records=True).isel(record=[1])
     modern = _civil("CNAV")
