@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from datetime import datetime, timedelta
 from itertools import islice
 
@@ -90,7 +90,7 @@ def iter_obs_chunks(
     interval: float | int | timedelta | None = None,
     meas: MeasSelection = None,
     useindicators: bool = False,
-) -> Iterator[xr.Dataset]:
+) -> Generator[xr.Dataset, None, None]:
     """Read RINEX 2, 3 or 4 observations in independent time blocks.
 
     Parameters

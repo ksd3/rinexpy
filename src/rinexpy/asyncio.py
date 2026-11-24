@@ -7,12 +7,17 @@ process-parallel conversion of CPU-heavy workloads to NetCDF.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncGenerator, AsyncIterator, Iterable
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
+import xarray as xr
+
+from ._types import FileLike, MeasSelection, SystemSelection, TimeLimit
 from .api import load
+from .streaming import iter_obs_chunks
 
 # The first submission starts this thread. Keep open, read and close in
 # the same worker, even when clients use separate asyncio event loops.
@@ -45,6 +50,91 @@ async def aload(fn: Path | str, **kwargs: Any):
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(_NETCDF_IO, _netcdf_load, fn, kwargs)
     return await asyncio.to_thread(load, fn, **kwargs)
+
+
+async def aiter_obs_chunks(
+    fn: FileLike,
+    *,
+    chunk_size: int = 256,
+    use: SystemSelection = None,
+    tlim: TimeLimit = None,
+    interval: float | int | timedelta | None = None,
+    meas: MeasSelection = None,
+    useindicators: bool = False,
+    prefetch: bool = False,
+) -> AsyncGenerator[xr.Dataset, None]:
+    """Read one observation stream in bounded blocks off the event loop.
+
+    Parameters
+    ----------
+    fn:
+        RINEX 2, 3 or 4 observation path or synchronous text stream.
+        Caller-owned streams remain open. Avoid other reads or seeks
+        on the same stream while this iterator is active.
+    chunk_size, use, tlim, interval, meas, useindicators:
+        Selection and output options of :func:`rinexpy.iter_obs_chunks`.
+        Time filters and decimation span block boundaries.
+    prefetch:
+        If true, read at most one additional block while the caller
+        processes the current block. The default reads on demand.
+
+    Yields
+    ------
+    xarray.Dataset
+        The next block in file order. Read errors propagate to the caller.
+
+    Notes
+    -----
+    Each active iterator uses one worker thread. Use
+    ``contextlib.aclosing`` to release the reader on early exit. Cleanup
+    waits for an in-flight synchronous read to finish without blocking
+    the event loop. Prefetch may advance a borrowed stream by one block.
+
+    Examples
+    --------
+    >>> from contextlib import aclosing
+    >>> async def first_block():
+    ...     async with aclosing(aiter_obs_chunks("tests/data/demo.10o", chunk_size=1)) as blocks:
+    ...         return await anext(blocks)
+    >>> asyncio.run(first_block()).sizes["time"]
+    1
+    """
+    if not isinstance(prefetch, bool):
+        raise ValueError("prefetch must be a boolean")
+    rows = iter_obs_chunks(
+        fn,
+        chunk_size=chunk_size,
+        use=use,
+        tlim=tlim,
+        interval=interval,
+        meas=meas,
+        useindicators=useindicators,
+    )
+    loop = asyncio.get_running_loop()
+    worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="rinexpy-obs")
+    pending: asyncio.Future[xr.Dataset | None] | None = None
+    try:
+        while True:
+            # Use a sentinel because StopIteration cannot cross a Future.
+            if pending is None:
+                pending = loop.run_in_executor(worker, next, rows, None)
+            block = await pending
+            pending = None
+            if block is None:
+                return
+            if prefetch:
+                pending = loop.run_in_executor(worker, next, rows, None)
+            yield block
+            del block
+    finally:
+        if pending is not None and not pending.cancel() and not pending.cancelled():
+            # A prefetched block may have failed just before early exit.
+            pending.exception()
+        # Queue close behind any running read, including a cancelled
+        # Future whose underlying synchronous call is still in progress.
+        closed = loop.run_in_executor(worker, rows.close)
+        worker.shutdown(wait=False)
+        await asyncio.shield(closed)
 
 
 async def aiter_load(
@@ -144,4 +234,4 @@ async def aload_many(
     return [item async for _, item in aiter_load(files, max_concurrency=max_concurrency, **kwargs)]
 
 
-__all__ = ["aiter_load", "aload", "aload_many"]
+__all__ = ["aiter_load", "aiter_obs_chunks", "aload", "aload_many"]

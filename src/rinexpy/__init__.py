@@ -52,7 +52,7 @@ from .antex import (
     receiver_offset_enu,
 )
 from .api import batch_convert, gettime, load, rinexnav, rinexobs
-from .asyncio import aiter_load, aload, aload_many
+from .asyncio import aiter_load, aiter_obs_chunks, aload, aload_many
 from .broadcast import BroadcastEphemeris, GlonassEphemeris, broadcast_state, glonass_state
 from .clk import (
     clktime,
@@ -141,6 +141,7 @@ __all__ = [
     "UBXDecoder",
     "__version__",
     "aiter_load",
+    "aiter_obs_chunks",
     "align_receiver_clock",
     "aload",
     "aload_many",
