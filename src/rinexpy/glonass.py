@@ -30,6 +30,8 @@ from typing import Any
 import numpy as np
 import xarray as xr
 
+from ._bits import read_bits as _bits
+
 C_M_PER_S = 299_792_458.0
 
 #: GLONASS L1OF base frequency in Hz (channel 0).
@@ -459,21 +461,6 @@ def glonass_dual_phase(
 # bits are the unsigned magnitude.
 
 KM_TO_M = 1000.0
-
-
-def _bits(data: bytes, start: int, n: int) -> int:
-    """MSB-first unsigned bit extraction (matches gps_cnav._bits)."""
-    try:
-        from . import _native
-        if _native.have_read_bits():
-            return _native.read_bits(bytes(data), start, n, False)
-    except Exception:
-        pass
-    value = 0
-    for i in range(n):
-        byte_idx, bit_idx = divmod(start + i, 8)
-        value = (value << 1) | ((data[byte_idx] >> (7 - bit_idx)) & 1)
-    return value
 
 
 def _sign_magnitude(raw: int, n: int) -> int:

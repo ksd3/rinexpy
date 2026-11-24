@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .gps_cnav import _bits
+from ._bits import read_bits as _bits
 
 _PI = 3.1415926535898
 

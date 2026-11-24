@@ -27,7 +27,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .gps_cnav import _bits
+from ._bits import read_bits as _bits
 
 
 def decode_cnav2_subframe2(payload: bytes) -> dict[str, Any]:

@@ -30,26 +30,10 @@ from __future__ import annotations
 
 from typing import Any
 
+from ._bits import read_bits as _bits
+
 #: CNAV preamble byte.
 PREAMBLE = 0x8B
-
-
-def _bits(data: bytes, start: int, n: int, *, signed: bool = False) -> int:
-    """MSB-first bit extraction (delegates to the C++ kernel when
-    rinexpy_native is present, else a Python fallback)."""
-    try:
-        from . import _native
-        if _native.have_read_bits():
-            return _native.read_bits(bytes(data), start, n, signed)
-    except Exception:
-        pass
-    value = 0
-    for i in range(n):
-        byte_idx, bit_idx = divmod(start + i, 8)
-        value = (value << 1) | ((data[byte_idx] >> (7 - bit_idx)) & 1)
-    if signed and (value >> (n - 1)) & 1:
-        value -= 1 << n
-    return value
 
 
 def _decode_cnav_header(payload: bytes) -> dict[str, Any]:

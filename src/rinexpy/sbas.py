@@ -25,7 +25,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .gps_cnav import _bits
+from ._bits import read_bits as _bits
 
 #: SBAS preamble bytes cycle through these three values.
 PREAMBLES = (0x53, 0x9A, 0xC6)

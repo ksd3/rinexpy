@@ -25,7 +25,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .gps_cnav import _bits
+from ._bits import read_bits as _bits
 
 #: NavIC sync word (16 bits, transmitted at the start of every subframe).
 SYNC = 0xEB90
