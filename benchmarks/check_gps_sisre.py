@@ -1,0 +1,296 @@
+"""Check GPS LNAV range errors against final SP3 orbits and clocks.
+
+One day of Case B in Montenbruck and Steigenberger (2025), Table 2 and
+Eqs. (1)-(4), GPS Solutions 29:33. Use BRD4 RINEX 4 records from both
+sides of midnight because file dates describe reference epochs and a
+message may first be transmitted on another day.
+
+    uv run python benchmarks/check_gps_sisre.py \
+        COD0MGXFIN_20241000000_01D_05M_ORB.SP3.gz \
+        igs20_2290.atx igs20_2303.atx BRD400DLR_S_2024*.rnx.gz
+
+Download the three adjacent days and two ANTEX models. Use either
+reference SP3 file. The publication used CODE MGEX final products.
+
+https://igs.bkg.bund.de/root_ftp/IGS/BRDC/2024/099/BRD400DLR_S_20240990000_01D_MN.rnx.gz
+https://igs.bkg.bund.de/root_ftp/IGS/BRDC/2024/100/BRD400DLR_S_20241000000_01D_MN.rnx.gz
+https://igs.bkg.bund.de/root_ftp/IGS/BRDC/2024/101/BRD400DLR_S_20241010000_01D_MN.rnx.gz
+https://files.igs.org/pub/station/general/pcv_archive/igs20_2290.atx
+https://files.igs.org/pub/station/general/pcv_archive/igs20_2303.atx
+https://www.aiub.unibe.ch/download/CODE_MGEX/CODE/2024/COD0MGXFIN_20241000000_01D_05M_ORB.SP3.gz
+https://igs.bkg.bund.de/root_ftp/IGS/products/2309/IGS0OPSFIN_20241000000_01D_15M_ORB.SP3.gz
+
+Conventions and limitations
+---------------------------
+Assume WGS84(G2296) and IGS20 are aligned through ITRF2020. No Helmert
+fit is made. The example covers their overlapping dates. Use GPS time
+and a single final SP3 day with center-of-mass positions. Drop any extra
+epoch at the next midnight. Exclude SP3 predictions, flagged maneuvers
+and clock events from the corresponding measurements.
+
+The GPS control segment adopted igs20_2290.atx for ionosphere-free
+L1/L2 phase center offsets in January 2024. Remove its ECEF offset from
+the broadcast antenna position. Both clocks refer to antenna models.
+Check the broadcast and precise offsets agree, so the same clock
+reference change cancels in their difference. Use nominal yaw steering,
+ignoring yaw turns, eclipses, phase variations and polar motion. Verify
+the appropriate ANTEX files for other products or dates.
+
+The L1/L2 P(Y) clock combination needs no TGD adjustment in Case B.
+The periodic relativistic term is already included in broadcast_state.
+Add it to the precise clock, then remove the epoch mean clock difference.
+Use the paper's two-degree weights on all finite differences, including
+outliers. The default selects latest eligible, healthy transmissions
+within two hours of Toe. This emulates availability in the archive.
+Individual receivers may decode different messages. Results measure
+agreement with the chosen reference, with no claim of absolute accuracy
+or reproduction of the paper's monthly statistics.
+
+https://doi.org/10.1007/s10291-024-01793-6
+https://earth-info.nga.mil/index.php?action=gnss&dir=gnss
+https://igs.org/wg/reference-frame/
+https://files.igs.org/pub/resource/pubs/GuidetoUsingIGSProducts.pdf#page=17
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import defaultdict
+from pathlib import Path
+from typing import Any, Literal
+
+import numpy as np
+import xarray as xr
+
+import rinexpy as rp
+
+_C = 299_792_458.0
+_GPS = ("BLOCK IIA", "BLOCK IIF", "BLOCK IIIA", "BLOCK IIR-A", "BLOCK IIR-B", "BLOCK IIR-M")
+_Antennas = list[dict[str, Any]]
+_Selection = Literal["available", "nearest"]
+_DIMS = ("time", "sv")
+
+
+def _relativity(times: np.ndarray, position_m: np.ndarray) -> np.ndarray:
+    """IGS Guide Eq. (27) in seconds, -2 r.v / c² = -d(|r|²)/dt / c².
+
+    The radius is invariant to Earth rotation. Differentiate its square
+    with a degree-eight local polynomial. Shift the stencil near the
+    endpoints. Any missing orbit sample invalidates the whole stencil.
+    """
+    steps = np.diff(times.astype("datetime64[ns]")).astype(np.int64)
+    if times.size < 9 or not 0 < steps[0] <= 900_000_000_000 or np.any(steps != steps[0]):
+        raise ValueError("need at least nine regularly spaced epochs at 15 minutes or finer")
+    x = np.arange(9)
+    # The weights reproduce the first derivative of 1, x, ..., x^8
+    # at zero when shifted by the location of the evaluation epoch.
+    weights = np.array(
+        [np.linalg.solve(np.vander(x - i, increasing=True).T, np.eye(9)[1]) for i in x]
+    )
+    row = np.arange(times.size)
+    start = np.clip(row - 4, 0, times.size - 9)
+    squared = np.sum(position_m * position_m, axis=-1)
+    delta = squared[start[:, None] + x] - squared[:, None]
+    slope = np.einsum("ij,ijk->ik", weights[row - start], delta)
+    return -slope / (steps[0] * 1e-9 * _C**2)
+
+
+def _antenna_offset(ref: xr.Dataset, broadcast: _Antennas, precise: _Antennas) -> np.ndarray:
+    """Common L1/L2 ECEF phase center offset from the center of mass."""
+    # A terrestrial location is needed for the receiver-specific PCV
+    # output. The offset used here is independent of that location.
+    offsets = [
+        rp.gps_antenna_corrections(ref, models, [6378137, 0, 0]).offset_ecef_m.values
+        for models in (broadcast, precise)
+    ]
+    common = np.isfinite(offsets[0]).all(axis=-1) & np.isfinite(offsets[1]).all(axis=-1)
+    if not np.allclose(offsets[0][common], offsets[1][common], rtol=0, atol=1e-9):
+        raise ValueError("different antenna offsets require an explicit clock reference change")
+    return np.where(common[..., None], offsets[0], np.nan)
+
+
+def _reference(product: xr.Dataset) -> tuple[xr.Dataset, np.ndarray]:
+    """Take a GPS day and add periodic relativity to the precise clocks."""
+    if product.attrs.get("coord_sys") != "IGS20" or product.attrs.get("time_system") != "GPS":
+        raise ValueError("expected IGS20 positions in GPS time")
+    if product.position.attrs.get("units") != "km" or product.clock.attrs.get("units") != "us":
+        raise ValueError("expected SP3 positions in km and clocks in us")
+    times = product.time.values
+    if (
+        not times.size
+        or not product.sizes["sv"]
+        or not np.all(np.char.startswith(product.sv.values.astype(str), "G"))
+    ):
+        raise ValueError("expected SP3 epochs and GPS satellites")
+    day = times[0].astype("datetime64[D]")
+    if not np.datetime64("2024-01-07") <= day < np.datetime64("2025-02-02"):
+        raise ValueError("this example assumes the overlapping WGS84(G2296) and IGS20 period")
+    boundary = day + np.timedelta64(1, "D")
+    if times[-1] > boundary:
+        raise ValueError("expected a single SP3 day")
+    ref = product.isel(time=slice(None, -1 if times[-1] == boundary else None)).sortby("sv")
+    ref = ref.copy(deep=False)
+    orbit_ok = ~(ref.orbit_predicted | ref.orbit_maneuver) & (ref.position != 0).any("ECEF")
+    ref["position"] = ref.position.where(orbit_ok).transpose(*_DIMS, "ECEF")
+    rel = _relativity(ref.time.values, ref.position.values * 1000)
+    missing = (ref.clock >= 999999) & (ref.clock < 1000000)
+    clocks = (
+        ref.clock.where(~(ref.clock_predicted | ref.clock_event | missing)).transpose(*_DIMS).values
+    )
+    ref["clock"] = _DIMS, clocks * 1e-6 + rel, {"units": "s"}
+    return ref, rel
+
+
+def _conflicts(nav: xr.Dataset) -> list[str]:
+    """Report contradictory LNAV uploads at one epoch and issue of data."""
+    groups: dict[tuple[Any, ...], list[int]] = defaultdict(list)
+    columns = [nav[name].values for name in ("sv", "time", "GPSWeek", "Toe", "IODE", "IODC")]
+    for row, key in enumerate(zip(*columns, strict=True)):
+        groups[key].append(row)
+    found = []
+    for (sv, epoch, _, _, issue, _), rows in groups.items():
+        if len(rows) < 2:
+            continue
+        changes = [
+            str(field)
+            for field, data in nav.data_vars.items()
+            if field != "TransTime" and np.unique(data.values[rows]).size > 1
+        ]
+        if changes:
+            tx = nav.TransTime.values[rows].tolist()
+            found.append(
+                f"{sv} {epoch} IODE {issue:g}, transmission {tx}, differing {', '.join(changes)}"
+            )
+    return found
+
+
+def evaluate(
+    nav: xr.Dataset,
+    product: xr.Dataset,
+    broadcast_antex: _Antennas,
+    precise_antex: _Antennas,
+    *,
+    selection: _Selection = "available",
+) -> xr.Dataset:
+    """Return Case B errors on the supplied daily GPS SP3 grid in metres."""
+    ref, rel = _reference(product)
+    offset = _antenna_offset(ref, broadcast_antex, precise_antex)
+    eph = rp.BroadcastEphemeris(nav)
+    state = eph.state(
+        ref.sv.values,
+        ref.time.values[:, None],
+        selection=selection,
+        healthy_only=True,
+        max_age_s=7200,
+        velocity=True,
+    )
+    valid = state["valid"]
+    calibrated = np.isfinite(offset).all(axis=-1)
+    positions = state["position_m"] - offset
+    clock = np.where(calibrated, state["clock_bias_s"], np.nan)
+    candidate = xr.Dataset(
+        {
+            "position": ((*_DIMS, "ECEF"), positions, {"units": "m"}),
+            "clock": (_DIMS, clock, {"units": "s"}),
+        },
+        coords={"time": ref.time, "sv": ref.sv, "ECEF": ["x", "y", "z"]},
+        # WGS84(G2296) is assumed aligned to IGS20 in this date interval.
+        attrs={"coord_sys": "IGS20", "time_system": "GPS", "agency": "GPS LNAV"},
+    )
+    diff = rp.compare_orbits(ref, candidate, align_clock="constellation")
+    errors = rp.sisre(diff, weights="gps_2deg")
+    result = xr.merge([diff, errors])
+    result.attrs.update(selection=selection, frame_assumption="WGS84(G2296) aligned with IGS20")
+    # Compare the precise finite difference with the independent analytic
+    # broadcast velocity. Agreement depends on orbit quality.
+    dot = np.sum(state["position_m"] * state["velocity_m_per_s"], axis=-1)
+    check = -2 * dot / _C - rel * _C
+    result["relativity_check"] = _DIMS, check, {"units": "m"}
+    result["age_s"] = _DIMS, state["age_s"], {"units": "s"}
+    result["broadcast_available"] = _DIMS, valid
+    result["reference_available"] = _DIMS, np.isfinite(ref.position.values).all(axis=-1)
+    result["calibrated"] = _DIMS, calibrated
+    result["clock_available"] = _DIMS, np.isfinite(ref.clock.values)
+    return result
+
+
+def _report(result: xr.Dataset) -> None:
+    n = result.sisre.size
+    print(
+        f"{n:,} samples, {result.attrs['frame_assumption']}, selection={result.attrs['selection']}"
+    )
+    missing = result.sv.values[~result.broadcast_available.values.any(axis=0)]
+    if missing.size:
+        print("No eligible broadcasts for", " ".join(missing))
+    remaining = np.ones(result.sisre.shape, bool)
+    for field, reason in (
+        ("broadcast_available", "no eligible healthy broadcast within two hours"),
+        ("reference_available", "missing or flagged SP3 orbit"),
+        ("calibrated", "missing antenna calibration or attitude"),
+        ("clock_available", "missing SP3 clock, clock flag or relativity stencil"),
+    ):
+        good = result[field].values
+        print(f"  {np.sum(remaining & ~good):6,} skipped for {reason}")
+        remaining &= good
+    used = np.isfinite(result.sisre.values)
+    print(f"  {np.sum(remaining & ~used):6,} skipped for insufficient clock datum or orbit frame")
+    for name in (
+        "radial",
+        "along_track",
+        "cross_track",
+        "clock_difference",
+        "relativity_check",
+        "orbit_only",
+        "sisre",
+    ):
+        values = result[name].values
+        finite = values[np.isfinite(values)]
+        if finite.size:
+            print(f"  {name:18} {finite.size:6,} valid, RMS {np.sqrt(np.mean(finite**2)):.6f} m")
+    if not used.any():
+        raise ValueError("no usable SISRE samples")
+    values = result.sisre.values
+    i, j = np.unravel_index(np.nanargmax(values), values.shape)
+    print(
+        f"  SISRE p95 {np.nanpercentile(values, 95):.6f} m, max {values[i, j]:.6f} m "
+        f"at {result.sv.values[j]} {result.time.values[i]} GPST"
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("reference", type=Path)
+    parser.add_argument("broadcast_antex", type=Path)
+    parser.add_argument("precise_antex", type=Path)
+    parser.add_argument("navigation", type=Path, nargs="+")
+    parser.add_argument(
+        "--selection",
+        choices=("available", "nearest"),
+        default="available",
+        help="nearest is an offline diagnostic and can use future messages",
+    )
+    args = parser.parse_args()
+    product = rp.load_sp3(args.reference, use="G", mask_missing=True, include_flags=True)
+    inputs = [
+        rp.rinexnav(path, use="G", records=True, message_types=["LNAV"]) for path in args.navigation
+    ]
+    nav = xr.concat(inputs, dim="record", data_vars="minimal", coords="minimal", compat="override")
+    print(f"{args.reference.name} with {nav.sizes['record']:,} LNAV records")
+    for conflict in _conflicts(nav):
+        print(f"Conflicting records retained for {conflict}")
+    result = evaluate(
+        nav,
+        product,
+        rp.load_antex(args.broadcast_antex, models=_GPS),
+        rp.load_antex(args.precise_antex, models=_GPS),
+        selection=args.selection,
+    )
+    if product.sizes["time"] > result.sizes["time"]:
+        print("Omitted next midnight boundary epoch")
+    _report(result)
+
+
+if __name__ == "__main__":
+    main()
