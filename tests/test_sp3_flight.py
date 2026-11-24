@@ -99,3 +99,67 @@ def test_flight_rejects_invalid_input():
     ds.position.attrs["units"] = "ft"
     with pytest.raises(ValueError, match="units"):
         flight(ds, _EPOCH, _RX, "G05")
+
+
+@pytest.mark.parametrize("numpy_only", [False, True])
+def test_track_preserves_missing_values_order_and_repeated_queries(monkeypatch, numpy_only):
+    from rinexpy import _native
+
+    if numpy_only:
+        monkeypatch.setattr(_native, "have_interpolate_sp3", lambda: False)
+    ds = _orbits()
+    labels = np.array(["G07", "G05", "G07"])
+    t = _EPOCH + np.array([1, 0, 61, -7, 2, 1]) * np.timedelta64(1, "s")
+    t[3] = np.datetime64("NaT")
+    receivers = np.tile(_RX, (t.size, 1)) + np.arange(t.size)[:, None] * [8.0, -20.0, 5.0]
+    receivers[2] = np.nan
+    receivers[4] = np.inf
+    expected = np.array([
+        [flight(ds, q, rx, name) for name in labels]
+        for q, rx in zip(t, receivers, strict=True)
+    ])
+    actual = flight(ds, t, receivers, labels)
+    assert actual.shape == (t.size, labels.size, 3)
+    np.testing.assert_array_equal(actual, expected)
+    assert np.isnan(actual[2:5]).all()
+    assert np.isfinite(actual[[0, 1, 5]]).all()
+    assert flight(ds, t, _RX, "G07").shape == (t.size, 3)
+    assert flight(ds, t[0], _RX, labels).shape == (labels.size, 3)
+    assert flight(ds, t[:1], _RX, ["G07"]).shape == (1, 1, 3)
+    assert flight(ds, t[:0], _RX, ds.sv).shape == (0, 2, 3)
+    assert flight(ds, t, _RX, labels[:0]).shape == (t.size, 0, 3)
+
+
+def test_moving_receiver_flight_propagates_across_blocks():
+    # Polar motion of the receiver and the satellite has a closed-form delay.
+    seconds = np.linspace(-55, 55, 33_001)
+    times = _EPOCH + np.rint(seconds * 1e9).astype("timedelta64[ns]")
+    rx = np.zeros((seconds.size, 3))
+    rx[:, 2] = 6_360_000 + 150 * seconds
+    receive_z = 25_000_000 + 3132 * seconds
+    transmit_z = receive_z - 3132 * (receive_z - rx[:, 2]) / (_C + 3132)
+    actual = flight(_orbits(), times, rx, "G07")
+    np.testing.assert_allclose(actual[:, 2], transmit_z, atol=3.2e-6, rtol=0)
+    np.testing.assert_array_equal(actual[:, :2], 0.0)
+
+
+def test_flight_avoids_extreme_delay_wrap():
+    ds = _orbits()
+    rx = np.array([_RX, [1e100, 0.0, 0.0], [1e300, 0.0, 0.0]])
+    actual = flight(ds, [_EPOCH] * 3, rx, "G05")
+    assert np.isfinite(actual[0]).all()
+    assert np.isnan(actual[1:]).all()
+
+
+def test_flight_array_argument_validation():
+    ds = _orbits()
+    with pytest.raises(ValueError, match="rx_ecef"):
+        flight(ds, [_EPOCH, _EPOCH], np.zeros((1, 3)), "G05")
+    with pytest.raises(ValueError, match="one-dimensional"):
+        flight(ds, [[_EPOCH]], _RX, "G05")
+    with pytest.raises(ValueError, match="one-dimensional"):
+        flight(ds, _EPOCH, _RX, [["G05"]])
+    with pytest.raises(KeyError, match="G19"):
+        flight(ds, _EPOCH, _RX, ["G05", "G19"])
+    with pytest.raises(ValueError, match="unique"):
+        flight(ds.isel(sv=[0, 0]), _EPOCH, _RX, "G05")

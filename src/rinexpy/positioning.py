@@ -701,15 +701,15 @@ _OMEGA_EARTH = 7.2921151467e-5  # WGS-84 Earth rotation rate, rad/s
 def apply_light_time_and_earth_rotation(
     sp3,
     receive_time,
-    rx_ecef: tuple[float, float, float] | np.ndarray,
-    sv_label: str,
+    rx_ecef: ArrayLike,
+    sv_label: ArrayLike,
     *,
     order: int = 10,
     max_iter: int = 3,
     extrapolate: bool = True,
     max_gap: float | None = None,
 ) -> np.ndarray:
-    """Interpolate an SV's ECEF position at signal-emission time.
+    """Interpolate satellite ECEF positions at signal-emission times.
 
     A GPS signal takes ~70 ms to travel from satellite to receiver. During
     that interval the satellite moves ~300 m along its orbit and the Earth
@@ -732,13 +732,16 @@ def apply_light_time_and_earth_rotation(
         ``sp3.position.attrs["units"]``. Untagged positions retain the
         historical SP3 convention of km.
     receive_time:
-        Epoch when the signal arrived, in the product's time system.
-        This geometric calculation assumes a clock-corrected receive time.
+        One epoch or a one-dimensional array of epochs when signals
+        arrived, in the product's time system. Explicit ISO offsets are
+        normalized to UTC calendar readings without leap-second shifts.
+        This geometric calculation assumes clock-corrected receive times.
     rx_ecef:
-        Receiver ECEF position in meters. A reasonable initial guess is
-        good enough; the iteration converges from any non-zero start.
+        Receiver ECEF position in meters, shape ``(3,)``, or a moving
+        receiver track of shape ``(n_times, 3)``.
     sv_label:
-        Satellite identifier (e.g. ``"G07"``).
+        One satellite identifier (e.g. ``"G07"``) or a one-dimensional
+        array of satellites. Every satellite is evaluated at every epoch.
     order:
         Lagrange interpolation order for the SP3 lookup. Default 10.
     max_iter:
@@ -752,59 +755,104 @@ def apply_light_time_and_earth_rotation(
     Returns
     -------
     ndarray
-        ``(3,)`` corrected satellite ECEF position in meters. Missing
-        positions, NaT and unavailable interpolation windows yield NaN.
+        Corrected positions in meters, shape ``(n_times, n_sv, 3)`` with
+        scalar input axes omitted. One satellite at one scalar epoch
+        returns ``(3,)``. Missing positions, NaT and unavailable
+        interpolation windows yield NaN.
     """
-    from .interp import interpolate_sp3
+    from .interp import _interpolate_positions, _orbit_table
     from .sp3 import _xyz_order
 
     if isinstance(max_iter, bool) or not isinstance(max_iter, (int, np.integer)) or max_iter < 1:
         raise ValueError("max_iter must be a positive integer")
+    times = _datetime_ns(receive_time, utc=True, allow_iso=True).view("datetime64[ns]")
     rx = np.asarray(rx_ecef, dtype=float)
-    receive_time = _datetime_ns(receive_time, utc=True, allow_iso=True).view("datetime64[ns]")
-    if rx.shape != (3,) or receive_time.ndim:
-        raise ValueError("expected a single receive_time and rx_ecef shape (3,)")
-    position = _xyz_order(sp3["position"].sel(sv=[sv_label])).transpose("time", "sv", "ECEF")
+    labels = np.asarray(sv_label, dtype=str)
+    if times.ndim > 1 or labels.ndim > 1:
+        raise ValueError("receive_time and sv_label must be scalar or one-dimensional")
+    if rx.shape != (3,) and rx.shape != times.shape + (3,):
+        raise ValueError("rx_ecef must be a single (3,) position or one per receive_time")
+
+    source, position, span = _orbit_table(sp3, order, max_gap)
     unit = position.attrs.get("units", "km")
     if unit not in ("km", "m"):
         raise ValueError("SP3 position units must be km or m")
-    xyz = np.array(position.values, dtype=float, copy=True)
+    index = sp3.get_index("sv")
+    if not index.is_unique:
+        raise ValueError("SP3 satellite labels must be unique")
+    if labels.ndim == 0:
+        column = index.get_loc(labels.item())
+        selected = position.isel(sv=slice(column, column + 1))
+    else:
+        columns = index.get_indexer(labels)
+        if (columns < 0).any():
+            raise KeyError(f"satellite absent from SP3: {labels[columns < 0][0]}")
+        selected = position.isel(sv=columns)
+    xyz = np.array(_xyz_order(selected).values, dtype=float, copy=True, order="C")
     # Missing SP3 samples must not draw neighbouring orbits toward Earth.
     xyz[(xyz == 0).all(axis=-1) | ~np.isfinite(xyz).all(axis=-1)] = np.nan
-    orbit = position.copy(data=xyz).to_dataset()
-    scale = 1000.0 if unit == "km" else 1.0
+    if unit == "km":
+        xyz *= 1_000
 
-    def sample(time):
-        point = interpolate_sp3(
-            orbit, time, order=order, extrapolate=extrapolate, max_gap=max_gap
-        )
-        return point.position.values[0] * scale
+    # All satellites share the receive times, so reuse the interpolation
+    # weights here. Each subsequent iteration has distinct transmit epochs.
+    query = times.reshape(-1)
+    result = _interpolate_positions(
+        source, xyz, query, span, extrapolate=extrapolate, max_gap=max_gap
+    )
+    receivers = np.broadcast_to(rx, (query.size, 3))
+    for j in range(labels.size):
+        orbit = np.ascontiguousarray(xyz[:, j : j + 1])
+        for start in range(0, query.size, 32_768):
+            rows = slice(start, start + 32_768)
+            _correct_flight_track(
+                source, orbit, span, query[rows], receivers[rows], result[rows, j],
+                max_iter=max_iter, extrapolate=extrapolate, max_gap=max_gap,
+            )
+    return result.reshape((*times.shape, *labels.shape, 3))
 
-    pos = sample(receive_time)
-    prev_dt = 0.0
+
+def _correct_flight_track(
+    source: np.ndarray,
+    orbit: np.ndarray,
+    span: int,
+    times: np.ndarray,
+    rx: np.ndarray,
+    pos: np.ndarray,
+    *,
+    max_iter: int,
+    extrapolate: bool,
+    max_gap: float | None,
+) -> None:
+    """Refine one satellite's receive-frame positions in place."""
+    from .interp import _interpolate_positions
+
+    previous = np.zeros(times.size)
     for _ in range(max_iter):
-        rng = float(np.linalg.norm(pos - rx))
-        dt = rng / _C
-        if not math.isfinite(dt):
-            return np.full(3, np.nan)
-        if abs(dt - prev_dt) < 1e-9:
+        with np.errstate(over="ignore", invalid="ignore"):
+            delta = pos - rx
+            ns = np.sqrt(np.einsum("ij,ij->i", delta, delta)) * (1e9 / _C)
+        valid = ns < 2**63  # excludes NaN, infinity and out-of-range delays
+        pos[~valid] = np.nan
+        ns[~valid] = 0.0
+        update = valid & (np.abs(ns - previous) >= 1.0)
+        if not update.any():
             break
-        emission = receive_time - np.timedelta64(round(dt * 1e9), "ns")
-        pos = sample(emission)
-        # Earth-rotation correction: rotate the satellite ECEF backwards by
-        # Omega_e * dt so the receive-time ECEF frame matches.
-        angle = _OMEGA_EARTH * dt
-        cos_a = np.cos(angle)
-        sin_a = np.sin(angle)
-        pos = np.array(
-            [
-                cos_a * pos[0] + sin_a * pos[1],
-                -sin_a * pos[0] + cos_a * pos[1],
-                pos[2],
-            ]
-        )
-        prev_dt = dt
-    return pos
+        previous = ns
+        # Convergence must not depend on other satellites or epochs.
+        rows = slice(None) if update.all() else np.flatnonzero(update)
+        flight = ns[rows]
+        emission = times[rows] - np.rint(flight).astype("timedelta64[ns]")
+        emission[emission > times[rows]] = np.datetime64("NaT")  # underflow
+        transmit = _interpolate_positions(
+            source, orbit, emission, span, extrapolate=extrapolate, max_gap=max_gap
+        )[:, 0]
+        angle = flight * (1e-9 * _OMEGA_EARTH)
+        c, s = np.cos(angle), np.sin(angle)
+        x, y, z = transmit.T
+        pos[rows, 0] = c * x + s * y
+        pos[rows, 1] = c * y - s * x
+        pos[rows, 2] = z
 
 
 def iono_free_phase(

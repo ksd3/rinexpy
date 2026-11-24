@@ -51,6 +51,32 @@ def interpolate_sp3(
     ValueError
         For invalid dimensions, epochs, order or maximum gap.
     """
+    source, position, span = _orbit_table(sp3, order, max_gap)
+    queries = np.asarray(times, dtype="datetime64[ns]")
+    if queries.ndim > 1:
+        raise ValueError("times must be a scalar or one-dimensional")
+    scalar = queries.ndim == 0
+    queries = queries.reshape(-1)
+    out = _interpolate_positions(
+        source, position.values, queries, span, extrapolate=extrapolate, max_gap=max_gap
+    )
+    coords = {"sv": sp3["sv"], "ECEF": sp3["ECEF"]}
+    if scalar:
+        return xr.Dataset(
+            {"position": (("sv", "ECEF"), out[0], position.attrs)},
+            coords=coords,
+            attrs={"time": str(queries[0])},
+        )
+    return xr.Dataset(
+        {"position": (("time", "sv", "ECEF"), out, position.attrs)},
+        coords={**coords, "time": queries},
+    )
+
+
+def _orbit_table(
+    sp3: xr.Dataset, order: int, max_gap: float | None
+) -> tuple[np.ndarray, xr.DataArray, int]:
+    """Validate once before sampling all or selected satellite columns."""
     if isinstance(order, bool) or not isinstance(order, (int, np.integer)) or order < 0:
         raise ValueError("order must be a nonnegative integer")
     if max_gap is not None and (not np.isfinite(max_gap) or max_gap < 0):
@@ -58,19 +84,24 @@ def interpolate_sp3(
     source = sp3["time"].values.astype("datetime64[ns]", copy=False)
     if not source.size or np.isnat(source).any() or (source[1:] <= source[:-1]).any():
         raise ValueError("SP3 epochs must be nonempty and strictly increasing")
-    queries = np.asarray(times, dtype="datetime64[ns]")
-    if queries.ndim > 1:
-        raise ValueError("times must be a scalar or one-dimensional")
-    scalar = queries.ndim == 0
-    queries = queries.reshape(-1)
     position = sp3["position"]
     if position.dims != ("time", "sv", "ECEF"):
         position = position.transpose("time", "sv", "ECEF")
     if position.shape[2] != 3:
         raise ValueError("SP3 positions require three ECEF components")
-    values = position.values
-    span = min(int(order) + 1, source.size)
+    return source, position, min(int(order) + 1, source.size)
 
+
+def _interpolate_positions(
+    source: np.ndarray,
+    values: np.ndarray,
+    queries: np.ndarray,
+    span: int,
+    *,
+    extrapolate: bool,
+    max_gap: float | None,
+) -> np.ndarray:
+    """Sample a validated orbit table at a vector of datetime64[ns] epochs."""
     # Exact observations must survive missing neighbours. The interpolation
     # sum otherwise includes 0 * NaN and loses a perfectly valid coordinate.
     idx = np.searchsorted(source, queries)
@@ -106,18 +137,7 @@ def interpolate_sp3(
             starts = (idx[pending] - span // 2).clip(0, source.size - span)
             target = queries.view("i8")[pending] - origin
             _interpolate_blocks(ticks, values, starts, target, span, out, np.flatnonzero(pending))
-
-    coords = {"sv": sp3["sv"], "ECEF": sp3["ECEF"]}
-    if scalar:
-        return xr.Dataset(
-            {"position": (("sv", "ECEF"), out[0], position.attrs)},
-            coords=coords,
-            attrs={"time": str(queries[0])},
-        )
-    return xr.Dataset(
-        {"position": (("time", "sv", "ECEF"), out, position.attrs)},
-        coords={**coords, "time": queries},
-    )
+    return out
 
 
 def _interpolate_blocks(
