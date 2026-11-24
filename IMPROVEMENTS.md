@@ -499,6 +499,7 @@
 159. **Apply a delay map along the satellite axis.** `positioning.apply_tgd_correction` accepts NumPy satellite labels and a full grid ending in the satellite dimension. It rejects mismatched axes that previously adjusted only some rows. A 2,880 × 32 test with a constant map agreed exactly with individual epoch corrections and took 0.044 ms versus 52.9 ms.
 160. **Write compressed NetCDF groups on h5netcdf-only installations.** With xarray 2024.1, installing h5netcdf alone left the default writer unable to save even a two-epoch batch. The exporter now selects an available NetCDF4-capable engine explicitly and explains how to install one when absent. The same real-file test verifies either a closed, identical round trip or the missing-backend error and an empty destination.
 161. **Respect metre-labelled orbits when correcting for signal flight.** `positioning.apply_light_time_and_earth_rotation` formerly multiplied metre input by 1,000 and produced a 26 million km orbital radius. It handles metres, kilometres, reordered axes and missing samples, and supports explicit gap and extrapolation policies at reception and transmission. Untagged legacy products keep their kilometre convention.
+162. **Ignore apparent observations inside comments.** An epoch-like header comment could create an extra timestamp. An embedded end-of-header phrase could conceal a later change of tracking mode. The scanner now checks header labels and the file type, including in the default timestamp-only mode.
 
 ## Measurements and verification
 

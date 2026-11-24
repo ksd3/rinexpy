@@ -28,7 +28,7 @@ def _blocks(stream: IO[str]) -> Iterator[str]:
         # even if a marker is missing. Reuse the first marker we encounter.
         for _ in range(999):
             line = stream.readline()
-            if not line or line.startswith(">"):
+            if not line or (line.startswith(">") and not line.startswith("COMMENT", 60)):
                 pending = line
                 break
             pieces.append(line)

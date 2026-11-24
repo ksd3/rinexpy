@@ -294,7 +294,7 @@ def _iter_obs3_epochs(
     pending = ""
     while line := pending or read_header():
         pending = ""
-        if line[0] != ">":
+        if line[0] != ">" or line.startswith("COMMENT", 60):
             continue
         try:
             flag = line[31]
@@ -311,7 +311,7 @@ def _iter_obs3_epochs(
             if flag in ("2", "3", "4", "5", "6"):
                 for _ in range(count):
                     record = read_record()
-                    if not record or record[0] == ">":
+                    if not record or (record[0] == ">" and not record.startswith("COMMENT", 60)):
                         pending = record
                         break
                     if "SYS / # / OBS TYPES" in record[60:80]:
@@ -576,7 +576,10 @@ def obstime3(
     offsets: list[float | None] = []
     flags: list[int] = []
     with _index_stream(fn) as f:
-        has_ps = precise and obsheader3(f)["version"] >= 4.02
+        # Consume the header even on microsecond scans. A COMMENT can
+        # start with a verbatim epoch and the product type must match.
+        header = obsheader3(f)
+        has_ps = precise and header["version"] >= 4.02
         compact = numeric_rows(f, fn, (), False)
         if compact is not None:
             compact.index_only = True
@@ -589,6 +592,8 @@ def obstime3(
         )
         for line in lines:
             if not line.startswith("> ") or line[31:32] not in ("0", "1"):
+                continue
+            if line.startswith("COMMENT", 60):
                 continue
             try:
                 if int(line[32:35]) < 0:

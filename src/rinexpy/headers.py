@@ -143,7 +143,11 @@ def _embedded_obs_version(hdr: dict[Hashable, Any], versions: tuple[int, ...]) -
 def _iter_header_lines(stream: IO[str]):
     """Yield header lines until ``END OF HEADER`` is seen (consuming it)."""
     for line in stream:
-        if "END OF HEADER" in line:
+        # Comments can quote the terminator. Retain support for a bare
+        # terminator in files whose writers stripped leading whitespace.
+        if "END OF HEADER" in line and (
+            line[60:80].strip() == "END OF HEADER" or line.strip() == "END OF HEADER"
+        ):
             return
         yield line
 
