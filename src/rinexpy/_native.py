@@ -9,12 +9,9 @@ The observation kernels decode fixed-width values with or without
 the paired signal quality flags. Other kernels below accelerate the
 positioning, interpolation and correction layers.
 
-The fast path is **off by default** (the `rinexpy` install is
-intentionally pure-Python). Opt in by either:
-
-- installing the `rinexpy[native]` extra (which depends on
-  ``rinexpy-native``) and calling ``rinexobs3(use_native=True)``;
-- or setting ``RINEXPY_USE_NATIVE=1`` in the environment.
+The fixed-width observation path can be enabled per call or with
+``RINEXPY_USE_NATIVE=1``. Other kernels, including those used for RTCM
+and Compact RINEX, are detected automatically when available.
 """
 
 from __future__ import annotations
@@ -22,233 +19,80 @@ from __future__ import annotations
 import os
 
 try:
-    from rinexpy_native import decode_obs_batch as _decode_obs_batch
-
-    _HAVE_NATIVE = True
-except ImportError:  # pragma: no cover
-    _HAVE_NATIVE = False
-    _decode_obs_batch = None  # type: ignore[assignment]
-
-try:
-    from rinexpy_native import decode_obs_values as _decode_obs_values
-except ImportError:  # pragma: no cover
-    _decode_obs_values = None
-
-try:
-    from rinexpy_native import scan_clk_rows as scan_clk_rows
+    import rinexpy_native as _backend
 except ImportError:
-    scan_clk_rows = None
-
-try:
-    from rinexpy_native import decode_clk_fields as decode_clk_fields
-except ImportError:
-    decode_clk_fields = None
-
-try:
-    from rinexpy_native import decode_sp3_fields as decode_sp3_fields
-except ImportError:
-    decode_sp3_fields = None
-
-try:
-    from rinexpy_native import format_obs_rows as format_obs_rows
-except ImportError:
-    format_obs_rows = None
-
-try:
-    from rinexpy_native import pack_obs3_rows as pack_obs3_rows
-except ImportError:
-    pack_obs3_rows = None
+    _backend = None
 
 
-# Re-export the CRINEX kernels (small stateful classes) so the in-tree
-# crinex.py decoder can use them via the canonical `_native` module.
-try:
-    from rinexpy_native import (  # type: ignore[attr-defined]
-        CrinexChannel,
-        CrinexSVDecoder,
-        TextDiffState,
-    )
-except ImportError:  # pragma: no cover
-    CrinexChannel = None  # type: ignore[assignment]
-    CrinexSVDecoder = None  # type: ignore[assignment]
-    TextDiffState = None  # type: ignore[assignment]
-
-# crc24q was added in rinexpy-native >= 0.2.0; older wheels that only
-# ship decode_obs_batch are still supported.
-try:
-    from rinexpy_native import crc24q as _crc24q  # type: ignore[attr-defined]
-except ImportError:  # pragma: no cover
-    _crc24q = None  # type: ignore[assignment]
-
-# read_bits was added alongside crc24q.
-try:
-    from rinexpy_native import read_bits as _read_bits  # type: ignore[attr-defined]
-except ImportError:  # pragma: no cover
-    _read_bits = None  # type: ignore[assignment]
-
-# Older kernels used the wrong covariance metric for correlated ambiguities.
-try:
-    from rinexpy_native import lambda_ils_reduced as _lambda_ils  # type: ignore[attr-defined]
-except ImportError:  # pragma: no cover
-    _lambda_ils = None  # type: ignore[assignment]
-
-# Older MSM decoders consumed extra fields in five of the seven layouts.
-try:
-    from rinexpy_native import decode_msm_standard as _decode_msm  # type: ignore[attr-defined]
-except ImportError:  # pragma: no cover
-    _decode_msm = None  # type: ignore[assignment]
-
-try:
-    from rinexpy_native import decode_msm_message as decode_msm_message
-except ImportError:
-    decode_msm_message = None
-
-try:
-    from rinexpy_native._ext import _MsmTracks as MsmTracks
-except ImportError:
-    MsmTracks = None
-
-# interpolate_sp3_lagrange follows decode_msm.
-try:
-    from rinexpy_native import (  # type: ignore[attr-defined]
-        interpolate_sp3_lagrange as _interpolate_sp3_lagrange,
-    )
-except ImportError:  # pragma: no cover
-    _interpolate_sp3_lagrange = None  # type: ignore[assignment]
-
-try:
-    from rinexpy_native import interpolate_ionex as _interpolate_ionex
-except ImportError:  # Older wheels retain the NumPy interpolation path.
-    _interpolate_ionex = None
-
-try:
-    from rinexpy_native import interpolate_ionex_sites as interpolate_ionex_sites
-except ImportError:
-    interpolate_ionex_sites = None
-
-# GPS LNAV + BeiDou subframe decoders.
-try:
-    from rinexpy_native import (  # type: ignore[attr-defined]
-        decode_beidou_d1_sf1 as _decode_beidou_d1_sf1,
-        decode_beidou_d2_page1 as _decode_beidou_d2_page1,
-        decode_lnav_subframe as _decode_lnav_subframe,
-    )
-except ImportError:  # pragma: no cover
-    _decode_beidou_d1_sf1 = None  # type: ignore[assignment]
-    _decode_beidou_d2_page1 = None  # type: ignore[assignment]
-    _decode_lnav_subframe = None  # type: ignore[assignment]
-
-# Generic Joseph-form scalar EKF update kernel.
-try:
-    from rinexpy_native import (  # type: ignore[attr-defined]
-        kalman_scalar_update_sparse as _kalman_scalar_update_sparse,
-    )
-except ImportError:  # pragma: no cover
-    _kalman_scalar_update_sparse = None  # type: ignore[assignment]
-
-try:
-    from rinexpy_native import kalman_correct_observations as kalman_correct_observations
-except ImportError:
-    kalman_correct_observations = None
-
-# Older wheels provide only the scalar Joseph update.
-try:
-    from rinexpy_native import kalman_epoch_update as _kalman_epoch_update
-except ImportError:  # pragma: no cover
-    _kalman_epoch_update = None
-
-try:
-    from rinexpy_native import ppp_antenna_effects as ppp_antenna_effects
-except ImportError:  # pragma: no cover
-    ppp_antenna_effects = None
-
-try:
-    from rinexpy_native import saastamoinen_slant as saastamoinen_slant
-except ImportError:
-    saastamoinen_slant = None
-
-try:
-    from rinexpy_native import troposphere_mapping as troposphere_mapping
-except ImportError:
-    troposphere_mapping = None
-
-try:
-    from rinexpy_native import dop_qr as dop_qr
-except ImportError:
-    dop_qr = None
-
-try:
-    from rinexpy_native import klobuchar_epoch as klobuchar_epoch
-except ImportError:
-    klobuchar_epoch = None
-
-try:
-    from rinexpy_native import receive_frame as receive_frame
-except ImportError:
-    receive_frame = None
-
-try:
-    from rinexpy_native import receiver_geometry as receiver_geometry
-except ImportError:
-    receiver_geometry = None
-
-try:
-    from rinexpy_native import receiver_pcv as receiver_pcv
-except ImportError:
-    receiver_pcv = None
-
-try:
-    from rinexpy_native import ppp_prefit as ppp_prefit
-except ImportError:
-    ppp_prefit = None
-
-try:
-    from rinexpy_native import ppp_transmit_positions as ppp_transmit_positions
-except ImportError:  # pragma: no cover
-    ppp_transmit_positions = None
+def _kernel(name: str):
+    return getattr(_backend, name, None)
 
 
-# Hatch filter.
-try:
-    from rinexpy_native import hatch_filter_native as _hatch_filter_native  # type: ignore[attr-defined]
-except ImportError:  # pragma: no cover
-    _hatch_filter_native = None  # type: ignore[assignment]
+# Check symbols independently so an older wheel can still provide a
+# subset of the kernels. Import only once even without the optional wheel.
+_decode_obs_batch = _kernel("decode_obs_batch")
+_HAVE_NATIVE = _decode_obs_batch is not None
+_decode_obs_values = _kernel("decode_obs_values")
+scan_clk_rows = _kernel("scan_clk_rows")
+decode_clk_fields = _kernel("decode_clk_fields")
+decode_sp3_fields = _kernel("decode_sp3_fields")
+format_obs_rows = _kernel("format_obs_rows")
+pack_obs3_rows = _kernel("pack_obs3_rows")
 
+# Stateful Compact RINEX decoders.
+CrinexChannel = _kernel("CrinexChannel")
+CrinexSVDecoder = _kernel("CrinexSVDecoder")
+TextDiffState = _kernel("TextDiffState")
+if CrinexChannel is None or CrinexSVDecoder is None or TextDiffState is None:
+    CrinexChannel = CrinexSVDecoder = TextDiffState = None
+_crc24q = _kernel("crc24q")
+_read_bits = _kernel("read_bits")
 
-# Use the NumPy solver with older wheels whose kernel reported pre-fit
-# residuals. Those residuals can trigger spurious RAIM exclusions.
-try:
-    from rinexpy_native import spp_solve_postfit as _spp_solve_native  # type: ignore[attr-defined]
-except ImportError:  # pragma: no cover
-    _spp_solve_native = None  # type: ignore[assignment]
+# The older kernel used a different metric for correlated ambiguities.
+_lambda_ils = _kernel("lambda_ils_reduced")
 
+# Earlier kernels consumed extra fields in five of the seven MSM layouts.
+_decode_msm = _kernel("decode_msm_standard")
+decode_msm_message = _kernel("decode_msm_message")
+MsmTracks = getattr(_kernel("_ext"), "_MsmTracks", None)
 
-# Older wheels lack the official GPT2w column layout and height reduction.
-try:
-    from rinexpy_native import gpt2w_surface as gpt2w_surface
-except ImportError:
-    gpt2w_surface = None
+# Precise orbit and ionosphere products.
+_interpolate_sp3_lagrange = _kernel("interpolate_sp3_lagrange")
+_interpolate_ionex = _kernel("interpolate_ionex")
+interpolate_ionex_sites = _kernel("interpolate_ionex_sites")
 
+# Broadcast subframes.
+_decode_beidou_d1_sf1 = _kernel("decode_beidou_d1_sf1")
+_decode_beidou_d2_page1 = _kernel("decode_beidou_d2_page1")
+_decode_lnav_subframe = _kernel("decode_lnav_subframe")
 
-# Legacy geoid-first evaluator.
-try:
-    from rinexpy_native import gpt2w_eval_cell as _gpt2w_eval_cell  # type: ignore[attr-defined]
-except ImportError:  # pragma: no cover
-    _gpt2w_eval_cell = None  # type: ignore[assignment]
+# Estimation and receiver geometry.
+_kalman_scalar_update_sparse = _kernel("kalman_scalar_update_sparse")
+kalman_correct_observations = _kernel("kalman_correct_observations")
+_kalman_epoch_update = _kernel("kalman_epoch_update")
+ppp_antenna_effects = _kernel("ppp_antenna_effects")
+saastamoinen_slant = _kernel("saastamoinen_slant")
+troposphere_mapping = _kernel("troposphere_mapping")
+dop_qr = _kernel("dop_qr")
+klobuchar_epoch = _kernel("klobuchar_epoch")
+receive_frame = _kernel("receive_frame")
+receiver_geometry = _kernel("receiver_geometry")
+receiver_pcv = _kernel("receiver_pcv")
+ppp_prefit = _kernel("ppp_prefit")
+ppp_transmit_positions = _kernel("ppp_transmit_positions")
+_hatch_filter_native = _kernel("hatch_filter_native")
 
+# Use the NumPy solver when the wheel only reports pre-fit residuals.
+# Those residuals can cause spurious RAIM exclusions.
+_spp_solve_native = _kernel("spp_solve_postfit")
 
-# SSR orbit + clock correction application kernels.
-try:
-    from rinexpy_native import (  # type: ignore[attr-defined]
-        apply_ssr_orbit_correction as _apply_ssr_orbit_correction,
-    )
-except ImportError:  # pragma: no cover
-    _apply_ssr_orbit_correction = None  # type: ignore[assignment]
+# The legacy evaluator uses the geoid-first grid layout.
+gpt2w_surface = _kernel("gpt2w_surface")
+_gpt2w_eval_cell = _kernel("gpt2w_eval_cell")
 
-try:
-    from rinexpy_native import apply_ssr_clock_bias as _apply_ssr_clock_correction
-except ImportError:  # Older wheels use a different sign and a half-scaled C2.
-    _apply_ssr_clock_correction = None
+# Earlier clock kernels used a different sign and a half-scaled C2.
+_apply_ssr_orbit_correction = _kernel("apply_ssr_orbit_correction")
+_apply_ssr_clock_correction = _kernel("apply_ssr_clock_bias")
 
 
 def is_available() -> bool:
