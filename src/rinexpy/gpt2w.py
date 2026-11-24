@@ -16,12 +16,13 @@ import math
 import warnings
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
-
-import numpy as np
-from numpy.typing import ArrayLike
+from typing import TYPE_CHECKING, Literal
 
 from . import _native
+
+if TYPE_CHECKING:
+    import numpy as np
+    from numpy.typing import ArrayLike
 
 _STANDARD = "gpt2w"
 _LEGACY = "legacy"
@@ -56,6 +57,8 @@ def load_gpt2w_grid(path: Path | str) -> dict:
     starting with undulation, reference height and pressure in hPa
     remain readable. Duplicate or missing cells raise ValueError.
     """
+    import numpy as np
+
     source = Path(path).expanduser()
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message="loadtxt: input contained no data")
@@ -101,6 +104,8 @@ def _seasonal(mean: float, a1: float, b1: float, a2: float, b2: float, doy: floa
 
 
 def _elapsed_days(epoch: datetime | np.datetime64 | float) -> float:
+    import numpy as np
+
     if isinstance(epoch, datetime):
         if epoch.tzinfo is not None:
             epoch = epoch.astimezone(UTC).replace(tzinfo=None)
@@ -145,6 +150,8 @@ def _bracket(axis: np.ndarray, coordinate: float, *, longitude: bool, polar: boo
 
 def _legacy_rows(cells: np.ndarray) -> np.ndarray:
     """Convert geoid-first input to the official Pa, g/kg and per-km scales."""
+    import numpy as np
+
     rows = np.empty((4, 42))
     rows[:, :5] = cells[:, 2:7] * 100
     rows[:, 5:10] = cells[:, 7:12]
@@ -165,6 +172,8 @@ def _surface(
     seasonal: bool,
 ) -> np.ndarray:
     """Reduce each cell to station height *before* spatial interpolation."""
+    import numpy as np
+
     theta = days / 365.25 * math.tau
     if seasonal:
         basis = np.array(
@@ -232,6 +241,8 @@ def gpt2w(
     kelvin, ``T_lapse`` in K/m, ``undulation_m`` in metres, dimensionless
     ``a_h`` and ``a_w`` for VMF1 and ``water_vapor_decrease_factor``.
     """
+    import numpy as np
+
     lat, lon, height = float(lat_deg), float(lon_deg), float(altitude_m)
     days = _elapsed_days(epoch)
     if not -90.0 <= lat <= 90.0 or not all(map(math.isfinite, (lon, height, days))):
@@ -281,6 +292,8 @@ _K3 = 377600.0
 
 def _met_input(value: ArrayLike, *, lower: float = 0.0, strict: bool = False) -> float | np.ndarray:
     """Keep invalid or missing measurements out of the adjacent samples."""
+    import numpy as np
+
     if isinstance(value, (float, int, np.floating, np.integer)):
         x = float(value)
         valid = x > lower if strict else x >= lower
@@ -315,6 +328,8 @@ def askne_nordius_zwd(
     >>> round(askne_nordius_zwd(10.9621, 273.8720, 2.8071), 4)
     0.1176
     """
+    import numpy as np
+
     e = _met_input(e_hpa)
     tm = _met_input(weighted_mean_temperature_k, strict=True)
     decrease = _met_input(water_vapor_decrease_factor, lower=-1.0, strict=True)
@@ -351,6 +366,8 @@ def precipitable_water_vapor(
     >>> round(precipitable_water_vapor(0.117595, 273.872), 2)
     18.26
     """
+    import numpy as np
+
     if refractivity == "tu_wien":
         k2p, k3 = _K2_PRIME, _K3
     elif refractivity == "bevis":
