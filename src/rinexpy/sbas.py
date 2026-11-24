@@ -29,6 +29,14 @@ from ._bits import read_bits as _bits
 
 #: SBAS preamble bytes cycle through these three values.
 PREAMBLES = (0x53, 0x9A, 0xC6)
+_MASK_BITS = bytes.maketrans(b"01", b"\x00\x01")
+
+
+def _mask(payload: bytes, offset: int, width: int) -> tuple[list[int], list[int]]:
+    """Expand a whole SBAS mask, retaining leading zeroes and one-based slots."""
+    raw = _bits(payload, offset, width)
+    flags = f"{raw:0{width}b}".encode("ascii").translate(_MASK_BITS)
+    return list(flags), [i for i, bit in enumerate(flags, start=1) if bit]
 
 
 def _decode_header(payload: bytes) -> dict[str, Any]:
@@ -41,15 +49,11 @@ def decode_sbas_mt1(payload: bytes) -> dict[str, Any]:
     """MT 1: PRN mask assignment. Returns the active 210-bit mask plus
     the 2-bit IODP."""
     out = _decode_header(payload)
-    bit = 14
-    mask: list[int] = []
-    for i in range(210):
-        mask.append(_bits(payload, bit + i, 1))
-    bit += 210
-    iodp = _bits(payload, bit, 2)
+    mask, active = _mask(payload, 14, 210)
+    iodp = _bits(payload, 224, 2)
     out["mask"] = mask
     out["IODP"] = iodp
-    out["active_prns"] = [i + 1 for i, b in enumerate(mask) if b]
+    out["active_prns"] = active
     return out
 
 
@@ -173,13 +177,13 @@ def decode_sbas_mt18(payload: bytes) -> dict[str, Any]:
     n_bands = _bits(payload, bit, 4); bit += 4
     band = _bits(payload, bit, 4); bit += 4
     iodi = _bits(payload, bit, 2); bit += 2
-    mask = [_bits(payload, bit + i, 1) for i in range(201)]
+    mask, active = _mask(payload, bit, 201)
     out.update({
         "N_bands": n_bands,
         "band": band,
         "IODI": iodi,
         "mask": mask,
-        "active_igps": [i + 1 for i, b in enumerate(mask) if b],
+        "active_igps": active,
     })
     return out
 
@@ -232,7 +236,7 @@ def _decode_long_term_half(half_bits: int) -> dict[str, Any]:
         return v
     vel_code = take(0, 1)
     if vel_code == 0:
-        out = {"velocity_code": 0, "entries": []}
+        out: dict[str, Any] = {"velocity_code": 0, "entries": []}
         bit = 1
         for _ in range(2):
             mask_prn = take(bit, 6); bit += 6

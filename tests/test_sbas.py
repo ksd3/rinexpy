@@ -185,3 +185,18 @@ def test_dispatch_routes_known_mts():
     assert out["msg_type"] == 7
     assert out["IODP"] == 1
     assert out["ai_index"][3] == 3
+
+
+def test_masks_preserve_leading_zeroes_and_exclude_adjacent_fields():
+    for width, prefix, label, decode in [
+        (210, _h(1), "active_prns", decode_sbas_mt1),
+        (201, _h(18) + [(1023, 10)], "active_igps", decode_sbas_mt18),
+    ]:
+        for value in (0, 1, 1 << (width - 1), (1 << width) - 1):
+            expected = [int(c) for c in f"{value:0{width}b}"]
+            payload = _pack(prefix + [(value, width), (3, 2)])
+            result = decode(payload)
+            assert result["mask"] == expected
+            assert result[label] == [i + 1 for i, bit in enumerate(expected) if bit]
+            result["mask"].clear()
+            assert decode(payload)["mask"] == expected
