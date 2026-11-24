@@ -17,11 +17,12 @@ from collections.abc import Mapping
 from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Literal
 
 import numpy as np
 import xarray as xr
 
-from ._time import normalize_interval, observation_bounds
+from ._time import _interval_ticks, observation_bounds
 from ._types import FileLike, MeasSelection
 
 log = logging.getLogger(__name__)
@@ -147,7 +148,7 @@ def check_destination(source: FileLike, path: Path | None) -> None:
 
 
 def _time_indices(
-    ds: xr.Dataset, tlim: tuple[datetime, datetime] | None, spacing: timedelta | None
+    ds: xr.Dataset, tlim: tuple[datetime, datetime] | None, spacing_ps: int
 ) -> np.ndarray:
     """Keep actual epochs, including any fractional nanoseconds from RINEX 4."""
     ns = ds.time.values.astype("datetime64[ns]").view("i8")
@@ -161,16 +162,15 @@ def _time_indices(
             (ns < end) | ((ns == end) & (ps <= last))
         )
         indices = indices[inside]
-    if not spacing:
+    if not spacing_ps:
         return indices
-    step = (spacing // timedelta(microseconds=1)) * 1_000_000
     kept = []
     next_ps = None
     for i in indices:
         stamp = int(ns[i]) * 1000 + int(ps[i])
         if next_ps is None or stamp >= next_ps:
             kept.append(i)
-            next_ps = stamp + step
+            next_ps = stamp + spacing_ps
     return np.asarray(kept, dtype=np.intp)
 
 
@@ -189,9 +189,7 @@ def select_product(
         labels = ds.sv.values.astype(str)
         mask = [(s.isdigit() and "G" in use) or s[:1] in use for s in labels]
         ds = ds.isel({ds.sv.dims[0]: np.flatnonzero(mask)})
-    spacing = normalize_interval(interval) if kind in ("obs", "met") else None
-    if kind == "met" and spacing is not None and spacing < timedelta(0):
-        raise ValueError("time interval must be non-negative")
+    spacing = _interval_ticks(interval, resolution_ps=1) if kind in ("obs", "met") else 0
     if (tlim or spacing) and "time" in ds.coords and ds.time.ndim == 1:
         indices = _time_indices(ds, tlim, spacing)
         ds = ds.isel({ds.time.dims[0]: indices})
@@ -335,6 +333,7 @@ def _encode_product(ds: xr.Dataset, path: Path, *, group: str | None, append: bo
     # Some xarray releases default to scipy even when h5netcdf is
     # available. Only a NetCDF4 writer supports groups and compression.
     engines = xr.backends.list_engines()
+    engine: Literal["netcdf4", "h5netcdf"]
     if "netcdf4" in engines:
         engine = "netcdf4"
     elif "h5netcdf" in engines:

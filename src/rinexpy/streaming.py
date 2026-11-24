@@ -12,7 +12,7 @@ import xarray as xr
 from . import _jit, _native
 from ._crinex_io import numeric_rows
 from ._io import opener, probe_source
-from ._time import normalize_interval, normalize_tlim
+from ._time import _interval_ticks, normalize_tlim
 from ._types import FileLike, MeasSelection, SystemSelection, TimeLimit
 from .headers import obsheader3, rinexinfo
 from .obs2 import _iter_obs2_chunks
@@ -37,12 +37,12 @@ def _iter_obs3_chunks(
         if hdr["rinextype"] != "obs" or int(hdr["version"]) not in (3, 4):
             raise ValueError("expected a RINEX 3 or 4 observation file")
         compact = numeric_rows(f, fn, hdr["fields"], useindicators) if not jit else None
-        spacing = normalize_interval(interval)
+        spacing = _interval_ticks(interval, resolution_ps=1)
         epochs = _iter_obs3_epochs(
             f,
             hdr,
             tlim=normalize_tlim(tlim),
-            interval=spacing,
+            spacing_ps=spacing,
             compact=compact,
             mode=_read_mode(fn, f, hdr, native, compact, spacing, chunk_size=chunk_size),
         )

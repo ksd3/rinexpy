@@ -17,7 +17,7 @@ import numpy as np
 import xarray as xr
 
 from ._io import opener
-from ._time import datetime_to_ns, normalize_interval, normalize_tlim, observation_bounds
+from ._time import _interval_ticks, datetime_to_ns, normalize_tlim, observation_bounds
 from ._types import FileLike, MeasSelection, TimeLimit
 
 _QUANTITIES = {
@@ -220,10 +220,7 @@ def load_met(
     records raise ValueError.
     """
     bounds = observation_bounds(normalize_tlim(tlim), resolution_ps=1000)
-    spacing = normalize_interval(interval)
-    if spacing is not None and spacing < timedelta(0):
-        raise ValueError("time interval must be non-negative")
-    step_ns = (spacing // timedelta(microseconds=1)) * 1000 if spacing else 0
+    step_ns = _interval_ticks(interval, resolution_ps=1000)
     prefixes = (meas,) if isinstance(meas, str) else tuple(meas or ())
     if prefixes and not prefixes[0].strip():
         prefixes = ()

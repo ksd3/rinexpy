@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from functools import lru_cache
 
 import numpy as np
@@ -369,6 +370,39 @@ def observation_bounds(
     return (lo + resolution_ps - 1) // resolution_ps, hi // resolution_ps
 
 
+def _interval_ticks(interval: float | int | timedelta | None, *, resolution_ps: int) -> int:
+    """Minimum separation on an integer time grid, rounded up once.
+
+    A receiver can report instants a fraction of a microsecond apart.
+    Converting a user interval to timedelta first rounds off that fraction.
+    Interpret floating seconds by their decimal representation so that
+    0.1 accepts a sample exactly 100 milliseconds after the last one.
+    """
+    if interval is None:
+        return 0
+    if isinstance(interval, timedelta):
+        us = (interval.days * 86400 + interval.seconds) * 1_000_000 + interval.microseconds
+        # A pandas.Timedelta may carry another three decimal places.
+        ps = us * 1_000_000 + int(getattr(interval, "nanoseconds", 0)) * 1000
+    elif isinstance(interval, (int, np.integer)) and not isinstance(
+        interval, (bool, np.timedelta64)
+    ):
+        ps = int(interval) * 1_000_000_000_000
+    elif isinstance(interval, (float, np.floating)):
+        if not np.isfinite(interval):
+            raise ValueError("time interval must be finite and non-negative")
+        numerator, denominator = Decimal(str(interval)).as_integer_ratio()
+        ps = numerator * 1_000_000_000_000
+        resolution_ps *= denominator
+    else:
+        raise TypeError(
+            f"interval must be float, int, datetime.timedelta, or None; got {type(interval).__name__}"
+        )
+    if ps < 0:
+        raise ValueError("time interval must be non-negative")
+    return (ps + resolution_ps - 1) // resolution_ps
+
+
 def normalize_interval(interval: float | int | timedelta | None) -> timedelta | None:
     """Coerce an ``interval`` argument into a ``timedelta`` or ``None``.
 
@@ -385,21 +419,16 @@ def normalize_interval(interval: float | int | timedelta | None) -> timedelta | 
     Raises
     ------
     ValueError
-        If a numeric ``interval`` is negative.
+        If the interval is negative or non-finite.
     TypeError
         If ``interval`` is not one of the accepted types.
     """
     if interval is None:
         return None
+    _interval_ticks(interval, resolution_ps=1)
     if isinstance(interval, timedelta):
         return interval
-    if isinstance(interval, (int, float)):
-        if interval < 0:
-            raise ValueError("time interval must be non-negative")
-        return timedelta(seconds=float(interval))
-    raise TypeError(
-        f"interval must be float, int, datetime.timedelta, or None; got {type(interval).__name__}"
-    )
+    return timedelta(seconds=float(interval))
 
 
 def to_datetime(times):

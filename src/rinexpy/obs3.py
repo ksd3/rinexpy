@@ -30,7 +30,7 @@ from ._obs import (
     receiver_offset,
 )
 from ._obs3_blocks import BlockRows, Obs3Blocks, PackedEpochs
-from ._time import normalize_interval, normalize_tlim, observation_bounds, parse_obs3_epoch_ns
+from ._time import _interval_ticks, normalize_tlim, observation_bounds, parse_obs3_epoch_ns
 from ._types import FileLike, MeasSelection, SystemSelection, TimeLimit
 from .crinex import _CompactRows
 from .glonass import _BIAS_LABEL
@@ -58,7 +58,7 @@ def _read_mode(
     hdr: Mapping[Hashable, Any],
     native: bool,
     compact: _CompactRows | None,
-    interval: timedelta | None,
+    spacing_ps: int,
     *,
     chunk_size: int | None = None,
 ) -> _ReadMode:
@@ -82,13 +82,13 @@ def _read_mode(
             return "lines"
     except OSError:
         return "lines"
-    if interval is not None:
+    if spacing_ps:
         # After heavy decimation a block may contribute just one or two
         # epochs. Scan past rejected rows and read those few lines directly.
         nominal = hdr.get("interval")
         if nominal is None or not 0 < nominal < float("inf"):
             return "lines"
-        if interval.total_seconds() > 2 * nominal:
+        if spacing_ps > 2_000_000_000_000 * nominal:
             return "markers"
     return "pack"
 
@@ -135,8 +135,10 @@ def rinexobs3(
         reader is always single-pass and no longer needs the speculative-
         preallocation hack).
     interval:
-        Optional decimation: skip epochs closer than ``interval`` to the
-        previous kept epoch.
+        Minimum time since the last retained epoch, as a timedelta or
+        non-negative seconds. Decimal seconds are compared on the
+        picosecond time grid of RINEX 4.02. A fractional picosecond in
+        the minimum spacing rounds up.
     use_jit:
         If True, use the optional numba-jitted decoder from
         :mod:`rinexpy._jit` (requires the ``jit`` extra). If ``None``
@@ -195,7 +197,7 @@ def rinexobs3(
         corrections or GLONASS frequency table mid-file,
         or if a RINEX 4.02 timestamp extension is malformed.
     """
-    interval = normalize_interval(interval)
+    spacing = _interval_ticks(interval, resolution_ps=1)
 
     systems = {use} if isinstance(use, str) else (set(use) if use is not None else None)
     if isinstance(meas, str):
@@ -232,10 +234,10 @@ def rinexobs3(
             f,
             hdr,
             tlim=tlim,
-            interval=interval,
+            spacing_ps=spacing,
             verbose=verbose,
             compact=compact,
-            mode=_read_mode(fn, f, hdr, native, compact, interval),
+            mode=_read_mode(fn, f, hdr, native, compact, spacing),
         )
         data = _assemble_obs3(
             epochs,
@@ -269,7 +271,7 @@ def _iter_obs3_epochs(
     hdr: Mapping[Hashable, Any],
     *,
     tlim: tuple[datetime, datetime] | None = None,
-    interval: timedelta | None = None,
+    spacing_ps: int = 0,
     verbose: bool = False,
     compact: _CompactRows | None = None,
     mode: _ReadMode = "lines",
@@ -286,7 +288,6 @@ def _iter_obs3_epochs(
         compact.index_only = index_only
     has_ps = hdr["version"] >= 4.02
     bounds = observation_bounds(tlim, resolution_ps=1)
-    spacing = (interval // timedelta(microseconds=1)) * 1_000_000 if interval else 0
     last_kept: int | None = None
     blocks = Obs3Blocks(f) if mode != "lines" else None
     read_header = blocks.next_header if blocks else f.readline
@@ -349,7 +350,7 @@ def _iter_obs3_epochs(
                 continue
             if t_ps > bounds[1]:
                 break
-        if spacing and last_kept is not None and t_ps - last_kept < spacing:
+        if spacing_ps and last_kept is not None and t_ps - last_kept < spacing_ps:
             continue
         last_kept = t_ps
 
@@ -536,7 +537,12 @@ def _attach_obs3_attrs(
         data.attrs["interval"] = hdr["interval"]
     elif "time" in data.coords and data.time.size >= 2:
         try:
-            data.attrs["interval"] = float(np.median(np.diff(data.time) / np.timedelta64(1, "s")))
+            steps = np.diff(data.time.values) / np.timedelta64(1, "ns")
+            if "time_residual_ps" in data.coords:
+                steps = steps * 1000 + np.diff(data.time_residual_ps.values)
+                data.attrs["interval"] = float(np.median(steps) / 1e12)
+            else:
+                data.attrs["interval"] = float(np.median(steps) / 1e9)
         except (TypeError, ValueError):
             data.attrs["interval"] = float("nan")
     else:

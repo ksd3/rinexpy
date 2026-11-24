@@ -28,8 +28,8 @@ from ._obs import (
     receiver_offset,
 )
 from ._time import (
+    _interval_ticks,
     datetime_to_ns,
-    normalize_interval,
     normalize_tlim,
     observation_bounds,
     parse_obs2_epoch,
@@ -66,8 +66,12 @@ def rinexobs2(
         in the file's time system. ISO bounds preserve all seven OBS2
         fractional digits. Explicit offsets convert to UTC clock
         readings without applying any GPS/UTC leap-second correction.
-    useindicators, meas, verbose, fast, interval:
+    useindicators, meas, verbose, fast:
         Same semantics as in georinex; see :func:`rinexsystem2` for details.
+    interval:
+        Minimum time since the last retained epoch, as a timedelta or
+        non-negative seconds. All seven fractional digits of the epoch
+        participate in the comparison.
 
     Returns
     -------
@@ -129,7 +133,7 @@ def _iter_obs2_chunks(
     ):
         raise ValueError("chunk_size must be a positive integer")
     tlim = normalize_tlim(tlim)
-    spacing = normalize_interval(interval)
+    spacing = _interval_ticks(interval, resolution_ps=1000)
     systems = _DEFAULT_SYSTEMS if use is None else frozenset([use] if isinstance(use, str) else use)
     with opener(fn) as f:
         hdr = obsheader2(f, useindicators=useindicators, meas=meas)
@@ -404,13 +408,12 @@ def _epoch_headers(
     f: IO[str],
     nl_sv: int,
     tlim: tuple[datetime, datetime] | None = None,
-    interval: timedelta | None = None,
+    spacing_ns: int = 0,
     *,
     numeric: bool = False,
 ) -> Iterator[tuple[int, str, int]]:
     """Yield selected headers. The caller consumes each corresponding block."""
     bounds = observation_bounds(tlim, resolution_ps=1000)
-    spacing = (interval // timedelta(microseconds=1)) * 1000 if interval else 0
     last_kept: int | None = None
     for line in f:
         if len(line) < 32 or line[3] != " " or line[6] != " " or line[9] != " ":
@@ -446,7 +449,7 @@ def _epoch_headers(
         if bounds is not None and t_ns > bounds[1]:
             break
         if (bounds is not None and t_ns < bounds[0]) or (
-            spacing and last_kept is not None and t_ns - last_kept < spacing
+            spacing_ns and last_kept is not None and t_ns - last_kept < spacing_ns
         ):
             # Compact rows are advanced by the decoder automatically
             # when the next header is requested.

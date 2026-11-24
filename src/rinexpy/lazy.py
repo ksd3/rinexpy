@@ -16,7 +16,7 @@ from ._crinex_io import numeric_rows
 from ._io import _index_stream, opener
 from ._obs import _CELL, attach_epoch_coords
 from ._obs3_blocks import BlockRows, PackedEpochs
-from ._time import normalize_interval, normalize_tlim
+from ._time import _interval_ticks, normalize_tlim
 from ._types import MeasSelection, SystemSelection, TimeLimit
 from .api import load
 from .headers import obsheader2, obsheader3, rinexinfo
@@ -143,7 +143,7 @@ def _scan_modern(path: Path, options: dict[str, Any]) -> tuple[xr.Dataset, _Sche
         header = obsheader3(stream, use=systems, meas=options["meas"])
         compact = numeric_rows(stream, path, header["fields"], indicators)
         native = _native.is_enabled()
-        spacing = normalize_interval(options["interval"])
+        spacing = _interval_ticks(options["interval"], resolution_ps=1)
         mode = _read_mode(path, stream, header, native, compact, spacing)
         groups = {}
         layouts = []
@@ -164,7 +164,7 @@ def _scan_modern(path: Path, options: dict[str, Any]) -> tuple[xr.Dataset, _Sche
             stream,
             header,
             tlim=normalize_tlim(options["tlim"]),
-            interval=spacing,
+            spacing_ps=spacing,
             compact=compact,
             index_only=not indicators,
             mode=mode,
