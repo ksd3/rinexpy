@@ -27,10 +27,6 @@ import math
 import sys
 from pathlib import Path
 
-from .api import batch_convert, gettime, load, rinexobs
-from .headers import rinexheader
-from .netcdf import check_destination, write_dataset
-
 log = logging.getLogger(__name__)
 
 
@@ -324,6 +320,8 @@ def main(argv: list[str] | None = None) -> int:
 
 def _cmd_read(ns: argparse.Namespace) -> int:
     """Implement ``rinexpy read``."""
+    from .api import load
+
     data = load(
         ns.file,
         ns.out,
@@ -345,6 +343,7 @@ def _cmd_read(ns: argparse.Namespace) -> int:
 
 def _cmd_receiver(ns: argparse.Namespace) -> int:
     """Export one receiver recording, preserving full precision for NetCDF."""
+    from .netcdf import check_destination, write_dataset
     from .rtcm_obs import load_rtcm3
     from .ubx_obs import load_ubx
     from .writer import to_rinex_obs
@@ -439,6 +438,8 @@ def _cmd_stability(ns: argparse.Namespace) -> int:
 
 def _cmd_times(ns: argparse.Namespace) -> int:
     """Implement ``rinexpy times``."""
+    from .api import gettime
+
     arr = gettime(ns.file)
     print(f"{ns.file}: {arr.size} epochs")
     if arr.size:
@@ -449,6 +450,8 @@ def _cmd_times(ns: argparse.Namespace) -> int:
 
 def _cmd_info(ns: argparse.Namespace) -> int:
     """Implement ``rinexpy info``."""
+    from .headers import rinexheader
+
     hdr = rinexheader(ns.file)
     for k, v in hdr.items():
         print(f"{k}: {v!r}")
@@ -457,6 +460,8 @@ def _cmd_info(ns: argparse.Namespace) -> int:
 
 def _cmd_convert(ns: argparse.Namespace) -> int:
     """Implement ``rinexpy convert``."""
+    from .api import batch_convert
+
     written = batch_convert(
         ns.indir,
         ns.glob,
@@ -568,6 +573,7 @@ def _cmd_ppp(ns: argparse.Namespace) -> int:
     from contextlib import ExitStack
 
     from .antex import load_antex, receiver_antenna
+    from .api import rinexobs
     from .clk import load_clk
     from .eop import load_eop
     from .netcdf import open_product
@@ -657,6 +663,7 @@ def _cmd_ppp(ns: argparse.Namespace) -> int:
 
 def _cmd_splice(ns: argparse.Namespace) -> int:
     """Implement ``rinexpy splice`` — concatenate OBS files along time."""
+    from .netcdf import write_dataset
     from .tools import concat_files
 
     out = _new_observation_output(ns.files, ns.out)
@@ -668,6 +675,8 @@ def _cmd_splice(ns: argparse.Namespace) -> int:
 
 def _new_observation_output(inputs: list[str], output: str) -> Path:
     """Require a new destination, protecting all sources and prior results."""
+    from .netcdf import check_destination
+
     path = Path(output).expanduser()
     for source in inputs:
         check_destination(source, path)
@@ -680,6 +689,9 @@ def _new_observation_output(inputs: list[str], output: str) -> Path:
 
 def _cmd_decimate(ns: argparse.Namespace) -> int:
     """Downsample OBS without replacing an input, archive, or unrelated output."""
+    from .api import load, rinexobs
+    from .netcdf import write_dataset
+
     if not math.isfinite(ns.interval) or ns.interval <= 0:
         raise ValueError("decimation interval must be finite and positive")
     out = _new_observation_output([ns.file], ns.out)

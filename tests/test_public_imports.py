@@ -48,3 +48,22 @@ from rinexpy.gpt2w import gpt2w
 assert rp.gpt2w is gpt2w
 """
     subprocess.run([sys.executable, "-c", script], check=True)
+
+
+def test_cli_help_does_not_initialize_readers():
+    script = """
+import sys
+from rinexpy.cli import main
+try:
+    main(["rtcm3", "--help"])
+except SystemExit as exc:
+    assert exc.code == 0
+else:
+    raise AssertionError("missing help")
+assert not {'numpy', 'pandas', 'numba', 'xarray'}.intersection(sys.modules)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script], text=True, capture_output=True, check=False
+    )
+    assert result.returncode == 0, result.stderr
+    assert "--reference-time" in result.stdout
