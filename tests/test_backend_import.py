@@ -37,3 +37,20 @@ def test_old_wheel_provides_only_compatible_symbols(monkeypatch):
     assert backend.CrinexChannel is None
     assert not backend.have_lambda_ils() and not backend.have_decode_msm()
     assert not backend.have_spp_solve()
+
+
+def test_default_observation_read_does_not_import_numba(monkeypatch):
+    import subprocess
+    from pathlib import Path
+
+    monkeypatch.delenv("RINEXPY_USE_JIT", raising=False)
+    monkeypatch.delenv("RINEXPY_USE_NATIVE", raising=False)
+    file = Path(__file__).with_name("data") / "demo.10o"
+    script = """
+import sys
+import rinexpy as rp
+assert rp.load(sys.argv[1]).sizes["time"] == 2
+assert "rinexpy._jit_kernels" not in sys.modules
+assert "numba" not in sys.modules
+"""
+    subprocess.run([sys.executable, "-c", script, str(file)], check=True)
