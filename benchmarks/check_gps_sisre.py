@@ -32,8 +32,10 @@ epoch at the next midnight. Exclude SP3 predictions, flagged maneuvers
 and clock events from the corresponding measurements.
 
 The GPS control segment adopted igs20_2290.atx for ionosphere-free
-L1/L2 phase center offsets in January 2024. Remove its ECEF offset from
-the broadcast antenna position. Both clocks refer to antenna models.
+L1/L2 phase center offsets in January 2024. Use the precise ANTEX
+catalogue's dates and PRNs to find the corresponding spacecraft (SVN)
+in this older antenna model. Remove its ECEF offset from the broadcast
+antenna position. Both clocks refer to antenna models.
 Check the broadcast and precise offsets agree, so the same clock
 reference change cancels in their difference. Use nominal yaw steering,
 ignoring yaw turns, eclipses, phase variations and polar motion. Verify
@@ -118,13 +120,46 @@ def _relativity(times: np.ndarray, position_m: np.ndarray) -> np.ndarray:
     return -slope / (steps[0] * 1e-9 * _C**2)
 
 
+def _assignments(broadcast: _Antennas, precise: _Antennas) -> _Antennas:
+    """Assign a fixed per-vehicle antenna model to the current PRN schedule.
+
+    For instance, SVN G049 was reassigned to G01 in April 2024 after
+    SVN G063. The earlier ANTEX includes the correct G049 calibration
+    under historical PRNs. Only transfer offsets if unique for the SVN.
+    """
+    models: dict[str, dict[str, Any]] = {}
+    signatures: dict[str, tuple[float, ...]] = {}
+    for entry in broadcast:
+        svn = entry.get("svn")
+        bands = entry["frequencies"]
+        if not svn or "G01" not in bands or "G02" not in bands:
+            continue
+        signature = tuple(
+            bands[band][field] for band in ("G01", "G02") for field in ("north", "east", "up")
+        )
+        if svn in signatures and signatures[svn] != signature:
+            raise ValueError(f"{svn} has time-dependent offsets in the fixed antenna model")
+        signatures[svn] = signature
+        models[svn] = entry
+
+    entries = []
+    for current in precise:
+        model = models.get(current.get("svn", ""))
+        if model is None:
+            continue
+        if model.get("cospar") and current.get("cospar") and current["cospar"] != model["cospar"]:
+            raise ValueError(f"inconsistent COSPAR identifiers for {current['svn']}")
+        entries.append({**current, "frequencies": model["frequencies"]})
+    return entries
+
+
 def _antenna_offset(ref: xr.Dataset, broadcast: _Antennas, precise: _Antennas) -> np.ndarray:
     """Common L1/L2 ECEF phase center offset from the center of mass."""
     # A terrestrial location is needed for the receiver-specific PCV
     # output. The offset used here is independent of that location.
     offsets = [
         rp.gps_antenna_corrections(ref, models, [6378137, 0, 0]).offset_ecef_m.values
-        for models in (broadcast, precise)
+        for models in (_assignments(broadcast, precise), precise)
     ]
     common = np.isfinite(offsets[0]).all(axis=-1) & np.isfinite(offsets[1]).all(axis=-1)
     if not np.allclose(offsets[0][common], offsets[1][common], rtol=0, atol=1e-9):

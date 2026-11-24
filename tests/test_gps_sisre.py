@@ -53,7 +53,9 @@ def _products():
             "zenith_deg": [0, 14],
             "noazi": [0, 0],
         }
-        antex.append({"serial": prn, "frequencies": {"G01": values, "G02": values}})
+        antex.append(
+            {"serial": prn, "svn": f"G0{prn[1:]}", "frequencies": {"G01": values, "G02": values}}
+        )
     return nav, ref, antex
 
 
@@ -93,6 +95,31 @@ def test_missing_antenna_or_different_clock_references(capsys):
     with pytest.raises(ValueError, match="no usable"):
         _report(result)
     assert "16 skipped for missing antenna" in capsys.readouterr().out
+
+
+def test_vehicle_model_follows_prn_reassignment_and_never_guesses_identity():
+    nav, ref, atx = _products()
+    old = deepcopy(atx)
+    old[0]["serial"] = "G11"
+    old[1]["serial"] = "G06"
+    result = evaluate(nav, ref, old, atx)
+    np.testing.assert_allclose(result.sisre, 0, atol=1e-6)
+    # A missing vehicle remains missing even if a different SVN used its PRN.
+    result = evaluate(nav, ref, old[1:], atx)
+    assert result.orbit_only.sel(sv="G06").isnull().all()
+    assert result.orbit_only.sel(sv="G13").notnull().all()
+
+
+def test_ambiguous_vehicle_or_calibration_rejected():
+    nav, ref, atx = _products()
+    old = deepcopy(atx)
+    old[0]["cospar"] = "2000-001A"
+    atx[0]["cospar"] = "2001-002B"
+    with pytest.raises(ValueError, match="COSPAR"):
+        evaluate(nav, ref, old, atx)
+    old[0]["frequencies"]["G01"]["up"] += 1
+    with pytest.raises(ValueError, match="time-dependent"):
+        evaluate(nav, ref, [*atx, *old], atx)
 
 
 def test_reference_flags_and_unhealthy_broadcasts(capsys):

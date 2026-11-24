@@ -505,6 +505,7 @@
 162. **Ignore apparent observations inside comments.** An epoch-like header comment could create an extra timestamp. An embedded end-of-header phrase could conceal a later change of tracking mode. The scanner now checks header labels and the file type, including in the default timestamp-only mode.
 163. **Prevent precise-orbit time wrap and lost nanoseconds.** A date in 2601 could silently become a date in 2016. Interpolation now validates calendar bounds and offsets before casting and uses local time differences for spans greater than 2⁵³ nanoseconds. This preserves the midpoint between samples two nanoseconds apart even 500 days after the first record.
 164. **Reject truncated GNSS navigation fields consistently.** The native bit kernel padded a short GPS message with zeros while Python raised an error. GPS CNAV and CNAV-2, Galileo, NavIC, GLONASS, SBAS and RTCM now share the checked reader. Wide fields use whole bytes. A synthetic SBAS MT25 decode fell from 22.4 to 4.2 µs with the extension and 17.8 to 4.0 µs without. Portable CNAV-2 subframe decoding fell from 38.3 to 7.9 µs. These are per-call medians from seven 1,000-call batches on one core.
+165. **Choose the right antenna after a GPS number is reassigned.** The orbit comparison uses the dated PRN in the current catalog, then matches the vehicle, COSPAR code and unique offset in the frozen reference model. This keeps the April G01 transition from mixing two spacecraft. Missing and ambiguous calibrations are rejected.
 
 ## Measurements and verification
 
