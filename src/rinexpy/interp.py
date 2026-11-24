@@ -8,6 +8,7 @@ import numpy as np
 import xarray as xr
 
 from . import _native
+from .gpstime import _datetime_ns
 
 
 def interpolate_sp3(
@@ -27,6 +28,8 @@ def interpolate_sp3(
         variable on ``(time, sv, ECEF)``.
     times:
         One instant or a vector of queries in the product's time system.
+        Explicit offsets normalize to UTC calendar readings without
+        applying leap seconds. Times must fit exactly in datetime64[ns].
     order:
         Lagrange polynomial order. A window of at most ``order + 1`` samples
         is centred on the first source epoch at or after each query.
@@ -52,7 +55,7 @@ def interpolate_sp3(
         For invalid dimensions, epochs, order or maximum gap.
     """
     source, position, span = _orbit_table(sp3, order, max_gap)
-    queries = np.asarray(times, dtype="datetime64[ns]")
+    queries = _datetime_ns(times, utc=True, allow_iso=True).view("datetime64[ns]")
     if queries.ndim > 1:
         raise ValueError("times must be a scalar or one-dimensional")
     scalar = queries.ndim == 0
@@ -81,8 +84,13 @@ def _orbit_table(
         raise ValueError("order must be a nonnegative integer")
     if max_gap is not None and (not np.isfinite(max_gap) or max_gap < 0):
         raise ValueError("max_gap must be finite and nonnegative")
-    source = sp3["time"].values.astype("datetime64[ns]", copy=False)
-    if not source.size or np.isnat(source).any() or (source[1:] <= source[:-1]).any():
+    source = _datetime_ns(sp3["time"].values, utc=True, allow_iso=True).view("datetime64[ns]")
+    if (
+        source.ndim != 1
+        or not source.size
+        or np.isnat(source).any()
+        or (source[1:] <= source[:-1]).any()
+    ):
         raise ValueError("SP3 epochs must be nonempty and strictly increasing")
     position = sp3["position"]
     if position.dims != ("time", "sv", "ECEF"):
@@ -106,38 +114,54 @@ def _interpolate_positions(
     # sum otherwise includes 0 * NaN and loses a perfectly valid coordinate.
     idx = np.searchsorted(source, queries)
     exact = (idx < source.size) & (source[idx.clip(max=source.size - 1)] == queries)
+    if exact.all():
+        return values[idx]
     pending = ~exact & ~np.isnat(queries)
     if not extrapolate:
         pending &= (queries >= source[0]) & (queries <= source[-1])
     if max_gap is not None:
         lo = (idx - span // 2).clip(0, source.size - span)
-        large_gap = np.diff(source) / np.timedelta64(1, "s") > max_gap
+        # Source is sorted, so unsigned differences cover even a span
+        # exceeding the signed timedelta64[ns] range.
+        large_gap = np.diff(source.view(np.uint64)).astype(float) / 1e9 > max_gap
         counts = np.r_[0, np.cumsum(large_gap)]
         pending &= counts[lo + span - 1] == counts[lo]
 
-    # Remove the large common offset *before* converting nanoseconds
-    # to double. At modern dates absolute ns lose ~8 bits in float64.
-    origin = source.view("i8")[0]
-    ticks = source.view("i8") - origin
-    if exact.all():
-        out = values[idx]
-    elif _native.have_interpolate_sp3() and pending.any() and values.shape[1]:
-        # Use the kernel's own output as the result. Set unused targets
-        # to an in-range epoch before calling it (including NaT queries).
-        target = np.where(pending, queries.view("i8"), origin) - origin
-        out = _native.interpolate_sp3_lagrange(
-            ticks, np.ascontiguousarray(values, dtype=np.float64), target, span
-        )
-        out[~(pending | exact)] = np.nan
-        out[exact] = values[idx[exact]]
-    else:
+    if not pending.any() or not values.shape[1]:
         out = np.full((queries.size, *values.shape[1:]), np.nan)
-        out[exact] = values[idx[exact]]
-        if pending.any() and values.shape[1]:
+    else:
+        ticks = source.view("i8")
+        origin = ticks[0]
+        # The original native kernel converts ticks to doubles before
+        # differencing. Use it only when all relative ticks are exact.
+        target = np.where(pending, queries.view("i8"), origin)
+        width = max(int(ticks[-1]), int(target.max())) - min(int(origin), int(target.min()))
+        if _native.have_interpolate_sp3() and width <= 2**53:
+            out = _native.interpolate_sp3_lagrange(
+                ticks - origin,
+                np.require(values, dtype=np.float64, requirements=("C", "A")),
+                target - origin,
+                span,
+            )
+            out[~(pending | exact)] = np.nan
+        else:
+            out = np.full((queries.size, *values.shape[1:]), np.nan)
             starts = (idx[pending] - span // 2).clip(0, source.size - span)
-            target = queries.view("i8")[pending] - origin
-            _interpolate_blocks(ticks, values, starts, target, span, out, np.flatnonzero(pending))
+            _interpolate_blocks(
+                ticks, values, starts, target[pending], span, out, np.flatnonzero(pending),
+                wide=width >= 2**63,
+            )
+    out[exact] = values[idx[exact]]
     return out
+
+
+def _wide_delta(left: np.ndarray, right: np.ndarray) -> np.ndarray:
+    """Signed nanoseconds across more than 292 years, without wraparound."""
+    return np.where(
+        left >= right,
+        (left - right).view(np.uint64).astype(float),
+        -(right - left).view(np.uint64).astype(float),
+    )
 
 
 def _interpolate_blocks(
@@ -148,6 +172,8 @@ def _interpolate_blocks(
     span: int,
     out: np.ndarray,
     rows: np.ndarray,
+    *,
+    wide: bool,
 ) -> None:
     """Vectorize over queries, bounding the gathered position array to ~4 MiB."""
     size = max(1, (4 * 1024**2) // (span * positions.shape[1] * 3 * 8))
@@ -160,8 +186,12 @@ def _interpolate_blocks(
         # At each step j, factor the entire column of the Lagrange
         # product for all basis functions and all queries at once.
         for j in range(span):
-            delta = nodes - nodes[:, j, None]
-            numerator = target[block] - nodes[:, j]
+            if wide:
+                delta = _wide_delta(nodes, nodes[:, j, None])
+                numerator = _wide_delta(target[block], nodes[:, j])
+            else:
+                delta = nodes - nodes[:, j, None]
+                numerator = target[block] - nodes[:, j]
             delta[:, j] = numerator  # diagonal factor equals one (no exact matches)
             weights *= numerator[:, None] / delta
         out[rows[block]] = np.einsum("ij,ijkl->ikl", weights, positions[indices])
