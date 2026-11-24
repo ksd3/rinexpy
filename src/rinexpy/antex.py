@@ -53,6 +53,10 @@ def load_antex(fn: FileLike, *, models: str | Iterable[str] | None = None) -> li
         ``frequencies``: a dict ``{freq_id: {north, east, up, noazi, pcv}}``
         where ``noazi`` is a 1-D ndarray of zenith-angle PCV values and
         ``pcv`` (when present) is a 2-D ``(azi, zen)`` ndarray.
+        For satellite calibrations, ``serial`` is the transmitted PRN or
+        slot identifier (e.g. G01). The optional ``svn`` (e.g. G063) and
+        ``cospar`` (e.g. 2011-036A) strings identify the spacecraft across
+        PRN changes. These keys are omitted when their fields are blank.
     """
     wanted = None
     if models is not None:
@@ -92,9 +96,16 @@ def load_antex(fn: FileLike, *, models: str | Iterable[str] | None = None) -> li
                 continue
             elif label == "TYPE / SERIAL NO":
                 cur["type"] = line[:20].strip()
-                cur["serial"] = line[20:40].strip()
+                cur["serial"] = serial = line[20:40].strip()
                 if wanted is not None and cur["type"] not in wanted:
                     cur = None
+                elif len(serial) == 3 and serial[0].isalpha() and serial[1:].isdigit():
+                    # ANTEX 1.4 satellite codes occupy the third and
+                    # fourth fixed-width fields. Either can be absent.
+                    if svn := line[40:50].strip():
+                        cur["svn"] = svn
+                    if cospar := line[50:60].strip():
+                        cur["cospar"] = cospar
             elif label == "VALID FROM":
                 cur["valid_from"] = _parse_atx_epoch(line)
             elif label == "VALID UNTIL":

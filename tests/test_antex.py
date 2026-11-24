@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from io import StringIO
+
 import pytest
 
 from rinexpy.antex import load_antex
@@ -38,7 +40,39 @@ def test_antex_one_antenna(sample_atx):
     assert len(entries) == 1
     e = entries[0]
     assert e["type"] == "TRM41249.00     NONE"
+    assert "svn" not in e and "cospar" not in e
     assert set(e["frequencies"]) == {"G01", "G02"}
+
+
+@pytest.mark.parametrize(
+    ("serial", "svn", "cospar"),
+    [
+        ("G01", "G063", "2011-036A"),
+        ("G01", "G049", "2009-014A"),
+        ("R03", "R744", ""),
+        ("C06", "", "2010-036A"),
+        ("E22", "", ""),
+    ],
+)
+def test_satellite_identifiers_are_independent_and_keep_leading_zeroes(serial, svn, cospar):
+    fields = f"{'SATELLITE':<20}{serial:<20}{svn:<10}{cospar:<10}"
+    text = _SAMPLE.replace(f"{'TRM41249.00     NONE':<60}", fields)
+    (entry,) = load_antex(StringIO(text), models="SATELLITE")
+    assert entry["serial"] == serial
+    assert entry.get("svn") == (svn or None)
+    assert entry.get("cospar") == (cospar or None)
+    assert ("svn" in entry) == bool(svn)
+    assert ("cospar" in entry) == bool(cospar)
+    assert not load_antex(StringIO(text), models="TRM41249.00     NONE")
+
+
+def test_receiver_serial_remains_a_single_field():
+    serial = "G01-ASSEMBLY-4"
+    fields = f"{'TRM41249.00     NONE':<20}{serial:<20}{'additional note':<20}"
+    text = _SAMPLE.replace(f"{'TRM41249.00     NONE':<60}", fields)
+    (entry,) = load_antex(StringIO(text))
+    assert entry["serial"] == serial
+    assert "svn" not in entry and "cospar" not in entry
 
 
 def test_antex_offsets(sample_atx):
