@@ -19,7 +19,7 @@ import xarray as xr
 from . import _jit, _native
 from ._common import check_ram, check_unique_times, determine_time_system
 from ._crinex_io import numeric_rows
-from ._io import opener
+from ._io import _index_stream, opener
 from ._obs import (
     ObservationRows,
     assemble_observations,
@@ -465,14 +465,17 @@ def obstime2(
     The default returns a NumPy ``datetime64[us]`` array. Set
     ``precise=True`` for an xarray ``datetime64[ns]`` DataArray retaining
     the seventh fractional digit and optional receiver offset and flag
-    coordinates.
+    coordinates. Compact RINEX scans check record boundaries and clock
+    differences and skip the observation values.
     """
     times: list[int] = []
     offsets: list[float | None] = []
     flags: list[int] = []
-    with opener(fn) as f:
+    with _index_stream(fn) as f:
         hdr = obsheader2(f)
         compact = numeric_rows(f, fn, (), False)
+        if compact is not None:
+            compact.index_only = True
         for t_ns, line, count in _epoch_headers(f, hdr["Nl_sv"], numeric=compact is not None):
             times.append(t_ns)
             if precise:

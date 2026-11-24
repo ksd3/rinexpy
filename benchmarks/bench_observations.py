@@ -11,6 +11,8 @@ only when using the same chunk size.
 For lazy loading, install the lazy extra or run with ``uv run --with
 'dask[array]'`` and add ``--lazy-index``. This times indexing and graph
 construction and fingerprints the coordinates and signal names only.
+Use ``--times`` for a precise epoch scan including clock coordinates.
+It accepts unfiltered cases or any OBS path via ``--input``.
 Use ``--input path.rnx.gz`` for another observation recording. Its
 decompression is timed. Add ``--indicators`` to include tracking flags.
 With ``--peak-rss``, run one case per process.
@@ -73,9 +75,15 @@ def benchmark(
     *,
     chunk_size: int | None = None,
     lazy_index: bool = False,
+    times: bool = False,
 ) -> None:
     # Inspect the warm-up outside the timed region, then release it.
-    if lazy_index:
+    if times:
+        axis = rp.gettime(path, precise=True)
+        dimensions = str(axis.size)
+        digest = fingerprint(axis.coords.to_dataset())
+        del axis
+    elif lazy_index:
         dataset = rp.load_lazy([path], strict=True, **kwargs)
         dimensions = f"{dataset.time.size} x {dataset.sv.size}"
         result = hashlib.sha256(fingerprint(dataset.coords.to_dataset()).encode("ascii"))
@@ -102,7 +110,9 @@ def benchmark(
     seconds = []
     for _ in range(repeat):
         start = perf_counter()
-        if lazy_index:
+        if times:
+            rp.gettime(path, precise=True)
+        elif lazy_index:
             rp.load_lazy([path], strict=True, **kwargs)
         elif chunk_size is None:
             rp.load(path, **kwargs)
@@ -122,11 +132,14 @@ def main() -> None:
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--chunk-size", type=int, help="stream blocks of this many epochs")
     modes.add_argument("--lazy-index", action="store_true", help="build a Dask index and graph")
+    modes.add_argument("--times", action="store_true", help="scan epoch timestamps and clocks")
     args = parser.parse_args()
     if args.repeat < 1:
         parser.error("--repeat must be positive")
     if args.chunk_size is not None and args.chunk_size < 1:
         parser.error("--chunk-size must be positive")
+    if args.times and (args.indicators or any(CASES[key][1] for key in args.case or ())):
+        parser.error("--times accepts unfiltered cases only")
     if args.peak_rss:
         try:
             import resource
@@ -147,10 +160,15 @@ def main() -> None:
             print(f"Streaming all observations in blocks of {args.chunk_size} epochs")
         elif args.lazy_index:
             print("Lazy indexing and graph creation only, digest of coordinates and signal names")
-        print("case                 epochs x SVs      median       SHA-256 prefix")
+        if args.times:
+            print("case                 epochs            median       SHA-256 prefix")
+        else:
+            print("case                 epochs x SVs      median       SHA-256 prefix")
         cases = []
         for name in args.case or (() if args.input else CASES):
             file, options = CASES[name]
+            if args.times and options:
+                continue
             if file in sources:
                 path = Path(tmp) / file
                 if not path.exists():
@@ -171,6 +189,7 @@ def main() -> None:
                 args.repeat,
                 chunk_size=args.chunk_size,
                 lazy_index=args.lazy_index,
+                times=args.times,
             )
         if args.peak_rss:
             peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss

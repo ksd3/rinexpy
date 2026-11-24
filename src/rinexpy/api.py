@@ -358,6 +358,12 @@ def gettime(fn: FileLike, *, precise: bool = False):
         By default, ``datetime64[ms]`` (NAV) or ``datetime64[us]`` (OBS, MET or clocks).
         SP3 retains nanoseconds. Navigation times are unique. Observation
         and SP3 epochs retain file order.
+
+    Notes
+    -----
+    For Compact RINEX inputs this checks epoch and clock differences
+    and observation record boundaries. It skips measurement differences.
+    Use :func:`load` to decode the observations themselves.
     """
     from .nav2 import navtime2
     from .nav3 import navtime3
@@ -365,7 +371,7 @@ def gettime(fn: FileLike, *, precise: bool = False):
     from .obs2 import obstime2
     from .obs3 import obstime3
 
-    with probe_source(fn) as fn:
+    with probe_source(fn, header=True) as fn:
         info = rinexinfo(fn)
         rinex_type = info["rinextype"]
         if rinex_type == "sp3":

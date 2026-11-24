@@ -20,7 +20,7 @@ import xarray as xr
 from . import _jit, _native
 from ._common import determine_time_system
 from ._crinex_io import numeric_rows
-from ._io import opener
+from ._io import _index_stream, opener
 from ._obs import (
     _APPLIED_FIELDS,
     ObservationRows,
@@ -567,17 +567,19 @@ def obstime3(
     Set ``precise=True`` for an xarray ``datetime64[ns]`` DataArray with
     optional receiver offset and flag coordinates. If
     RINEX 4.02 extra digits are present the ``time_residual_ps`` coordinate
-    gives the remaining 0 to 999 picoseconds for each epoch.
+    gives the remaining 0 to 999 picoseconds for each epoch. Compact
+    RINEX scans check record boundaries and clock differences and skip
+    the observation values.
     """
     times_ns: list[int] = []
     residuals: list[int | None] = []
     offsets: list[float | None] = []
     flags: list[int] = []
-    with opener(fn) as f:
+    with _index_stream(fn) as f:
         has_ps = precise and obsheader3(f)["version"] >= 4.02
-        # A compact stream can advance each observation's differential
-        # state without formatting or allocating any measurement rows.
-        numeric_rows(f, fn, (), False)
+        compact = numeric_rows(f, fn, (), False)
+        if compact is not None:
+            compact.index_only = True
         # Scanning for epoch markers works without any native extension.
         # Leave caller streams and compact differential state line-oriented.
         lines = (
