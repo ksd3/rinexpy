@@ -1,16 +1,18 @@
-"""Check GPS LNAV range errors against final SP3 orbits and clocks.
+"""Check GPS LNAV and CNAV range errors against final SP3 orbits and clocks.
 
-One day of Case B in Montenbruck and Steigenberger (2025), Table 2 and
+One day of Cases A to D in Montenbruck and Steigenberger (2025), Table 2 and
 Eqs. (1)-(4), GPS Solutions 29:33. Use BRD4 RINEX 4 records from both
 sides of midnight because file dates describe reference epochs and a
 message may first be transmitted on another day.
 
     uv run python benchmarks/check_gps_sisre.py \
         COD0MGXFIN_20241000000_01D_05M_ORB.SP3.gz \
-        igs20_2290.atx igs20_2303.atx BRD400DLR_S_2024*.rnx.gz
+        igs20_2290.atx igs20_2303.atx BRD400DLR_S_2024*.rnx.gz \
+        --case all --dcb CAS0OPSRAP_20241000000_01D_01D_DCB.BIA.gz
 
 Download the three adjacent days and two ANTEX models. Use either
 reference SP3 file. The publication used CODE MGEX final products.
+Omit --case and --dcb to check only Case B.
 
 https://igs.bkg.bund.de/root_ftp/IGS/BRDC/2024/099/BRD400DLR_S_20240990000_01D_MN.rnx.gz
 https://igs.bkg.bund.de/root_ftp/IGS/BRDC/2024/100/BRD400DLR_S_20241000000_01D_MN.rnx.gz
@@ -19,6 +21,7 @@ https://files.igs.org/pub/station/general/pcv_archive/igs20_2290.atx
 https://files.igs.org/pub/station/general/pcv_archive/igs20_2303.atx
 https://www.aiub.unibe.ch/download/CODE_MGEX/CODE/2024/COD0MGXFIN_20241000000_01D_05M_ORB.SP3.gz
 https://igs.bkg.bund.de/root_ftp/IGS/products/2309/IGS0OPSFIN_20241000000_01D_15M_ORB.SP3.gz
+https://igs.bkg.bund.de/root_ftp/IGS/products/2309/CAS0OPSRAP_20241000000_01D_01D_DCB.BIA.gz
 
 Conventions and limitations
 ---------------------------
@@ -36,7 +39,13 @@ reference change cancels in their difference. Use nominal yaw steering,
 ignoring yaw turns, eclipses, phase variations and polar motion. Verify
 the appropriate ANTEX files for other products or dates.
 
-The L1/L2 P(Y) clock combination needs no TGD adjustment in Case B.
+Use the L1/L2 P(Y) clock reference. Case B (LNAV) needs no TGD change.
+Case A uses L1 C/A with LNAV and only TGD. Case C uses CNAV L1 C/A
+with TGD and inter-signal correction. Case D combines CNAV L1 C/A
+and L2C (M+L). Compare against satellite DSBs from CAS, using C1C,
+C2X, C1W and C2W. No atmosphere or receiver terms enter these errors.
+Cases C and D cover only satellites transmitting eligible CNAV records.
+
 The periodic relativistic term is already included in broadcast_state.
 Add it to the precise clock, then remove the epoch mean clock difference.
 Use the paper's two-degree weights on all finite differences, including
@@ -50,6 +59,8 @@ https://doi.org/10.1007/s10291-024-01793-6
 https://earth-info.nga.mil/index.php?action=gnss&dir=gnss
 https://igs.org/wg/reference-frame/
 https://files.igs.org/pub/resource/pubs/GuidetoUsingIGSProducts.pdf#page=17
+https://www.gps.gov/sites/default/files/2025-07/IS-GPS-200N.pdf#page=194
+https://files.igs.org/pub/data/format/sinex_bias_100.pdf#page=16
 """
 
 from __future__ import annotations
@@ -63,12 +74,24 @@ import numpy as np
 import xarray as xr
 
 import rinexpy as rp
+from rinexpy.multifreq import F1, F2
 
 _C = 299_792_458.0
 _GPS = ("BLOCK IIA", "BLOCK IIF", "BLOCK IIIA", "BLOCK IIR-A", "BLOCK IIR-B", "BLOCK IIR-M")
 _Antennas = list[dict[str, Any]]
 _Selection = Literal["available", "nearest"]
 _DIMS = ("time", "sv")
+_Case = Literal["A", "B", "C", "D"]
+_SIGNALS: dict[_Case, str] = {
+    "A": "LNAV L1 C/A",
+    "B": "LNAV L1/L2 P(Y)",
+    "C": "CNAV L1 C/A",
+    "D": "CNAV L1 C/A + L2C",
+}
+
+
+def _message(case: _Case) -> Literal["LNAV", "CNAV"]:
+    return "CNAV" if case in ("C", "D") else "LNAV"
 
 
 def _relativity(times: np.ndarray, position_m: np.ndarray) -> np.ndarray:
@@ -143,6 +166,10 @@ def _reference(product: xr.Dataset) -> tuple[xr.Dataset, np.ndarray]:
 
 def _conflicts(nav: xr.Dataset) -> list[str]:
     """Report contradictory LNAV uploads at one epoch and issue of data."""
+    if "message_type" in nav:
+        nav = nav.isel(record=nav.message_type.values == "LNAV")
+    if not nav.sizes.get("record"):
+        return []
     groups: dict[tuple[Any, ...], list[int]] = defaultdict(list)
     columns = [nav[name].values for name in ("sv", "time", "GPSWeek", "Toe", "IODE", "IODC")]
     for row, key in enumerate(zip(*columns, strict=True)):
@@ -164,6 +191,53 @@ def _conflicts(nav: xr.Dataset) -> list[str]:
     return found
 
 
+def _delays(
+    case: _Case,
+    state: dict[str, np.ndarray],
+    ref: xr.Dataset,
+    dcb: rp.BiasIndex | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Broadcast and precise signal delays in seconds relative to L1/L2 P(Y).
+
+    IS-GPS-200N §§20.3.3.3.3.2 and 30.3.3.3.1.1.1-2 give the broadcast
+    clock corrections. Bias-SINEX 1.00 Eqs. (7), (11) and (13) relate
+    signed differential delays to ionosphere-free reference clocks.
+    """
+    if case == "B":
+        zeros = np.zeros_like(state["clock_bias_s"])
+        return zeros, zeros
+    if dcb is None or dcb.time_system not in ("G", "GPS", "GPST"):
+        raise ValueError("cases A, C and D need satellite DSBs in GPS time")
+
+    def difference(first: str, second: str) -> np.ndarray:
+        # Missing Bias-SINEX epochs and signals must stay NaN. A measured
+        # zero is a valid correction. Receiver biases do not enter SISRE.
+        return (
+            np.column_stack(
+                [
+                    dcb.values(ref.time.values, prn=sv, obs1=first, obs2=second)
+                    for sv in ref.sv.values
+                ]
+            )
+            / _C
+        )
+
+    k1 = F1**2 / (F1**2 - F2**2)
+    k2 = 1 - k1
+    bce = state["tgd_s"]
+    l1 = difference("C1C", "C1W")
+    if case == "D":
+        # Change both components of the dual-frequency clock datum.
+        # The published L2 differential is in the opposite order.
+        bce = bce - k1 * state["isc_l1ca_s"] - k2 * state["isc_l2c_s"]
+        precise = k1 * l1 - k2 * difference("C2W", "C2X")
+    else:
+        if case == "C":
+            bce = bce - state["isc_l1ca_s"]
+        precise = l1 + k2 * difference("C1W", "C2W")
+    return bce, precise
+
+
 def evaluate(
     nav: xr.Dataset,
     product: xr.Dataset,
@@ -171,11 +245,19 @@ def evaluate(
     precise_antex: _Antennas,
     *,
     selection: _Selection = "available",
+    case: _Case = "B",
+    dcb: rp.BiasIndex | None = None,
 ) -> xr.Dataset:
-    """Return Case B errors on the supplied daily GPS SP3 grid in metres."""
+    """Return the requested case on the supplied daily GPS SP3 grid in metres."""
+    if case not in _SIGNALS:
+        raise ValueError("expected case A, B, C or D")
     ref, rel = _reference(product)
     offset = _antenna_offset(ref, broadcast_antex, precise_antex)
-    eph = rp.BroadcastEphemeris(nav)
+    eph = rp.BroadcastEphemeris(
+        nav,
+        message_type=_message(case),
+        cnav_health_bands=("L1", "L2") if case == "D" else None,
+    )
     state = eph.state(
         ref.sv.values,
         ref.time.values[:, None],
@@ -187,7 +269,10 @@ def evaluate(
     valid = state["valid"]
     calibrated = np.isfinite(offset).all(axis=-1)
     positions = state["position_m"] - offset
-    clock = np.where(calibrated, state["clock_bias_s"], np.nan)
+    broadcast_delay, precise_delay = _delays(case, state, ref, dcb)
+    precise_clock = ref.clock.values
+    ref["clock"] = _DIMS, precise_clock - precise_delay, {"units": "s"}
+    clock = np.where(calibrated, state["clock_bias_s"] - broadcast_delay, np.nan)
     candidate = xr.Dataset(
         {
             "position": ((*_DIMS, "ECEF"), positions, {"units": "m"}),
@@ -195,12 +280,14 @@ def evaluate(
         },
         coords={"time": ref.time, "sv": ref.sv, "ECEF": ["x", "y", "z"]},
         # WGS84(G2296) is assumed aligned to IGS20 in this date interval.
-        attrs={"coord_sys": "IGS20", "time_system": "GPS", "agency": "GPS LNAV"},
+        attrs={"coord_sys": "IGS20", "time_system": "GPS", "agency": _SIGNALS[case]},
     )
     diff = rp.compare_orbits(ref, candidate, align_clock="constellation")
     errors = rp.sisre(diff, weights="gps_2deg")
     result = xr.merge([diff, errors])
-    result.attrs.update(selection=selection, frame_assumption="WGS84(G2296) aligned with IGS20")
+    result.attrs.update(
+        case=case, selection=selection, frame_assumption="WGS84(G2296) aligned with IGS20"
+    )
     # Compare the precise finite difference with the independent analytic
     # broadcast velocity. Agreement depends on orbit quality.
     dot = np.sum(state["position_m"] * state["velocity_m_per_s"], axis=-1)
@@ -210,12 +297,16 @@ def evaluate(
     result["broadcast_available"] = _DIMS, valid
     result["reference_available"] = _DIMS, np.isfinite(ref.position.values).all(axis=-1)
     result["calibrated"] = _DIMS, calibrated
-    result["clock_available"] = _DIMS, np.isfinite(ref.clock.values)
+    result["clock_available"] = _DIMS, np.isfinite(precise_clock)
+    result["broadcast_delay"] = _DIMS, broadcast_delay, {"units": "s"}
+    result["precise_delay"] = _DIMS, precise_delay, {"units": "s"}
     return result
 
 
 def _report(result: xr.Dataset) -> None:
     n = result.sisre.size
+    case = result.attrs["case"]
+    print(f"Case {case}  {_SIGNALS[case]}")
     print(
         f"{n:,} samples, {result.attrs['frame_assumption']}, selection={result.attrs['selection']}"
     )
@@ -223,13 +314,14 @@ def _report(result: xr.Dataset) -> None:
     if missing.size:
         print("No eligible broadcasts for", " ".join(missing))
     remaining = np.ones(result.sisre.shape, bool)
-    for field, reason in (
-        ("broadcast_available", "no eligible healthy broadcast within two hours"),
-        ("reference_available", "missing or flagged SP3 orbit"),
-        ("calibrated", "missing antenna calibration or attitude"),
-        ("clock_available", "missing SP3 clock, clock flag or relativity stencil"),
+    for good, reason in (
+        (result.broadcast_available.values, "no eligible healthy broadcast within two hours"),
+        (result.reference_available.values, "missing or flagged SP3 orbit"),
+        (result.calibrated.values, "missing antenna calibration or attitude"),
+        (result.clock_available.values, "missing SP3 clock, clock flag or relativity stencil"),
+        (np.isfinite(result.broadcast_delay.values), "missing broadcast TGD or ISC"),
+        (np.isfinite(result.precise_delay.values), "missing precise signal bias"),
     ):
-        good = result[field].values
         print(f"  {np.sum(remaining & ~good):6,} skipped for {reason}")
         remaining &= good
     used = np.isfinite(result.sisre.values)
@@ -265,6 +357,8 @@ def main() -> None:
     parser.add_argument("broadcast_antex", type=Path)
     parser.add_argument("precise_antex", type=Path)
     parser.add_argument("navigation", type=Path, nargs="+")
+    parser.add_argument("--case", choices=[*_SIGNALS, "all"], default="B")
+    parser.add_argument("--dcb", type=Path, help="CAS differential biases for cases A, C and D")
     parser.add_argument(
         "--selection",
         choices=("available", "nearest"),
@@ -272,24 +366,28 @@ def main() -> None:
         help="nearest is an offline diagnostic and can use future messages",
     )
     args = parser.parse_args()
+    if args.case != "B" and args.dcb is None:
+        parser.error("provide --dcb for cases A, C and D")
+    dcb = rp.BiasIndex(rp.read_bsx(args.dcb)) if args.dcb else None
+    cases: list[_Case] = list(_SIGNALS) if args.case == "all" else [args.case]
+    messages = {_message(case) for case in cases}
     product = rp.load_sp3(args.reference, use="G", mask_missing=True, include_flags=True)
     inputs = [
-        rp.rinexnav(path, use="G", records=True, message_types=["LNAV"]) for path in args.navigation
+        rp.rinexnav(path, use="G", records=True, message_types=messages) for path in args.navigation
     ]
     nav = xr.concat(inputs, dim="record", data_vars="minimal", coords="minimal", compat="override")
-    print(f"{args.reference.name} with {nav.sizes['record']:,} LNAV records")
+    print(f"{args.reference.name} with {nav.sizes['record']:,} GPS records")
     for conflict in _conflicts(nav):
         print(f"Conflicting records retained for {conflict}")
-    result = evaluate(
-        nav,
-        product,
-        rp.load_antex(args.broadcast_antex, models=_GPS),
-        rp.load_antex(args.precise_antex, models=_GPS),
-        selection=args.selection,
-    )
-    if product.sizes["time"] > result.sizes["time"]:
-        print("Omitted next midnight boundary epoch")
-    _report(result)
+    broadcast = rp.load_antex(args.broadcast_antex, models=_GPS)
+    precise = rp.load_antex(args.precise_antex, models=_GPS)
+    for case in cases:
+        result = evaluate(
+            nav, product, broadcast, precise, selection=args.selection, case=case, dcb=dcb
+        )
+        if case == cases[0] and product.sizes["time"] > result.sizes["time"]:
+            print("Omitted next midnight boundary epoch")
+        _report(result)
 
 
 if __name__ == "__main__":

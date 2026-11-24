@@ -161,3 +161,85 @@ def test_repeat_transmission_with_same_issue_identifies_changed_fields():
     result = _conflicts(nav)
     assert len(result) == 1 and "G06" in result[0] and "differing IDOT" in result[0]
     xr.testing.assert_identical(nav, saved)
+
+
+def _civil_products():
+    nav, ref, atx = _products()
+    lnav = nav.assign_coords(message_type=("record", ["LNAV", "LNAV"]))
+    cnav = nav.assign_coords(message_type=("record", ["CNAV", "CNAV"]))
+    cnav["ADot"] = "record", [0.0, 0.0]
+    cnav["DeltaNDot"] = "record", [0.0, 0.0]
+    cnav["ISC_L1CA"] = "record", [0.25e-9, -0.75e-9]
+    cnav["ISC_L2C"] = "record", [1.25e-9, -1.75e-9]
+    both = xr.concat([lnav, cnav], dim="record")
+    records = []
+    for first, second, values in (
+        ("C1C", "C1W", [1.0, -2.0]),
+        ("C1W", "C2W", [-8.0, 5.0]),
+        ("C2W", "C2X", [-0.3, 2.5]),
+    ):
+        for prn, value in zip(nav.sv.values, values, strict=True):
+            records.append(
+                {
+                    "prn": prn,
+                    "obs1": first,
+                    "obs2": second,
+                    "unit": "ns",
+                    "value": value,
+                    "time_system": "G",
+                }
+            )
+    return both, ref, atx, records
+
+
+@pytest.mark.parametrize("case", ["A", "C", "D"])
+def test_signal_delays_against_bias_sinex_and_is_gps_200(case):
+    nav, ref, atx, records = _civil_products()
+    result = evaluate(nav, ref, atx, atx, case=case, dcb=rp.BiasIndex(records))
+    # In ns, assign C1W=0, C2W=[8,-5], C1C=[1,-2], C2X=[8.3,-7.5].
+    # Compute each effective code delay directly relative to IF(P1,P2).
+    gamma = (77 / 60) ** 2
+    tgd = np.array([15, -5])
+    c1 = np.array([1, -2])
+    c2 = np.array([8.3, -7.5])
+    pp = -np.array([8, -5]) / (gamma - 1)
+    l1 = tgd - np.array([0.25, -0.75])
+    l2 = tgd - np.array([1.25, -1.75])
+    reference = (gamma * c1 - c2) / (gamma - 1) - pp if case == "D" else c1 - pp
+    broadcast = {"A": tgd, "C": l1, "D": (gamma * l1 - l2) / (gamma - 1)}[case]
+    np.testing.assert_allclose(result.precise_delay.values[0] * 1e9, reference, atol=1e-10)
+    np.testing.assert_allclose(result.broadcast_delay.values[0] * 1e9, broadcast, atol=1e-10)
+    raw = (reference - broadcast) * _C * 1e-9
+    aligned = np.broadcast_to(raw - raw.mean(), result.sisre.shape)
+    np.testing.assert_allclose(result.clock_difference, aligned, atol=1e-6)
+    np.testing.assert_allclose(result.sisre, np.abs(aligned) * 0.98, atol=1e-6)
+
+
+def test_missing_l2c_signal_or_bias_cannot_be_counted_as_zero(capsys):
+    nav, ref, atx, records = _civil_products()
+    nav.health.values[-2] = 2
+    dcb = rp.BiasIndex(records)
+    assert evaluate(nav, ref, atx, atx, case="C", dcb=dcb).sisre.notnull().all()
+    assert evaluate(nav, ref, atx, atx, case="D", dcb=dcb).sisre.isnull().all()
+    nav.health.values[-2] = 0
+    nav.ISC_L2C.values[-2] = np.nan
+    records.pop()
+    result = evaluate(nav, ref, atx, atx, case="D", dcb=rp.BiasIndex(records))
+    assert result.orbit_only.notnull().all()
+    assert result.clock_count.max().item() == 0
+    with pytest.raises(ValueError, match="no usable"):
+        _report(result)
+    out = capsys.readouterr().out
+    assert "16 skipped for missing broadcast TGD or ISC" in out
+    assert "16 skipped for missing precise signal bias" in out
+
+
+def test_missing_bias_product_and_different_time_system():
+    nav, ref, atx, records = _civil_products()
+    with pytest.raises(ValueError, match="GPS time"):
+        evaluate(nav, ref, atx, atx, case="A")
+    other = rp.BiasIndex([{**row, "time_system": "UTC"} for row in records])
+    with pytest.raises(ValueError, match="GPS time"):
+        evaluate(nav, ref, atx, atx, case="C", dcb=other)
+    with pytest.raises(ValueError, match="case"):
+        evaluate(nav, ref, atx, atx, case="X")
