@@ -88,9 +88,7 @@ class TightINS16:
 
         self.position = self.position + self.velocity * dt + 0.5 * a_nav * dt * dt
         self.velocity = self.velocity + a_nav * dt
-        self.quaternion = quat_normalize(
-            quat_mul(self.quaternion, quat_from_axis_angle(w * dt))
-        )
+        self.quaternion = quat_normalize(quat_mul(self.quaternion, quat_from_axis_angle(w * dt)))
         # clock_bias_m: random walk (constant drift), no deterministic update.
 
         F = np.zeros((16, 16))
@@ -103,11 +101,11 @@ class TightINS16:
         Phi = np.eye(16) + F * dt + 0.5 * F @ F * dt * dt
 
         Q = np.zeros((16, 16))
-        Q[3:6, 3:6] = (self.sigma_accel ** 2) * dt * np.eye(3)
-        Q[6:9, 6:9] = (self.sigma_gyro ** 2) * dt * np.eye(3)
-        Q[9:12, 9:12] = (self.sigma_accel_bias_rw ** 2) * dt * np.eye(3)
-        Q[12:15, 12:15] = (self.sigma_gyro_bias_rw ** 2) * dt * np.eye(3)
-        Q[15, 15] = (self.sigma_clock_drift_m_per_s ** 2) * dt
+        Q[3:6, 3:6] = (self.sigma_accel**2) * dt * np.eye(3)
+        Q[6:9, 6:9] = (self.sigma_gyro**2) * dt * np.eye(3)
+        Q[9:12, 9:12] = (self.sigma_accel_bias_rw**2) * dt * np.eye(3)
+        Q[12:15, 12:15] = (self.sigma_gyro_bias_rw**2) * dt * np.eye(3)
+        Q[15, 15] = (self.sigma_clock_drift_m_per_s**2) * dt
 
         self.P = Phi @ self.P @ Phi.T + Q
 
@@ -198,31 +196,48 @@ class TightINS16:
         rho = np.linalg.norm(diff, axis=1)
         if not np.all(rho > 0):
             raise ValueError("a satellite must have a positive range from the receiver")
-        u = diff / rho[:, None]   # unit line-of-sight
+        u = diff / rho[:, None]  # unit line-of-sight
         predicted = rho + self.clock_bias_m
         residuals = pr - predicted
 
-        H = np.zeros((n, 16))
-        H[:, 0:3] = -u
-        H[:, 15] = 1.0
+        # Only position and clock enter the measurement. For a large
+        # batch, whiten and rotate [H_active | residual] together. Rows
+        # after the first four then contain only state-independent noise,
+        # even when the satellite geometry is rank deficient.
+        if n >= 32:
+            augmented = np.empty((n, 5))
+            augmented[:, :3] = -u
+            augmented[:, 3] = 1.0
+            augmented[:, 4] = residuals
+            augmented /= sigma[:, None] if sigma.ndim else sigma
+            upper = np.linalg.qr(augmented, mode="r")
+            H = np.zeros((4, 16))
+            H[:, :3] = upper[:4, :3]
+            H[:, 15] = upper[:4, 3]
+            innovation = upper[:4, 4]
+            variance = 1.0
+        else:
+            H = np.zeros((n, 16))
+            H[:, :3] = -u
+            H[:, 15] = 1.0
+            innovation = residuals
+            variance = sigma * sigma
 
-        R = np.diag(sigma ** 2) if sigma.ndim else float(sigma) ** 2 * np.eye(n)
-
-        S = H @ self.P @ H.T + R
-        K = self.P @ H.T @ np.linalg.inv(S)
-        dx = K @ residuals
+        cross = self.P @ H.T
+        S = H @ cross
+        S.flat[:: S.shape[0] + 1] += variance
+        K = np.linalg.solve(S.T, cross.T).T
+        dx = K @ innovation
 
         self.position += dx[0:3]
         self.velocity += dx[3:6]
-        self.quaternion = quat_normalize(
-            quat_mul(self.quaternion, quat_from_axis_angle(dx[6:9]))
-        )
+        self.quaternion = quat_normalize(quat_mul(self.quaternion, quat_from_axis_angle(dx[6:9])))
         self.accel_bias += dx[9:12]
         self.gyro_bias += dx[12:15]
         self.clock_bias_m += float(dx[15])
 
         IKH = np.eye(16) - K @ H
-        self.P = IKH @ self.P @ IKH.T + K @ R @ K.T
+        self.P = IKH @ self.P @ IKH.T + (K * variance) @ K.T
         if report is not None:
             report[valid] = residuals
             return {"residuals": report, "n_obs": n}

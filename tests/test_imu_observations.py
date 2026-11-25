@@ -51,3 +51,41 @@ def test_scalar_array_sigma_works_after_filtering():
     pr[1:] = np.nan
     out = TightINS16().update_pseudoranges(sv, pr, np.array(1.0), skip_missing=True)
     assert out["n_obs"] == 1 and out["residuals"][0] == 0
+
+
+@pytest.mark.parametrize("count", [1, 12, 31, 32, 67, 128])
+@pytest.mark.parametrize("repeated", [False, True])
+def test_orthogonal_reduction_matches_full_joseph_update(count, repeated):
+    # A correlated prior exercises all state blocks even though only
+    # position and clock columns enter the pseudorange model directly.
+    rng = np.random.default_rng(6256)
+    initial = rng.normal(size=(16, 16))
+    cov = initial @ initial.T * 0.03
+    pos = np.array([-2306128.0, -3607977.0, 4706349.0])
+    ins = TightINS16(position=pos.copy(), clock_bias_m=2.5, P=cov.copy())
+    sv = rng.normal(size=(count, 3))
+    sv *= 26e6 / np.linalg.norm(sv, axis=1)[:, None]
+    if repeated:
+        sv[:] = sv[0]
+    distance = np.linalg.norm(sv - pos, axis=1)
+    obs = distance + rng.normal(2.5, 1.0, count)
+    noise = 1.25 if repeated else np.linspace(0.4, 3.0, count)
+    design = np.zeros((count, 16))
+    design[:, :3] = (pos - sv) / distance[:, None]
+    design[:, -1] = 1
+    variance = np.eye(count) * noise**2
+    cross = cov @ design.T
+    gain = np.linalg.solve(design @ cross + variance, cross.T).T
+    residual = obs - (distance + 2.5)
+    correction = gain @ residual
+    projection = np.eye(16) - gain @ design
+    reference = projection @ cov @ projection.T + gain @ variance @ gain.T
+    result = ins.update_pseudoranges(sv, obs, noise)
+    np.testing.assert_array_equal(result["residuals"], residual)
+    np.testing.assert_allclose(ins.P, reference, rtol=1e-12, atol=1e-13)
+    np.testing.assert_allclose(ins.position, pos + correction[:3], rtol=0, atol=1e-9)
+    np.testing.assert_allclose(ins.velocity, correction[3:6], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(ins.accel_bias, correction[9:12], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(ins.gyro_bias, correction[12:15], rtol=0, atol=1e-12)
+    assert ins.clock_bias_m == pytest.approx(2.5 + correction[-1], abs=1e-12)
+    assert np.linalg.eigvalsh(ins.P)[0] >= -1e-14
