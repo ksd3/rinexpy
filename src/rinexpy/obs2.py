@@ -94,8 +94,9 @@ def rinexobs2(
     Raises
     ------
     ValueError
-        If a satellite list is malformed or if a special event redefines
-        the observation columns or GLONASS frequency table mid-file.
+        If a satellite list is malformed, an observation block ends
+        before all its rows arrive, or a special event redefines the
+        observation columns or GLONASS frequency table mid-file.
     """
     (observations,) = _iter_obs2_chunks(
         fn,
@@ -153,12 +154,10 @@ def _iter_obs2_chunks(
         indices = hdr["fields_ind"]
         leading = int(indices[0]) // 5 if fields else 0
         stop = int(indices[-1]) // 5 + 1 if fields else 0
-        trailing = nl_sv - stop
         needed = stop - leading
         native = _native.is_enabled()
         jit = not native and _jit.is_enabled()
         compact = numeric_rows(f, fn, systems, bool(indicators)) if not jit else None
-        readline = f.readline
         epochs = (
             _epoch_headers(f, nl_sv, tlim, spacing, numeric=compact is not None)
             if fields
@@ -192,28 +191,27 @@ def _iter_obs2_chunks(
                         group.append(epoch, sv, row)
                     continue
                 svs = _read_sv_list(f, line, count)
-                for sv in svs:
+                records = _observation_records(f, count * nl_sv)
+                for i, sv in enumerate(svs):
                     if sv[0] not in systems:
-                        for _ in range(nl_sv):
-                            readline()
                         continue
-                    if leading:
-                        for _ in range(leading):
-                            readline()
+                    start = i * nl_sv + leading
                     # Pad each record separately. Using readline(80) would
                     # leave the newline or trailing spaces for the next SV.
                     if needed == 1:
-                        raw = readline()
+                        raw = records[start]
                     elif needed == 2:
-                        raw = readline()[:80].ljust(80) + readline()
+                        raw = records[start][:80].ljust(80) + records[start + 1]
                     elif needed == 3:
-                        raw = readline()[:80].ljust(80) + readline()[:80].ljust(80) + readline()
+                        raw = (
+                            records[start][:80].ljust(80)
+                            + records[start + 1][:80].ljust(80)
+                            + records[start + 2]
+                        )
                     else:
-                        raw = "".join(readline()[:80].ljust(80) for _ in range(needed))
+                        raw = "".join(row[:80].ljust(80) for row in records[start : start + needed])
                     group.append(epoch, sv, raw)
-                    if trailing:
-                        for _ in range(trailing):
-                            readline()
+                del records
 
             if not times and chunk_size is not None:
                 return
@@ -385,6 +383,8 @@ def _read_sv_list(f: IO[str], line: str, count: int) -> list[str]:
     for start in range(0, count, 12):
         if start:
             line = f.readline()
+            if not line or line[:32].strip():
+                raise ValueError("truncated OBS2 satellite list")
         for i in range(32, 32 + 3 * min(count - start, 12), 3):
             label = line[i : i + 3]
             number = label[1:].strip()
@@ -397,11 +397,39 @@ def _read_sv_list(f: IO[str], line: str, count: int) -> list[str]:
     return svs
 
 
+def _observation_records(f: IO[str], count: int) -> list[str]:
+    """Require a complete OBS2 epoch before associating values with SVs.
+
+    Unlike modern observations these rows carry no satellite ID. One
+    missing row can shift every subsequent measurement to a different
+    satellite or signal and cause the next epoch to vanish.
+    """
+    records = list(islice(f, count))
+    if len(records) != count:
+        raise ValueError(f"truncated OBS2 block, expected {count} rows and found {len(records)}")
+    for row in records:
+        # A non-empty second F14.3 has a decimal point in column 27.
+        # In an epoch that column is blank and column 29 holds a flag.
+        if (
+            len(row) >= 32
+            and row[26] == " "
+            and row[28] != " "
+            and row[27] == " "
+            and row[28] in "0123456"
+            and row[29:32].strip().isdigit()
+            and (
+                (row[18] == "." and row[3] == row[6] == row[9] == " ")
+                or (row[28] in "2345" and not row[:26].strip())
+            )
+        ):
+            raise ValueError(f"truncated OBS2 block before epoch {row[:32]!r}")
+    return records
+
+
 def _skip_block(f: IO[str], count: int, nl_sv: int) -> None:
     """Skip satellite-list continuations, then satellite observations."""
     extra = (count - 1) // 12 if count else 0
-    for _ in range(extra + count * nl_sv):
-        f.readline()
+    _observation_records(f, extra + count * nl_sv)
 
 
 def _epoch_headers(

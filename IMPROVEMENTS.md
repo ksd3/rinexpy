@@ -512,6 +512,7 @@
 167. **Give missing epochs a concrete time unit.** Signal-flight interpolation now marks underflow as a missing nanosecond timestamp. This avoids a NumPy 2.5 deprecation during every flight calculation. Time fixtures use explicit units and a navigation assertion uses the supported xarray conversion. With deprecations treated as errors the affected group passed 237 tests on each of NumPy 1.26 and 2.5, plus seven optional skips per run.
 168. **Distinguish a missing GPS issue number from a real zero.** RINEX 3 and 4 GPS LNAV now retain blank or malformed IODE and IODC as NaN and preserve a reported zero. A NAV3 rewrite keeps this distinction. Treating both as zero could join different satellite updates under one issue.
 169. **Use the shared UTC constant for station corrections.** Geodesy now uses the Python 3.11 UTC alias consistently, with unused imports removed. This keeps the time-dependent corrections clear during review and resolves the outstanding static checks in that module.
+170. **Stop a short RINEX 2 block from moving values to another satellite.** The measurements have no satellite label on each row. If one is missing, the next epoch could be consumed as a measurement and other rows silently reassigned. The reader rejects these ambiguous records even when the selection would skip them, while allowing valid blanks and a final complete line without a newline.
 
 ## Measurements and verification
 
