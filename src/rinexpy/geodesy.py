@@ -804,7 +804,7 @@ def niell_mapping(
     step = _NIELL_STEPS[lower]
     phase = (doy - 28) / 365.25 * math.tau
     season = math.cos(phase) * (-1 if lat_deg < 0 else 1)
-    # Apply the seasonal amplitudes in columns 3–5 only to the dry part.
+    # Apply the seasonal amplitudes in columns 3 to 5 only to the dry part.
     dry = (
         row[0] + weight * step[0] - season * (row[3] + weight * step[3]),
         row[1] + weight * step[1] - season * (row[4] + weight * step[4]),
@@ -1075,12 +1075,13 @@ def enu_to_ecef(
 
 def _julian_date_utc(epoch) -> float:
     """Julian date (UTC) for a datetime / numpy.datetime64 / aware datetime."""
-    from datetime import datetime, timezone
+    from datetime import UTC
+
     if isinstance(epoch, np.datetime64):
         epoch = epoch.astype("datetime64[us]").tolist()
     if epoch.tzinfo is None:
-        epoch = epoch.replace(tzinfo=timezone.utc)
-    epoch = epoch.astimezone(timezone.utc)
+        epoch = epoch.replace(tzinfo=UTC)
+    epoch = epoch.astimezone(UTC)
     y = epoch.year
     m = epoch.month
     d = (
