@@ -280,6 +280,10 @@ _NULLABLE = frozenset(
 def _nullable_fields(system: str) -> frozenset[str]:
     if system == "R":
         return frozenset(_system_fields("R", 3.05))
+    if system == "G":
+        # GPS LNAV issue numbers can legitimately be zero. Missing
+        # fields must not identify an upload as issue zero.
+        return _NULLABLE | {"IODE", "IODC"}
     return _NULLABLE
 
 

@@ -469,3 +469,20 @@ def test_nav_group_delay_blanks_are_distinct_from_transmitted_zero(
             assert np.isnan(ds.DataSrc.item())
     zero = rp.load(_nav_text(source(0, 0), version=version), records=records)
     assert all(zero[field].item() == 0 for field in fields)
+
+
+@pytest.mark.parametrize("version", [3.05, 4.02])
+@pytest.mark.parametrize("records", [False, True])
+def test_gps_issue_numbers_preserve_missing_and_zero(version, records, tmp_path):
+    from rinexpy.nav_writer import write_nav3
+
+    def row(number):
+        block = _orbit("G08", [number, 2, 3, 4], *([[1, 2, 3, 4]] * 4), [2, 0, 0, number], [40])
+        return f"> EPH G08 LNAV\n{block}" if version >= 4 else block
+
+    source = row(None), row(0), row(12.5).replace(" 1.250000000000E+01", "?" * 19)
+    nav = rp.rinexnav(_nav_text(*source, version=version), records=records)
+    saved = rp.rinexnav(write_nav3(nav, tmp_path / "issues.rnx"), records=True)
+    for field in ("IODE", "IODC"):
+        np.testing.assert_array_equal(nav[field].values.ravel(), [np.nan, 0.0, np.nan])
+        np.testing.assert_array_equal(saved[field].values, [np.nan, 0.0, np.nan])

@@ -509,6 +509,7 @@
 165. **Choose the right antenna after a GPS number is reassigned.** The orbit comparison uses the dated PRN in the current catalog, then matches the vehicle, COSPAR code and unique offset in the frozen reference model. This keeps the April G01 transition from mixing two spacecraft. Missing and ambiguous calibrations are rejected.
 166. **Respect the requested sampling interval down to the file precision.** OBS, streaming, lazy, weather and NetCDF filters compare integer ticks, so 0.1000001 s and two-picosecond intervals keep the intended observations. The minimum interval rounds up to a representable tick. Negative and nonfinite intervals raise. RINEX 4 cadence includes sub-nanosecond fields. The NetCDF path also names its two supported engines explicitly for type checking.
 167. **Give missing epochs a concrete time unit.** Signal-flight interpolation now marks underflow as a missing nanosecond timestamp. This avoids a NumPy 2.5 deprecation during every flight calculation. Time fixtures use explicit units and a navigation assertion uses the supported xarray conversion. With deprecations treated as errors the affected group passed 237 tests on each of NumPy 1.26 and 2.5, plus seven optional skips per run.
+168. **Distinguish a missing GPS issue number from a real zero.** RINEX 3 and 4 GPS LNAV now retain blank or malformed IODE and IODC as NaN and preserve a reported zero. A NAV3 rewrite keeps this distinction. Treating both as zero could join different satellite updates under one issue.
 
 ## Measurements and verification
 
