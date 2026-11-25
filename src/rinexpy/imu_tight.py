@@ -1,13 +1,10 @@
 """Tightly-coupled GNSS / inertial navigation EKF.
 
-Whereas :class:`rinexpy.imu.LooseINS15` consumes a pre-computed GNSS
-position fix as its measurement, the tightly-coupled filter accepts
-raw pseudoranges directly. This is operationally more robust: a single
-visible satellite still contributes information, the integer-ambiguity
-candidate space stays consistent across outages, and the EKF's own
-sigma estimate weights every observation.
+The tightly-coupled filter accepts corrected GNSS pseudoranges.
+Even a single visible satellite contributes information to the prior.
+Per-satellite uncertainties let callers weight the measurements.
 
-State vector (16 nominal scalars, 16 error-state dimensions):
+State vector (17 nominal scalars, 16 error-state dimensions):
 
     [ position_ecef (3)
       velocity_ecef (3)
@@ -119,6 +116,8 @@ class TightINS16:
         sv_ecef: np.ndarray,
         pseudoranges: np.ndarray,
         sigma_pr: float | np.ndarray = 5.0,
+        *,
+        skip_missing: bool = False,
     ) -> dict:
         """Apply a batch of pseudorange measurements at one epoch.
 
@@ -143,16 +142,24 @@ class TightINS16:
             time (caller is expected to have already applied the standard
             light-time / Earth-rotation correction).
         pseudoranges:
-            ``(n_sv,)`` observed pseudoranges in meters.
+            ``(n_sv,)`` pseudoranges in metres corrected for satellite
+            clocks, atmospheric delays and signal biases. All satellites
+            must share the same receiver clock model.
         sigma_pr:
             Pseudorange 1-sigma noise (m). Scalar for an isotropic
             ``sigma^2 * I_n`` model, or a length-``n_sv`` array for
-            elevation-weighted noise.
+            elevation-weighted noise. Standard deviations must be positive.
+        skip_missing:
+            Omit rows with nonfinite coordinates, ranges or uncertainties.
+            Useful with a fixed RINEX satellite axis. An entirely missing
+            epoch leaves the filter unchanged. By default a missing input
+            raises before changing the state.
 
         Returns
         -------
         dict
-            ``{"residuals": ndarray, "n_obs": int}``.
+            Pre-fit ``residuals`` in metres, aligned to the original satellite
+            order with NaN for skipped rows, and ``n_obs``, the count used.
 
         Raises
         ------
@@ -169,8 +176,28 @@ class TightINS16:
         if n < 1:
             raise ValueError("update_pseudoranges needs >= 1 satellite")
 
+        sigma = np.asarray(sigma_pr, dtype=float)
+        if sigma.ndim and sigma.shape != (n,):
+            raise ValueError(f"sigma_pr array must have shape ({n},)")
+        valid = np.isfinite(pr) & np.isfinite(sv).all(axis=1) & np.isfinite(sigma)
+        report = None
+        if not valid.all():
+            if not skip_missing:
+                raise ValueError("nonfinite pseudorange input. Use skip_missing=True to omit gaps")
+            report = np.full(n, np.nan)
+            sv, pr = sv[valid], pr[valid]
+            n = pr.size
+            if not n:
+                return {"residuals": report, "n_obs": 0}
+            if sigma.ndim:
+                sigma = sigma[valid]
+        if np.any(sigma <= 0):
+            raise ValueError("sigma_pr must be positive")
+
         diff = sv - self.position
         rho = np.linalg.norm(diff, axis=1)
+        if not np.all(rho > 0):
+            raise ValueError("a satellite must have a positive range from the receiver")
         u = diff / rho[:, None]   # unit line-of-sight
         predicted = rho + self.clock_bias_m
         residuals = pr - predicted
@@ -179,13 +206,7 @@ class TightINS16:
         H[:, 0:3] = -u
         H[:, 15] = 1.0
 
-        if np.isscalar(sigma_pr):
-            R = float(sigma_pr) ** 2 * np.eye(n)
-        else:
-            sigma = np.asarray(sigma_pr, dtype=float)
-            if sigma.shape != (n,):
-                raise ValueError(f"sigma_pr array must have shape ({n},)")
-            R = np.diag(sigma ** 2)
+        R = np.diag(sigma ** 2) if sigma.ndim else float(sigma) ** 2 * np.eye(n)
 
         S = H @ self.P @ H.T + R
         K = self.P @ H.T @ np.linalg.inv(S)
@@ -202,6 +223,9 @@ class TightINS16:
 
         IKH = np.eye(16) - K @ H
         self.P = IKH @ self.P @ IKH.T + K @ R @ K.T
+        if report is not None:
+            report[valid] = residuals
+            return {"residuals": report, "n_obs": n}
         return {"residuals": residuals, "n_obs": n}
 
 
