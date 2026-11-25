@@ -295,6 +295,36 @@ _CIVIL_ISC = {
     "isc_l5q5_s": "ISC_L5Q5",
 }
 
+# IS-GPS-200N Tables 20-I and 20-III. RINEX gives angles in radians.
+_LNAV_STEP = {
+    "SVclockBias": 2**-31,
+    "SVclockDrift": 2**-43,
+    "SVclockDriftRate": 2**-55,
+    "TGD": 2**-31,
+    "sqrtA": 2**-19,
+    "Eccentricity": 2**-33,
+    **dict.fromkeys(("Crs", "Crc"), 2**-5),
+    **dict.fromkeys(("Cuc", "Cus", "Cic", "Cis"), 2**-29),
+    **dict.fromkeys(("M0", "Omega0", "Io", "omega"), np.pi * 2**-31),
+    **dict.fromkeys(("DeltaN", "OmegaDot", "IDOT"), np.pi * 2**-43),
+}
+
+
+class LnavConflict(NamedTuple):
+    """Conflicting copies of a GPS LNAV issue, with GPST timestamps.
+
+    ``fields`` names the differing RINEX parameters. The transmission
+    timestamps follow input order and may include NaT for unknowns.
+    """
+
+    sv: str
+    toc: np.datetime64
+    toe: np.datetime64
+    iode: int
+    iodc: int
+    fields: tuple[str, ...]
+    transmission_times: tuple[np.datetime64, ...]
+
 
 def _cnav_health_mask(message: str, bands: str | Collection[str] | None) -> int:
     if bands is None:
@@ -333,6 +363,23 @@ class BroadcastEphemeris(_Ephemeris):
         ``"L5"`` to check L5 only. A clear bit does not guarantee support
         for a particular signal or availability of its bias estimate.
         See IS-GPS-200N §30.3.3.1.1.2 and RINEX 4.02 Table A10.
+    exclude_lnav_conflicts:
+        If True, remove every conflicting copy of the same GPS LNAV
+        issue before selection. The default leaves all copies eligible.
+        This optional check uses the complete file, including later
+        transmissions, even with ``selection="available"``. It is for
+        offline quality control. It may reduce coverage or lead to
+        selection of an earlier eligible issue within the age limit.
+
+    Attributes
+    ----------
+    lnav_conflicts:
+        Tuple of :class:`LnavConflict` reports, one per excluded issue.
+        None if checking was disabled.
+    lnav_unchecked_count:
+        Number of otherwise usable rows with missing or out-of-range
+        IODE or IODC. These cannot be grouped and remain eligible.
+        None if checking was disabled.
 
     Notes
     -----
@@ -341,6 +388,14 @@ class BroadcastEphemeris(_Ephemeris):
     ``healthy_only=False``. Construct another instance after adding
     navigation records or editing a dataset. Use :func:`broadcast_state`
     for a single call.
+
+    A repeated LNAV issue has the same physical PRN, Toc, absolute Toe,
+    IODE and IODC (IS-GPS-200N §20.3.4.4 and Table 6-I-1). The conflict
+    check compares clock and orbit coefficients and known TGD values
+    across structurally usable rows before health filtering. Differences
+    smaller than half of the encoded step are tolerated for decimal
+    rounding in RINEX. Health, accuracy and fit metadata are outside
+    this check. No row is changed in the input dataset.
     """
 
     def __init__(
@@ -349,10 +404,17 @@ class BroadcastEphemeris(_Ephemeris):
         *,
         message_type: _GPSMessage = "LNAV",
         cnav_health_bands: str | Collection[str] | None = None,
+        exclude_lnav_conflicts: bool = False,
     ) -> None:
         if message_type not in ("LNAV", "CNAV", "CNV2"):
             raise ValueError("GPS message_type must be 'LNAV', 'CNAV' or 'CNV2'")
         health_mask = _cnav_health_mask(message_type, cnav_health_bands)
+        if exclude_lnav_conflicts and message_type != "LNAV":
+            raise ValueError("exclude_lnav_conflicts requires message_type='LNAV'")
+        self.lnav_conflicts: tuple[LnavConflict, ...] | None = (
+            () if exclude_lnav_conflicts else None
+        )
+        self.lnav_unchecked_count: int | None = 0 if exclude_lnav_conflicts else None
         self._message_type = message_type
         super().__init__("GPS")
         if not all(name in nav.variables for name in (*KEPLERIAN_FIELDS, *CLOCK_FIELDS)):
@@ -395,6 +457,61 @@ class BroadcastEphemeris(_Ephemeris):
         # Blanks and the RINEX unknown code 999999999.999 are not dates.
         offset = rows.get("TransTime", np.nan) - self._toe
         self._prepare(rows.sv, reference, offset, allowed, healthy)
+        if exclude_lnav_conflicts:
+            self._exclude_conflicts(rows.get("IODE", np.nan), rows.get("IODC", np.nan))
+
+    def _exclude_conflicts(self, iode: np.ndarray, iodc: np.ndarray) -> None:
+        """Find repeated issue keys before comparing individual model fields."""
+        checked = self._allowed.copy()
+        for code, limit in ((iode, 256), (iodc, 1024)):
+            checked &= (code >= 0) & (code < limit) & (np.trunc(code) == code)
+        self.lnav_unchecked_count = int(np.sum(self._allowed & ~checked))
+        rows = np.flatnonzero(checked)
+        if rows.size < 2:
+            return
+
+        keys = (iodc, iode, self._reference, self._toc, self._sv)
+        ordered = rows[np.lexsort(tuple(v[rows] for v in keys))]
+        same = np.ones(ordered.size - 1, dtype=bool)
+        for values in keys:
+            same &= values[ordered[1:]] == values[ordered[:-1]]
+        if not same.any():
+            return
+
+        # Each run of k equal adjacent pairs represents k+1 messages.
+        starts = np.flatnonzero(same & ~np.r_[False, same[:-1]])
+        stops = np.flatnonzero(same & ~np.r_[same[1:], False]) + 2
+        fields = {
+            **self._orbit,
+            **dict(zip(CLOCK_FIELDS, self._clock, strict=True)),
+            "TGD": self._tgd,
+        }
+        conflicts = []
+        for start, stop in zip(starts, stops, strict=True):
+            group = ordered[start:stop]
+            changed = []
+            for key, step in _LNAV_STEP.items():
+                values = fields[key][group]
+                if key == "TGD":
+                    values = values[np.isfinite(values)]
+                if values.size > 1 and np.ptp(values) >= step / 2:
+                    changed.append(key)
+            if changed:
+                i = group[0]
+                conflicts.append(
+                    LnavConflict(
+                        str(self._sv[i]),
+                        self._toc[i],
+                        self._reference[i],
+                        int(iode[i]),
+                        int(iodc[i]),
+                        tuple(changed),
+                        tuple(self._transmission[group]),
+                    )
+                )
+                self._allowed[group] = False
+        self.lnav_conflicts = tuple(conflicts)
+        self._empty = not self._allowed.any()
 
     def state(
         self,
@@ -506,13 +623,16 @@ def broadcast_state(
     selection_time: ArrayLike | None = None,
     message_type: _GPSMessage = "LNAV",
     cnav_health_bands: str | Collection[str] | None = None,
+    exclude_lnav_conflicts: bool = False,
     velocity: bool = False,
 ) -> dict[str, np.ndarray]:
     """Return ECEF positions, clocks and ages from GPS at GPST transmit times.
 
     Select ``"LNAV"`` (default), ``"CNAV"`` or ``"CNV2"`` with ``message_type``.
     For CNAV, ``cnav_health_bands=("L1", "L2")`` checks both carriers
-    with the default ``healthy_only=True``. See :class:`BroadcastEphemeris`.
+    with the default ``healthy_only=True``. For offline GPS LNAV checks
+    set ``exclude_lnav_conflicts=True``. See :class:`BroadcastEphemeris`
+    for the issue grouping rules and per-issue reports.
     Set ``velocity=True`` for ECEF velocity and satellite clock drift.
 
     See :meth:`BroadcastEphemeris.state` for input broadcasting, ephemeris
@@ -520,7 +640,10 @@ def broadcast_state(
     when evaluating multiple epochs or refining light times iteratively.
     """
     return BroadcastEphemeris(
-        nav, message_type=message_type, cnav_health_bands=cnav_health_bands
+        nav,
+        message_type=message_type,
+        cnav_health_bands=cnav_health_bands,
+        exclude_lnav_conflicts=exclude_lnav_conflicts,
     ).state(
         sv,
         time,
@@ -767,4 +890,10 @@ def glonass_state(
     )
 
 
-__all__ = ["BroadcastEphemeris", "GlonassEphemeris", "broadcast_state", "glonass_state"]
+__all__ = [
+    "BroadcastEphemeris",
+    "GlonassEphemeris",
+    "LnavConflict",
+    "broadcast_state",
+    "glonass_state",
+]
