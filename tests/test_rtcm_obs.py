@@ -37,7 +37,7 @@ def test_invalid_or_unresolved_tags(msg, tag):
 
 def test_anchor_validation():
     message = {"msg_id": 1077, "tow_ms": 0}
-    for reference in (np.datetime64("NaT"), "1959-01-01", "2020-01-01T00:00:00Z"):
+    for reference in (np.datetime64("NaT", "ns"), "1959-01-01", "2020-01-01T00:00:00Z"):
         with pytest.raises(ValueError):
             rp.msm_time(message, reference)
     with pytest.raises(ValueError, match="beidou_time"):

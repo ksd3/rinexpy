@@ -843,7 +843,7 @@ def _correct_flight_track(
         rows = slice(None) if update.all() else np.flatnonzero(update)
         flight = ns[rows]
         emission = times[rows] - np.rint(flight).astype("timedelta64[ns]")
-        emission[emission > times[rows]] = np.datetime64("NaT")  # underflow
+        emission[emission > times[rows]] = np.datetime64("NaT", "ns")  # underflow
         transmit = _interpolate_positions(
             source, orbit, emission, span, extrapolate=extrapolate, max_gap=max_gap
         )[:, 0]

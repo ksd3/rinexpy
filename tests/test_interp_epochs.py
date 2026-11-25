@@ -24,18 +24,25 @@ def test_irregular_archive_preserves_nanoseconds(monkeypatch, numpy_only):
         monkeypatch.setattr(_native, "have_interpolate_sp3", lambda: False)
     start = np.datetime64("2020-01-01", "ns")
     last = start + np.timedelta64(500, "D")
-    orbit = _orbit([start, last, last + 2])
-    query = [last + 1, last, np.datetime64("NaT"), last + 1]
+    orbit = _orbit([start, last, last + np.timedelta64(2, "ns")])
+    query = [
+        last + np.timedelta64(1, "ns"),
+        last,
+        np.datetime64("NaT", "ns"),
+        last + np.timedelta64(1, "ns"),
+    ]
     values = rp.interpolate_sp3(orbit, query, order=1).position.values
     np.testing.assert_array_equal(values[:, 0, 0], [1.5, 1.0, np.nan, 1.5])
 
 
 def test_timezone_and_nanoseconds_are_normalized_together():
     start = np.datetime64("2024-01-01", "ns")
-    orbit = _orbit([start, start + 2])
+    orbit = _orbit([start, start + np.timedelta64(2, "ns")])
     query = ["2023-12-31T20:00:00.000000001-04:00", "2024-01-01T00:00:00.000000002Z"]
     actual = rp.interpolate_sp3(orbit, query)
-    np.testing.assert_array_equal(actual.time.values, [start + 1, start + 2])
+    np.testing.assert_array_equal(
+        actual.time.values, [start + np.timedelta64(1, "ns"), start + np.timedelta64(2, "ns")]
+    )
     np.testing.assert_array_equal(actual.position.values[:, 0, 0], [0.5, 1.0])
 
 
@@ -45,7 +52,7 @@ def test_timezone_and_nanoseconds_are_normalized_together():
 )
 def test_orbit_queries_do_not_wrap_or_truncate(query):
     start = np.datetime64("2024-01-01", "ns")
-    orbit = _orbit([start, start + 2])
+    orbit = _orbit([start, start + np.timedelta64(2, "ns")])
     with pytest.raises(ValueError, match=r"datetime64\[ns\]"):
         rp.interpolate_sp3(orbit, query)
 

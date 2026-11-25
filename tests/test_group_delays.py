@@ -93,7 +93,7 @@ def test_real_galileo_bgd_same_physical_prn(records):
 
 def _gps():
     time = _T + np.array([4, 3, 2, 0, 1, 2, 1, 0]) * np.timedelta64(1, "s")
-    time[-1] = np.datetime64("NaT")
+    time[-1] = np.datetime64("NaT", "ns")
     return xr.Dataset(
         {"TGD": ("record", [5e-9, np.nan, -7e-9, 0.0, np.inf, 6e-9, 1e-9, 6e-9])},
         coords={
@@ -121,7 +121,7 @@ def test_unknown_source_bits_and_time_do_not_create_bgd():
         with np.errstate(all="raise"):
             assert tgd_from_nav(nav, _T, field="BGDe5b") == {}
     with pytest.raises(ValueError, match="epoch"):
-        tgd_from_nav(nav, np.datetime64("NaT"))
+        tgd_from_nav(nav, np.datetime64("NaT", "ns"))
 
 
 @pytest.mark.parametrize("bad", [-0.1, np.inf, np.nan, True, "30"])
@@ -161,7 +161,7 @@ def test_index_preserves_physical_label_and_snapshot(field, records):
     )
     assert idx.sample("E01", _T).shape == ()
     assert idx.sample([], _T).shape == (0,)
-    assert np.isnan(idx.sample("E01", np.datetime64("NaT")))
+    assert np.isnan(idx.sample("E01", np.datetime64("NaT", "ns")))
 
 
 def test_index_age_does_not_wrap_for_long_archives():

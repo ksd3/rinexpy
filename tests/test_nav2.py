@@ -58,7 +58,7 @@ def test_nav2_data():
         9456,
         4,
     ]
-    assert g20.to_array().values == approx(expected)
+    assert g20.to_dataarray().values == approx(expected)
 
 
 def test_nav2_galileo():

@@ -56,7 +56,7 @@ def test_vectorized_frequency_terms_over_block_boundaries():
         np.testing.assert_allclose(separate[i], expected, atol=1e-15)
     assert step2_displacement(station, times[:0]).shape == (0, 3)
     with pytest.raises(ValueError, match="UTC times"):
-        step2_displacement(station, np.datetime64("NaT"))
+        step2_displacement(station, np.datetime64("NaT", "ns"))
 
 
 @pytest.mark.parametrize("body", ["sun_position_ecef", "moon_position_ecef"])
@@ -79,4 +79,4 @@ def test_astronomical_arrays_and_timezones(body):
     np.testing.assert_allclose(result[:, 0], expected, atol=1e-4, rtol=1e-14)
     assert calculate(np.array([], dtype="datetime64[s]")).shape == (0, 3)
     with pytest.raises(ValueError, match="UTC times"):
-        calculate(np.array([np.datetime64("NaT")]))
+        calculate(np.array([np.datetime64("NaT", "ns")]))

@@ -85,7 +85,7 @@ def test_flight_respects_coverage_at_transmission():
     assert np.isnan(flight(ds, t0, _RX, "G05", extrapolate=False)).all()
     assert np.isnan(flight(ds, _EPOCH, _RX, "G05", max_gap=59)).all()
     assert np.isfinite(flight(ds, _EPOCH, _RX, "G05", max_gap=60)).all()
-    assert np.isnan(flight(ds, np.datetime64("NaT"), _RX, "G05")).all()
+    assert np.isnan(flight(ds, np.datetime64("NaT", "ns"), _RX, "G05")).all()
 
 
 def test_flight_rejects_invalid_input():
@@ -110,7 +110,7 @@ def test_track_preserves_missing_values_order_and_repeated_queries(monkeypatch, 
     ds = _orbits()
     labels = np.array(["G07", "G05", "G07"])
     t = _EPOCH + np.array([1, 0, 61, -7, 2, 1]) * np.timedelta64(1, "s")
-    t[3] = np.datetime64("NaT")
+    t[3] = np.datetime64("NaT", "ns")
     receivers = np.tile(_RX, (t.size, 1)) + np.arange(t.size)[:, None] * [8.0, -20.0, 5.0]
     receivers[2] = np.nan
     receivers[4] = np.inf

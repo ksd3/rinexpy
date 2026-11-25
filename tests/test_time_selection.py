@@ -128,7 +128,7 @@ def test_high_precision_limits_validation_and_process_transfer():
     with pytest.raises(ValueError, match="fractional"):
         normalize_tlim((instant, instant + "1"))
     with pytest.raises(ValueError, match="NaT"):
-        normalize_tlim((np.datetime64("NaT"), instant))
+        normalize_tlim((np.datetime64("NaT", "ns"), instant))
 
 
 @pytest.mark.parametrize("version", ["2.11", "3.05", "4.02"])

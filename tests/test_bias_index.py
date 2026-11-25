@@ -116,8 +116,8 @@ def test_validity_overlaps_slopes_and_open_bounds():
     np.testing.assert_array_equal(idx.values(times[order], prn="G02", obs1="C1C"), expected[order])
     scalar = [idx.get(prn="G02", obs1="C1C", epoch=t) for t in times]
     np.testing.assert_array_equal(scalar, expected)
-    assert idx.get(prn="G02", obs1="C1C", epoch=np.datetime64("NaT")) is None
-    assert np.isnan(idx.values(np.datetime64("NaT"), prn="G02", obs1="C1C"))
+    assert idx.get(prn="G02", obs1="C1C", epoch=np.datetime64("NaT", "ns")) is None
+    assert np.isnan(idx.values(np.datetime64("NaT", "ns"), prn="G02", obs1="C1C"))
     assert idx.values([], prn="G02", obs1="C1C").shape == (0,)
 
 

@@ -102,6 +102,6 @@ def test_single_and_empty_eop_queries():
     assert rp.interp_eop(data, np.datetime64("2017-01-01"))["ut1_utc"] == 0.3
     assert rp.interp_eop(data, np.array([], "datetime64[ns]"))["x"].shape == (0,)
     with pytest.raises(ValueError, match="outside"):
-        rp.interp_eop(data, np.datetime64("NaT"))
+        rp.interp_eop(data, np.datetime64("NaT", "ns"))
     with pytest.raises(ValueError, match="increasing"):
         rp.interp_eop(_two_days().isel(time=[1, 0]), np.datetime64("2017-01-01"))

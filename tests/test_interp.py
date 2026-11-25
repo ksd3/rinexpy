@@ -93,7 +93,7 @@ def test_interp_outside_coverage_empty_and_invalid_inputs():
     sp3 = rp.load_sp3(fixture("igs19362.sp3c"))
     q = sp3.time.values[0] - np.timedelta64(1, "s")
     assert np.isfinite(rp.interpolate_sp3(sp3, q).position.values).any()
-    missing = rp.interpolate_sp3(sp3, [q, np.datetime64("NaT")], extrapolate=False)
+    missing = rp.interpolate_sp3(sp3, [q, np.datetime64("NaT", "ns")], extrapolate=False)
     assert np.isnan(missing.position.values).all()
     assert rp.interpolate_sp3(sp3, []).sizes["time"] == 0
     with pytest.raises(ValueError, match="order"):

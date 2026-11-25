@@ -100,7 +100,7 @@ def test_interpolate_clocks_handles_missing_adjacent_samples_and_unsorted_querie
     ds.bias.values[0, 1] = np.nan
     t0, t1 = ds.time.values
     half = t0 + np.timedelta64(150, "s")
-    times = [t1, half, t0, t0 - np.timedelta64(1, "ns"), t1, np.datetime64("NaT")]
+    times = [t1, half, t0, t0 - np.timedelta64(1, "ns"), t1, np.datetime64("NaT", "ns")]
     svs = ["G02", "G99", "G01"]
     result = rp.interpolate_clocks(ds, times, svs=svs)
     assert result.dims == ("time", "sv")

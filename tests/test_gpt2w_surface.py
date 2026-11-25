@@ -146,7 +146,7 @@ def test_bad_input_grid(tmp_path, coords):
         (91, 16, _J2000, 0),
         (math.nan, 16, _J2000, 0),
         (48, math.inf, _J2000, 0),
-        (48, 16, np.datetime64("NaT"), 0),
+        (48, 16, np.datetime64("NaT", "ns"), 0),
         (48, 16, math.nan, 0),
         (48, 16, _J2000, math.nan),
     ],
