@@ -63,3 +63,33 @@ def test_orbit_interval_larger_than_signed_ns():
     q = np.datetime64("1970-01-01", "ns")
     np.testing.assert_array_equal(rp.interpolate_sp3(orbit, q).position.values, 0.5)
     assert np.isnan(rp.interpolate_sp3(orbit, q, max_gap=1e10).position.values).all()
+
+
+@pytest.mark.parametrize("order", [0, 1, 2, 5, 10, 15, 16, 19])
+@pytest.mark.parametrize("nsv", [1, 2, 5])
+def test_irregular_windows_reproduce_polynomials(monkeypatch, order, nsv):
+    # Keep the queries interior to avoid conditioning the oracle on
+    # high-order extrapolation. Distinct neighbours alone define each window.
+    seconds = np.arange(39, dtype=np.int64) * 300 + (np.arange(39) * 13) % 37
+    start = np.datetime64("2026-07-12", "ns")
+    times = start + seconds * np.timedelta64(1, "s")
+    offsets = np.arange(nsv)[:, None] + np.array([0.0, 1000.0, -1000.0])
+
+    def coordinates(t):
+        x = (t - 5400.0) / 300
+        return 20_000.0 + offsets + (x ** min(order, 3))[:, None, None]
+
+    ds = xr.Dataset(
+        {"position": (("time", "sv", "ECEF"), coordinates(seconds))},
+        coords={"time": times, "sv": np.arange(nsv), "ECEF": ["x", "y", "z"]},
+    )
+    # Changing windows in both directions exercises denominator reuse.
+    nodes = np.array([14, 14, 11, 25, 13, 13, 14, 11])
+    ns = np.array([1, 251_000_000_000, -1, 221_000_000_111, 0, 599, -13, 0])
+    query = times[nodes] + ns.astype("timedelta64[ns]")
+    expected = coordinates(seconds[nodes] + ns * 1e-9)
+    actual = rp.interpolate_sp3(ds, query, order=order).position.values
+    np.testing.assert_allclose(actual, expected, atol=2e-10, rtol=0)
+    monkeypatch.setattr(_native, "have_interpolate_sp3", lambda: False)
+    numpy_result = rp.interpolate_sp3(ds, query, order=order).position.values
+    np.testing.assert_allclose(actual, numpy_result, atol=2e-10, rtol=0)

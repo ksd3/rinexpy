@@ -7,8 +7,8 @@
 // Python; this kernel collapses the per-query weight loop, window
 // selection, and tensor contraction into one C++ call.
 //
-// The arithmetic is intentionally identical to the Python reference so
-// values match bit-for-bit on the test corpus.
+// Through order 15 the kernel factors products over each window to
+// reuse denominators. This changes rounding at floating-point precision.
 
 #pragma once
 

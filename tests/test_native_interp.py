@@ -34,7 +34,7 @@ def test_native_interpolate_sp3_available():
 
 
 def test_native_matches_python_on_bundled_sp3c():
-    """Bit-equal results against the bundled igs19362.sp3c at four
+    """Compare results against the bundled igs19362.sp3c at four
     interior query times spanning the file."""
     import rinexpy as rp
 
@@ -65,7 +65,7 @@ def test_native_matches_python_on_igs_final_sp3():
     test_ppp_realdata.
 
     Picks 50 random interior query times (~10 minutes off the source
-    grid) and checks bit-equality across all SVs and components.
+    grid) and checks agreement across all SVs and components.
     """
     import rinexpy as rp
 
