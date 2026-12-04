@@ -1,34 +1,14 @@
-"""Network RTK Virtual Reference Station (VRS) synthesis.
+"""Geometric virtual reference station (VRS) synthesis for network RTK.
 
-A VRS combines observations from a network of physical bases into a
-synthesized observation set at a *virtual* receiver co-located with
-the rover. The rover then runs ordinary single-baseline RTK against
-this VRS as if it were a real nearby base. The benefit is short-baseline
-performance (kilometres) without operators having to set up a real
-nearby base.
+Transfer the master carrier phase by the change in geometric range
+divided by the wavelength. Interpolate code residuals, and optionally
+ambiguity-aligned carrier residuals, from a network of bases. Receiver
+clock and hardware bias alignment and interstation ambiguity resolution
+must be done upstream before interpolating the respective measurements.
 
-The minimum-viable VRS for one SV is:
-
-    pr_VRS = pr_master - |sv - master| + |sv - rover| + correction
-
-i.e. we take the master station's measured pseudorange, subtract its
-geometric range (cancelling clock + atmosphere terms that the master
-sees), add the geometric range from the SV to the rover, and add a
-spatial correction interpolated from the *residuals*
-
-    residual_b = pr_b - |sv - base_b|
-
-across the network of bases. With ``n_bases >= 3`` we fit a planar
-model ``r(lat, lon) = a + b*lat + c*lon`` to the per-base residuals and
-evaluate it at the rover's lat/lon. With fewer bases the master's
-residual is used as-is (zeroth-order VRS).
-
-The carrier phase synthesis follows the same form, in cycles:
-
-    phase_VRS = phase_master + (|sv - rover| - |sv - master|) / lambda
-
-Reference: Wanninger, L. (2002). *Virtual Reference Stations (VRS).*
-GPS Solutions 5 (3): 22-29.
+See Lachapelle and Alves (2002), Multiple Reference Station Approach:
+Overview and Current Research, Journal of Global Positioning Systems
+1(2), pp. 133-136, especially the network error model on p. 134.
 """
 
 from __future__ import annotations
@@ -41,8 +21,11 @@ from .geodesy import ecef_to_lla
 
 
 def _plane_fit_residual(
-    base_lats: np.ndarray, base_lons: np.ndarray, residuals: np.ndarray,
-    rover_lat: float, rover_lon: float,
+    base_lats: np.ndarray,
+    base_lons: np.ndarray,
+    residuals: np.ndarray,
+    rover_lat: float,
+    rover_lon: float,
 ) -> float:
     """Fit residual = a + b*lat + c*lon to (n_bases) samples and evaluate
     at the rover. If fewer than 3 bases, returns the first base's
@@ -63,6 +46,7 @@ def synthesize_vrs(
     rover_approx_pos: tuple[float, float, float],
     *,
     wavelength: float,
+    phase_aligned: bool = False,
 ) -> dict[str, Any]:
     """Synthesize a VRS observation set at the rover's approximate
     position from a network of base stations.
@@ -84,7 +68,13 @@ def synthesize_vrs(
         ``(x, y, z)`` ECEF approximate rover position (m). Typically
         ~10 km accuracy is enough.
     wavelength:
-        Carrier wavelength in meters.
+        Carrier wavelength in metres, shared by all satellites.
+    phase_aligned:
+        The default transfers the master carrier phases with their
+        existing ambiguities. Set True only if clock and ambiguity
+        differences have already been removed across receivers. This
+        enables planar interpolation of carrier residuals as well as
+        code residuals. Code residuals should share one clock datum.
 
     Returns
     -------
@@ -96,6 +86,8 @@ def synthesize_vrs(
     """
     if not bases:
         raise ValueError("synthesize_vrs needs >= 1 base")
+    if not np.isfinite(wavelength) or wavelength <= 0:
+        raise ValueError("wavelength must be finite and positive")
     rover = np.asarray(rover_approx_pos, dtype=float)
     master = bases[0]
     sv = np.asarray(master["sv_positions"], dtype=float)
@@ -106,30 +98,39 @@ def synthesize_vrs(
     if any(np.asarray(b["sv_positions"]).shape != sv.shape for b in bases):
         raise ValueError("all bases must share the same SV ordering and count")
 
-    # Per-base lat/lon for the plane fit.
-    lats = np.empty(len(bases))
-    lons = np.empty(len(bases))
-    for i, bp in enumerate(base_positions):
-        lat, lon, _ = ecef_to_lla(float(bp[0]), float(bp[1]), float(bp[2]))
-        lats[i] = lat
-        lons[i] = lon
-    rover_lat, rover_lon, _ = ecef_to_lla(float(rover[0]), float(rover[1]), float(rover[2]))
+    if pr_master.shape != (n_sv,) or phase_master.shape != (n_sv,):
+        raise ValueError("master code and phase must have one value per satellite")
+    if np.array_equal(rover, base_positions[0]):
+        # A second receiver at the same antenna can still have a
+        # different clock and different carrier ambiguities.
+        return {
+            "base_position": tuple(float(x) for x in rover),
+            "sv_positions": sv.copy(),
+            "pr": pr_master.copy(),
+            "phase": phase_master.copy(),
+        }
 
-    pr_vrs = np.zeros(n_sv)
-    phase_vrs = np.zeros(n_sv)
+    coords = [ecef_to_lla(*p) for p in base_positions]
+    lats, lons, _ = np.asarray(coords).T
+    rover_lat, rover_lon, _ = ecef_to_lla(*rover)
     rho_rover = np.linalg.norm(sv - rover, axis=1)
-    for i in range(n_sv):
-        rho_per_base = np.linalg.norm(
-            np.asarray([b["sv_positions"] for b in bases])[:, i, :] - base_positions, axis=1
-        )
-        pr_residuals = np.array([b["pr"][i] - rho_per_base[k] for k, b in enumerate(bases)])
-        phase_residuals = np.array([
-            b["phase"][i] - rho_per_base[k] / wavelength for k, b in enumerate(bases)
-        ])
-        r_pr = _plane_fit_residual(lats, lons, pr_residuals, rover_lat, rover_lon)
-        r_ph = _plane_fit_residual(lats, lons, phase_residuals, rover_lat, rover_lon)
-        pr_vrs[i] = rho_rover[i] + r_pr
-        phase_vrs[i] = rho_rover[i] / wavelength + r_ph
+    delta = rho_rover - np.linalg.norm(sv - base_positions[0], axis=1)
+    pr_vrs = pr_master + delta
+    phase_vrs = phase_master + delta / wavelength
+    if len(bases) >= 3:
+        satellites = np.asarray([b["sv_positions"] for b in bases], dtype=float)
+        ranges = np.linalg.norm(satellites - base_positions[:, None], axis=-1)
+        code = np.asarray([b["pr"] for b in bases], dtype=float) - ranges
+        if phase_aligned:
+            phase = np.asarray([b["phase"] for b in bases], dtype=float) - ranges / wavelength
+        for i in range(n_sv):
+            pr_vrs[i] = rho_rover[i] + _plane_fit_residual(
+                lats, lons, code[:, i], rover_lat, rover_lon
+            )
+            if phase_aligned:
+                phase_vrs[i] = rho_rover[i] / wavelength + _plane_fit_residual(
+                    lats, lons, phase[:, i], rover_lat, rover_lon
+                )
 
     return {
         "base_position": tuple(float(x) for x in rover),

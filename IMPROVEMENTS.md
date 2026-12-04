@@ -13,6 +13,7 @@
 11. A researcher may want one day from a week of files. The old lazy reader first loaded the entire week into memory. At one Spanish station that operation took over two GiB, even when the final query requested only two signals.
 12. Raw receiver recordings can have a valid tracking flag beside an invalid phase, several empty timestamps during startup and phase values too large to fit in the exchange format. The wrong conversion can inject false jumps into a route or lose the entire file.
 13. Two receivers recording the same drive can disagree on every timestamp. One 5 Hz rover logged each epoch 3 milliseconds past the expected time. Rounding the label alone leaves nearly 900 km of clock bias in the measured range.
+14. Two receivers at Zimmerwald reported the same coordinates but measured different clocks and different initial carrier cycles. Simulating a receiver at the primary station itself changed its ranges by about 35 km and adjacent satellite phase differences by up to 98 cycles.
 
 ## New features
 
@@ -518,6 +519,7 @@
 168. **Distinguish a missing GPS issue number from a real zero.** RINEX 3 and 4 GPS LNAV now retain blank or malformed IODE and IODC as NaN and preserve a reported zero. A NAV3 rewrite keeps this distinction. Treating both as zero could join different satellite updates under one issue.
 169. **Use the shared UTC constant for station corrections.** Geodesy now uses the Python 3.11 UTC alias consistently, with unused imports removed. This keeps the time-dependent corrections clear during review and resolves the outstanding static checks in that module.
 170. **Stop a short RINEX 2 block from moving values to another satellite.** The measurements have no satellite label on each row. If one is missing, the next epoch could be consumed as a measurement and other rows silently reassigned. The reader rejects these ambiguous records even when the selection would skip them, while allowing valid blanks and a final complete line without a newline.
+171. **Preserve the reference receiver’s carrier ambiguities.** `vrs.synthesize_vrs` transfers primary phase by geometric range change. Set `phase_aligned=True` only after resolving interstation ambiguity and clock differences as in [Lachapelle and Alves, 2002, p. 134](https://www.cpgps.org/wwwroot/issue200202/v1n2pG.pdf#page=2). Code interpolation also expects a common clock datum. At the primary coordinates the primary observations are copied exactly. I replayed ZIM2, ZIM3, ZIMJ and ZIMM at 2018-07-19 noon with IGS final orbits. At ZIM2 all eight common GPS code and phase pairs now match it exactly. This checks identity, not remote-station accuracy.
 
 ## Measurements and verification
 
