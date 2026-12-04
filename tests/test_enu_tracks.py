@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from rinexpy.geodesy import ecef_to_enu, enu_to_ecef, lla_to_ecef
+from rinexpy.geodesy import azimuth_elevation, ecef_to_enu, enu_to_ecef, lla_to_ecef
 
 
 def _receivers(size):
@@ -73,3 +73,19 @@ def test_enu_empty_shapes_nonfinite_and_mismatched_tracks():
             transform(ready, ref[:3])
         with pytest.raises(ValueError, match="shape"):
             transform(ready, ref[:, :1])
+
+
+def test_moving_receiver_angles_from_independent_local_axes():
+    rx, axes = _receivers(31)
+    az = np.array([0.0, 45.0, 272.0, 315.0, 90.0])
+    el = np.array([-42.0, 10.0, 30.0, 85.0, 0.0])
+    a, e = np.radians(az), np.radians(el)
+    direction = np.column_stack((np.sin(a) * np.cos(e), np.cos(a) * np.cos(e), np.sin(e)))
+    satellite = rx[:, None, :] + 24e6 * np.einsum("ki,tij->tkj", direction, axes)
+    actual_az, actual_el = azimuth_elevation(rx[:, None, :], satellite)
+    np.testing.assert_allclose((actual_az - az + 180) % 360 - 180, 0, atol=1e-10)
+    np.testing.assert_allclose(actual_el, np.broadcast_to(el, actual_el.shape), atol=1e-10)
+    paired = azimuth_elevation(rx, satellite[:, 2])
+    np.testing.assert_allclose(paired[0], az[2], atol=1e-10)
+    np.testing.assert_allclose(paired[1], el[2], atol=1e-10)
+    assert azimuth_elevation(rx[:, None, :], satellite[:, :0])[0].shape == (31, 0)

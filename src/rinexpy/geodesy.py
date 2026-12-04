@@ -232,21 +232,28 @@ def azimuth_elevation(
     Parameters
     ----------
     rx_ecef:
-        Receiver ECEF position ``(x, y, z)`` in meters.
+        Receiver ECEF positions in meters, shape ``(..., 3)``. A fixed
+        receiver has shape ``(3,)``. For an array of satellite positions
+        of shape ``(time, sv, 3)``, pass a matching receiver track as
+        ``track[:, None, :]``.
     sv_ecef:
         Satellite ECEF positions, shape ``(..., 3)`` in meters.
 
     Returns
     -------
     az, el : ndarray
-        Azimuth and elevation in degrees, with the leading shape of
-        ``sv_ecef``. Azimuth is measured clockwise from north [0, 360).
+        Azimuth and elevation in degrees, with the broadcast leading
+        shape. Azimuth is measured clockwise from north [0, 360).
         Elevation is in [-90, 90]; values < 0 are below the horizon.
     """
     rx = np.asarray(rx_ecef, dtype=float)
     sv = np.asarray(sv_ecef, dtype=float)
-    if rx.shape != (3,) or sv.shape[-1:] != (3,):
-        raise ValueError("expected (3,) receiver and (..., 3) satellite ECEF coordinates")
+    if rx.shape[-1:] != (3,) or sv.shape[-1:] != (3,):
+        raise ValueError("expected (..., 3) receiver and satellite ECEF coordinates")
+    if rx.ndim > 1:
+        enu = ecef_to_enu(sv, rx)
+        azimuth, elevation, _ = _enu_angles(enu[..., 0], enu[..., 1], enu[..., 2])
+        return azimuth, elevation
     lat_deg, lon_deg, _ = ecef_to_lla(*rx)
     rotation = _enu_rotation(math.radians(lat_deg), math.radians(lon_deg))
     azimuth, elevation, _ = _receiver_geometry(rx, sv, rotation)
@@ -254,6 +261,14 @@ def azimuth_elevation(
 
 
 _NO_OFFSET = np.empty(0)
+
+
+def _enu_angles(east, north, up):
+    """Local direction angles and horizontal distance for each vector."""
+    horiz = np.hypot(east, north)
+    el = np.degrees(np.arctan2(up, horiz))
+    az = np.degrees(np.arctan2(east, north)) % 360.0
+    return az, el, horiz
 
 
 def _receiver_geometry(
@@ -280,9 +295,7 @@ def _receiver_geometry(
 
     enu = (sv - rx) @ rotation.T
     east, north, up = enu[..., 0], enu[..., 1], enu[..., 2]
-    horiz = np.hypot(east, north)
-    el = np.degrees(np.arctan2(up, horiz))
-    az = np.degrees(np.arctan2(east, north)) % 360.0
+    az, el, horiz = _enu_angles(east, north, up)
     if offset_enu is None:
         return az, el, None
     # Dot with the local unit vector directly. This is the projection
