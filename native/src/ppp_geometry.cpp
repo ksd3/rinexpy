@@ -37,6 +37,35 @@ void receive_frame(
     }
 }
 
+void rotate_enu(
+        const double* positions, const double* receivers, const double* rotations,
+        std::size_t frames, std::size_t width, bool inverse, double* output) {
+    for (std::size_t i = 0; i < frames; ++i) {
+        const double* receiver = receivers + 3*i;
+        const double* r = rotations + 9*i;
+        const double* input = positions + 3*i*width;
+        double* row = output + 3*i*width;
+        if (inverse) {
+            for (std::size_t j = 0; j < 3*width; j += 3) {
+                const double e = input[j], n = input[j+1], u = input[j+2];
+                row[j]   = receiver[0] + (r[0]*e + r[3]*n + r[6]*u);
+                row[j+1] = receiver[1] + (r[1]*e + r[4]*n + r[7]*u);
+                row[j+2] = receiver[2] + (r[2]*e + r[5]*n + r[8]*u);
+            }
+        } else {
+            for (std::size_t j = 0; j < 3*width; j += 3) {
+                // Preserve short baselines by subtracting the origin first.
+                const double x = input[j] - receiver[0];
+                const double y = input[j+1] - receiver[1];
+                const double z = input[j+2] - receiver[2];
+                row[j]   = r[0]*x + r[1]*y + r[2]*z;
+                row[j+1] = r[3]*x + r[4]*y + r[5]*z;
+                row[j+2] = r[6]*x + r[7]*y + r[8]*z;
+            }
+        }
+    }
+}
+
 void receiver_geometry(
         const double* receiver, const double* positions, const double* rotation,
         const double* offset_enu, std::size_t n, double* output) {

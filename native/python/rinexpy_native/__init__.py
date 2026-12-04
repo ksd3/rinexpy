@@ -206,6 +206,13 @@ else:
     __all__.append("receive_frame")
 
 try:
+    from ._ext import rotate_enu as rotate_enu
+except ImportError:
+    pass
+else:
+    __all__.append("rotate_enu")
+
+try:
     from ._ext import receiver_geometry as receiver_geometry
 except ImportError:
     pass

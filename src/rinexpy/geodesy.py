@@ -1023,6 +1023,16 @@ def _local_vectors(points, ref_ecef, *, inverse: bool) -> np.ndarray:
     if ref.ndim == 1:
         lat, lon, _ = ecef_to_lla(ref[0], ref[1], ref[2])
         rotation = _enu_rotation(math.radians(lat), math.radians(lon))
+        if (
+            xyz.size >= 3 * 256
+            and _native.rotate_enu is not None
+            and xyz.flags.c_contiguous
+            and xyz.flags.aligned
+            and ref.flags.aligned
+        ):
+            return _native.rotate_enu(
+                xyz.reshape(1, -1, 3), ref[None, :], rotation[None, :, :], inverse
+            ).reshape(xyz.shape)
         if inverse:
             result = xyz @ rotation
             result += ref
@@ -1060,7 +1070,19 @@ def _local_vectors(points, ref_ecef, *, inverse: bool) -> np.ndarray:
         positions = xyz[key].reshape(stop - start, width, 3)
         rotation = _dop_frame(origins)
         output = rows[start:stop]
-        if inverse:
+        if (
+            positions.size >= 3 * 256
+            and _native.rotate_enu is not None
+            and positions.flags.c_contiguous
+            and positions.flags.aligned
+            and origins.flags.c_contiguous
+            and origins.flags.aligned
+        ):
+            values = _native.rotate_enu(positions, origins, rotation, inverse)
+            if stop - start == count:
+                return values.reshape(xyz.shape)
+            output[:] = values
+        elif inverse:
             np.matmul(positions, rotation, out=output)
             output += origins[:, None, :]
         else:

@@ -665,6 +665,40 @@ auto receive_frame_py(
         result.release(), 2, shape, owner);
 }
 
+auto rotate_enu_py(
+        GeometryBlock positions, PppMatrix receivers, GeometryBlock rotations, bool inverse) {
+    const auto frames = positions.shape(0), width = positions.shape(1);
+    constexpr auto limit = std::numeric_limits<std::ptrdiff_t>::max() / sizeof(double);
+    if (positions.shape(2) != 3 || receivers.shape(0) != frames || receivers.shape(1) != 3 ||
+        rotations.shape(0) != frames || rotations.shape(1) != 3 || rotations.shape(2) != 3 ||
+        frames > limit / 9 || width > limit / 3 || (frames && width > limit / 3 / frames)) {
+        throw std::invalid_argument("expected matching XYZ positions, receivers and ENU frames");
+    }
+    for (const auto* data : {positions.data(), receivers.data(), rotations.data()}) {
+        if (reinterpret_cast<std::uintptr_t>(data) % alignof(double))
+            throw std::invalid_argument("ENU arrays require aligned doubles");
+    }
+    const auto n = frames * width;
+    std::unique_ptr<double[]> result(new double[n ? 3*n : 1]);
+    const auto compute = [&] {
+        rinexpy_native::rotate_enu(
+            positions.data(), receivers.data(), rotations.data(), frames, width,
+            inverse, result.get());
+    };
+    if (n >= 1024) {
+        nb::gil_scoped_release release;
+        compute();
+    } else if (n) {
+        compute();
+    }
+    nb::capsule owner(result.get(), [](void* p) noexcept {
+        delete[] static_cast<double*>(p);
+    });
+    const std::size_t shape[3] = {frames, width, 3};
+    return nb::ndarray<nb::numpy, double, nb::ndim<3>, nb::device::cpu>(
+        result.release(), 3, shape, owner);
+}
+
 auto receiver_geometry_py(
         PppVector receiver, PppMatrix positions, PppMatrix rotation, PppVector offset) {
     const auto n = positions.shape(0);
@@ -1494,6 +1528,11 @@ NB_MODULE(_ext, m) {
     m.def(
         "receive_frame", &receive_frame_py, nb::arg("positions"), nb::arg("receiver"),
         "Rotate ECEF transmit positions to a fixed or moving receiver's frame in metres.");
+
+    m.def(
+        "rotate_enu", &rotate_enu_py,
+        nb::arg("positions"), nb::arg("receivers"), nb::arg("rotations"), nb::arg("inverse"),
+        "Convert blocks between ECEF positions and local ENU displacements in metres.");
 
     m.def(
         "receiver_geometry", &receiver_geometry_py,
