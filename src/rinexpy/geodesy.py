@@ -998,79 +998,89 @@ def _enu_rotation(lat_rad: float, lon_rad: float) -> np.ndarray:
     )
 
 
-def ecef_to_enu(
-    target_ecef,
-    ref_ecef,
-) -> np.ndarray:
-    """Convert one or more ECEF positions to a local East-North-Up frame.
-
-    The local frame is anchored at ``ref_ecef`` (a geodetic point). The
-    returned ENU vector is the displacement from ``ref_ecef`` to
-    ``target_ecef`` expressed in (east, north, up) meters.
-
-    Parameters
-    ----------
-    target_ecef:
-        ``(3,)`` ECEF point or ``(n, 3)`` array of points in meters.
-    ref_ecef:
-        ``(3,)`` ECEF reference position in meters.
-
-    Returns
-    -------
-    ndarray
-        Same shape as ``target_ecef``: a 3-vector or ``(n, 3)`` array of
-        ENU displacements in meters.
-    """
+def _local_vectors(points, ref_ecef, *, inverse: bool) -> np.ndarray:
+    """Transform positions or displacements in broadcast receiver frames."""
     ref = np.asarray(ref_ecef, dtype=float)
-    if ref.shape != (3,):
-        raise ValueError(f"ref_ecef must have shape (3,), got {ref.shape}")
-    tgt = np.asarray(target_ecef, dtype=float)
-    lat_deg, lon_deg, _ = ecef_to_lla(ref[0], ref[1], ref[2])
-    R = _enu_rotation(np.deg2rad(lat_deg), np.deg2rad(lon_deg))
-    if tgt.ndim == 1:
-        if tgt.shape != (3,):
-            raise ValueError(f"target_ecef must have shape (3,) or (n, 3), got {tgt.shape}")
-        return R @ (tgt - ref)
-    if tgt.ndim == 2 and tgt.shape[1] == 3:
-        return (R @ (tgt - ref).T).T
-    raise ValueError(
-        f"target_ecef must have shape (3,) or (n, 3), got {tgt.shape}"
-    )
+    xyz = np.asarray(points, dtype=float)
+    if ref.shape[-1:] != (3,):
+        raise ValueError(f"ref_ecef must have shape (..., 3), got {ref.shape}")
+    if xyz.shape[-1:] != (3,):
+        name = "enu" if inverse else "target_ecef"
+        raise ValueError(f"{name} must have shape (..., 3), got {xyz.shape}")
+    if ref.ndim == 1:
+        lat, lon, _ = ecef_to_lla(ref[0], ref[1], ref[2])
+        rotation = _enu_rotation(math.radians(lat), math.radians(lon))
+        if inverse:
+            result = xyz @ rotation
+            result += ref
+            return result
+        # Subtract before rotating to preserve short baselines.
+        return (xyz - ref) @ rotation.T
+
+    if np.isinf(xyz).any():
+        xyz = np.where(np.isinf(xyz), np.nan, xyz)
+    if np.isinf(ref).any():
+        ref = np.where(np.isinf(ref), np.nan, ref)
+    xyz, ref = np.broadcast_arrays(xyz, ref)
+    result = np.empty(xyz.shape, dtype=float)
+    if not result.size:
+        return result
+    # A (time, 1, 3) rover track and (time, sv, 3) satellite positions
+    # share one rotation across every satellite at each epoch.
+    grouped = ref.ndim > 2 and ref.strides[-2] == 0
+    if grouped:
+        ref = ref[..., 0, :]
+    width = xyz.shape[-2] if grouped else 1
+    shape = ref.shape[:-1]
+    count = math.prod(shape)
+    rows = result.reshape(count, width, 3)
+    block = max(1, 16_384 // width)
+    for start in range(0, count, block):
+        stop = min(count, start + block)
+        key: slice | tuple[np.ndarray, ...]
+        if len(shape) == 1:
+            key = slice(start, stop)
+        else:
+            # A broadcast grid may not have a contiguous flattened view.
+            key = np.unravel_index(np.arange(start, stop), shape)
+        origins = ref[key]
+        positions = xyz[key].reshape(stop - start, width, 3)
+        rotation = _dop_frame(origins)
+        output = rows[start:stop]
+        if inverse:
+            np.matmul(positions, rotation, out=output)
+            output += origins[:, None, :]
+        else:
+            delta = positions - origins[:, None, :]
+            np.matmul(delta, rotation.swapaxes(1, 2), out=output)
+    return result
 
 
-def enu_to_ecef(
-    enu,
-    ref_ecef,
-) -> np.ndarray:
-    """Convert a local ENU displacement back to an ECEF position.
+def ecef_to_enu(target_ecef, ref_ecef) -> np.ndarray:
+    """Express ECEF positions as local east, north and up displacements.
 
-    Inverse of :func:`ecef_to_enu`.
+    Both arguments are Cartesian coordinates in metres with shape
+    ``(..., 3)``. Leading dimensions broadcast together. The result has
+    the broadcast shape and gives the displacement from each WGS-84
+    ``ref_ecef`` to the matching ``target_ecef`` in metres.
 
-    Parameters
-    ----------
-    enu:
-        ``(3,)`` or ``(n, 3)`` ENU displacement in meters.
-    ref_ecef:
-        ``(3,)`` ECEF reference position in meters.
-
-    Returns
-    -------
-    ndarray
-        ECEF point or array of points in meters.
+    For satellite positions with shape ``(time, sv, 3)`` and a receiver
+    track with shape ``(time, 3)``, use
+    ``ecef_to_enu(positions, track[:, None, :])``. A single receiver
+    position with shape ``(3,)`` works for every target shape.
     """
-    ref = np.asarray(ref_ecef, dtype=float)
-    if ref.shape != (3,):
-        raise ValueError(f"ref_ecef must have shape (3,), got {ref.shape}")
-    e = np.asarray(enu, dtype=float)
-    lat_deg, lon_deg, _ = ecef_to_lla(ref[0], ref[1], ref[2])
-    R = _enu_rotation(np.deg2rad(lat_deg), np.deg2rad(lon_deg))
-    if e.ndim == 1:
-        if e.shape != (3,):
-            raise ValueError(f"enu must have shape (3,) or (n, 3), got {e.shape}")
-        return ref + R.T @ e
-    if e.ndim == 2 and e.shape[1] == 3:
-        return ref + (R.T @ e.T).T
-    raise ValueError(f"enu must have shape (3,) or (n, 3), got {e.shape}")
+    return _local_vectors(target_ecef, ref_ecef, inverse=False)
+
+
+def enu_to_ecef(enu, ref_ecef) -> np.ndarray:
+    """Convert local east, north and up displacements to ECEF positions.
+
+    Inverse of :func:`ecef_to_enu`. The ``enu`` displacements and WGS-84
+    ``ref_ecef`` positions are in metres with shape ``(..., 3)``. Leading
+    dimensions broadcast together. The result has the broadcast shape
+    and contains ECEF positions in metres.
+    """
+    return _local_vectors(enu, ref_ecef, inverse=True)
 
 
 def _julian_date_utc(epoch) -> float:

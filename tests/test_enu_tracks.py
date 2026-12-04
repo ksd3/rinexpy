@@ -1,0 +1,75 @@
+"""Station, rover and satellite-grid coordinates in local ENU frames."""
+
+import numpy as np
+import pytest
+
+from rinexpy.geodesy import ecef_to_enu, enu_to_ecef, lla_to_ecef
+
+
+def _receivers(size):
+    # Include the poles, equator and date line with a mix of heights.
+    latitude = np.linspace(-90.0, 90.0, size)
+    longitude = np.linspace(180.0, -180.0, size)
+    radius = np.linspace(-400.0, 4000.0, size)
+    xyz = np.stack(lla_to_ecef(latitude, longitude, radius), axis=-1)
+    phi, lam = np.radians(latitude), np.radians(longitude)
+    up = np.column_stack((np.cos(phi) * np.cos(lam), np.cos(phi) * np.sin(lam), np.sin(phi)))
+    east = np.column_stack((-np.sin(lam), np.cos(lam), np.zeros_like(phi)))
+    north = np.cross(up, east)
+    return xyz, np.stack((east, north, up), axis=1)
+
+
+@pytest.mark.parametrize("size", [1, 9, 16_417])
+def test_enu_track_agrees_with_geodetic_axes(size):
+    xyz, axes = _receivers(size)
+    offset = np.array([-0.0083, 0.146, 1.743])
+    expected = xyz + np.einsum("i,tij->tj", offset, axes)
+    np.testing.assert_allclose(enu_to_ecef(offset, xyz), expected, atol=1e-9, rtol=0)
+    np.testing.assert_allclose(
+        ecef_to_enu(expected, xyz), np.broadcast_to(offset, xyz.shape), atol=1e-9, rtol=0
+    )
+
+
+def test_enu_rover_grid_preserves_noncontiguous_satellites_and_nan():
+    rx, axes = _receivers(1143)
+    rng = np.random.default_rng(43)
+    positions = rng.normal(scale=1.8e7, size=(1143, 35, 3))[:, ::-2, :]
+    positions[2, 3] = np.nan
+    positions.flags.writeable = False
+    rx.flags.writeable = False
+    expected = np.einsum("tki,tji->tkj", positions - rx[:, None, :], axes)
+    rotated = ecef_to_enu(positions, rx[:, None, :])
+    np.testing.assert_allclose(rotated, expected, atol=4e-8, rtol=0)
+    back = enu_to_ecef(rotated, rx[:, None, :])
+    np.testing.assert_allclose(back, positions, atol=4e-8, rtol=0)
+
+
+def test_enu_fixed_reference_and_broadcast_receiver_grid():
+    ref, _ = _receivers(7)
+    position, _ = _receivers(13)
+    enu = ecef_to_enu(position[None, :], ref[:, None])
+    np.testing.assert_allclose(enu, [ecef_to_enu(position, r) for r in ref], atol=1e-8, rtol=0)
+    np.testing.assert_allclose(
+        enu_to_ecef(enu, ref[:, None]), np.broadcast_to(position, enu.shape), atol=1e-8, rtol=0
+    )
+    cube = np.broadcast_to(position[:, None, :], (13, 7, 3))
+    np.testing.assert_allclose(ecef_to_enu(cube, ref), enu.transpose(1, 0, 2), atol=1e-8, rtol=0)
+    np.testing.assert_allclose(
+        enu_to_ecef(ecef_to_enu(cube, ref[0]), ref[0]), cube, atol=1e-8, rtol=0
+    )
+
+
+def test_enu_empty_shapes_nonfinite_and_mismatched_tracks():
+    ref, _ = _receivers(5)
+    ready = ref.copy()
+    ref[1, 0] = np.inf
+    ready[3, 1] = np.nan
+    for transform in (enu_to_ecef, ecef_to_enu):
+        actual = transform(ready, ref)
+        np.testing.assert_array_equal(np.isnan(actual).all(axis=1), [False, True, False, True, False])
+        assert transform(ready[:0], ref[:0]).shape == (0, 3)
+        assert transform(np.empty((0, 5, 3)), ref).shape == (0, 5, 3)
+        with pytest.raises(ValueError):
+            transform(ready, ref[:3])
+        with pytest.raises(ValueError, match="shape"):
+            transform(ready, ref[:, :1])
