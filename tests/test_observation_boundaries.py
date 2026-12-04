@@ -7,6 +7,7 @@ import pytest
 
 import rinexpy as rp
 from rinexpy import _obs3_blocks, obs3
+from rinexpy._time import parse_obs2_epoch, parse_obs2_epoch_ns
 
 from .conftest import fixture
 from .test_crinex_stream import OneWaySource
@@ -141,3 +142,53 @@ def test_explicit_blank_legacy_rows_and_unterminated_final_record_are_valid():
     )
     data = rp.load(stream)
     np.testing.assert_equal(data.C1.values, [[np.nan, 2], [3, np.nan]])
+
+
+@pytest.mark.parametrize(
+    ("date", "expected"),
+    [
+        (" 79 12 31 23 59 59.9999999", "2079-12-31T23:59:59.999999900"),
+        (" 80  1  1  0  0  0.0000001", "1980-01-01T00:00:00.000000100"),
+        (" 00  2 29  5  0  1.0000002", "2000-02-29T05:00:01.000000200"),
+        (" 00  2 29  5 33 12.3      ", "2000-02-29T05:33:12.300000000"),
+        (" 00  2 29  6  0 12.0000000", "2000-02-29T06:00:12.000000000"),
+    ],
+)
+def test_integer_legacy_hours_and_fractional_seconds(date, expected):
+    line = date + "  1  1G01\n"
+    stamp = np.datetime64(expected, "ns")
+    assert parse_obs2_epoch_ns(line) == stamp.view("i8")
+    assert parse_obs2_epoch(line) == stamp.astype("datetime64[us]").item()
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        " 19  2 29  0  0  0.0000000  0  1G01",
+        " 19  7 19 24  0  0.0000000  0  1G01",
+        " 19  7 19  0 60  0.0000000  0  1G01",
+        " 19  7 19  0  0 61.0000000  0  1G01",
+        " 19  7 19  0  0  0.0000000  9  1G01",
+    ],
+)
+def test_invalid_legacy_epoch_is_never_adjusted_to_a_different_day(line):
+    with pytest.raises(ValueError):
+        parse_obs2_epoch_ns(line)
+
+
+def test_legacy_repeated_and_reordered_satellite_lists_with_different_clocks():
+    first = ["  1", *(f"G{i:02}" for i in range(2, 13))]
+    more = [f"R{i:02}" for i in range(1, 14)]
+    layouts = [first, first + more, first + more[::-1], first[::-1], first + more]
+    records = []
+    for i, satellites in enumerate(layouts):
+        epoch = f" 19  7 19  0  0 {i:2d}.0000000  0{len(satellites):3}"
+        head = epoch + "".join(satellites[:12])
+        records.append(head.ljust(68) + f"{i * 1e-9:12.9f}\n")
+        for start in range(12, len(satellites), 12):
+            records.append(" " * 32 + "".join(satellites[start : start + 12]) + "\n")
+        records.extend(f"{j:14.3f}\n" for j in range(1, len(satellites) + 1))
+    data = rp.load(_obs2_stream("".join(records)))
+    np.testing.assert_equal(data.C1.sel(sv="G01").values, [1, 1, 1, 12, 1])
+    np.testing.assert_equal(data.C1.sel(sv="R01").values, [np.nan, 13, 25, np.nan, 13])
+    np.testing.assert_equal(data.receiver_clock_offset.values, [0, 1e-9, 2e-9, 3e-9, 4e-9])

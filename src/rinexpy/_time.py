@@ -19,6 +19,8 @@ from dateutil.parser import parse as _date_parse
 
 from ._types import TimeBound, TimeLimit
 
+_UNIX_EPOCH_ORDINAL = datetime(1970, 1, 1).toordinal()
+
 
 def _fraction_ns(digits: str) -> int:
     """Read the seven digits after the F11.7 decimal, allowing short fields."""
@@ -30,6 +32,15 @@ def _fraction_ns(digits: str) -> int:
     # Going through float seconds can turn 30.2 into 30.199999... and
     # move an epoch just outside a time window.
     return int(digits.ljust(7, "0")) * 100
+
+
+@lru_cache(maxsize=48)
+def _obs2_hour(prefix: str) -> tuple[datetime, int]:
+    """Validate each distinct RINEX 2 calendar hour once, including the year pivot."""
+    year = int(prefix[1:3])
+    year += 2000 if year < 80 else 1900
+    stamp = datetime(year, int(prefix[4:6]), int(prefix[7:9]), int(prefix[10:12]))
+    return stamp, (stamp.toordinal() - _UNIX_EPOCH_ORDINAL) * 86400 + stamp.hour * 3600
 
 
 def parse_obs2_epoch(line: str) -> datetime:
@@ -57,23 +68,29 @@ def parse_obs2_epoch(line: str) -> datetime:
     Two-digit RINEX-2 years are interpreted with the canonical pivot of 1980:
     ``00..79`` map to ``2000..2079`` and ``80..99`` map to ``1980..1999``.
     """
-    year = int(line[1:3])
-    year += 2000 if year < 80 else 1900
-
-    epoch = datetime(
-        year,
-        int(line[4:6]),
-        int(line[7:9]),
-        int(line[10:12]),
-        int(line[13:15]),
-        int(line[16:18]),
-        _fraction_ns(line[19:26]) // 1000,
+    hour, _ = _obs2_hour(line[:12])
+    epoch = hour.replace(
+        minute=int(line[13:15]),
+        second=int(line[16:18]),
+        microsecond=_fraction_ns(line[19:26]) // 1000,
     )
 
     flag = int(line[28:29])
     if flag not in {0, 1, 5, 6}:
         raise ValueError(f"{epoch}: epoch flag {flag}")
     return epoch
+
+
+def parse_obs2_epoch_ns(line: str) -> int:
+    """Read a RINEX 2 epoch directly on its 100 ns grid, preserving F11.7."""
+    _, hour_s = _obs2_hour(line[:12])
+    minute = int(line[13:15])
+    second = int(line[16:18])
+    if not (0 <= minute < 60 and 0 <= second < 60):
+        raise ValueError("invalid RINEX 2 minute or second")
+    if line[28:29] not in ("0", "1", "5", "6"):
+        raise ValueError(f"invalid RINEX 2 epoch flag {line[28:29]!r}")
+    return (hour_s + minute * 60 + second) * 1_000_000_000 + _fraction_ns(line[19:26])
 
 
 def parse_obs3_epoch(line: str) -> datetime:
@@ -105,9 +122,6 @@ def parse_obs3_epoch(line: str) -> datetime:
         int(line[19:21]),
         _fraction_ns(line[22:29]) // 1000,
     )
-
-
-_UNIX_EPOCH_ORDINAL = datetime(1970, 1, 1).toordinal()
 
 
 @lru_cache(maxsize=48)
@@ -463,6 +477,7 @@ __all__ = [
     "parse_nav2_epoch",
     "parse_nav3_epoch",
     "parse_obs2_epoch",
+    "parse_obs2_epoch_ns",
     "parse_obs3_epoch",
     "parse_obs3_epoch_ns",
     "to_datetime",

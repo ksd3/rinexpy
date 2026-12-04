@@ -7,8 +7,9 @@ without predicting file length or placing bounds on satellite numbers.
 
 from __future__ import annotations
 
-from collections.abc import Hashable, Iterator
+from collections.abc import Hashable, Iterator, Sequence
 from datetime import datetime, timedelta
+from functools import lru_cache
 from itertools import islice
 from pathlib import Path
 from typing import IO, Any
@@ -29,10 +30,9 @@ from ._obs import (
 )
 from ._time import (
     _interval_ticks,
-    datetime_to_ns,
     normalize_tlim,
     observation_bounds,
-    parse_obs2_epoch,
+    parse_obs2_epoch_ns,
 )
 from ._types import FileLike, MeasSelection, SystemSelection, TimeLimit
 from .headers import obsheader2
@@ -377,23 +377,33 @@ def _attach_obs_attrs(
         obs.attrs["position_geodetic"] = hdr["position_geodetic"]
 
 
-def _read_sv_list(f: IO[str], line: str, count: int) -> list[str]:
-    """Read up to twelve satellite labels per epoch header line."""
+@lru_cache(maxsize=256)
+def _satellite_labels(text: str, count: int) -> tuple[str, ...]:
+    """Normalize a repeated group of up to twelve on-disk satellite names."""
     svs = []
-    for start in range(0, count, 12):
-        if start:
-            line = f.readline()
-            if not line or line[:32].strip():
-                raise ValueError("truncated OBS2 satellite list")
-        for i in range(32, 32 + 3 * min(count - start, 12), 3):
-            label = line[i : i + 3]
-            number = label[1:].strip()
-            if len(label) < 3 or not number.isdigit():
-                raise ValueError(f"invalid OBS2 satellite label {label!r}")
-            # Blank system and space-padded identifiers are both common.
-            if label[0] == " " or len(number) < 2:
-                label = ("G" if label[0] == " " else label[0]) + number.zfill(2)
-            svs.append(label)
+    for i in range(0, 3 * count, 3):
+        label = text[i : i + 3]
+        number = label[1:].strip()
+        if len(label) < 3 or not number.isdigit():
+            raise ValueError(f"invalid OBS2 satellite label {label!r}")
+        # Blank system and space-padded identifiers are both common.
+        if label[0] == " " or len(number) < 2:
+            label = ("G" if label[0] == " " else label[0]) + number.zfill(2)
+        svs.append(label)
+    return tuple(svs)
+
+
+def _read_sv_list(f: IO[str], line: str, count: int) -> Sequence[str]:
+    """Reuse unchanged satellite lists without retaining epoch times or clocks."""
+    if count <= 12:
+        return _satellite_labels(line[32 : 32 + 3 * count], count)
+    svs = list(_satellite_labels(line[32:68], 12))
+    for start in range(12, count, 12):
+        line = f.readline()
+        if not line or line[:32].strip():
+            raise ValueError("truncated OBS2 satellite list")
+        n = min(count - start, 12)
+        svs.extend(_satellite_labels(line[32 : 32 + 3 * n], n))
     return svs
 
 
@@ -468,12 +478,9 @@ def _epoch_headers(
             _skip_block(f, count, nl_sv)
             continue
         try:
-            t = parse_obs2_epoch(line)
+            t_ns = parse_obs2_epoch_ns(line)
         except ValueError:
             continue
-        # datetime truncates an F11.7 timestamp to microseconds. Restore
-        # the 100 ns digit before window selection and decimation.
-        t_ns = datetime_to_ns(t) + (int(line[25]) * 100 if line[25].isdigit() else 0)
         if bounds is not None and t_ns > bounds[1]:
             break
         if (bounds is not None and t_ns < bounds[0]) or (
