@@ -244,10 +244,19 @@ def select_product(
         ds = ds.isel({ds.sv.dims[0]: np.flatnonzero(mask)})
     spacing = _interval_ticks(interval, resolution_ps=1) if kind in ("obs", "met") else 0
     if (tlim or spacing) and "time" in ds.coords and ds.time.ndim == 1:
+        n_times = ds.time.size
         indices = _time_indices(ds, tlim, spacing)
         ds = ds.isel({ds.time.dims[0]: indices})
-        if "time_offset" in ds.attrs and "receiver_clock_offset" in ds.coords:
-            ds = ds.assign_attrs(time_offset=ds.receiver_clock_offset.values.tolist())
+        if kind == "obs" and "time_offset" in ds.attrs:
+            if "receiver_clock_offset" in ds.coords:
+                ds = ds.assign_attrs(time_offset=ds.receiver_clock_offset.values.tolist())
+            else:
+                # Older caches only carry the original offsets as an
+                # attribute. A scalar or unrelated metadata has no time
+                # dimension and must remain unchanged.
+                offsets = np.asarray(ds.attrs["time_offset"])
+                if offsets.shape == (n_times,) and offsets.dtype.kind in "iuf":
+                    ds = ds.assign_attrs(time_offset=offsets[indices].tolist())
     if kind in ("obs", "met"):
         prefixes = (meas,) if isinstance(meas, str) else tuple(meas or ())
         if prefixes and not prefixes[0].strip():

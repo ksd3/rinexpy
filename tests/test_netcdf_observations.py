@@ -3,6 +3,7 @@
 from importlib.util import find_spec
 from io import StringIO
 
+import numpy as np
 import pytest
 import xarray as xr
 
@@ -11,6 +12,7 @@ from rinexpy.netcdf import select_product
 
 from .conftest import fixture
 from .test_applied_corrections import _source
+from .test_epoch_metadata import _clock_stream
 from .test_observation_scales import _obs2, _record
 
 _BIAS = "glonass_code_phase_bias_m"
@@ -99,3 +101,40 @@ def test_unobserved_declarations_and_lazy_columns_survive_filtering():
     assert subset.attrs["phase_shifts"] == "G L1C  0.25000\nE"
     assert data.L1C.attrs == meta
     assert data.attrs["phase_shifts"].endswith("R L1C  0.00000")
+
+
+@pytest.mark.parametrize("version", ["2.11", "3.05", "4.02"])
+def test_legacy_offset_list_tracks_the_filtered_time_axis(archive, version, tmp_path):
+    original = rp.load(_clock_stream(version)).drop_vars("receiver_clock_offset")
+    original.attrs["time_offset"] = [1e-6, 2e-6, 3e-6, 4e-6]
+    engine = "netcdf4" if find_spec("netCDF4") is not None else "h5netcdf"
+    original.to_netcdf(archive, engine=engine)
+    target = tmp_path / "selected.nc"
+    times = original.time.values
+    with rp.load(archive, target, tlim=(times[1], times[-1]), interval=2) as subset:
+        np.testing.assert_equal(subset.time.values, times[[1, 3]])
+        np.testing.assert_equal(subset.attrs["time_offset"], [2e-6, 4e-6])
+        assert "receiver_clock_offset" not in subset.coords
+    with rp.rinexobs(target) as restored:
+        shifted = rp.apply_receiver_clock(restored)
+        expected = times[[1, 3]] - np.array([2, 4], dtype="timedelta64[us]")
+        np.testing.assert_equal(shifted.time.values, expected)
+    with rp.load(archive) as full:
+        np.testing.assert_equal(full.attrs["time_offset"], original.attrs["time_offset"])
+
+
+@pytest.mark.parametrize("value", [0.125, "external", [1, 2], ["a", "b", "c", "d"]])
+def test_unrelated_offset_attributes_survive_selection(value):
+    original = rp.load(_clock_stream("3.05")).drop_vars("receiver_clock_offset")
+    original.attrs["time_offset"] = value
+    subset = select_product(original, "obs", use=None, tlim=None, interval=2)
+    assert subset.time.size == 2
+    assert subset.attrs["time_offset"] == value
+
+
+def test_modern_offset_coordinate_takes_priority_over_stale_attribute():
+    original = rp.load(_clock_stream("3.05"))
+    original.attrs["time_offset"] = [3, 2]
+    subset = select_product(original, "obs", use=None, tlim=None, interval=3)
+    np.testing.assert_equal(subset.attrs["time_offset"], [0.0, -4e-9])
+    assert original.attrs["time_offset"] == [3, 2]
