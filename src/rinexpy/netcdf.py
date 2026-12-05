@@ -22,8 +22,11 @@ from typing import Literal
 import numpy as np
 import xarray as xr
 
+from ._obs import _APPLIED_FIELDS, applied_corrections, storage_factors
 from ._time import _interval_ticks, observation_bounds
 from ._types import FileLike, MeasSelection
+from .glonass import _BIAS_ATTR
+from .phase_shifts import _parse_shifts, _shift_lines
 
 log = logging.getLogger(__name__)
 
@@ -174,6 +177,56 @@ def _time_indices(
     return np.asarray(kept, dtype=np.intp)
 
 
+def _selected_obs_metadata(ds: xr.Dataset, use: set[str] | None) -> xr.Dataset:
+    """Apply text-reader metadata selection without inspecting any signal values.
+
+    A stored signal may describe several constellations. Taking only its
+    GPS columns must also drop GLONASS-only corrections and divisors, even
+    when every selected value is missing in the requested time range.
+    """
+    if not use and "phase_shifts" not in ds.attrs:
+        return ds
+    selected = ds.copy(deep=False)
+    attrs = selected.attrs
+    if use:
+        for label, key in _APPLIED_FIELDS.items():
+            if key in attrs:
+                rows = applied_corrections(attrs.pop(key), label)
+                kept = [row for row in rows if row[0] in use]
+                if kept:
+                    attrs[key] = "\n".join(kept)
+        for name, var in selected.data_vars.items():
+            meta = var.attrs
+            if "systems" in meta:
+                meta["systems"] = "".join(s for s in meta["systems"] if s in use)
+            if "R" not in use:
+                meta.pop(_BIAS_ATTR, None)
+            if "scale_factors" in meta:
+                factors = storage_factors(meta.pop("scale_factors"), str(name))
+                # RINEX 2.20 has one wildcard divisor for all systems.
+                kept = [f"{s}={v}" for s, v in factors.items() if s == "*" or s in use]
+                if kept:
+                    meta["scale_factors"] = " ".join(kept)
+    if "phase_shifts" in attrs:
+        shifts = _parse_shifts(attrs.pop("phase_shifts"))
+        fields = {
+            system: [
+                name
+                for name, var in selected.data_vars.items()
+                if isinstance(name, str)
+                and len(name) == 3
+                and name.startswith("L")
+                and system in var.attrs.get("systems", system)
+            ]
+            for system in shifts
+            if not use or system in use
+        }
+        records = "\n".join(_shift_lines(shifts, fields))
+        if records:
+            attrs["phase_shifts"] = records
+    return selected
+
+
 def select_product(
     ds: xr.Dataset,
     kind: str,
@@ -210,6 +263,8 @@ def select_product(
             ds = ds.drop_vars(drop)
             if kind == "met":
                 ds = ds.assign_attrs(obs_codes=list(ds.data_vars))
+        if kind == "obs" and (use or prefixes):
+            ds = _selected_obs_metadata(ds, use)
     return ds
 
 
