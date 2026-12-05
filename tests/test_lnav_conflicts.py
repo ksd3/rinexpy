@@ -200,3 +200,38 @@ def test_incompatible_navigation_index():
     nav = rp.rinexnav(fixture("14601736.18n"), records=True)
     with pytest.raises(ValueError, match="LNAV index"):
         rp.spp_from_rinex(source, rp.BroadcastEphemeris(nav, message_type="CNAV"))
+
+
+@pytest.mark.parametrize("selection", ["available", "nearest"])
+def test_screen_at_transmit_time_and_record_scope(selection):
+    nav = _copies()
+    nav.IDOT.values[1] += 1e-10
+    obs = xr.Dataset(
+        {"C1": (("time", "sv"), [[22e6]])},
+        coords={"time": [nav.time.values[0]], "sv": ["G13"]},
+    )
+    raw = rp.gps_transmit_states(obs, nav, selection=selection)
+    assert raw.valid.item() and "lnav_conflicts" not in raw.attrs
+    with pytest.raises(ValueError, match="rebuild"):
+        rp.gps_transmit_states(obs, BroadcastEphemeris(nav), exclude_lnav_conflicts=True)
+    expected = rp.gps_transmit_states(obs, nav, selection=selection, exclude_lnav_conflicts=True)
+    assert not expected.valid.item()
+    assert expected.attrs["lnav_conflicts"] == 1
+    assert expected.attrs["lnav_orbit_collisions"] == 0
+    assert expected.attrs["lnav_unchecked_count"] == 0
+    index = rp.BroadcastEphemeris(nav, exclude_lnav_conflicts=True)
+    xr.testing.assert_identical(expected, rp.gps_transmit_states(obs, index, selection=selection))
+
+
+@pytest.mark.parametrize("method", ["spp_from_rinex", "tdcp_from_rinex", "rtk_from_rinex"])
+def test_offline_screen_propagates_to_positioning(method):
+    source = fixture("14601736.18o")
+    args = (source, source) if method == "rtk_from_rinex" else (source,)
+    solve = getattr(rp, method)
+    nav = rp.rinexnav(fixture("14601736.18n"), records=True)
+    expected = solve(*args, nav, exclude_lnav_conflicts=True)
+    assert expected.attrs["lnav_conflicts"] == 0
+    screened = rp.BroadcastEphemeris(nav, exclude_lnav_conflicts=True)
+    xr.testing.assert_identical(expected, solve(*args, screened))
+    with pytest.raises(ValueError, match="rebuild"):
+        solve(*args, rp.BroadcastEphemeris(nav), exclude_lnav_conflicts=True)

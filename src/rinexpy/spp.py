@@ -94,13 +94,28 @@ def _gps_ranges(
     return ranges, l1, l2
 
 
-def _lnav_index(nav: xr.Dataset | BroadcastEphemeris) -> BroadcastEphemeris:
+def _lnav_index(
+    nav: xr.Dataset | BroadcastEphemeris, exclude_lnav_conflicts: bool
+) -> BroadcastEphemeris:
     """Share an LNAV index between stations and processing stages."""
     if isinstance(nav, BroadcastEphemeris):
         if nav._message_type != "LNAV":
             raise ValueError("GPS positioning requires an LNAV index")
+        if exclude_lnav_conflicts and nav.lnav_conflicts is None:
+            raise ValueError("rebuild the GPS index with exclude_lnav_conflicts=True")
         return nav
-    return BroadcastEphemeris(nav)
+    return BroadcastEphemeris(nav, exclude_lnav_conflicts=exclude_lnav_conflicts)
+
+
+def _audit_attrs(index: BroadcastEphemeris) -> dict[str, int]:
+    """Count archive issues separately from exclusions in a particular fix."""
+    if index.lnav_conflicts is None:
+        return {}
+    return {
+        "lnav_conflicts": len(index.lnav_conflicts),
+        "lnav_orbit_collisions": len(index.lnav_orbit_collisions or ()),
+        "lnav_unchecked_count": index.lnav_unchecked_count or 0,
+    }
 
 
 def gps_transmit_states(
@@ -111,6 +126,7 @@ def gps_transmit_states(
     codes: _Code = None,
     max_age_s: float = 7200.0,
     selection: _Selection = "nearest",
+    exclude_lnav_conflicts: bool = False,
     receiver_ecef_m: tuple[float, float, float] | np.ndarray | None = None,
 ) -> xr.Dataset:
     """Match GPS ranges to healthy LNAV states at each signal's emission.
@@ -133,6 +149,13 @@ def gps_transmit_states(
     max_age_s, selection:
         Ephemeris age and lookup policy as in :meth:`BroadcastEphemeris.state`.
         Use ``selection="available"`` for causal message selection.
+    exclude_lnav_conflicts:
+        Check all transmissions for contradictory issues and repeated orbits
+        on different satellites. This offline check can use later messages
+        even with ``selection="available"``. For a prebuilt index, enable the
+        check when building it. An already screened index stays screened.
+        The result attributes count conflicting issues, shared orbit models
+        and unchecked rows in the entire archive.
     receiver_ecef_m:
         Optional fixed receiver XYZ in metres, such as ``obs.attrs["position"]``.
         Also compute satellite directions and distances in the reception
@@ -182,7 +205,7 @@ def gps_transmit_states(
     measured_ns = ranges[rows, cols] * (1e9 / _C) - residual[rows]
     epoch = times[rows]
     sv = labels[cols]
-    index = _lnav_index(nav)
+    index = _lnav_index(nav, exclude_lnav_conflicts)
     tx = epoch - np.rint(measured_ns).astype("timedelta64[ns]")
     for iteration in range(2):
         state = index.state(sv, tx, max_age_s=max_age_s, selection=selection)
@@ -222,6 +245,7 @@ def gps_transmit_states(
         attrs={
             "time_system": "GPS",
             "selection": selection,
+            **_audit_attrs(index),
             "combination": "L1/L2" if dual_frequency else "L1",
         },
     )
@@ -312,6 +336,7 @@ def spp_from_rinex(
     initial_guess: tuple[float, float, float] | None = None,
     max_age_s: float = 7200.0,
     selection: _Selection = "nearest",
+    exclude_lnav_conflicts: bool = False,
     apply_tropo: bool = True,
     tropo_mapping: Literal["saastamoinen", "niell"] = "saastamoinen",
     apply_klobuchar: bool | None = None,
@@ -335,6 +360,9 @@ def spp_from_rinex(
         receivers. The time dimension is retained for a single result.
     dual_frequency, codes, max_age_s, selection:
         Code combination and ephemeris policy for :func:`gps_transmit_states`.
+    exclude_lnav_conflicts:
+        Apply the offline archive check described in :func:`gps_transmit_states`.
+        This can use later messages even with ``selection="available"``.
     elevation_mask_deg:
         Exclude satellites below this elevation after a preliminary fix.
         With tropospheric correction the effective cutoff is at least
@@ -427,6 +455,7 @@ def spp_from_rinex(
             dual_frequency=dual_frequency,
             max_age_s=max_age_s,
             selection=selection,
+            exclude_lnav_conflicts=exclude_lnav_conflicts,
         ).load()
 
     xyz = data.position.values

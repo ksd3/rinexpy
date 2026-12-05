@@ -25,7 +25,7 @@ from .geodesy import ecef_to_lla, saastamoinen
 from .gpstime import _require_gps_time
 from .multifreq import LAMBDA_L1
 from .positioning import _OMEGA_EARTH
-from .spp import _L1, _lnav_index, _receive_frame, gps_transmit_states, spp_from_rinex
+from .spp import _L1, _audit_attrs, _lnav_index, _receive_frame, gps_transmit_states, spp_from_rinex
 
 _C = 299_792_458.0
 _Source = xr.Dataset | Path | str
@@ -278,6 +278,7 @@ def tdcp_from_rinex(
     elevation_mask_deg: float = 10.0,
     max_age_s: float = 7200.0,
     selection: _Selection = "nearest",
+    exclude_lnav_conflicts: bool = False,
     max_residual_m: float | None = 0.10,
     max_exclusions: int = 1,
     apply_tropo: bool = True,
@@ -315,6 +316,9 @@ def tdcp_from_rinex(
         Choose a healthy LNAV broadcast at the first transmission and
         check its age again at the second. Use ``"available"`` to exclude
         messages transmitted after the first endpoint.
+    exclude_lnav_conflicts
+        Apply the offline archive check described in :func:`gps_transmit_states`.
+        This can use later messages even with ``selection="available"``.
     max_residual_m, max_exclusions
         Screen absolute residuals divided by the square root of one
         minus leverage. Retry after dropping the largest offender, up to
@@ -407,7 +411,7 @@ def tdcp_from_rinex(
             breaks = np.cumsum(~continuous, axis=0)
             continuous[lag:] = breaks[lag:] == breaks[:-lag]
             continuous[:lag] = False
-        nav = _lnav_index(nav)
+        nav = _lnav_index(nav, exclude_lnav_conflicts)
         receiver = _receiver(obs, nav, receiver_ecef_m, selection, max_age_s)
         rotation, height = _frame(receiver)
         cutoff = max(3.0, elevation_mask_deg) if apply_tropo else elevation_mask_deg
@@ -475,6 +479,7 @@ def tdcp_from_rinex(
         attrs={
             "time_system": "GPS",
             "selection": selection,
+            **_audit_attrs(nav),
             "max_gap_s": gap,
             "lag": lag,
             "effective_elevation_mask_deg": cutoff,

@@ -20,7 +20,7 @@ from .geodesy import ecef_to_lla, saastamoinen
 from .gpstime import _require_gps_time
 from .multifreq import LAMBDA_L1
 from .rtk import SequentialRTK
-from .spp import _L1, _lnav_index, gps_transmit_states
+from .spp import _L1, _audit_attrs, _lnav_index, gps_transmit_states
 
 _Source = xr.Dataset | Path | str
 _Selection = Literal["nearest", "available"]
@@ -333,6 +333,7 @@ def rtk_from_rinex(
     code: str | None = None,
     elevation_mask_deg: float = 10.0,
     selection: _Selection = "nearest",
+    exclude_lnav_conflicts: bool = False,
     max_age_s: float = 7200.0,
     max_gap_s: float | None = None,
     sigma_pr: float = 0.5,
@@ -377,6 +378,9 @@ def rtk_from_rinex(
         and age limit follow :func:`rinexpy.gps_transmit_states`. Each
         receiver's transmission time, satellite clock and Earth rotation
         are evaluated independently before differencing.
+    exclude_lnav_conflicts:
+        Apply the offline archive check described in :func:`gps_transmit_states`.
+        This can use later messages even with ``selection="available"``.
     max_gap_s:
         Break carrier arcs after a gap at either station. The default
         is 1.5 times each receiver's median sampling interval.
@@ -433,7 +437,7 @@ def rtk_from_rinex(
                 rinexnav(nav, use="G", records=Path(nav).suffix.lower() != ".nc")
             )
         _require_gps_time(nav.attrs.get("time_system"), "RTK navigation")
-        nav = _lnav_index(nav)
+        nav = _lnav_index(nav, exclude_lnav_conflicts)
         if base_position_ecef is None:
             base_position_ecef = right.attrs.get("position")
         xyz = _xyz(base_position_ecef, "base_position_ecef")
@@ -499,6 +503,7 @@ def rtk_from_rinex(
             "time_system": "GPS",
             "base_position_ecef": xyz.tolist(),
             "selection": selection,
+            **_audit_attrs(nav),
             "wavelength": LAMBDA_L1,
             "sigma_pr": sigma_pr,
             "sigma_phase": sigma_phase,

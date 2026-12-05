@@ -277,3 +277,14 @@ def test_clock_stability_csv_keeps_counts_and_blank_estimates(capsys, tmp_path):
     first = next(csv.DictReader(capsys.readouterr().out.splitlines()))
     assert first["n_oadev"] == "4" and float(first["oadev"]) > 0
     assert main(["stability", str(path), "ST01", "UNKNOWN"]) == 1
+
+
+@pytest.mark.parametrize("command", ["spp", "rtk"])
+def test_archive_screen_summary(command, capsys):
+    obs = str(fixture("14601736.18o"))
+    inputs = [obs, obs] if command == "rtk" else [obs]
+    args = [command, *inputs, str(fixture("14601736.18n"))]
+    assert main([*args, "--exclude-lnav-conflicts"]) == 0
+    assert "LNAV archive  0 conflicting issues, 0 shared orbits" in capsys.readouterr().err
+    assert main(args) == 0
+    assert "LNAV archive" not in capsys.readouterr().err

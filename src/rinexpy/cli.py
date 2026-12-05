@@ -208,6 +208,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_rtk.add_argument("--ratio-threshold", type=float, default=3.0, help="Integer ratio test")
     p_rtk.add_argument("--min-likelihood-ratio", type=float, default=10_000.0)
     p_rtk.add_argument("--max-gap", type=float, help="Break lock after this gap (s)")
+    for command in (p_spp, p_rtk):
+        command.add_argument(
+            "--exclude-lnav-conflicts",
+            action="store_true",
+            help="Remove disputed LNAV issues using the entire archive, including later messages",
+        )
 
     # PPP: solve precise point position with IGS SP3 + CLK.
     p_ppp = sub.add_parser("ppp", help="PPP solve using SP3 + CLK precise products")
@@ -486,6 +492,16 @@ def _print_position(xyz, lla, clock_s: float | None = None) -> None:
         print(f"receiver clock bias  {clock_s * 1e9:.2f} ns")
 
 
+def _print_lnav_audit(attrs: dict) -> None:
+    if "lnav_conflicts" in attrs:
+        print(
+            f"LNAV archive  {attrs['lnav_conflicts']} conflicting issues, "
+            f"{attrs['lnav_orbit_collisions']} shared orbits, "
+            f"{attrs['lnav_unchecked_count']} unchecked rows",
+            file=sys.stderr,
+        )
+
+
 def _cmd_spp(ns: argparse.Namespace) -> int:
     """Solve one GPS observation epoch using its applicable broadcasts."""
     from .spp import spp_from_rinex
@@ -503,7 +519,9 @@ def _cmd_spp(ns: argparse.Namespace) -> int:
         apply_tropo=ns.tropo_mapping != "none",
         tropo_mapping="niell" if ns.tropo_mapping == "niell" else "saastamoinen",
         selection=ns.selection,
+        exclude_lnav_conflicts=ns.exclude_lnav_conflicts,
     )
+    _print_lnav_audit(track.attrs)
     fix = track.isel(time=0)
     cutoff = fix.attrs["effective_elevation_mask_deg"]
     if fix.status.item() != "ok":
@@ -541,6 +559,7 @@ def _cmd_rtk(ns: argparse.Namespace) -> int:
         antex=ns.antex,
         code=ns.code,
         selection=ns.selection,
+        exclude_lnav_conflicts=ns.exclude_lnav_conflicts,
         elevation_mask_deg=ns.elevation_mask,
         sigma_pr=ns.sigma_pr,
         sigma_phase=ns.sigma_phase,
@@ -548,6 +567,7 @@ def _cmd_rtk(ns: argparse.Namespace) -> int:
         min_likelihood_ratio=ns.min_likelihood_ratio,
         max_gap_s=ns.max_gap,
     )
+    _print_lnav_audit(track.attrs)
     fix = track.isel(time=0)
     status = fix.status.item()
     if status not in ("float", "partial", "fixed"):
