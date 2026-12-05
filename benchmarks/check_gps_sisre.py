@@ -68,7 +68,6 @@ https://files.igs.org/pub/data/format/sinex_bias_100.pdf#page=16
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
 from pathlib import Path
 from typing import Any, Literal
 
@@ -200,30 +199,19 @@ def _reference(product: xr.Dataset) -> tuple[xr.Dataset, np.ndarray]:
 
 
 def _conflicts(nav: xr.Dataset) -> list[str]:
-    """Report contradictory LNAV uploads at one epoch and issue of data."""
-    if "message_type" in nav:
-        nav = nav.isel(record=nav.message_type.values == "LNAV")
-    if not nav.sizes.get("record"):
-        return []
-    groups: dict[tuple[Any, ...], list[int]] = defaultdict(list)
-    columns = [nav[name].values for name in ("sv", "time", "GPSWeek", "Toe", "IODE", "IODC")]
-    for row, key in enumerate(zip(*columns, strict=True)):
-        groups[key].append(row)
-    found = []
-    for (sv, epoch, _, _, issue, _), rows in groups.items():
-        if len(rows) < 2:
-            continue
-        changes = [
-            str(field)
-            for field, data in nav.data_vars.items()
-            if field != "TransTime" and np.unique(data.values[rows]).size > 1
-        ]
-        if changes:
-            tx = nav.TransTime.values[rows].tolist()
-            found.append(
-                f"{sv} {epoch} IODE {issue:g}, transmission {tx}, differing {', '.join(changes)}"
-            )
-    return found
+    """Report contradictory issues and satellite identification problems."""
+    audit = rp.BroadcastEphemeris(nav, exclude_lnav_conflicts=True)
+    reports = [
+        f"{item.sv} {item.toc} IODE {item.iode}, IODC {item.iodc}, "
+        f"transmissions {', '.join(map(str, item.transmission_times))}, "
+        f"differing {', '.join(item.fields)}"
+        for item in audit.lnav_conflicts or ()
+    ]
+    for group in audit.lnav_orbit_collisions or ():
+        copies = zip(group.satellites, group.toe, group.transmission_times, strict=True)
+        details = [f"{sv} Toe {toe} transmitted {tx}" for sv, toe, tx in copies]
+        reports.append(f"identical orbital parameters for {', '.join(details)}")
+    return reports
 
 
 def _delays(
@@ -281,6 +269,7 @@ def evaluate(
     *,
     selection: _Selection = "available",
     case: _Case = "B",
+    exclude_lnav_conflicts: bool = False,
     dcb: rp.BiasIndex | None = None,
 ) -> xr.Dataset:
     """Return the requested case on the supplied daily GPS SP3 grid in metres."""
@@ -291,6 +280,7 @@ def evaluate(
     eph = rp.BroadcastEphemeris(
         nav,
         message_type=_message(case),
+        exclude_lnav_conflicts=exclude_lnav_conflicts and _message(case) == "LNAV",
         cnav_health_bands=("L1", "L2") if case == "D" else None,
     )
     state = eph.state(
@@ -321,7 +311,11 @@ def evaluate(
     errors = rp.sisre(diff, weights="gps_2deg")
     result = xr.merge([diff, errors])
     result.attrs.update(
-        case=case, selection=selection, frame_assumption="WGS84(G2296) aligned with IGS20"
+        case=case,
+        selection=selection,
+        excluded_lnav_issues=len(eph.lnav_conflicts or ()),
+        excluded_lnav_collisions=len(eph.lnav_orbit_collisions or ()),
+        frame_assumption="WGS84(G2296) aligned with IGS20",
     )
     # Compare the precise finite difference with the independent analytic
     # broadcast velocity. Agreement depends on orbit quality.
@@ -338,6 +332,35 @@ def evaluate(
     return result
 
 
+_REASONS = {
+    "no_broadcast": "no eligible healthy broadcast within two hours",
+    "no_reference": "missing or flagged SP3 orbit",
+    "no_antenna": "missing antenna calibration or attitude",
+    "no_clock": "missing SP3 clock, clock flag or relativity stencil",
+    "no_tgd_isc": "missing broadcast TGD or ISC",
+    "no_dsb": "missing precise signal bias",
+    "no_datum_frame": "insufficient clock datum or orbit frame",
+}
+
+
+def skip_counts(result: xr.Dataset) -> dict[str, int]:
+    """Count each absent combined sample once, under its first exclusion."""
+    remaining = np.ones(result.sisre.shape, bool)
+    skipped = {}
+    for field, good in (
+        ("no_broadcast", result.broadcast_available.values),
+        ("no_reference", result.reference_available.values),
+        ("no_antenna", result.calibrated.values),
+        ("no_clock", result.clock_available.values),
+        ("no_tgd_isc", np.isfinite(result.broadcast_delay.values)),
+        ("no_dsb", np.isfinite(result.precise_delay.values)),
+        ("no_datum_frame", np.isfinite(result.sisre.values)),
+    ):
+        skipped[field] = int(np.sum(remaining & ~good))
+        remaining &= good
+    return skipped
+
+
 def _report(result: xr.Dataset) -> None:
     n = result.sisre.size
     case = result.attrs["case"]
@@ -348,19 +371,9 @@ def _report(result: xr.Dataset) -> None:
     missing = result.sv.values[~result.broadcast_available.values.any(axis=0)]
     if missing.size:
         print("No eligible broadcasts for", " ".join(missing))
-    remaining = np.ones(result.sisre.shape, bool)
-    for good, reason in (
-        (result.broadcast_available.values, "no eligible healthy broadcast within two hours"),
-        (result.reference_available.values, "missing or flagged SP3 orbit"),
-        (result.calibrated.values, "missing antenna calibration or attitude"),
-        (result.clock_available.values, "missing SP3 clock, clock flag or relativity stencil"),
-        (np.isfinite(result.broadcast_delay.values), "missing broadcast TGD or ISC"),
-        (np.isfinite(result.precise_delay.values), "missing precise signal bias"),
-    ):
-        print(f"  {np.sum(remaining & ~good):6,} skipped for {reason}")
-        remaining &= good
+    for field, count in skip_counts(result).items():
+        print(f"  {count:6,} skipped for {_REASONS[field]}")
     used = np.isfinite(result.sisre.values)
-    print(f"  {np.sum(remaining & ~used):6,} skipped for insufficient clock datum or orbit frame")
     for name in (
         "radial",
         "along_track",
@@ -392,6 +405,11 @@ def main() -> None:
     parser.add_argument("broadcast_antex", type=Path)
     parser.add_argument("precise_antex", type=Path)
     parser.add_argument("navigation", type=Path, nargs="+")
+    parser.add_argument(
+        "--exclude-lnav-conflicts",
+        action="store_true",
+        help="offline exclusion of all contradictory copies of an LNAV issue",
+    )
     parser.add_argument("--case", choices=[*_SIGNALS, "all"], default="B")
     parser.add_argument("--dcb", type=Path, help="CAS differential biases for cases A, C and D")
     parser.add_argument(
@@ -412,13 +430,21 @@ def main() -> None:
     ]
     nav = xr.concat(inputs, dim="record", data_vars="minimal", coords="minimal", compat="override")
     print(f"{args.reference.name} with {nav.sizes['record']:,} GPS records")
+    policy = "excluded" if args.exclude_lnav_conflicts else "retained"
     for conflict in _conflicts(nav):
-        print(f"Conflicting records retained for {conflict}")
+        print(f"Conflicting LNAV records {policy} for {conflict}")
     broadcast = rp.load_antex(args.broadcast_antex, models=_GPS)
     precise = rp.load_antex(args.precise_antex, models=_GPS)
     for case in cases:
         result = evaluate(
-            nav, product, broadcast, precise, selection=args.selection, case=case, dcb=dcb
+            nav,
+            product,
+            broadcast,
+            precise,
+            selection=args.selection,
+            case=case,
+            dcb=dcb,
+            exclude_lnav_conflicts=args.exclude_lnav_conflicts,
         )
         if case == cases[0] and product.sizes["time"] > result.sizes["time"]:
             print("Omitted next midnight boundary epoch")

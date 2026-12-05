@@ -1,10 +1,13 @@
 """GPS range error study against controlled clocks and orbital reference points."""
 
+import csv
 from copy import deepcopy
+from datetime import date
 
 import numpy as np
 import pytest
 import xarray as xr
+from benchmarks import gps_sisre_month as monthly
 from benchmarks.check_gps_sisre import _conflicts, _reference, _relativity, _report, evaluate
 
 import rinexpy as rp
@@ -270,3 +273,93 @@ def test_missing_bias_product_and_different_time_system():
         evaluate(nav, ref, atx, atx, case="C", dcb=other)
     with pytest.raises(ValueError, match="case"):
         evaluate(nav, ref, atx, atx, case="X")
+
+
+def test_month_manifest_adjoins_each_calendar_boundary_and_gps_week():
+    files = list(monthly.urls("2024-04", "igs20_2309.atx"))
+    assert len(set(files)) == len(files) == 94
+    assert files[2].endswith("/2024/091/BRD400DLR_S_20240910000_01D_MN.rnx.gz")
+    assert files[-1].endswith("/2024/122/BRD400DLR_S_20241220000_01D_MN.rnx.gz")
+    assert any("/2309/CAS0OPSRAP_20241000000_" in path for path in files)
+    assert len(monthly._days("2024-02")) == 29
+    for date_text in ("2023-12", "2024-01", "2025-02"):
+        with pytest.raises(ValueError, match="full month"):
+            monthly._days(date_text)
+
+
+def test_monthly_pooled_rms_and_percentiles_weight_individual_samples():
+    def samples(values):
+        full = np.array(values)
+        return monthly._Samples(
+            len(values) + 1,
+            {"no_clock": 1},
+            full,
+            full,
+            full[:1],
+            max(values),
+            "G13",
+            "2024-04-09",
+            lost=1,
+            replaced=2,
+        )
+
+    report = monthly._summary(
+        "2024-04", "B", "exclude_conflicts", [samples([1]), samples([3, 3, 3])]
+    )
+    assert report["samples"] == 6
+    assert report["no_clock"] == 2
+    assert report["sisre_n"] == 4 and report["paired_n"] == 2
+    assert float(report["sisre_rms_m"]) == pytest.approx(np.sqrt(7), abs=1e-6)
+    assert float(report["paired_rms_m"]) == pytest.approx(np.sqrt(5), abs=1e-6)
+    assert float(report["p95_m"]) == 3
+    assert report["replaced"] == 4 and report["lost"] == 2
+
+
+def test_monthly_audit_separates_changed_models_from_adjusted_clock_datum():
+    nav, ref, atx, records = _civil_products()
+    # G06 has an earlier healthy issue and then two mutually inconsistent
+    # uploads. G13 is unaffected apart from the common clock datum.
+    nav = nav.isel(record=[0, 1, 2, 3, 0, 0])
+    nav.TransTime.values[-2:] = [172801, 172802]
+    nav.IODC.values[-2:] += 1
+    nav.IODE.values[-2:] += 1
+    nav.SVclockBias.values[-2:] += [1e-8, 2e-8]
+    result = monthly._day_samples(nav, ref, rp.BiasIndex(records), atx, atx)
+    assert len(result) == 6
+    checked = result["B", "exclude_conflicts"]
+    assert checked.replaced == 15 and checked.lost == 0
+    assert len(checked.paired) == 32
+    assert checked.peak < 1e-6
+    assert result["B", "available"].peak > 2.8
+    assert result["D", "available"].replaced == 0
+
+
+def test_missing_day_gives_partial_csv_and_unsuccessful_status(monkeypatch, tmp_path, capsys):
+    nav, ref, atx, records = _civil_products()
+    times = ref.time.values[0] + np.arange(288) * np.timedelta64(5, "m")
+    ref = ref.reindex(time=times)
+    for flag in ("clock_predicted", "orbit_predicted", "orbit_maneuver", "clock_event"):
+        ref[flag] = ref[flag].fillna(False).astype(bool)
+
+    def navigation(path, **kwargs):
+        if "20241020000" in path.name:
+            raise FileNotFoundError(path.name)
+        return nav
+
+    monkeypatch.setattr(monthly, "_days", lambda _: [date(2024, 4, 9), date(2024, 4, 10)])
+    monkeypatch.setattr(rp, "rinexnav", navigation)
+    monkeypatch.setattr(rp, "load_antex", lambda *args, **kwargs: atx)
+    monkeypatch.setattr(rp, "load_sp3", lambda *args, **kwargs: ref)
+    monkeypatch.setattr(rp, "read_bsx", lambda *args, **kwargs: records)
+    assert monthly._run("2024-04", "igs20_2309.atx", tmp_path) == 1
+    out = capsys.readouterr()
+    assert "Skipped 2024-04-10" in out.err
+    rows = list(csv.DictReader(out.out.splitlines()))
+    assert len(rows) == 12
+    assert [row["period"] for row in rows] == ["2024-04-09"] * 6 + ["2024-04"] * 6
+    assert all(row["days"] == "1" and int(row["samples"]) == 576 for row in rows)
+    assert all(
+        sum(int(row[field]) for field in row if field.startswith("no_")) + int(row["sisre_n"])
+        == 576
+        for row in rows
+    )
