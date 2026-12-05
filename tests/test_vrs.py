@@ -221,3 +221,28 @@ def test_vrs_rejects_mismatched_tags_and_ambiguous_axes():
     bases[1]["phase"] = bases[1]["phase"][:, None]
     with pytest.raises(ValueError, match="shapes"):
         synthesize_vrs(bases, tuple(rover), wavelength=_LAMBDA_L1)
+
+
+def test_vrs_carries_satellite_axis_and_rejects_missing_labels():
+    import pytest
+
+    sv = _sv_geometry()
+    bases, rover, _ = _build(
+        [(40.0, 5.0, 100), (40.0, 5.1, 100)],
+        (40.2, 5.15, 100),
+        sv,
+        np.zeros(len(sv)),
+        _LAMBDA_L1,
+    )
+    assert "sv" not in synthesize_vrs(bases, tuple(rover), wavelength=_LAMBDA_L1)
+    labels = np.array([f"G{i + 1:02d}" for i in range(len(sv))])
+    bases[0]["sv"] = labels
+    with pytest.raises(ValueError, match="satellite labels"):
+        synthesize_vrs(bases, tuple(rover), wavelength=_LAMBDA_L1)
+    bases[1]["sv"] = labels
+    output = synthesize_vrs(bases, tuple(rover), wavelength=_LAMBDA_L1)
+    np.testing.assert_array_equal(output["sv"], labels)
+    labels[0] = "  "
+    assert output["sv"][0] == "G01"
+    with pytest.raises(ValueError, match="satellite labels"):
+        synthesize_vrs(bases, tuple(rover), wavelength=_LAMBDA_L1)

@@ -86,7 +86,8 @@ def synthesize_vrs(
         ``{"base_position": rover_approx_pos, "sv_positions": ndarray,
         "pr": ndarray, "phase": ndarray}`` - a baseline-block suitable
         for handing to :func:`rinexpy.rtk.double_difference_solve` or
-        :func:`rinexpy.rtk.rtk_fix`.
+        :func:`rinexpy.rtk.rtk_fix`. If supplied, the common ``sv``
+        labels are copied to the result.
     """
     if not bases:
         raise ValueError("synthesize_vrs needs >= 1 base")
@@ -111,12 +112,14 @@ def synthesize_vrs(
     for sat, code, phase in data:
         if sat.shape != sv.shape or code.shape != sv.shape[:-1] or phase.shape != code.shape:
             raise ValueError("all stations need matching code, phase and satellite position shapes")
+    labels = None
     if any("sv" in base for base in bases):
         labels = np.asarray(bases[0].get("sv"), dtype=str)
         if (
             labels.shape != (sv.shape[-2],)
+            or np.any(np.char.str_len(np.char.strip(labels)) == 0)
             or np.unique(labels).size != labels.size
-            or any(not np.array_equal(labels, base.get("sv")) for base in bases[1:])
+            or any("sv" not in base or not np.array_equal(labels, base["sv"]) for base in bases[1:])
         ):
             raise ValueError("all bases must supply the same unique satellite labels in order")
 
@@ -145,6 +148,7 @@ def synthesize_vrs(
                 np.add(phase_vrs, phase_delta, out=phase_vrs, where=np.isfinite(phase_delta))
 
     return {
+        **({"sv": labels.copy()} if labels is not None else {}),
         "base_position": tuple(float(x) for x in rover),
         "sv_positions": sv.copy(),
         "pr": pr_vrs,
