@@ -89,3 +89,30 @@ def test_moving_receiver_angles_from_independent_local_axes():
     np.testing.assert_allclose(paired[0], az[2], atol=1e-10)
     np.testing.assert_allclose(paired[1], el[2], atol=1e-10)
     assert azimuth_elevation(rx[:, None, :], satellite[:, :0])[0].shape == (31, 0)
+
+
+@pytest.mark.parametrize("shape", [(13, 8), (3, 3, 37), (8, 10, 1)])
+def test_local_geometry_splits_trajectory_and_receiver_axes(monkeypatch, shape):
+    import rinexpy.geodesy as geo
+
+    rx, _ = _receivers(int(np.prod(shape[:-1])))
+    rx = rx.reshape(*shape[:-1], 1, 3)
+    sky = np.random.default_rng(436).normal(scale=1.8e7, size=(*shape, 3))
+    baseline = azimuth_elevation(rx, sky)
+    enu = ecef_to_enu(sky, rx)
+    limit = 12
+    original = geo._enu_angles
+    counts = []
+
+    def record(east, north, up):
+        counts.append(east.size)
+        return original(east, north, up)
+
+    monkeypatch.setattr(geo, "_LOCAL_BLOCK_LINKS", limit)
+    monkeypatch.setattr(geo, "_enu_angles", record)
+    actual = azimuth_elevation(rx, sky)
+    assert max(counts) <= limit
+    assert sum(counts) == int(np.prod(shape))
+    np.testing.assert_allclose(actual, baseline, atol=2e-11, rtol=0)
+    np.testing.assert_allclose(ecef_to_enu(sky, rx), enu, atol=4e-8, rtol=0)
+    np.testing.assert_allclose(enu_to_ecef(enu, rx), sky, atol=4e-8, rtol=0)

@@ -11,6 +11,7 @@ Three independent groups of functions:
 from __future__ import annotations
 
 import math
+from collections.abc import Iterator
 from typing import Any, overload
 
 import numpy as np
@@ -251,9 +252,11 @@ def azimuth_elevation(
     if rx.shape[-1:] != (3,) or sv.shape[-1:] != (3,):
         raise ValueError("expected (..., 3) receiver and satellite ECEF coordinates")
     if rx.ndim > 1:
-        enu = ecef_to_enu(sv, rx)
-        azimuth, elevation, _ = _enu_angles(enu[..., 0], enu[..., 1], enu[..., 2])
-        return azimuth, elevation
+        sv, rx = np.broadcast_arrays(sv, rx)
+        angles = np.empty((2, math.prod(sv.shape[:-1])))
+        for rows, enu in _local_blocks(sv, rx, inverse=False):
+            angles[0, rows], angles[1, rows], _ = _enu_angles(*enu.T)
+        return angles[0].reshape(sv.shape[:-1]), angles[1].reshape(sv.shape[:-1])
     lat_deg, lon_deg, _ = ecef_to_lla(*rx)
     rotation = _enu_rotation(math.radians(lat_deg), math.radians(lon_deg))
     azimuth, elevation, _ = _receiver_geometry(rx, sv, rotation)
@@ -1040,14 +1043,24 @@ def _local_vectors(points, ref_ecef, *, inverse: bool) -> np.ndarray:
         # Subtract before rotating to preserve short baselines.
         return (xyz - ref) @ rotation.T
 
-    if np.isinf(xyz).any():
-        xyz = np.where(np.isinf(xyz), np.nan, xyz)
-    if np.isinf(ref).any():
-        ref = np.where(np.isinf(ref), np.nan, ref)
     xyz, ref = np.broadcast_arrays(xyz, ref)
-    result = np.empty(xyz.shape, dtype=float)
-    if not result.size:
-        return result
+    result = np.empty((math.prod(xyz.shape[:-1]), 3))
+    for rows, values in _local_blocks(xyz, ref, inverse=inverse):
+        if values.size == result.size:
+            return values.reshape(xyz.shape)
+        result[rows] = values
+    return result.reshape(xyz.shape)
+
+
+_LOCAL_BLOCK_LINKS = 16_384
+
+
+def _local_blocks(
+    xyz: np.ndarray, ref: np.ndarray, *, inverse: bool
+) -> Iterator[tuple[slice, np.ndarray]]:
+    """Project broadcast positions without materializing entire intermediate tracks."""
+    if not xyz.size:
+        return
     # A (time, 1, 3) rover track and (time, sv, 3) satellite positions
     # share one rotation across every satellite at each epoch.
     grouped = ref.ndim > 2 and ref.strides[-2] == 0
@@ -1056,8 +1069,7 @@ def _local_vectors(points, ref_ecef, *, inverse: bool) -> np.ndarray:
     width = xyz.shape[-2] if grouped else 1
     shape = ref.shape[:-1]
     count = math.prod(shape)
-    rows = result.reshape(count, width, 3)
-    block = max(1, 16_384 // width)
+    block = max(1, _LOCAL_BLOCK_LINKS // width)
     for start in range(0, count, block):
         stop = min(count, start + block)
         key: slice | tuple[np.ndarray, ...]
@@ -1067,28 +1079,34 @@ def _local_vectors(points, ref_ecef, *, inverse: bool) -> np.ndarray:
             # A broadcast grid may not have a contiguous flattened view.
             key = np.unravel_index(np.arange(start, stop), shape)
         origins = ref[key]
-        positions = xyz[key].reshape(stop - start, width, 3)
+        if np.isinf(origins).any():
+            origins = np.where(np.isinf(origins), np.nan, origins)
         rotation = _dop_frame(origins)
-        output = rows[start:stop]
-        if (
-            positions.size >= 3 * 256
-            and _native.rotate_enu is not None
-            and positions.flags.c_contiguous
-            and positions.flags.aligned
-            and origins.flags.c_contiguous
-            and origins.flags.aligned
-        ):
-            values = _native.rotate_enu(positions, origins, rotation, inverse)
-            if stop - start == count:
-                return values.reshape(xyz.shape)
-            output[:] = values
-        elif inverse:
-            np.matmul(positions, rotation, out=output)
-            output += origins[:, None, :]
-        else:
-            delta = positions - origins[:, None, :]
-            np.matmul(delta, rotation.swapaxes(1, 2), out=output)
-    return result
+        # A single station can also cover a full trajectory. In that
+        # case block is one and we split the trajectory itself.
+        for left in range(0, width, _LOCAL_BLOCK_LINKS):
+            right = min(width, left + _LOCAL_BLOCK_LINKS)
+            target = xyz[..., left:right, :] if grouped else xyz
+            positions = target[key].reshape(stop - start, right - left, 3)
+            if np.isinf(positions).any():
+                positions = np.where(np.isinf(positions), np.nan, positions)
+            if (
+                positions.size >= 3 * 256
+                and _native.rotate_enu is not None
+                and positions.flags.c_contiguous
+                and positions.flags.aligned
+                and origins.flags.c_contiguous
+                and origins.flags.aligned
+            ):
+                values = _native.rotate_enu(positions, origins, rotation, inverse)
+            elif inverse:
+                values = positions @ rotation
+                values += origins[:, None, :]
+            else:
+                delta = positions - origins[:, None, :]
+                values = delta @ rotation.swapaxes(1, 2)
+            rows = slice(start * width + left, (stop - 1) * width + right)
+            yield rows, values.reshape(-1, 3)
 
 
 def ecef_to_enu(target_ecef, ref_ecef) -> np.ndarray:
