@@ -105,6 +105,30 @@ def test_roundoff_at_due_north_stays_inside_azimuth_bins(monkeypatch, numpy_only
         np.testing.assert_array_equal(np.floor(az), [0, 359, 0])
 
 
+@pytest.mark.parametrize("invalid", [np.nan, np.inf, -np.inf])
+@pytest.mark.parametrize("numpy_only", [False, True])
+def test_invalid_coordinates_cannot_create_finite_sky_angles(monkeypatch, invalid, numpy_only):
+    if numpy_only:
+        monkeypatch.setattr(_native, "receiver_geometry", None)
+        monkeypatch.setattr(_native, "rotate_enu", None)
+    rx = np.array(lla_to_ecef(42.5, -3.4, 100))
+    points = np.tile([20e6, -4e6, 11e6], (257, 1))
+    points[np.arange(3), np.arange(3)] = invalid
+    original = points.copy()
+    bad_receiver = np.array([rx[0], rx[1], invalid])
+    with np.errstate(invalid="raise"):
+        for transform in (ecef_to_enu, enu_to_ecef):
+            assert np.isnan(transform(points[0], rx)).all()
+            assert np.isnan(transform(points[3], bad_receiver)).all()
+            result = transform(points, rx)
+            assert np.isnan(result[:3]).all() and np.isfinite(result[3:]).all()
+        assert np.isnan(azimuth_elevation(rx, points[1])).all()
+        assert np.isnan(azimuth_elevation(bad_receiver, points[3])).all()
+        for angle in azimuth_elevation(rx, points):
+            assert np.isnan(angle[:3]).all() and np.isfinite(angle[3:]).all()
+    np.testing.assert_array_equal(points, original)
+
+
 @pytest.mark.parametrize("shape", [(13, 8), (3, 3, 37), (8, 10, 1)])
 def test_local_geometry_splits_trajectory_and_receiver_axes(monkeypatch, shape):
     import rinexpy.geodesy as geo

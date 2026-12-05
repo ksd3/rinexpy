@@ -245,7 +245,8 @@ def azimuth_elevation(
     az, el : ndarray
         Azimuth and elevation in degrees, with the broadcast leading
         shape. Azimuth is measured clockwise from north [0, 360).
-        Elevation is in [-90, 90]; values < 0 are below the horizon.
+        Elevation is in [-90, 90]. Negative values are below the horizon.
+        Non-finite coordinates give NaN for both angles.
     """
     rx = np.asarray(rx_ecef, dtype=float)
     sv = np.asarray(sv_ecef, dtype=float)
@@ -259,8 +260,10 @@ def azimuth_elevation(
             _wrap_north(angles[0, rows])
         return angles[0].reshape(sv.shape[:-1]), angles[1].reshape(sv.shape[:-1])
     lat_deg, lon_deg, _ = ecef_to_lla(rx[0], rx[1], rx[2])
+    if not math.isfinite(lat_deg):
+        rx = np.full(3, np.nan)
     rotation = _enu_rotation(math.radians(lat_deg), math.radians(lon_deg))
-    azimuth, elevation, _ = _receiver_geometry(rx, sv, rotation)
+    azimuth, elevation, _ = _receiver_geometry(rx, _without_infinity(sv), rotation)
     return _wrap_north(azimuth), elevation
 
 
@@ -271,6 +274,18 @@ def _wrap_north(azimuth):
     elif azimuth == 360.0:
         return np.float64(0.0)
     return azimuth
+
+
+def _without_infinity(xyz: np.ndarray) -> np.ndarray:
+    """Prevent inf * 0 and plausible finite atan2 results from missing coordinates."""
+    if xyz.ndim == 1:
+        if math.isinf(xyz[0]) or math.isinf(xyz[1]) or math.isinf(xyz[2]):
+            return np.full(3, np.nan)
+        return xyz
+    invalid = np.isinf(xyz)
+    if np.count_nonzero(invalid):
+        return np.where(invalid, np.nan, xyz)
+    return xyz
 
 
 _NO_OFFSET = np.empty(0)
@@ -1035,6 +1050,8 @@ def _local_vectors(points, ref_ecef, *, inverse: bool) -> np.ndarray:
         raise ValueError(f"{name} must have shape (..., 3), got {xyz.shape}")
     if ref.ndim == 1:
         lat, lon, _ = ecef_to_lla(ref[0], ref[1], ref[2])
+        if not math.isfinite(lat):
+            return np.full(xyz.shape, np.nan)
         rotation = _enu_rotation(math.radians(lat), math.radians(lon))
         if (
             xyz.size >= 3 * 256
@@ -1046,6 +1063,7 @@ def _local_vectors(points, ref_ecef, *, inverse: bool) -> np.ndarray:
             return _native.rotate_enu(
                 xyz.reshape(1, -1, 3), ref[None, :], rotation[None, :, :], inverse
             ).reshape(xyz.shape)
+        xyz = _without_infinity(xyz)
         if inverse:
             result = xyz @ rotation
             result += ref
@@ -1088,9 +1106,7 @@ def _local_blocks(
         else:
             # A broadcast grid may not have a contiguous flattened view.
             key = np.unravel_index(np.arange(start, stop), shape)
-        origins = ref[key]
-        if np.isinf(origins).any():
-            origins = np.where(np.isinf(origins), np.nan, origins)
+        origins = _without_infinity(ref[key])
         rotation = _dop_frame(origins)
         # A single station can also cover a full trajectory. In that
         # case block is one and we split the trajectory itself.
@@ -1098,8 +1114,6 @@ def _local_blocks(
             right = min(width, left + _LOCAL_BLOCK_LINKS)
             target = xyz[..., left:right, :] if grouped else xyz
             positions = target[key].reshape(stop - start, right - left, 3)
-            if np.isinf(positions).any():
-                positions = np.where(np.isinf(positions), np.nan, positions)
             if (
                 positions.size >= 3 * 256
                 and _native.rotate_enu is not None
@@ -1110,10 +1124,10 @@ def _local_blocks(
             ):
                 values = _native.rotate_enu(positions, origins, rotation, inverse)
             elif inverse:
-                values = positions @ rotation
+                values = _without_infinity(positions) @ rotation
                 values += origins[:, None, :]
             else:
-                delta = positions - origins[:, None, :]
+                delta = _without_infinity(positions) - origins[:, None, :]
                 values = delta @ rotation.swapaxes(1, 2)
             rows = slice(start * width + left, (stop - 1) * width + right)
             yield rows, values.reshape(-1, 3)
@@ -1125,7 +1139,8 @@ def ecef_to_enu(target_ecef, ref_ecef) -> np.ndarray:
     Both arguments are Cartesian coordinates in metres with shape
     ``(..., 3)``. Leading dimensions broadcast together. The result has
     the broadcast shape and gives the displacement from each WGS-84
-    ``ref_ecef`` to the matching ``target_ecef`` in metres.
+    ``ref_ecef`` to the matching ``target_ecef`` in metres. Non-finite
+    coordinates give three NaNs.
 
     For satellite positions with shape ``(time, sv, 3)`` and a receiver
     track with shape ``(time, 3)``, use
@@ -1141,7 +1156,8 @@ def enu_to_ecef(enu, ref_ecef) -> np.ndarray:
     Inverse of :func:`ecef_to_enu`. The ``enu`` displacements and WGS-84
     ``ref_ecef`` positions are in metres with shape ``(..., 3)``. Leading
     dimensions broadcast together. The result has the broadcast shape
-    and contains ECEF positions in metres.
+    and contains ECEF positions in metres. Non-finite coordinates give
+    three NaNs.
     """
     return _local_vectors(enu, ref_ecef, inverse=True)
 
