@@ -15,11 +15,12 @@ from ._rtk import _xyz
 from ._signals import SignalPair, _values, epoch_steps, phase_arcs, signal_values
 from .antex import _pcv_array, load_antex, receiver_antenna, receiver_offset_enu
 from .api import rinexnav, rinexobs
+from .broadcast import BroadcastEphemeris
 from .geodesy import ecef_to_lla, saastamoinen
 from .gpstime import _require_gps_time
 from .multifreq import LAMBDA_L1
 from .rtk import SequentialRTK
-from .spp import _L1, gps_transmit_states
+from .spp import _L1, _lnav_index, gps_transmit_states
 
 _Source = xr.Dataset | Path | str
 _Selection = Literal["nearest", "available"]
@@ -133,7 +134,7 @@ class _Station:
 
 def _station(
     obs: xr.Dataset,
-    nav: xr.Dataset,
+    nav: BroadcastEphemeris,
     pairs: list[SignalPair],
     rows: np.ndarray,
     position: np.ndarray,
@@ -325,7 +326,7 @@ def _track(
 def rtk_from_rinex(
     rover: _Source,
     base: _Source,
-    nav: _Source,
+    nav: _Source | BroadcastEphemeris,
     *,
     base_position_ecef: tuple[float, float, float] | np.ndarray | None = None,
     epoch: int | None = None,
@@ -355,6 +356,9 @@ def rtk_from_rinex(
 
     Parameters
     ----------
+    rover, base, nav:
+        RINEX paths or loaded datasets in GPS time. Both stations can
+        share a reusable LNAV :class:`BroadcastEphemeris` as ``nav``.
     base_position_ecef:
         Surveyed base XYZ in metres. Defaults to the base RINEX header,
         which is often approximate. Its absolute error propagates to
@@ -424,11 +428,12 @@ def rtk_from_rinex(
     with ExitStack() as stack:
         left = _observations(stack, rover)
         right = _observations(stack, base)
-        if not isinstance(nav, xr.Dataset):
+        if not isinstance(nav, (xr.Dataset, BroadcastEphemeris)):
             nav = stack.enter_context(
                 rinexnav(nav, use="G", records=Path(nav).suffix.lower() != ".nc")
             )
         _require_gps_time(nav.attrs.get("time_system"), "RTK navigation")
+        nav = _lnav_index(nav)
         if base_position_ecef is None:
             base_position_ecef = right.attrs.get("position")
         xyz = _xyz(base_position_ecef, "base_position_ecef")

@@ -94,9 +94,18 @@ def _gps_ranges(
     return ranges, l1, l2
 
 
+def _lnav_index(nav: xr.Dataset | BroadcastEphemeris) -> BroadcastEphemeris:
+    """Share an LNAV index between stations and processing stages."""
+    if isinstance(nav, BroadcastEphemeris):
+        if nav._message_type != "LNAV":
+            raise ValueError("GPS positioning requires an LNAV index")
+        return nav
+    return BroadcastEphemeris(nav)
+
+
 def gps_transmit_states(
     obs: xr.Dataset,
-    nav: xr.Dataset,
+    nav: xr.Dataset | BroadcastEphemeris,
     *,
     dual_frequency: bool = False,
     codes: _Code = None,
@@ -112,7 +121,8 @@ def gps_transmit_states(
         GPS or mixed observation dataset in GPS time. Code values are
         metres and zero or negative values are treated as missing.
     nav:
-        RINEX 2/3/4 navigation dataset, dense or ``records=True``.
+        RINEX 2/3/4 navigation dataset, dense or ``records=True``,
+        or a reusable GPS LNAV :class:`BroadcastEphemeris` index.
     dual_frequency:
         Combine L1 and L2 to remove the first-order ionospheric delay.
         This also cancels the broadcast group delay. It increases code noise.
@@ -172,7 +182,7 @@ def gps_transmit_states(
     measured_ns = ranges[rows, cols] * (1e9 / _C) - residual[rows]
     epoch = times[rows]
     sv = labels[cols]
-    index = BroadcastEphemeris(nav)
+    index = _lnav_index(nav)
     tx = epoch - np.rint(measured_ns).astype("timedelta64[ns]")
     for iteration in range(2):
         state = index.state(sv, tx, max_age_s=max_age_s, selection=selection)
@@ -259,15 +269,15 @@ def _receive_frame(position: np.ndarray, receiver: np.ndarray) -> np.ndarray:
 def _source_data(
     stack: ExitStack,
     obs: xr.Dataset | Path | str,
-    nav: xr.Dataset | Path | str,
+    nav: xr.Dataset | Path | str | BroadcastEphemeris,
     epoch: int | None,
     dual: bool,
-) -> tuple[xr.Dataset, xr.Dataset]:
+) -> tuple[xr.Dataset, xr.Dataset | BroadcastEphemeris]:
     """Open only the needed product and close only files owned by the solver."""
     if not isinstance(obs, xr.Dataset):
         meas = ["C1", "P1", "C2", "P2"] if dual else ["C1", "P1"]
         obs = stack.enter_context(rinexobs(obs, use="G", meas=meas))
-    if not isinstance(nav, xr.Dataset):
+    if not isinstance(nav, (xr.Dataset, BroadcastEphemeris)):
         text = Path(nav).suffix.lower() != ".nc"
         nav = stack.enter_context(rinexnav(nav, use="G", records=text))
     if epoch is not None:
@@ -293,7 +303,7 @@ def _niell_standard(
 
 def spp_from_rinex(
     obs: xr.Dataset | Path | str,
-    nav: xr.Dataset | Path | str,
+    nav: xr.Dataset | Path | str | BroadcastEphemeris,
     *,
     epoch: int | None = None,
     dual_frequency: bool = False,
@@ -317,7 +327,8 @@ def spp_from_rinex(
     obs, nav:
         Observation and navigation paths or loaded datasets in GPS time.
         Supports mixed files and compact navigation records. Requires
-        healthy GPS LNAV messages covering the observation time.
+        healthy GPS LNAV messages covering the observation time. You can
+        also supply a reusable LNAV :class:`BroadcastEphemeris` as ``nav``.
     epoch:
         Zero-based observation index. Negative indices count from the end.
         By default every epoch is solved independently, including on moving

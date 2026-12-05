@@ -10,6 +10,7 @@ Section 5.4.4 and Table A15 and GLONASS L1/L2 ICD 5.1 Appendix A.3.1.2.
 from __future__ import annotations
 
 from collections.abc import Collection, Iterator
+from copy import deepcopy
 from typing import Literal, NamedTuple
 
 import numpy as np
@@ -403,6 +404,9 @@ class BroadcastEphemeris(_Ephemeris):
 
     Attributes
     ----------
+    attrs:
+        Snapshot of the navigation time system and GPS ionosphere header,
+        when available. Positioning can reuse the index after the input closes.
     lnav_conflicts:
         Tuple of :class:`LnavConflict` reports, one per contradictory issue.
         None if checking was disabled.
@@ -460,6 +464,11 @@ class BroadcastEphemeris(_Ephemeris):
         )
         self.lnav_unchecked_count: int | None = 0 if exclude_lnav_conflicts else None
         self._message_type = message_type
+        self.attrs = {
+            name: deepcopy(nav.attrs[name])
+            for name in ("time_system", "ionospheric_corr_GPS")
+            if name in nav.attrs
+        }
         super().__init__("GPS")
         if not all(name in nav.variables for name in (*KEPLERIAN_FIELDS, *CLOCK_FIELDS)):
             return

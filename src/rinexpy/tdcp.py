@@ -25,7 +25,7 @@ from .geodesy import ecef_to_lla, saastamoinen
 from .gpstime import _require_gps_time
 from .multifreq import LAMBDA_L1
 from .positioning import _OMEGA_EARTH
-from .spp import _L1, _receive_frame, gps_transmit_states, spp_from_rinex
+from .spp import _L1, _lnav_index, _receive_frame, gps_transmit_states, spp_from_rinex
 
 _C = 299_792_458.0
 _Source = xr.Dataset | Path | str
@@ -33,7 +33,11 @@ _Selection = Literal["nearest", "available"]
 
 
 def _receiver(
-    obs: xr.Dataset, nav: xr.Dataset, xyz: ArrayLike | None, selection: _Selection, max_age_s: float
+    obs: xr.Dataset,
+    nav: BroadcastEphemeris,
+    xyz: ArrayLike | None,
+    selection: _Selection,
+    max_age_s: float,
 ) -> np.ndarray:
     if xyz is None:
         result = spp_from_rinex(obs, nav, max_age_s=max_age_s, selection=selection)
@@ -183,7 +187,7 @@ def _solve(
 
 def _changes(
     obs: xr.Dataset,
-    nav: xr.Dataset,
+    nav: BroadcastEphemeris,
     pairs: list[SignalPair],
     receiver: np.ndarray,
     rotation: np.ndarray,
@@ -210,8 +214,7 @@ def _changes(
     sv = obs.sv.values[cols]
     t0 = tx[previous, cols]
     t1 = tx[rows, cols]
-    index = BroadcastEphemeris(nav)
-    end = index.state(sv, t1, selection_time=t0, selection=selection, max_age_s=max_age_s)
+    end = nav.state(sv, t1, selection_time=t0, selection=selection, max_age_s=max_age_s)
     bias = end["clock_bias_s"] - np.nan_to_num(end["tgd_s"], nan=0.0)
     # When the chosen message changed, recompute emission times with
     # the original clock before differencing satellite coordinates.
@@ -227,7 +230,7 @@ def _changes(
             "m8[ns]"
         )
         valid[changed] &= corrected > t0[changed]
-        revised = index.state(
+        revised = nav.state(
             sv[changed],
             np.maximum(corrected, t0[changed]),
             selection_time=t0[changed],
@@ -266,7 +269,7 @@ def _changes(
 
 def tdcp_from_rinex(
     obs: _Source,
-    nav: _Source,
+    nav: _Source | BroadcastEphemeris,
     *,
     receiver_ecef_m: ArrayLike | None = None,
     code: str | None = None,
@@ -287,7 +290,8 @@ def tdcp_from_rinex(
     obs, nav
         Observation and navigation RINEX paths or loaded datasets in GPS
         time. Load observations with ``useindicators=True`` for loss of lock
-        and half-cycle flags. File inputs load these automatically.
+        and half-cycle flags. File inputs load these automatically. For
+        repeated processing pass an LNAV :class:`BroadcastEphemeris` as ``nav``.
     receiver_ecef_m
         Approximate station XYZ or a (time, 3) receiver track in metres.
         If omitted, estimate the starting point of each interval from
@@ -357,7 +361,7 @@ def tdcp_from_rinex(
             obs = stack.enter_context(
                 rinexobs(obs, use="G", meas=["C1", "P1", "L1"], useindicators=True)
             )
-        if not isinstance(nav, xr.Dataset):
+        if not isinstance(nav, (xr.Dataset, BroadcastEphemeris)):
             nav = stack.enter_context(
                 rinexnav(nav, use="G", records=Path(nav).suffix.lower() != ".nc")
             )
@@ -403,6 +407,7 @@ def tdcp_from_rinex(
             breaks = np.cumsum(~continuous, axis=0)
             continuous[lag:] = breaks[lag:] == breaks[:-lag]
             continuous[:lag] = False
+        nav = _lnav_index(nav)
         receiver = _receiver(obs, nav, receiver_ecef_m, selection, max_age_s)
         rotation, height = _frame(receiver)
         cutoff = max(3.0, elevation_mask_deg) if apply_tropo else elevation_mask_deg

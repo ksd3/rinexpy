@@ -180,3 +180,23 @@ def test_one_orbit_word_difference_and_same_prn_repeats_are_ordinary():
     checked = BroadcastEphemeris(nav, exclude_lnav_conflicts=True)
     assert checked.lnav_conflicts == checked.lnav_orbit_collisions == ()
     assert checked.state(["G13", "G14"], nav.time.values[0])["valid"].all()
+
+
+@pytest.mark.parametrize("method", ["spp_from_rinex", "tdcp_from_rinex", "rtk_from_rinex"])
+def test_prebuilt_navigation_snapshot(method):
+    source = fixture("14601736.18o")
+    args = (source, source) if method == "rtk_from_rinex" else (source,)
+    solve = getattr(rp, method)
+    with rp.rinexnav(fixture("14601736.18n"), records=True) as nav:
+        expected = solve(*args, nav)
+        index = rp.BroadcastEphemeris(nav)
+        nav.attrs["ionospheric_corr_GPS"][0] = 1.0
+        nav.attrs["time_system"] = "UTC"
+    xr.testing.assert_identical(solve(*args, index), expected)
+
+
+def test_incompatible_navigation_index():
+    source = fixture("14601736.18o")
+    nav = rp.rinexnav(fixture("14601736.18n"), records=True)
+    with pytest.raises(ValueError, match="LNAV index"):
+        rp.spp_from_rinex(source, rp.BroadcastEphemeris(nav, message_type="CNAV"))
