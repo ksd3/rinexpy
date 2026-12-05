@@ -194,3 +194,87 @@ def test_receiver_matches_model_radome_and_valid_serial_at_start():
     obs.attrs["antenna"] = f"{'':20s}{model}"
     assert receiver_antenna(rows, obs) is generic
     assert receiver_antenna([other, expired, bounded], obs) is None
+
+
+def test_write_loaded_receiver_and_satellite_calibrations(tmp_path):
+    satellite = f"{'BLOCK IIR-M':<20}{'G01':<20}{'G049':<10}{'2009-014A':<10}"
+    method = f"{'ROBOT':<20}{'AGENCY':<20}{3:6d}    {'29-JAN-17':<10}"
+    data = _FILE.replace(f"{'CAL-B           NONE':<60}", satellite)
+    data = data.replace(
+        "TYPE / SERIAL NO\n", f"TYPE / SERIAL NO\n{method}METH / BY / # / DATE\n", 1
+    )
+    validity = "  2024     4    21    23    59   59.9999999"
+    data = data.replace(
+        "# OF FREQUENCIES\n",
+        f"# OF FREQUENCIES\n{validity:<60}VALID UNTIL\n{'IGS20_2309':<60}SINEX CODE\n",
+    )
+    entries = load_antex(StringIO(data))
+    assert entries[0]["calibration_info"] == method.rstrip()
+    assert entries[1]["sinex_code"] == "IGS20_2309"
+    assert entries[1]["valid_until"] == datetime(2024, 4, 21, 23, 59, 59, 999999)
+    assert entries[1]["valid_until_extra_ns"] == 900
+    path = tmp_path / "calibrations.atx"
+    write_antex(entries, path)
+    text = path.read_text()
+    assert f"{satellite}TYPE / SERIAL NO" in text
+    assert f"{validity:<60}VALID UNTIL" in text
+    assert f"{'     0.0':<60}DAZI" in text
+    for old, new in zip(entries, load_antex(path), strict=True):
+        old_bands, new_bands = old.pop("frequencies"), new.pop("frequencies")
+        assert old == new
+        assert old_bands.keys() == new_bands.keys()
+        for name, band in old_bands.items():
+            assert band.keys() == new_bands[name].keys()
+            for key, value in band.items():
+                np.testing.assert_array_equal(value, new_bands[name][key])
+
+
+def test_write_relative_antenna_preserves_reference(tmp_path):
+    reference = f"{'R':<20}{'TRM41249.00     NONE':<20}{'AB123':<20}"
+    data = _FILE.replace(f"{'A':<60}PCV TYPE / REFANT", f"{reference}PCV TYPE / REFANT")
+    entries = load_antex(StringIO(data))
+    path = tmp_path / "relative.atx"
+    write_antex(entries, path)
+    assert f"{reference}PCV TYPE / REFANT" in path.read_text()
+    assert all(entry["pcv_reference"] == reference.rstrip() for entry in load_antex(path))
+
+
+@pytest.mark.parametrize(
+    ("fault", "message"),
+    [
+        ("mix", "cannot mix"),
+        ("overlong", "cospar"),
+        ("overflow", "F8.2"),
+        ("offset", "F10.2"),
+        ("missing", "NOAZI"),
+        ("nonfinite", "azimuth-dependent"),
+        ("different", "share the antenna grid"),
+        ("spacing", "zenith grid"),
+    ],
+)
+def test_write_rejects_invalid_calibration_without_truncating_file(tmp_path, fault, message):
+    entries = load_antex(StringIO(_FILE))
+    a, b = entries
+    band = b["frequencies"]["G01"]
+    if fault == "mix":
+        b["pcv_reference"] = "R"
+    elif fault == "overlong":
+        b["cospar"] = "2009-014ABCD"
+    elif fault == "overflow":
+        band["noazi"][0] = -10000
+    elif fault == "offset":
+        band["up"] = np.inf
+    elif fault == "missing":
+        band["noazi"] = [1, 2]
+    elif fault == "nonfinite":
+        a["frequencies"]["G01"]["pcv"][0, 0] = np.nan
+    elif fault == "different":
+        b["frequencies"]["G02"] = dict(band, zenith_deg=np.arange(4))
+    elif fault == "spacing":
+        band["zenith_deg"] += 1
+    path = tmp_path / "existing.atx"
+    path.write_text("previous contents")
+    with pytest.raises(ValueError, match=message):
+        write_antex(entries, path)
+    assert path.read_text() == "previous contents"
+    assert list(tmp_path.iterdir()) == [path]

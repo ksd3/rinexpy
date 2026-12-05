@@ -34,8 +34,10 @@ an ``.atx`` file that the existing reader can consume.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 import numpy as np
@@ -156,78 +158,146 @@ def calibrate_pcv(
 
 
 def _fmt_header_line(content: str, label: str) -> str:
-    """Format a 60-char content field + 20-char label, no trailing
-    newline. Used to assemble ANTEX records."""
-    if len(content) > 60:
-        content = content[:60]
-    if len(label) > 20:
-        label = label[:20]
+    if (
+        not isinstance(content, str)
+        or len(content) > 60
+        or not content.isprintable()
+        or not content.isascii()
+    ):
+        raise ValueError(f"invalid ANTEX {label} header content")
     return f"{content:<60}{label:<20}\n"
 
 
+def _grid(values: Any, name: str) -> tuple[np.ndarray, float]:
+    """Validate an ANTEX 1.4 axis with positions representable in F6.1."""
+    axis = np.asarray(values, dtype=float)
+    if axis.ndim != 1 or axis.size < 2 or not np.isfinite(axis).all():
+        raise ValueError(f"expected a finite {name} grid")
+    step = round(float(axis[1] - axis[0]), 1)
+    if (
+        step <= 0
+        or not np.allclose(axis, axis.round(1), rtol=0, atol=1e-9)
+        or not np.allclose(np.diff(axis), step, rtol=0, atol=1e-9)
+        or (
+            name == "zenith"
+            and (axis[0] < 0 or axis[-1] > 180 or round(10 * axis[0]) % round(10 * step))
+        )
+        or (name == "azimuth" and (axis[0] != 0 or axis[-1] != 360))
+    ):
+        raise ValueError(f"invalid ANTEX {name} grid")
+    return axis, step
+
+
 def _fmt_pcv_row(prefix: str, values: np.ndarray) -> str:
-    """Format one ANTEX PCV row: ``prefix(8) + values(8 each) + \n``."""
     body = "".join(f"{v:8.2f}" for v in values)
+    if len(body) != values.size * 8:
+        raise ValueError("ANTEX phase variation exceeds F8.2")
     return f"{prefix:<8}{body}\n"
 
 
-def write_antex(entries: list[dict[str, Any]], path: str | Path) -> None:
-    """Write a list of calibrated antenna entries to an ANTEX (.atx) file.
+def _entry_lines(entry: dict[str, Any]) -> Iterator[str]:
+    """Emit one antenna block, with a common grid for all frequencies."""
+    identity = ""
+    for key, width in (("type", 20), ("serial", 20), ("svn", 10), ("cospar", 10)):
+        value = entry.get(key, "")
+        if not isinstance(value, str) or len(value) > width:
+            raise ValueError(f"invalid ANTEX {key} field")
+        identity += value.ljust(width)
+    bands = entry["frequencies"]
+    if not bands:
+        raise ValueError("no ANTEX frequencies")
+    first = next(iter(bands.values()))
+    z, dzen = _grid(first.get("zenith_deg", entry.get("zenith_deg")), "zenith")
+    if "pcv" in first:
+        azi, dazi = _grid(first.get("azimuth_deg", entry.get("azimuth_deg")), "azimuth")
+    else:
+        azi, dazi = np.empty(0), 0.0
+    if "dazi_deg" in entry and entry["dazi_deg"] != dazi:
+        raise ValueError("ANTEX DAZI differs from the azimuth grid")
 
-    The output passes through :func:`rinexpy.antex.load_antex` cleanly.
+    yield _fmt_header_line("", "START OF ANTENNA")
+    yield _fmt_header_line(identity, "TYPE / SERIAL NO")
+    yield _fmt_header_line(entry.get("calibration_info", ""), "METH / BY / # / DATE")
+    yield _fmt_header_line(f"  {dazi:6.1f}", "DAZI")
+    yield _fmt_header_line(f"  {z[0]:6.1f}{z[-1]:6.1f}{dzen:6.1f}", "ZEN1 / ZEN2 / DZEN")
+    yield _fmt_header_line(f"{len(bands):6d}", "# OF FREQUENCIES")
+    for field, label in (("valid_from", "VALID FROM"), ("valid_until", "VALID UNTIL")):
+        when = entry.get(field)
+        if isinstance(when, datetime):
+            extra_ns = entry.get(field + "_extra_ns", 0)
+            if extra_ns not in range(0, 1000, 100):
+                raise ValueError("ANTEX sub-microsecond time must be a multiple of 100 ns")
+            yield _fmt_header_line(
+                f"{when.year:6d}{when.month:6d}{when.day:6d}"
+                f"{when.hour:6d}{when.minute:6d}"
+                f"{when.second + when.microsecond * 1e-6 + extra_ns * 1e-9:13.7f}",
+                label,
+            )
+    if code := entry.get("sinex_code"):
+        if not isinstance(code, str) or len(code) > 10:
+            raise ValueError("invalid ANTEX SINEX CODE")
+        yield _fmt_header_line(code, "SINEX CODE")
+    for freq_id, freq in bands.items():
+        if len(freq_id) != 3 or not freq_id[0].isalpha() or not freq_id[1:].isdigit():
+            raise ValueError("invalid ANTEX frequency identifier")
+        if (
+            not np.array_equal(freq.get("zenith_deg", entry.get("zenith_deg")), z)
+            or not np.array_equal(freq.get("azimuth_deg", entry.get("azimuth_deg", azi)), azi)
+            or ("pcv" in freq) != (dazi > 0)
+        ):
+            raise ValueError("each ANTEX frequency must share the antenna grid")
+        yield _fmt_header_line(f"   {freq_id}", "START OF FREQUENCY")
+        offsets = np.array([freq.get(axis, 0.0) for axis in ("north", "east", "up")], dtype=float)
+        text = "".join(f"{v:10.2f}" for v in offsets)
+        if len(text) != 30 or not np.isfinite(offsets).all():
+            raise ValueError("ANTEX phase center offset outside F10.2")
+        yield _fmt_header_line(text, "NORTH / EAST / UP")
+        noazi = np.asarray(freq.get("noazi"), dtype=float)
+        if noazi.shape != z.shape or not np.isfinite(noazi).all():
+            raise ValueError("invalid ANTEX NOAZI pattern")
+        yield _fmt_pcv_row("   NOAZI", noazi)
+        if dazi:
+            pcv = np.asarray(freq["pcv"], dtype=float)
+            if pcv.shape != (azi.size, z.size) or not np.isfinite(pcv).all():
+                raise ValueError("invalid ANTEX azimuth-dependent pattern")
+            for angle, row in zip(azi, pcv, strict=True):
+                yield _fmt_pcv_row(f"{angle:8.1f}", row)
+        yield _fmt_header_line(f"   {freq_id}", "END OF FREQUENCY")
+    yield _fmt_header_line("", "END OF ANTENNA")
+
+
+def write_antex(entries: list[dict[str, Any]], path: str | Path) -> None:
+    """Write calibrated or loaded antenna entries to an ANTEX 1.4 file.
+
+    Accepts :func:`calibrate_pcv` and :func:`rinexpy.antex.load_antex`
+    entries, including satellite patterns with only NOAZI values.
+    All frequencies of one antenna must have the same angular grids.
+    The optional satellite identifiers, validity epochs and calibration
+    information (including SINEX CODE) are retained. A common PCV
+    reference applies to the file, with no relative-to-absolute conversion.
+    Angles are written to 0.1 degrees and offsets and variations to 0.01 mm.
+    Comments and optional RMS blocks are omitted. The destination is
+    replaced only after successful formatting of every antenna.
     """
     path = Path(path)
-    with path.open("w") as f:
-        f.write(_fmt_header_line("     1.4            M", "ANTEX VERSION / SYST"))
-        f.write(_fmt_header_line("A", "PCV TYPE / REFANT"))
-        f.write(_fmt_header_line("", "END OF HEADER"))
-
-        for entry in entries:
-            f.write(_fmt_header_line("", "START OF ANTENNA"))
-            f.write(
-                _fmt_header_line(
-                    f"{entry.get('type', ''):<20}{entry.get('serial', ''):<20}",
-                    "TYPE / SERIAL NO",
-                )
-            )
-            dazi = entry.get("dazi_deg", 5.0)
-            f.write(_fmt_header_line(f"  {dazi:6.1f}", "DAZI"))
-            z = entry["zenith_deg"]
-            dzen = float(z[1] - z[0]) if z.size > 1 else 5.0
-            f.write(
-                _fmt_header_line(
-                    f"  {z[0]:6.1f}{z[-1]:6.1f}{dzen:6.1f}",
-                    "ZEN1 / ZEN2 / DZEN",
-                )
-            )
-            f.write(_fmt_header_line(f"{len(entry['frequencies']):6d}", "# OF FREQUENCIES"))
-            for field, label in (("valid_from", "VALID FROM"), ("valid_until", "VALID UNTIL")):
-                when = entry.get(field)
-                if isinstance(when, datetime):
-                    f.write(
-                        _fmt_header_line(
-                            f"{when.year:6d}{when.month:6d}{when.day:6d}"
-                            f"{when.hour:6d}{when.minute:6d}"
-                            f"{when.second + when.microsecond * 1e-6:13.7f}",
-                            label,
-                        )
-                    )
-            for freq_id, freq in entry["frequencies"].items():
-                f.write(_fmt_header_line(f"   {freq_id:<3}", "START OF FREQUENCY"))
-                f.write(
-                    _fmt_header_line(
-                        f"{freq.get('north', 0.0):10.2f}{freq.get('east', 0.0):10.2f}"
-                        f"{freq.get('up', 0.0):10.2f}",
-                        "NORTH / EAST / UP",
-                    )
-                )
-                f.write(_fmt_pcv_row("   NOAZI", freq["noazi"]))
-                pcv = freq["pcv"]
-                azi = entry["azimuth_deg"]
-                for ai in range(pcv.shape[0]):
-                    f.write(_fmt_pcv_row(f"{azi[ai]:8.1f}", pcv[ai]))
-                f.write(_fmt_header_line(f"   {freq_id:<3}", "END OF FREQUENCY"))
-            f.write(_fmt_header_line("", "END OF ANTENNA"))
+    reference = entries[0].get("pcv_reference", "A") if entries else "A"
+    tmp = None
+    try:
+        with NamedTemporaryFile(
+            mode="w", encoding="ascii", newline="\n", dir=path.parent, delete=False
+        ) as f:
+            tmp = Path(f.name)
+            f.write(_fmt_header_line("     1.4            M", "ANTEX VERSION / SYST"))
+            f.write(_fmt_header_line(reference, "PCV TYPE / REFANT"))
+            f.write(_fmt_header_line("", "END OF HEADER"))
+            for entry in entries:
+                if entry.get("pcv_reference", "A") != reference:
+                    raise ValueError("cannot mix ANTEX phase center references")
+                f.writelines(_entry_lines(entry))
+        tmp.replace(path)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
 
 
 __all__ = ["calibrate_pcv", "write_antex"]

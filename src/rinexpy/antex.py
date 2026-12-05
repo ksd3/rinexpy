@@ -57,6 +57,13 @@ def load_antex(fn: FileLike, *, models: str | Iterable[str] | None = None) -> li
         slot identifier (e.g. G01). The optional ``svn`` (e.g. G063) and
         ``cospar`` (e.g. 2011-036A) strings identify the spacecraft across
         PRN changes. These keys are omitted when their fields are blank.
+        Optional ``calibration_info`` preserves the METH / BY / # / DATE
+        record. ``pcv_reference`` preserves a non-default PCV TYPE / REFANT
+        header. Both are fixed-width strings with trailing blanks removed.
+        The optional ``sinex_code`` identifies the calibration model.
+        Validity epochs use Python datetimes. For writing ANTEX's seventh
+        fractional digit, any sub-microsecond part is retained separately
+        in ``valid_from_extra_ns`` or ``valid_until_extra_ns``.
     """
     wanted = None
     if models is not None:
@@ -66,6 +73,7 @@ def load_antex(fn: FileLike, *, models: str | Iterable[str] | None = None) -> li
         # Some older writers put the azimuth step in the header. A
         # per-antenna value overrides this compatibility default.
         default_dazi = 0.0
+        pcv_reference = ""
         for line in f:
             label = line[60:].strip()
             if label == "DAZI":
@@ -73,6 +81,8 @@ def load_antex(fn: FileLike, *, models: str | Iterable[str] | None = None) -> li
                     default_dazi = float(line[0:8])
                 except ValueError:
                     default_dazi = 0.0
+            elif label == "PCV TYPE / REFANT":
+                pcv_reference = line[:60].rstrip()
             if "END OF HEADER" in line:
                 break
 
@@ -85,6 +95,8 @@ def load_antex(fn: FileLike, *, models: str | Iterable[str] | None = None) -> li
             label = line[60:].strip()
             if label == "START OF ANTENNA":
                 cur = {"frequencies": {}}
+                if pcv_reference and pcv_reference != "A":
+                    cur["pcv_reference"] = pcv_reference
                 cur_freq = None
                 zen_axis = None
                 dazi = default_dazi
@@ -106,10 +118,17 @@ def load_antex(fn: FileLike, *, models: str | Iterable[str] | None = None) -> li
                         cur["svn"] = svn
                     if cospar := line[50:60].strip():
                         cur["cospar"] = cospar
-            elif label == "VALID FROM":
-                cur["valid_from"] = _parse_atx_epoch(line)
-            elif label == "VALID UNTIL":
-                cur["valid_until"] = _parse_atx_epoch(line)
+            elif label == "METH / BY / # / DATE":
+                if info := line[:60].rstrip():
+                    cur["calibration_info"] = info
+            elif label in ("VALID FROM", "VALID UNTIL"):
+                key = "valid_from" if label == "VALID FROM" else "valid_until"
+                cur[key], extra_ns = _parse_atx_epoch(line)
+                if extra_ns:
+                    cur[key + "_extra_ns"] = extra_ns
+            elif label == "SINEX CODE":
+                if code := line[:10].strip():
+                    cur["sinex_code"] = code
             elif label == "DAZI":
                 dazi = float(line[:8])
                 if not 0 <= dazi <= 360 or (
@@ -173,11 +192,11 @@ def load_antex(fn: FileLike, *, models: str | Iterable[str] | None = None) -> li
     return entries
 
 
-def _parse_atx_epoch(line: str) -> datetime | None:
-    """Parse an ANTEX VALID FROM/UNTIL date line."""
+def _parse_atx_epoch(line: str) -> tuple[datetime | None, int]:
+    """Return the ANTEX validity epoch and any extra nanoseconds."""
     try:
         second, _, fraction = line[30:43].strip().partition(".")
-        return datetime(
+        epoch = datetime(
             int(line[0:6]),
             int(line[6:12]),
             int(line[12:18]),
@@ -186,8 +205,9 @@ def _parse_atx_epoch(line: str) -> datetime | None:
             int(second or 0),
             int(fraction[:6].ljust(6, "0")),
         )
+        return epoch, 100 * int(fraction[6:7] or 0)
     except ValueError:
-        return None
+        return None, 0
 
 
 def find_antenna(
