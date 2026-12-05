@@ -142,3 +142,41 @@ def test_explicit_lnav_policy_validated_even_for_empty_inputs():
     assert BroadcastEphemeris(xr.Dataset(), exclude_lnav_conflicts=True).lnav_conflicts == ()
     with pytest.raises(ValueError, match="exclude_lnav_conflicts"):
         BroadcastEphemeris(xr.Dataset(), message_type="CNAV", exclude_lnav_conflicts=True)
+
+
+def test_cross_satellite_orbit_collisions_with_other_clock_and_epoch():
+    # BRD4 2024-04-02 had a G07 entry sharing the full G26 orbit model,
+    # but using the G20 clock, a different epoch and a later transmission.
+    nav = _copies(3).assign_coords(sv=("record", ["G07", "G26", "G07_1"]))
+    toc = nav.time.values.copy()
+    toc[1] += np.timedelta64(7184, "s")
+    nav = nav.assign_coords(time=("record", toc))
+    nav.Toe.values[1] += 7184
+    nav.SVclockBias.values[1] -= 2e-4
+    nav.TransTime.values[1] += 7184
+    nav.Io.values[1] += 1e-13  # decimal rounding within one encoded word
+    nav.IODE.values[2] += 1
+    nav.IODC.values[2] += 1
+    nav.Cus.values[2] += 2**-29
+    plain = BroadcastEphemeris(nav)
+    assert plain.lnav_orbit_collisions is None
+    assert plain.state(["G07", "G26"], toc[:2])["valid"].all()
+    checked = BroadcastEphemeris(nav, exclude_lnav_conflicts=True)
+    assert checked.lnav_conflicts == ()
+    (collision,) = checked.lnav_orbit_collisions
+    assert collision.satellites == ("G07", "G26")
+    np.testing.assert_array_equal(collision.toe, toc[:2])
+    np.testing.assert_array_equal(collision.toc, toc[:2])
+    assert len(collision.transmission_times) == 2
+    state = checked.state(["G07", "G26"], toc[:2])
+    np.testing.assert_array_equal(state["valid"], [True, False])
+    # An eligible issue remains for G07, with a different orbit.
+    assert not np.array_equal(state["position_m"][0], plain.state("G07", toc[0])["position_m"])
+
+
+def test_one_orbit_word_difference_and_same_prn_repeats_are_ordinary():
+    nav = _copies(3).assign_coords(sv=("record", ["G13", "G13_1", "G14"]))
+    nav.Cic.values[2] += 2**-29
+    checked = BroadcastEphemeris(nav, exclude_lnav_conflicts=True)
+    assert checked.lnav_conflicts == checked.lnav_orbit_collisions == ()
+    assert checked.state(["G13", "G14"], nav.time.values[0])["valid"].all()

@@ -9,7 +9,7 @@ Section 5.4.4 and Table A15 and GLONASS L1/L2 ICD 5.1 Appendix A.3.1.2.
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
 from typing import Literal, NamedTuple
 
 import numpy as np
@@ -326,6 +326,35 @@ class LnavConflict(NamedTuple):
     transmission_times: tuple[np.datetime64, ...]
 
 
+class LnavOrbitCollision(NamedTuple):
+    """A complete LNAV orbit model appearing under different physical PRNs.
+
+    Each tuple follows input order. All epochs use GPST. The transmission
+    time is NaT if unknown.
+    """
+
+    satellites: tuple[str, ...]
+    toc: tuple[np.datetime64, ...]
+    toe: tuple[np.datetime64, ...]
+    transmission_times: tuple[np.datetime64, ...]
+
+
+def _duplicates(keys: tuple[np.ndarray, ...]) -> Iterator[np.ndarray]:
+    """Indices of each group with at least two equal keys, in stable order."""
+    ordered = np.lexsort(keys)
+    if ordered.size < 2:
+        return
+    same = np.ones(ordered.size - 1, dtype=bool)
+    for values in keys:
+        same &= values[ordered[1:]] == values[ordered[:-1]]
+    if same.any():
+        # Each run of k equal adjacent pairs represents k+1 messages.
+        starts = np.flatnonzero(same & ~np.r_[False, same[:-1]])
+        stops = np.flatnonzero(same & ~np.r_[same[1:], False]) + 2
+        for start, stop in zip(starts, stops, strict=True):
+            yield ordered[start:stop]
+
+
 def _cnav_health_mask(message: str, bands: str | Collection[str] | None) -> int:
     if bands is None:
         return _CNAV_BANDS["L1"]
@@ -365,7 +394,8 @@ class BroadcastEphemeris(_Ephemeris):
         See IS-GPS-200N §30.3.3.1.1.2 and RINEX 4.02 Table A10.
     exclude_lnav_conflicts:
         If True, remove every conflicting copy of the same GPS LNAV
-        issue before selection. The default leaves all copies eligible.
+        issue and complete orbit models shared across physical PRNs
+        before selection. The default leaves all copies eligible.
         This optional check uses the complete file, including later
         transmissions, even with ``selection="available"``. It is for
         offline quality control. It may reduce coverage or lead to
@@ -374,7 +404,11 @@ class BroadcastEphemeris(_Ephemeris):
     Attributes
     ----------
     lnav_conflicts:
-        Tuple of :class:`LnavConflict` reports, one per excluded issue.
+        Tuple of :class:`LnavConflict` reports, one per contradictory issue.
+        None if checking was disabled.
+    lnav_orbit_collisions:
+        Tuple of :class:`LnavOrbitCollision` reports, one per repeated
+        model associated with multiple satellites.
         None if checking was disabled.
     lnav_unchecked_count:
         Number of otherwise usable rows with missing or out-of-range
@@ -396,6 +430,13 @@ class BroadcastEphemeris(_Ephemeris):
     smaller than half of the encoded step are tolerated for decimal
     rounding in RINEX. Health, accuracy and fit metadata are outside
     this check. No row is changed in the input dataset.
+
+    The second check compares all fifteen orbital coefficients rounded
+    to the steps in IS-GPS-200N Table 20-III. Different PRNs can have
+    the same issue or clock, but a shared full set of orbital parameters
+    suggests a mislabeled or spliced record. Exclude all such copies
+    without trying to choose a correct one. This also excludes deliberate
+    reuse of identical models across synthetic satellites.
     """
 
     def __init__(
@@ -412,6 +453,9 @@ class BroadcastEphemeris(_Ephemeris):
         if exclude_lnav_conflicts and message_type != "LNAV":
             raise ValueError("exclude_lnav_conflicts requires message_type='LNAV'")
         self.lnav_conflicts: tuple[LnavConflict, ...] | None = (
+            () if exclude_lnav_conflicts else None
+        )
+        self.lnav_orbit_collisions: tuple[LnavOrbitCollision, ...] | None = (
             () if exclude_lnav_conflicts else None
         )
         self.lnav_unchecked_count: int | None = 0 if exclude_lnav_conflicts else None
@@ -471,24 +515,14 @@ class BroadcastEphemeris(_Ephemeris):
             return
 
         keys = (iodc, iode, self._reference, self._toc, self._sv)
-        ordered = rows[np.lexsort(tuple(v[rows] for v in keys))]
-        same = np.ones(ordered.size - 1, dtype=bool)
-        for values in keys:
-            same &= values[ordered[1:]] == values[ordered[:-1]]
-        if not same.any():
-            return
-
-        # Each run of k equal adjacent pairs represents k+1 messages.
-        starts = np.flatnonzero(same & ~np.r_[False, same[:-1]])
-        stops = np.flatnonzero(same & ~np.r_[same[1:], False]) + 2
         fields = {
             **self._orbit,
             **dict(zip(CLOCK_FIELDS, self._clock, strict=True)),
             "TGD": self._tgd,
         }
         conflicts = []
-        for start, stop in zip(starts, stops, strict=True):
-            group = ordered[start:stop]
+        for indices in _duplicates(tuple(v[rows] for v in keys)):
+            group = rows[indices]
             changed = []
             for key, step in _LNAV_STEP.items():
                 values = fields[key][group]
@@ -511,6 +545,24 @@ class BroadcastEphemeris(_Ephemeris):
                 )
                 self._allowed[group] = False
         self.lnav_conflicts = tuple(conflicts)
+        orbit_keys = tuple(
+            np.rint(self._orbit[name][rows] / _LNAV_STEP[name]) for name in KEPLERIAN_FIELDS
+        )
+        collisions = []
+        for indices in _duplicates(orbit_keys):
+            group = rows[indices]
+            satellites = tuple(map(str, self._sv[group]))
+            if len(set(satellites)) > 1:
+                collisions.append(
+                    LnavOrbitCollision(
+                        satellites,
+                        tuple(self._toc[group]),
+                        tuple(self._reference[group]),
+                        tuple(self._transmission[group]),
+                    )
+                )
+                self._allowed[group] = False
+        self.lnav_orbit_collisions = tuple(collisions)
         self._empty = not self._allowed.any()
 
     def state(
@@ -894,6 +946,7 @@ __all__ = [
     "BroadcastEphemeris",
     "GlonassEphemeris",
     "LnavConflict",
+    "LnavOrbitCollision",
     "broadcast_state",
     "glonass_state",
 ]
