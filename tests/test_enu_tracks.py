@@ -3,6 +3,7 @@
 import numpy as np
 import pytest
 
+from rinexpy import _native
 from rinexpy.geodesy import azimuth_elevation, ecef_to_enu, enu_to_ecef, lla_to_ecef
 
 
@@ -89,6 +90,19 @@ def test_moving_receiver_angles_from_independent_local_axes():
     np.testing.assert_allclose(paired[0], az[2], atol=1e-10)
     np.testing.assert_allclose(paired[1], el[2], atol=1e-10)
     assert azimuth_elevation(rx[:, None, :], satellite[:, :0])[0].shape == (31, 0)
+
+
+@pytest.mark.parametrize("numpy_only", [False, True])
+def test_roundoff_at_due_north_stays_inside_azimuth_bins(monkeypatch, numpy_only):
+    if numpy_only:
+        monkeypatch.setattr(_native, "receiver_geometry", None)
+    rx = np.array([6_378_137.0, 0.0, 0.0])
+    sv = rx + np.array([[1.0, -1e-10, 2e7], [1.0, -1e-6, 2e7], [1.0, 0, 2e7]])
+    assert azimuth_elevation(rx, sv[0])[0] == 0.0
+    for receiver in (rx, np.tile(rx, (3, 1))):
+        az, _ = azimuth_elevation(receiver, sv)
+        assert np.all((az >= 0.0) & (az < 360.0))
+        np.testing.assert_array_equal(np.floor(az), [0, 359, 0])
 
 
 @pytest.mark.parametrize("shape", [(13, 8), (3, 3, 37), (8, 10, 1)])

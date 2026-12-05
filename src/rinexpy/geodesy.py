@@ -256,11 +256,21 @@ def azimuth_elevation(
         angles = np.empty((2, math.prod(sv.shape[:-1])))
         for rows, enu in _local_blocks(sv, rx, inverse=False):
             angles[0, rows], angles[1, rows], _ = _enu_angles(*enu.T)
+            _wrap_north(angles[0, rows])
         return angles[0].reshape(sv.shape[:-1]), angles[1].reshape(sv.shape[:-1])
-    lat_deg, lon_deg, _ = ecef_to_lla(*rx)
+    lat_deg, lon_deg, _ = ecef_to_lla(rx[0], rx[1], rx[2])
     rotation = _enu_rotation(math.radians(lat_deg), math.radians(lon_deg))
     azimuth, elevation, _ = _receiver_geometry(rx, sv, rotation)
-    return azimuth, elevation
+    return _wrap_north(azimuth), elevation
+
+
+def _wrap_north(azimuth):
+    """A tiny negative azimuth can round to 360 when shifted into a positive range."""
+    if isinstance(azimuth, np.ndarray):
+        azimuth[azimuth == 360.0] = 0.0
+    elif azimuth == 360.0:
+        return np.float64(0.0)
+    return azimuth
 
 
 _NO_OFFSET = np.empty(0)
