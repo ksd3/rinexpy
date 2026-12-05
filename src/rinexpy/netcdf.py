@@ -150,14 +150,56 @@ def check_destination(source: FileLike, path: Path | None) -> None:
             raise ValueError(f"output would replace the input file {original}")
 
 
+def _regular_time_slice(
+    ns: np.ndarray,
+    ps: np.ndarray | None,
+    bounds: tuple[int, int] | None,
+    spacing_ps: int,
+) -> slice | None:
+    """Use a storage-level stride only after verifying the entire time grid."""
+    if ns.size < 2 or ns[0] == np.iinfo(np.int64).min:
+        return None
+    step = int(ns[1]) - int(ns[0])
+    # Endpoint checks quickly rule out many real recordings with gaps.
+    # They are insufficient by themselves for late or jittery samples.
+    if not 0 < step < 1 << 63 or int(ns[-1]) - int(ns[0]) != (ns.size - 1) * step:
+        return None
+    if not np.all(np.diff(ns) == step):
+        return None
+    first = int(ns[0]) * 1000
+    if ps is not None:
+        if (
+            ps.shape != ns.shape
+            or ps.dtype.kind not in "iu"
+            or not 0 <= int(ps[0]) < 1000
+            or not np.all(ps == ps[0])
+        ):
+            return None
+        first += int(ps[0])
+    period = step * 1000
+    start, stop = 0, ns.size
+    if bounds is not None:
+        start = max(start, (bounds[0] - first + period - 1) // period)
+        stop = min(stop, (bounds[1] - first) // period + 1)
+        if start >= stop:
+            return slice(0, 0)
+    stride = max(1, (spacing_ps + period - 1) // period)
+    return slice(start, stop, min(stride, stop - start))
+
+
 def _time_indices(
     ds: xr.Dataset, tlim: tuple[datetime, datetime] | None, spacing_ps: int
-) -> np.ndarray:
+) -> np.ndarray | slice:
     """Keep actual epochs, including any fractional nanoseconds from RINEX 4."""
-    ns = ds.time.values.astype("datetime64[ns]").view("i8")
+    ns = ds.time.values.astype("datetime64[ns]", copy=False).view("i8")
     extra = ds.coords.get("time_residual_ps")
-    ps = extra.values if extra is not None else np.zeros(ns.size, dtype=np.int16)
+    ps = extra.values if extra is not None else None
     bounds = observation_bounds(tlim, resolution_ps=1)
+    regular = _regular_time_slice(ns, ps, bounds, spacing_ps)
+    if regular is not None:
+        return regular
+    if ps is None:
+        ps = np.zeros(ns.size, dtype=np.int16)
     indices = np.arange(ns.size)
     if bounds:
         (begin, first), (end, last) = (divmod(bound, 1000) for bound in bounds)
@@ -188,6 +230,8 @@ def _selected_obs_metadata(ds: xr.Dataset, use: set[str] | None) -> xr.Dataset:
         return ds
     selected = ds.copy(deep=False)
     attrs = selected.attrs
+    variables = selected.variables
+    metadata = {name: variables[name].attrs for name in selected.data_vars}
     if use:
         for label, key in _APPLIED_FIELDS.items():
             if key in attrs:
@@ -195,8 +239,7 @@ def _selected_obs_metadata(ds: xr.Dataset, use: set[str] | None) -> xr.Dataset:
                 kept = [row for row in rows if row[0] in use]
                 if kept:
                     attrs[key] = "\n".join(kept)
-        for name, var in selected.data_vars.items():
-            meta = var.attrs
+        for name, meta in metadata.items():
             if "systems" in meta:
                 meta["systems"] = "".join(s for s in meta["systems"] if s in use)
             if "R" not in use:
@@ -212,11 +255,11 @@ def _selected_obs_metadata(ds: xr.Dataset, use: set[str] | None) -> xr.Dataset:
         fields = {
             system: [
                 name
-                for name, var in selected.data_vars.items()
+                for name, meta in metadata.items()
                 if isinstance(name, str)
                 and len(name) == 3
                 and name.startswith("L")
-                and system in var.attrs.get("systems", system)
+                and system in meta.get("systems", system)
             ]
             for system in shifts
             if not use or system in use
@@ -237,11 +280,39 @@ def select_product(
     interval: float | int | timedelta | None = None,
 ) -> xr.Dataset:
     """Subset a product without reading unrelated measurement arrays."""
+    # Project signals first so xarray only constructs time and satellite
+    # indexers for the small set of variables the caller will access.
+    if kind in ("obs", "met") and (use or meas):
+        prefixes = (meas,) if isinstance(meas, str) else tuple(meas or ())
+        if prefixes and not prefixes[0].strip():
+            prefixes = ()
+        drop = []
+        variables = ds.variables
+        for name in ds.data_vars:
+            systems = variables[name].attrs.get("systems", "")
+            if (prefixes and not str(name).startswith(prefixes)) or (
+                use and systems and use.isdisjoint(systems)
+            ):
+                drop.append(name)
+        if drop:
+            ds = ds.drop_vars(drop)
+            if kind == "met":
+                ds = ds.assign_attrs(obs_codes=list(ds.data_vars))
+        if kind == "obs" and (use or prefixes):
+            ds = _selected_obs_metadata(ds, use)
     if use and "sv" in ds.coords and ds.sv.ndim == 1:
         # SP3-a uses bare GPS satellite numbers.
-        labels = ds.sv.values.astype(str)
+        labels = ds.sv.values.astype(str, copy=False)
         mask = [(s.isdigit() and "G" in use) or s[:1] in use for s in labels]
-        ds = ds.isel({ds.sv.dims[0]: np.flatnonzero(mask)})
+        positions = np.flatnonzero(mask)
+        if positions.size != labels.size:
+            # Most archives group satellite labels by constellation.
+            indexer: np.ndarray | slice = positions
+            if not positions.size:
+                indexer = slice(0, 0)
+            elif positions[-1] - positions[0] + 1 == positions.size:
+                indexer = slice(int(positions[0]), int(positions[-1]) + 1)
+            ds = ds.isel({ds.sv.dims[0]: indexer})
     spacing = _interval_ticks(interval, resolution_ps=1) if kind in ("obs", "met") else 0
     if (tlim or spacing) and "time" in ds.coords and ds.time.ndim == 1:
         n_times = ds.time.size
@@ -257,23 +328,6 @@ def select_product(
                 offsets = np.asarray(ds.attrs["time_offset"])
                 if offsets.shape == (n_times,) and offsets.dtype.kind in "iuf":
                     ds = ds.assign_attrs(time_offset=offsets[indices].tolist())
-    if kind in ("obs", "met"):
-        prefixes = (meas,) if isinstance(meas, str) else tuple(meas or ())
-        if prefixes and not prefixes[0].strip():
-            prefixes = ()
-        drop = []
-        for name, var in ds.data_vars.items():
-            systems = var.attrs.get("systems", "")
-            if (prefixes and not str(name).startswith(prefixes)) or (
-                use and systems and use.isdisjoint(systems)
-            ):
-                drop.append(name)
-        if drop:
-            ds = ds.drop_vars(drop)
-            if kind == "met":
-                ds = ds.assign_attrs(obs_codes=list(ds.data_vars))
-        if kind == "obs" and (use or prefixes):
-            ds = _selected_obs_metadata(ds, use)
     return ds
 
 

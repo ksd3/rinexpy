@@ -1,5 +1,6 @@
 """Filtering a cached observation should retain only applicable corrections."""
 
+from datetime import timedelta
 from importlib.util import find_spec
 from io import StringIO
 
@@ -8,7 +9,8 @@ import pytest
 import xarray as xr
 
 import rinexpy as rp
-from rinexpy.netcdf import select_product
+from rinexpy._time import normalize_tlim
+from rinexpy.netcdf import _time_indices, select_product, write_dataset
 
 from .conftest import fixture
 from .test_applied_corrections import _source
@@ -138,3 +140,61 @@ def test_modern_offset_coordinate_takes_priority_over_stale_attribute():
     subset = select_product(original, "obs", use=None, tlim=None, interval=3)
     np.testing.assert_equal(subset.attrs["time_offset"], [0.0, -4e-9])
     assert original.attrs["time_offset"] == [3, 2]
+
+
+def _series(epochs_ps):
+    ns, ps = np.divmod(np.array(epochs_ps, dtype=np.int64), 1000)
+    return xr.Dataset(
+        coords={
+            "time": ns.view("datetime64[ns]"),
+            "time_residual_ps": ("time", ps.astype("i2")),
+        }
+    )
+
+
+def test_regular_archived_epochs_use_exact_inclusive_bounds_and_a_stride():
+    data = _series([-1999, -999, 1, 1001, 2001, 3001, 4001])
+    limits = normalize_tlim(
+        ("1969-12-31T23:59:59.999999998002", "1970-01-01T00:00:00.000000003001")
+    )
+    selector = _time_indices(data, limits, 1001)
+    assert selector == slice(1, 6, 2)
+    result = select_product(data, "obs", use=None, tlim=limits, interval=1.001e-9)
+    xr.testing.assert_equal(result, data.isel(time=[1, 3, 5]))
+    huge = select_product(data, "obs", use=None, tlim=limits, interval=timedelta.max)
+    xr.testing.assert_equal(huge, data.isel(time=[1]))
+
+
+@pytest.mark.parametrize(
+    ("epochs_ps", "spacing_ps", "expected"),
+    [
+        ([0, 1000, 3000, 3000, 4000], 1500, [0, 2]),
+        ([0, 1000, 2001, 3000, 4000], 2000, [0, 2]),
+        ([0, 1000, 2000, 10000, 11000, 12000], 2000, [0, 2, 3, 5]),
+        ([1000, 2000, 2001, 2002], 2, [0, 1, 3]),
+        ([2000, 1000, 0, 3000], 1, [0, 3]),
+        ([2000], 1, [0]),
+    ],
+)
+def test_irregular_axes_keep_spacing_relative_to_actual_epochs(epochs_ps, spacing_ps, expected):
+    data = _series(epochs_ps)
+    selector = _time_indices(data, None, spacing_ps)
+    np.testing.assert_equal(np.arange(len(epochs_ps))[selector], expected)
+
+
+@pytest.mark.parametrize("use", ["G", "R", {"G", "E"}, "C"])
+@pytest.mark.parametrize("empty", [False, True])
+def test_backend_subsets_materialize_for_contiguous_sparse_and_empty_indices(archive, use, empty):
+    labels = ["E01", "G01", "G02", "R01", "E03"]
+    times = np.datetime64("2019-07-19", "ns") + np.arange(100) * np.timedelta64(100, "ms")
+    data = xr.Dataset(
+        {"C1C": (("time", "sv"), np.arange(500).reshape(100, 5).astype(float))},
+        coords={"sv": labels, "time": times},
+        attrs={"rinextype": "obs"},
+    )
+    write_dataset(data, archive, group="OBS")
+    tlim = ("2020-01-01", "2020-01-02") if empty else (times[5], times[75])
+    svs = [i for i, label in enumerate(labels) if label[0] in use]
+    expected = data.isel(time=[] if empty else [5, 25, 45, 65], sv=svs)
+    with rp.load(archive, use=use, tlim=tlim, interval=2) as subset:
+        xr.testing.assert_equal(subset.load(), expected)
