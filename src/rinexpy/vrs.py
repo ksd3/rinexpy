@@ -20,25 +20,21 @@ import numpy as np
 from .geodesy import ecef_to_lla
 
 
-def _plane_fit_residual(
-    base_lats: np.ndarray,
-    base_lons: np.ndarray,
-    residuals: np.ndarray,
-    rover_lat: float,
-    rover_lon: float,
-) -> float:
-    """Fit residual = a + b*lat + c*lon to (n_bases) samples and evaluate
-    at the rover. If fewer than 3 bases, returns the first base's
-    residual unchanged (zeroth-order)."""
-    n = base_lats.size
-    if n < 3:
-        return float(residuals[0])
-    A = np.column_stack([np.ones(n), base_lats, base_lons])
-    try:
-        coeffs, *_ = np.linalg.lstsq(A, residuals, rcond=None)
-    except np.linalg.LinAlgError:
-        return float(residuals[0])
-    return float(coeffs[0] + coeffs[1] * rover_lat + coeffs[2] * rover_lon)
+def _plane_weights(bases: np.ndarray, rover: np.ndarray) -> np.ndarray | None:
+    """Map any set of station residuals to a local planar fit at the rover."""
+    if len(bases) < 3:
+        return None
+    lat, lon, _ = ecef_to_lla(*rover)
+    coords = np.asarray([ecef_to_lla(*base)[:2] for base in bases])
+    # Center at the target and keep a nearby latitude/longitude network
+    # together when it straddles 180 degrees.
+    coords[:, 0] -= lat
+    coords[:, 1] = (coords[:, 1] - lon + 180.0) % 360.0 - 180.0
+    design = np.column_stack((np.ones(len(bases)), coords))
+    # Evaluation needs only the intercept. Solve for its weights once
+    # rather than fitting separate coefficients to every measurement.
+    weights, _, rank, _ = np.linalg.lstsq(design.T, [1.0, 0.0, 0.0], rcond=1e-12)
+    return weights if rank == 3 else None
 
 
 def synthesize_vrs(
@@ -64,6 +60,14 @@ def synthesize_vrs(
           on every base** so per-SV interpolation is well-defined.
         - ``pr``: ``(n_sv,)`` pseudorange in meters at this base.
         - ``phase``: ``(n_sv,)`` carrier phase in cycles at this base.
+        - Optional ``sv``: satellite names, identical across stations.
+
+        For a time series prefix all three measurement and satellite
+        position shapes with the same epoch dimension. Station and rover
+        positions stay fixed. Provide aligned timestamps and the same
+        satellite order, using NaN for absent measurements. Where the
+        network is incomplete or collinear, the corresponding measurement
+        uses the master alone. Missing master values remain missing.
     rover_approx_pos:
         ``(x, y, z)`` ECEF approximate rover position (m). Typically
         ~10 km accuracy is enough.
@@ -89,48 +93,56 @@ def synthesize_vrs(
     if not np.isfinite(wavelength) or wavelength <= 0:
         raise ValueError("wavelength must be finite and positive")
     rover = np.asarray(rover_approx_pos, dtype=float)
-    master = bases[0]
-    sv = np.asarray(master["sv_positions"], dtype=float)
-    n_sv = sv.shape[0]
-    pr_master = np.asarray(master["pr"], dtype=float)
-    phase_master = np.asarray(master["phase"], dtype=float)
-    base_positions = np.array([b["base_position"] for b in bases], dtype=float)
-    if any(np.asarray(b["sv_positions"]).shape != sv.shape for b in bases):
-        raise ValueError("all bases must share the same SV ordering and count")
+    positions = np.asarray([base["base_position"] for base in bases], dtype=float)
+    if (
+        rover.shape != (3,)
+        or positions.shape != (len(bases), 3)
+        or not np.isfinite(rover).all()
+        or not np.isfinite(positions).all()
+    ):
+        raise ValueError("station and rover positions must be finite (3,) vectors")
+    data = [
+        tuple(np.asarray(base[key], dtype=float) for key in ("sv_positions", "pr", "phase"))
+        for base in bases
+    ]
+    sv, pr_master, phase_master = data[0]
+    if sv.ndim not in (2, 3) or sv.shape[-1] != 3:
+        raise ValueError("expected satellite positions of shape (sv, 3) or (time, sv, 3)")
+    for sat, code, phase in data:
+        if sat.shape != sv.shape or code.shape != sv.shape[:-1] or phase.shape != code.shape:
+            raise ValueError("all stations need matching code, phase and satellite position shapes")
+    if any("sv" in base for base in bases):
+        labels = np.asarray(bases[0].get("sv"), dtype=str)
+        if (
+            labels.shape != (sv.shape[-2],)
+            or np.unique(labels).size != labels.size
+            or any(not np.array_equal(labels, base.get("sv")) for base in bases[1:])
+        ):
+            raise ValueError("all bases must supply the same unique satellite labels in order")
 
-    if pr_master.shape != (n_sv,) or phase_master.shape != (n_sv,):
-        raise ValueError("master code and phase must have one value per satellite")
-    if np.array_equal(rover, base_positions[0]):
+    if np.array_equal(rover, positions[0]):
         # A second receiver at the same antenna can still have a
         # different clock and different carrier ambiguities.
-        return {
-            "base_position": tuple(float(x) for x in rover),
-            "sv_positions": sv.copy(),
-            "pr": pr_master.copy(),
-            "phase": phase_master.copy(),
-        }
-
-    coords = [ecef_to_lla(*p) for p in base_positions]
-    lats, lons, _ = np.asarray(coords).T
-    rover_lat, rover_lon, _ = ecef_to_lla(*rover)
-    rho_rover = np.linalg.norm(sv - rover, axis=1)
-    delta = rho_rover - np.linalg.norm(sv - base_positions[0], axis=1)
-    pr_vrs = pr_master + delta
-    phase_vrs = phase_master + delta / wavelength
-    if len(bases) >= 3:
-        satellites = np.asarray([b["sv_positions"] for b in bases], dtype=float)
-        ranges = np.linalg.norm(satellites - base_positions[:, None], axis=-1)
-        code = np.asarray([b["pr"] for b in bases], dtype=float) - ranges
-        if phase_aligned:
-            phase = np.asarray([b["phase"] for b in bases], dtype=float) - ranges / wavelength
-        for i in range(n_sv):
-            pr_vrs[i] = rho_rover[i] + _plane_fit_residual(
-                lats, lons, code[:, i], rover_lat, rover_lon
-            )
-            if phase_aligned:
-                phase_vrs[i] = rho_rover[i] / wavelength + _plane_fit_residual(
-                    lats, lons, phase[:, i], rover_lat, rover_lon
-                )
+        pr_vrs, phase_vrs = pr_master.copy(), phase_master.copy()
+    else:
+        rho_master = np.linalg.norm(sv - positions[0], axis=-1)
+        delta = np.linalg.norm(sv - rover, axis=-1) - rho_master
+        pr_vrs = pr_master + delta
+        phase_vrs = phase_master + delta / wavelength
+        weights = _plane_weights(positions, rover)
+        if weights is not None:
+            # Interpolate differences relative to the master. Its own
+            # difference is zero. Keep only one station's ranges at a time.
+            code_delta = np.zeros_like(pr_master)
+            phase_delta = np.zeros_like(phase_master) if phase_aligned else None
+            for i, (sat, code, phase) in enumerate(data[1:], start=1):
+                offset = np.linalg.norm(sat - positions[i], axis=-1) - rho_master
+                code_delta += weights[i] * (code - pr_master - offset)
+                if phase_delta is not None:
+                    phase_delta += weights[i] * (phase - phase_master - offset / wavelength)
+            np.add(pr_vrs, code_delta, out=pr_vrs, where=np.isfinite(code_delta))
+            if phase_delta is not None:
+                np.add(phase_vrs, phase_delta, out=phase_vrs, where=np.isfinite(phase_delta))
 
     return {
         "base_position": tuple(float(x) for x in rover),

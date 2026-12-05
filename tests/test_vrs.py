@@ -165,3 +165,59 @@ def test_vrs_mixes_only_aligned_carrier_phases():
     np.testing.assert_allclose(
         aligned["phase"], expected["phase"] + 1.25 * np.arange(len(sv)), rtol=0, atol=1e-6
     )
+
+
+def test_dateline_and_missing_links_use_the_local_plane_or_master():
+    sv = _sv_geometry()
+    bases, rover, expected = _build(
+        [(5.0, 179.9, 50), (5.0, -179.9, 50), (5.2, 179.9, 50)],
+        (5.05, 179.95, 50),
+        sv,
+        np.arange(len(sv)),
+        _LAMBDA_L1,
+    )
+    for base, d in zip(bases, [0.0, 4.0, 8.0], strict=True):
+        base["sv"] = [f"G{i + 1:02d}" for i in range(len(sv))]
+        base["sv_positions"] = np.stack([sv, sv])
+        base["pr"] = np.stack([base["pr"] + d, base["pr"] - d])
+        base["phase"] = np.stack([base["phase"] + d, base["phase"] - d])
+    bases[1]["pr"][0, 0] = np.nan
+    bases[2]["phase"][1, 1] = np.nan
+    bases[0]["pr"][0, 2] = np.nan
+    result = synthesize_vrs(bases, tuple(rover), wavelength=_LAMBDA_L1, phase_aligned=True)
+    for field in ["pr", "phase"]:
+        truth = expected[field] + np.array([3.0, -3.0])[:, None]
+        if field == "pr":
+            truth[0, 0] -= 3
+            truth[0, 2] = np.nan
+        else:
+            truth[1, 1] += 3
+        np.testing.assert_allclose(result[field], truth, rtol=0, atol=1e-6)
+
+
+def test_vrs_rejects_mismatched_tags_and_ambiguous_axes():
+    import pytest
+
+    sv = _sv_geometry()
+    bases, rover, _ = _build(
+        [(40.0, 5.0, 100), (40.0, 5.1, 100), (40.0, 5.2, 100)],
+        (40.2, 5.15, 100),
+        sv,
+        np.zeros(len(sv)),
+        _LAMBDA_L1,
+    )
+    bases[1]["pr"] += 1e3
+    # A line of bases cannot constrain a two-dimensional gradient.
+    output = synthesize_vrs(bases, tuple(rover), wavelength=_LAMBDA_L1)
+    np.testing.assert_allclose(output["pr"], np.linalg.norm(sv - rover, axis=-1), atol=1e-7, rtol=0)
+    for w in (0, np.nan, -0.25):
+        with pytest.raises(ValueError, match="wavelength"):
+            synthesize_vrs(bases, tuple(rover), wavelength=w)
+    for base in bases:
+        base["sv"] = list("ABCDEF")[: len(sv)]
+    bases[-1]["sv"].reverse()
+    with pytest.raises(ValueError, match="satellite labels"):
+        synthesize_vrs(bases, tuple(rover), wavelength=_LAMBDA_L1)
+    bases[1]["phase"] = bases[1]["phase"][:, None]
+    with pytest.raises(ValueError, match="shapes"):
+        synthesize_vrs(bases, tuple(rover), wavelength=_LAMBDA_L1)
