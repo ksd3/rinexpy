@@ -288,3 +288,46 @@ def test_archive_screen_summary(command, capsys):
     assert "LNAV archive  0 conflicting issues, 0 shared orbits" in capsys.readouterr().err
     assert main(args) == 0
     assert "LNAV archive" not in capsys.readouterr().err
+
+
+def test_tdcp_csv_has_exact_status_and_velocity(capsys):
+    import csv
+
+    import rinexpy as rp
+
+    obs, nav = str(fixture("14601736.18o")), str(fixture("14601736.18n"))
+    args = ["tdcp", obs, nav, "--exclude-lnav-conflicts"]
+    assert main(args) == 0
+    result = capsys.readouterr()
+    assert "LNAV archive" in result.err
+    rows = list(csv.DictReader(result.out.splitlines()))
+    assert len(rows) == 3
+    assert rows[0]["end_gpst"] == "2018-06-22T06:17:30.000000000"
+    assert rows[0]["status"] == "no_previous_epoch"
+    assert rows[0]["interval_s"] == rows[0]["east_m_s"] == ""
+    expected = rp.tdcp_from_rinex(obs, nav, exclude_lnav_conflicts=True)
+    assert rows[1]["status"] == "ok" and rows[1]["n_used"] == "5"
+    assert float(rows[1]["east_m_s"]) == expected.velocity_enu_m_s.values[1, 0]
+    assert float(rows[1]["dz_m"]) == expected.displacement_m.values[1, 2]
+    assert float(rows[1]["clock_change_s"]) == expected.clock_change_s.values[1]
+    assert main([*args, "--lag", "2"]) == 0
+    rows = list(csv.DictReader(capsys.readouterr().out.splitlines()))
+    assert rows[1]["status"] == "no_previous_epoch"
+    assert float(rows[2]["interval_s"]) == 30
+    assert main([*args, "--max-gap", "10"]) == 0
+    rows = list(csv.DictReader(capsys.readouterr().out.splitlines()))
+    assert rows[2]["status"] == "gap" and rows[2]["dz_m"] == ""
+    assert main([*args, "--lag", "0"]) == 1
+    assert capsys.readouterr().out == ""
+
+
+def test_tdcp_csv_keeps_picoseconds(monkeypatch, capsys):
+    import rinexpy.tdcp as module
+
+    track = module.tdcp_from_rinex(fixture("14601736.18o"), fixture("14601736.18n"))
+    track.coords["time_residual_ps"] = ("time", [2, 20, 919])
+    monkeypatch.setattr(module, "tdcp_from_rinex", lambda *args, **kwargs: track)
+    assert main(["tdcp", "obs", "nav"]) == 0
+    rows = capsys.readouterr().out.splitlines()
+    assert rows[1].startswith("2018-06-22T06:17:30.000000000002,")
+    assert rows[3].startswith("2018-06-22T06:18:00.000000000919,")

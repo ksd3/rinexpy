@@ -12,6 +12,7 @@ Subcommands:
 - ``ppp``     — estimate a static GPS position from SP3 and CLK products.
 - ``rtk``     — solve a short GPS L1 baseline from a pair of stations.
 - ``spp``     — solve a GPS fix from observations and broadcast navigation.
+- ``tdcp``    — export GPS phase displacement and velocity as CSV.
 - ``splice`` and ``decimate`` — join or downsample observations.
 
 The CLI is intentionally argparse-based so we have zero runtime deps beyond
@@ -208,7 +209,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_rtk.add_argument("--ratio-threshold", type=float, default=3.0, help="Integer ratio test")
     p_rtk.add_argument("--min-likelihood-ratio", type=float, default=10_000.0)
     p_rtk.add_argument("--max-gap", type=float, help="Break lock after this gap (s)")
-    for command in (p_spp, p_rtk):
+    p_tdcp = sub.add_parser(
+        "tdcp",
+        help="export GPS L1 phase displacement and velocity as CSV",
+        description="Write one row per observation epoch to stdout. Each GPST time ends an "
+        "interval. Blank estimates indicate missing or rejected solutions. Check status.",
+    )
+    p_tdcp.add_argument("obs", help="OBS file")
+    p_tdcp.add_argument("nav", help="NAV file")
+    p_tdcp.add_argument("--code", help="GPS L1 code to pair with phase, e.g. C1C")
+    p_tdcp.add_argument("--lag", type=int, default=1, help="Interval length in samples (default 1)")
+    p_tdcp.add_argument("--max-gap", type=float, help="Largest adjacent step in seconds")
+    p_tdcp.add_argument("--elevation-mask", type=float, default=10.0, help="Minimum degrees")
+    p_tdcp.add_argument("--max-residual", type=float, default=0.10, help="Residual limit in metres")
+    p_tdcp.add_argument("--selection", choices=["nearest", "available"], default="nearest")
+    p_tdcp.add_argument(
+        "--station-xyz",
+        type=float,
+        nargs=3,
+        metavar=("X", "Y", "Z"),
+        help="Approximate fixed ECEF position in metres, for stationary receivers only",
+    )
+    for command in (p_spp, p_rtk, p_tdcp):
         command.add_argument(
             "--exclude-lnav-conflicts",
             action="store_true",
@@ -310,6 +332,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_convert(ns)
         if ns.cmd == "spp":
             return _cmd_spp(ns)
+        if ns.cmd == "tdcp":
+            return _cmd_tdcp(ns)
         if ns.cmd == "rtk":
             return _cmd_rtk(ns)
         if ns.cmd == "ppp":
@@ -543,6 +567,64 @@ def _cmd_spp(ns: argparse.Namespace) -> int:
     if ns.raim:
         rejected = fix.sv.values[fix.excluded.values]
         print(f"RAIM exclusions  {' '.join(rejected) if rejected.size else 'none'}")
+    return 0
+
+
+def _cmd_tdcp(ns: argparse.Namespace) -> int:
+    """Keep missing intervals and precise GPS time tags in a velocity export."""
+    import csv
+
+    import numpy as np
+
+    from .tdcp import tdcp_from_rinex
+
+    track = tdcp_from_rinex(
+        ns.obs,
+        ns.nav,
+        receiver_ecef_m=ns.station_xyz,
+        lag=ns.lag,
+        code=ns.code,
+        max_gap_s=ns.max_gap,
+        selection=ns.selection,
+        elevation_mask_deg=ns.elevation_mask,
+        max_residual_m=ns.max_residual,
+        exclude_lnav_conflicts=ns.exclude_lnav_conflicts,
+    )
+    _print_lnav_audit(track.attrs)
+    stamps = track.time.values.astype("datetime64[ns]").astype(str)
+    extra = track.coords.get("time_residual_ps")
+    if extra is not None:
+        stamps = np.char.add(stamps, np.char.mod("%03d", extra.values))
+    writer = csv.writer(sys.stdout, lineterminator="\n")
+    writer.writerow(
+        (
+            "end_gpst",
+            "status",
+            "n_used",
+            "n_excluded",
+            "interval_s",
+            "dx_m",
+            "dy_m",
+            "dz_m",
+            "east_m_s",
+            "north_m_s",
+            "up_m_s",
+            "clock_change_s",
+        )
+    )
+    columns = (
+        stamps,
+        track.status.values,
+        track.n_used.values,
+        track.excluded.values.sum(axis=1),
+        track.interval_s.values,
+        *track.displacement_m.values.T,
+        *track.velocity_enu_m_s.values.T,
+        track.clock_change_s.values,
+    )
+    for stamp, status, used, excluded, *values in zip(*columns, strict=True):
+        fields = [x if math.isfinite(x) else "" for x in values]
+        writer.writerow((stamp, status, used, excluded, *fields))
     return 0
 
 
