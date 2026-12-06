@@ -9,8 +9,8 @@ position fixes. The state is
       accel_bias_body (3)  gyro_bias_body (3) ]
 
 The IMU prediction step integrates accelerometer + gyroscope samples
-through the strapdown equations (with WGS-84 gravity and centripetal
-correction). The GNSS update step accepts an ECEF position fix with its
+using a constant gravity vector in the chosen reference frame. The
+GNSS update step accepts a position fix in that frame with its
 covariance and applies a standard Kalman update.
 
 The MEKF design uses a 3-element attitude error vector in the error
@@ -18,9 +18,10 @@ state (with the nominal attitude carried as a unit quaternion); after
 each update the error is folded into the nominal quaternion and the
 error reset to zero.
 
-Suitable for static / kinematic land vehicles. Aircraft / spacecraft
-applications need the higher-order corrections (Earth rotation in the
-state propagation, scale-factor errors, ...) that this module skips.
+This is a short-interval model. Gravity defaults to standard gravity
+along negative Z for a local frame with Z up. For ECEF, set the vector
+to local gravity in ECEF coordinates. No Earth rotation terms or
+position-dependent gravity model are applied during propagation.
 """
 
 from __future__ import annotations
@@ -29,7 +30,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-GRAVITY_M_PER_S2 = 9.80665   # WGS-84 nominal at sea level
+GRAVITY_M_PER_S2 = 9.80665  # Standard gravity
 
 
 def _skew(v: np.ndarray) -> np.ndarray:
@@ -190,21 +191,38 @@ class LooseINS15:
         position_ecef:
             ``(3,)`` GNSS-reported receiver position in meters.
         R_gnss:
-            Measurement noise covariance. Pass a scalar for an
-            isotropic ``sigma^2 * I`` model, or a ``(3, 3)`` matrix.
+            Measurement noise covariance in m². Supply one variance for
+            all axes, a vector of three axis variances, or a symmetric
+            positive semidefinite ``(3, 3)`` matrix. Nonfinite fixes
+            and invalid covariances raise before the state is updated.
         """
         z = np.asarray(position_ecef, dtype=float)
-        if np.isscalar(R_gnss):
-            R = float(R_gnss) * np.eye(3)
+        if z.shape != (3,) or not np.isfinite(z).all():
+            raise ValueError("position_ecef must be a finite (3,) fix")
+        R = np.asarray(R_gnss, dtype=float)
+        if R.ndim == 0:
+            variance = float(R)
+            if not 0 <= variance < np.inf:
+                raise ValueError("R_gnss must be a finite nonnegative variance")
+            R = variance * np.eye(3)
+        elif R.shape == (3,):
+            if not np.isfinite(R).all() or np.any(R < 0):
+                raise ValueError("R_gnss needs finite nonnegative variances")
+            R = np.diag(R)
+        elif R.shape == (3, 3) and np.isfinite(R).all():
+            tol = 32 * np.finfo(float).eps * np.max(np.abs(R))
+            if np.max(np.abs(R - R.T)) > tol:
+                raise ValueError("R_gnss must be symmetric")
+            R = R * 0.5 + R.T * 0.5
+            if np.any(R.diagonal() < 0) or np.linalg.eigvalsh(R)[0] < -tol:
+                raise ValueError("R_gnss must be positive semidefinite")
         else:
-            R = np.asarray(R_gnss, dtype=float)
-            if R.shape == (3,):
-                R = np.diag(R)
-        H = np.zeros((3, 15))
-        H[0:3, 0:3] = np.eye(3)
-        y = z - self.position           # measurement residual
-        S = H @ self.P @ H.T + R
-        K = self.P @ H.T @ np.linalg.inv(S)
+            raise ValueError("R_gnss needs a scalar, three variances or a finite (3, 3) matrix")
+
+        # The observation selects only the position block of the state.
+        y = z - self.position
+        S = self.P[:3, :3] + R
+        K = np.linalg.solve(S.T, self.P[:, :3].T).T
         dx = K @ y
         # Apply the error correction to the nominal state.
         self.position += dx[0:3]
@@ -216,7 +234,8 @@ class LooseINS15:
         self.accel_bias += dx[9:12]
         self.gyro_bias += dx[12:15]
         # Joseph-form covariance update for symmetry / positive-definiteness.
-        IKH = np.eye(15) - K @ H
+        IKH = np.eye(15)
+        IKH[:, :3] -= K
         self.P = IKH @ self.P @ IKH.T + K @ R @ K.T
 
 

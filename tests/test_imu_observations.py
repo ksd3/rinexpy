@@ -3,6 +3,7 @@
 import numpy as np
 import pytest
 
+from rinexpy.imu import LooseINS15
 from rinexpy.imu_tight import TightINS16
 
 from .test_imu_tight import _sv_set
@@ -89,3 +90,52 @@ def test_orthogonal_reduction_matches_full_joseph_update(count, repeated):
     np.testing.assert_allclose(ins.gyro_bias, correction[12:15], rtol=0, atol=1e-12)
     assert ins.clock_bias_m == pytest.approx(2.5 + correction[-1], abs=1e-12)
     assert np.linalg.eigvalsh(ins.P)[0] >= -1e-14
+
+
+@pytest.mark.parametrize(
+    "noise",
+    [
+        np.nan,
+        -1,
+        [1.0, -0.5, 1.0],
+        [np.nan, 1.0, 2.0],
+        np.ones((3, 1)),
+        np.ones((1, 3)),
+        np.triu(np.ones((3, 3))),
+        np.diag([1.0, np.inf, 1.0]),
+        [[2, 3, 0], [3, 2, 0], [0, 0, 1]],
+    ],
+)
+def test_bad_fix_covariance_leaves_state_intact(noise):
+    ins = LooseINS15()
+    with pytest.raises(ValueError, match="R_gnss"):
+        ins.update_gnss(np.ones(3), noise)
+    for name, value in vars(LooseINS15()).items():
+        np.testing.assert_equal(getattr(ins, name), value)
+
+
+@pytest.mark.parametrize("fix", [[1], [0.0, np.nan, 3.0], np.zeros((3, 1)), [1.0, 2.0, np.inf]])
+def test_bad_position_fix_leaves_state_intact(fix):
+    ins = LooseINS15()
+    with pytest.raises(ValueError, match="position_ecef"):
+        ins.update_gnss(fix, 1.0)
+    np.testing.assert_array_equal(ins.position, np.zeros(3))
+    np.testing.assert_array_equal(ins.P, LooseINS15().P)
+
+
+@pytest.mark.parametrize("noise", [2.5, np.array(0.5), [1, 0, 3], np.ones((3, 3)), np.eye(3)])
+def test_direct_position_update_matches_full_joseph_covariance(noise):
+    rng = np.random.default_rng(737)
+    factor = rng.normal(size=(15, 15))
+    prior = factor @ factor.T
+    fix = np.array([1.0, 0.2, -0.4])
+    ins = LooseINS15(P=prior.copy())
+    ins.update_gnss(fix, noise)
+    h = np.eye(3, 15)
+    r = np.asarray(noise) if np.ndim(noise) == 2 else np.eye(3) * noise
+    k = prior @ h.T @ np.linalg.inv(h @ prior @ h.T + r)
+    projection = np.eye(15) - k @ h
+    expected = projection @ prior @ projection.T + k @ r @ k.T
+    np.testing.assert_allclose(ins.P, expected, atol=1e-13)
+    np.testing.assert_allclose(ins.position, k[:3] @ fix, atol=1e-13)
+    np.testing.assert_allclose(ins.velocity, k[3:6] @ fix, atol=1e-13)

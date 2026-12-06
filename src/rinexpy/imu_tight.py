@@ -57,6 +57,9 @@ class TightINS16:
     Process noise spectral densities are the same set as
     :class:`rinexpy.imu.LooseINS15` plus
     ``sigma_clock_drift_m_per_s`` for the random-walk clock model.
+    Supply gravity in the same frame as the positions. The default
+    assumes a local frame with Z up. Set local gravity in ECEF when
+    working with Earth-fixed pseudorange geometry.
     """
 
     position: np.ndarray = field(default_factory=lambda: np.zeros(3))
@@ -210,7 +213,7 @@ class TightINS16:
             augmented[:, 3] = 1.0
             augmented[:, 4] = residuals
             augmented /= sigma[:, None] if sigma.ndim else sigma
-            upper = np.linalg.qr(augmented, mode="r")
+            upper = np.asarray(np.linalg.qr(augmented, mode="r"))
             H = np.zeros((4, 16))
             H[:, :3] = upper[:4, :3]
             H[:, 15] = upper[:4, 3]
