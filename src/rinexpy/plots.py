@@ -29,6 +29,7 @@ log = logging.getLogger(__name__)
 
 try:
     import matplotlib.pyplot as plt
+    from matplotlib.projections.polar import PolarAxes
 except ImportError as e:  # pragma: no cover
     raise ImportError(
         "matplotlib is required for rinexpy.plots; install with `uv add 'rinexpy[plot]'`"
@@ -37,14 +38,14 @@ except ImportError as e:  # pragma: no cover
 try:
     import pymap3d as _pm
 except ImportError:
-    _pm = None  # type: ignore[assignment]
+    _pm = None
 
 try:
     import cartopy
     import cartopy.feature as _cpf
 except ImportError:
-    cartopy = None  # type: ignore[assignment]
-    _cpf = None  # type: ignore[assignment]
+    cartopy = None
+    _cpf = None
 
 
 def timeseries(data: xr.Dataset | tuple[xr.Dataset, xr.Dataset]) -> None:
@@ -254,7 +255,8 @@ def skyplot(
     ----------
     sv_az_el:
         Mapping from SV label (e.g. ``"G07"``) to ``(az_deg, el_deg)``
-        arrays for that SV's trajectory.
+        one-dimensional arrays for that SV's trajectory. Missing or
+        masked samples break the track between visible passes.
     elevation_mask_deg:
         Don't plot points below this elevation (default 5 degrees).
     title:
@@ -265,24 +267,31 @@ def skyplot(
     matplotlib.axes.Axes
         The created polar axes (zenith at center, horizon at radius=1).
     """
+    tracks: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    for sv, (az, el) in sv_az_el.items():
+        az = np.ma.asarray(az, dtype=float).filled(np.nan)
+        el = np.ma.asarray(el, dtype=float).filled(np.nan)
+        if az.ndim != 1 or az.shape != el.shape:
+            raise ValueError(f"{sv} needs matching one-dimensional azimuth and elevation")
+        tracks[sv] = az, el
     fig = plt.figure()
     ax = fig.add_subplot(projection="polar")
+    assert isinstance(ax, PolarAxes)
     ax.set_theta_zero_location("N")
     ax.set_theta_direction(-1)
     ax.set_rlim(0, 1)
     ax.set_yticks([0.0, 0.333, 0.667, 1.0])
     ax.set_yticklabels(["90", "60", "30", "0"])
-    for sv, (az, el) in sv_az_el.items():
-        az = np.asarray(az)
-        el = np.asarray(el)
-        mask = el >= elevation_mask_deg
-        if not mask.any():
+    for sv, (az, el) in tracks.items():
+        visible = np.isfinite(az) & np.isfinite(el) & (el >= elevation_mask_deg)
+        if not visible.any():
             continue
-        theta = np.radians(az[mask])
-        r = (90.0 - el[mask]) / 90.0
+        # NaNs keep Matplotlib from drawing a chord across an outage.
+        theta = np.radians(np.where(visible, az, np.nan))
+        r = (90.0 - np.where(visible, el, np.nan)) / 90.0
         ax.plot(theta, r, label=sv)
-        # Mark the trajectory start with a small dot.
-        ax.plot(theta[0], r[0], "o", markersize=3)
+        first = np.argmax(visible)
+        ax.plot(theta[first], r[first], "o", markersize=3)
     if title:
         ax.set_title(title)
     return ax
