@@ -34,6 +34,13 @@ availability, while "replaced" counts matches with a different orbit,
 raw clock difference or age. CNAV rows use one policy. No outliers
 are clipped. The study does not specify identical conflict handling.
 https://doi.org/10.1007/s10291-024-01793-6
+
+By default each case searches only healthy broadcasts. Add
+--respect-health-updates to stop using an older message after
+a transmission fails the health checks. For example, on April 3,
+2024, a new unhealthy LNAV transmission from G17 at 15:12:36 GPST
+supersedes a healthy model whose two-hour age limit is 18:00:00.
+This option appends "+health_updates" to the policy labels.
 """
 
 from __future__ import annotations
@@ -171,13 +178,30 @@ def _day_samples(
     dcb: rp.BiasIndex,
     broadcast: study._Antennas,
     precise: study._Antennas,
+    *,
+    respect_health_updates: bool = False,
 ) -> dict[tuple[str, str], _Samples]:
     result: dict[tuple[str, str], _Samples] = {}
     for case in study._SIGNALS:
-        raw = study.evaluate(nav, product, broadcast, precise, case=case, dcb=dcb)
+        raw = study.evaluate(
+            nav,
+            product,
+            broadcast,
+            precise,
+            case=case,
+            dcb=dcb,
+            respect_health_updates=respect_health_updates,
+        )
         if study._message(case) == "LNAV":
             checked = study.evaluate(
-                nav, product, broadcast, precise, case=case, dcb=dcb, exclude_lnav_conflicts=True
+                nav,
+                product,
+                broadcast,
+                precise,
+                case=case,
+                dcb=dcb,
+                exclude_lnav_conflicts=True,
+                respect_health_updates=respect_health_updates,
             )
             before = np.isfinite(raw.sisre.values)
             after = np.isfinite(checked.sisre.values)
@@ -198,7 +222,9 @@ def _day_samples(
     return result
 
 
-def _run(month: str, catalogue: str, directory: Path) -> int:
+def _run(
+    month: str, catalogue: str, directory: Path, *, respect_health_updates: bool = False
+) -> int:
     def local(url: str) -> Path:
         return directory / url.rsplit("/", 1)[-1]
 
@@ -233,12 +259,16 @@ def _run(month: str, catalogue: str, directory: Path) -> int:
             if not np.array_equal(ref.time.values[:288], expected):
                 raise ValueError(f"incomplete or unexpected five-minute grid in {sp3.name}")
             dcb = rp.BiasIndex(rp.read_bsx(bias))
-            day_results = _day_samples(nav, ref, dcb, broadcast, precise)
+            day_results = _day_samples(
+                nav, ref, dcb, broadcast, precise, respect_health_updates=respect_health_updates
+            )
         except (OSError, ValueError) as exc:
             print(f"Skipped {day} because {exc}", file=sys.stderr)
             failed = True
             continue
         for (case, policy), sample in day_results.items():
+            if respect_health_updates:
+                policy += "+health_updates"
             if not sample.combined.size:
                 print(f"No combined measurements on {day} case {case} {policy}", file=sys.stderr)
                 failed = True
@@ -264,12 +294,22 @@ def main() -> int:
     )
     parser.add_argument("--directory", type=Path, default=Path())
     parser.add_argument("--urls", action="store_true", help="list input URLs and exit")
+    parser.add_argument(
+        "--respect-health-updates",
+        action="store_true",
+        help="stop using a prior healthy message after a health failure",
+    )
     args = parser.parse_args()
     try:
         if args.urls:
             print(*urls(args.month, args.precise_antex), sep="\n")
             return 0
-        return _run(args.month, args.precise_antex, args.directory)
+        return _run(
+            args.month,
+            args.precise_antex,
+            args.directory,
+            respect_health_updates=args.respect_health_updates,
+        )
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
 

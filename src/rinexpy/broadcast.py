@@ -141,6 +141,7 @@ class _Ephemeris:
     def __init__(self, system: Literal["GPS", "GLO"]) -> None:
         self._system = system
         self._indices: dict[tuple[_Selection, bool], _Index] = {}
+        self._health_updates: _Index | None = None
         self._empty = True
 
     def _prepare(
@@ -220,6 +221,12 @@ class _Ephemeris:
             )
 
         rows, valid = index.select(labels, keys.ravel(), selection)
+        if healthy_only and selection == "available" and self._health_updates is not None:
+            # Look up failures separately. A bad health report on a duplicate
+            # transmission must veto its healthy copy regardless of file order.
+            # A held model (selection_time) must be usable through evaluation.
+            failed, found = self._health_updates.select(labels, times, "available")
+            valid &= ~found | (self._transmission[failed] < self._transmission[rows])
         if selection_time is not None:
             age = (keys.ravel() - self._reference[rows]) / np.timedelta64(1, "s")
             valid &= np.abs(age) <= max_age_s
@@ -401,6 +408,18 @@ class BroadcastEphemeris(_Ephemeris):
         transmissions, even with ``selection="available"``. It is for
         offline quality control. It may reduce coverage or lead to
         selection of an earlier eligible issue within the age limit.
+    respect_health_updates:
+        For ``selection="available"`` and ``healthy_only=True``, reject a
+        healthy message if another otherwise eligible record for the
+        same satellite and message family fails the health checks at
+        the same transmission time or later, up to the evaluation time.
+        This includes missing health, and CNAV alerts. A subsequent
+        healthy broadcast can restore availability. When holding an
+        earlier model via ``selection_time``, a health failure anywhere
+        in the interval invalidates that model. Records without a
+        transmission time cannot announce a change. The default False
+        simply selects among healthy records. See IS-GPS-200N §§20.3.3.3.1.4
+        and 20.3.4.4 for LNAV health and early cutovers.
 
     Attributes
     ----------
@@ -450,6 +469,7 @@ class BroadcastEphemeris(_Ephemeris):
         message_type: _GPSMessage = "LNAV",
         cnav_health_bands: str | Collection[str] | None = None,
         exclude_lnav_conflicts: bool = False,
+        respect_health_updates: bool = False,
     ) -> None:
         if message_type not in ("LNAV", "CNAV", "CNV2"):
             raise ValueError("GPS message_type must be 'LNAV', 'CNAV' or 'CNV2'")
@@ -512,6 +532,10 @@ class BroadcastEphemeris(_Ephemeris):
         self._prepare(rows.sv, reference, offset, allowed, healthy)
         if exclude_lnav_conflicts:
             self._exclude_conflicts(rows.get("IODE", np.nan), rows.get("IODC", np.nan))
+        if respect_health_updates:
+            failed = _Index(self._sv, self._transmission, self._allowed & ~self._healthy)
+            if failed.rows.size:
+                self._health_updates = failed
 
     def _exclude_conflicts(self, iode: np.ndarray, iodc: np.ndarray) -> None:
         """Find repeated issue keys before comparing individual model fields."""
@@ -685,6 +709,7 @@ def broadcast_state(
     message_type: _GPSMessage = "LNAV",
     cnav_health_bands: str | Collection[str] | None = None,
     exclude_lnav_conflicts: bool = False,
+    respect_health_updates: bool = False,
     velocity: bool = False,
 ) -> dict[str, np.ndarray]:
     """Return ECEF positions, clocks and ages from GPS at GPST transmit times.
@@ -693,7 +718,9 @@ def broadcast_state(
     For CNAV, ``cnav_health_bands=("L1", "L2")`` checks both carriers
     with the default ``healthy_only=True``. For offline GPS LNAV checks
     set ``exclude_lnav_conflicts=True``. See :class:`BroadcastEphemeris`
-    for the issue grouping rules and per-issue reports.
+    for the issue grouping rules and per-issue reports. With
+    ``selection="available"``, set ``respect_health_updates=True`` to
+    prevent fallback to a healthy model after an unhealthy transmission.
     Set ``velocity=True`` for ECEF velocity and satellite clock drift.
 
     See :meth:`BroadcastEphemeris.state` for input broadcasting, ephemeris
@@ -705,6 +732,7 @@ def broadcast_state(
         message_type=message_type,
         cnav_health_bands=cnav_health_bands,
         exclude_lnav_conflicts=exclude_lnav_conflicts,
+        respect_health_updates=respect_health_updates,
     ).state(
         sv,
         time,

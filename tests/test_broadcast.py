@@ -500,3 +500,63 @@ def test_pinned_query_requires_both_epochs_within_age_limit():
         broadcast_state(
             nav, "G13", _EPOCH, selection_time=xr.DataArray(_EPOCH, attrs={"time_system": "UTC"})
         )
+
+
+def test_available_updates_stop_fallback_without_changing_defaults():
+    # The second transmission arrives inside the first message's fit interval.
+    nav = _two_broadcasts().isel(record=[0, 1, 1])
+    nav.health.values[:] = [0, 63, 0]
+    nav.TransTime.values[-1] = 4100
+    arrival = _EPOCH + np.timedelta64(3900, "s")
+    times = arrival + np.array([-1, 0, 199_999_999_999, 200_000_000_000], dtype="timedelta64[ns]")
+    common = broadcast_state(nav, "G13", times, selection="available")
+    np.testing.assert_array_equal(common["tgd_s"], [1e-9, 1e-9, 1e-9, 2e-9])
+    strict = broadcast_state(nav, "G13", times, selection="available", respect_health_updates=True)
+    np.testing.assert_array_equal(strict["valid"], [True, False, False, True])
+    np.testing.assert_array_equal(strict["tgd_s"], [1e-9, np.nan, np.nan, 2e-9])
+    assert np.isnan(strict["position_m"][1:3]).all()
+    model = BroadcastEphemeris(nav, respect_health_updates=True)
+    nav.health.values[:] = 0  # An index is a snapshot.
+    assert model.state("G13", times)["valid"].all()  # nearest is unchanged
+    assert model.state("G13", times, selection="available", healthy_only=False)["valid"].all()
+    held = model.state("G13", times, selection="available", selection_time=times[0])
+    np.testing.assert_array_equal(held["valid"], [True, False, False, False])
+
+
+@pytest.mark.parametrize("health", [1, 63, np.nan])
+@pytest.mark.parametrize("bad_first", [True, False])
+def test_bad_health_on_same_transmission_vetoes_either_row_order(health, bad_first):
+    nav = _two_broadcasts().isel(record=[0, 1, 1, 1])
+    nav.health.values[1:3] = [health, 0] if bad_first else [0, health]
+    nav = nav.assign_coords(sv=("record", ["G13", "G13", "G13", "G16"]))
+    time = _EPOCH + np.timedelta64(4000, "s")
+    state = broadcast_state(
+        nav, ["G13", "G16", "G99"], time, selection="available", respect_health_updates=True
+    )
+    np.testing.assert_array_equal(state["valid"], [False, True, False])
+    assert broadcast_state(nav, "G13", time, selection="available")["valid"]
+
+
+def test_health_updates_require_a_usable_model_and_known_transmission():
+    nav = _two_broadcasts().isel(record=[0, 1, 1])
+    nav.health.values[1:] = [1, 1]
+    nav.TransTime.values[1] = np.nan
+    nav.Eccentricity.values[2] = 2
+    time = _EPOCH + np.timedelta64(4000, "s")
+    model = BroadcastEphemeris(nav, respect_health_updates=True)
+    assert model.state("G13", time, selection="available")["tgd_s"] == 1e-9
+
+
+def test_cnav_health_update_respects_carriers_and_alerts():
+    nav = _civil("CNAV").isel(record=[0, 0, 0])
+    nav.TransTime.values[:] = [414000, 414100, 414200]  # Thursday at 19:00 GPST
+    nav.health.values[:] = [1, 3, 1]  # L5 always bad, L2 bad on second report
+    nav["CNAVFlags"] = "record", [0, 0, 4]  # alert on last report
+    time = nav.time.values[0] + np.array([0, 100, 200], dtype="timedelta64[s]")
+    for bands, expect in [(("L1",), [True, True, False]), (("L1", "L2"), [True, False, False])]:
+        model = BroadcastEphemeris(
+            nav, message_type="CNAV", cnav_health_bands=bands, respect_health_updates=True
+        )
+        np.testing.assert_array_equal(
+            model.state("G13", time, selection="available")["valid"], expect
+        )

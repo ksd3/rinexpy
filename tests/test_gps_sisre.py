@@ -334,7 +334,10 @@ def test_monthly_audit_separates_changed_models_from_adjusted_clock_datum():
     assert result["D", "available"].replaced == 0
 
 
-def test_missing_day_gives_partial_csv_and_unsuccessful_status(monkeypatch, tmp_path, capsys):
+@pytest.mark.parametrize("strict", [True, False])
+def test_missing_day_gives_partial_csv_and_unsuccessful_status(
+    monkeypatch, tmp_path, capsys, strict
+):
     nav, ref, atx, records = _civil_products()
     times = ref.time.values[0] + np.arange(288) * np.timedelta64(5, "m")
     ref = ref.reindex(time=times)
@@ -351,11 +354,12 @@ def test_missing_day_gives_partial_csv_and_unsuccessful_status(monkeypatch, tmp_
     monkeypatch.setattr(rp, "load_antex", lambda *args, **kwargs: atx)
     monkeypatch.setattr(rp, "load_sp3", lambda *args, **kwargs: ref)
     monkeypatch.setattr(rp, "read_bsx", lambda *args, **kwargs: records)
-    assert monthly._run("2024-04", "igs20_2309.atx", tmp_path) == 1
+    assert monthly._run("2024-04", "igs20_2309.atx", tmp_path, respect_health_updates=strict) == 1
     out = capsys.readouterr()
     assert "Skipped 2024-04-10" in out.err
     rows = list(csv.DictReader(out.out.splitlines()))
     assert len(rows) == 12
+    assert all(row["policy"].endswith("+health_updates") == strict for row in rows)
     assert [row["period"] for row in rows] == ["2024-04-09"] * 6 + ["2024-04"] * 6
     assert all(row["days"] == "1" and int(row["samples"]) == 576 for row in rows)
     assert all(
@@ -363,3 +367,20 @@ def test_missing_day_gives_partial_csv_and_unsuccessful_status(monkeypatch, tmp_
         == 576
         for row in rows
     )
+
+
+def test_monthly_health_updates_can_stop_an_older_message_in_one_family():
+    nav, ref, atx, records = _civil_products()
+    nav = nav.isel(record=[0, 1, 2, 3, 0])
+    nav.TransTime.values[-1] = 172801
+    nav.health.values[-1] = 63
+    dcb = rp.BiasIndex(records)
+    default = monthly._day_samples(nav, ref, dcb, atx, atx)
+    strict = monthly._day_samples(nav, ref, dcb, atx, atx, respect_health_updates=True)
+    for key, sample in strict.items():
+        assert default[key].skips["no_broadcast"] == 0
+        if key[0] in ("A", "B"):
+            assert sample.skips["no_broadcast"] == 15
+            assert sample.combined.size == 2  # subsequent epochs have only one clock
+        else:
+            np.testing.assert_array_equal(sample.combined, default[key].combined)

@@ -270,6 +270,7 @@ def evaluate(
     selection: _Selection = "available",
     case: _Case = "B",
     exclude_lnav_conflicts: bool = False,
+    respect_health_updates: bool = False,
     dcb: rp.BiasIndex | None = None,
 ) -> xr.Dataset:
     """Return the requested case on the supplied daily GPS SP3 grid in metres."""
@@ -281,6 +282,7 @@ def evaluate(
         nav,
         message_type=_message(case),
         exclude_lnav_conflicts=exclude_lnav_conflicts and _message(case) == "LNAV",
+        respect_health_updates=respect_health_updates,
         cnav_health_bands=("L1", "L2") if case == "D" else None,
     )
     state = eph.state(
@@ -313,6 +315,7 @@ def evaluate(
     result.attrs.update(
         case=case,
         selection=selection,
+        respect_health_updates=int(respect_health_updates),
         excluded_lnav_issues=len(eph.lnav_conflicts or ()),
         excluded_lnav_collisions=len(eph.lnav_orbit_collisions or ()),
         frame_assumption="WGS84(G2296) aligned with IGS20",
@@ -368,6 +371,8 @@ def _report(result: xr.Dataset) -> None:
     print(
         f"{n:,} samples, {result.attrs['frame_assumption']}, selection={result.attrs['selection']}"
     )
+    if result.attrs.get("respect_health_updates"):
+        print("Older broadcasts expire when a transmission fails the health checks.")
     missing = result.sv.values[~result.broadcast_available.values.any(axis=0)]
     if missing.size:
         print("No eligible broadcasts for", " ".join(missing))
@@ -410,6 +415,11 @@ def main() -> None:
         action="store_true",
         help="offline exclusion of all contradictory copies of an LNAV issue",
     )
+    parser.add_argument(
+        "--respect-health-updates",
+        action="store_true",
+        help="stop using a prior healthy message after a health failure",
+    )
     parser.add_argument("--case", choices=[*_SIGNALS, "all"], default="B")
     parser.add_argument("--dcb", type=Path, help="CAS differential biases for cases A, C and D")
     parser.add_argument(
@@ -419,6 +429,8 @@ def main() -> None:
         help="nearest is an offline diagnostic and can use future messages",
     )
     args = parser.parse_args()
+    if args.respect_health_updates and args.selection != "available":
+        parser.error("--respect-health-updates requires --selection available")
     if args.case != "B" and args.dcb is None:
         parser.error("provide --dcb for cases A, C and D")
     dcb = rp.BiasIndex(rp.read_bsx(args.dcb)) if args.dcb else None
@@ -445,6 +457,7 @@ def main() -> None:
             case=case,
             dcb=dcb,
             exclude_lnav_conflicts=args.exclude_lnav_conflicts,
+            respect_health_updates=args.respect_health_updates,
         )
         if case == cases[0] and product.sizes["time"] > result.sizes["time"]:
             print("Omitted next midnight boundary epoch")
