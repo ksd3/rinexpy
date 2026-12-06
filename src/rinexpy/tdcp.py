@@ -279,6 +279,7 @@ def tdcp_from_rinex(
     max_age_s: float = 7200.0,
     selection: _Selection = "nearest",
     exclude_lnav_conflicts: bool = False,
+    respect_health_updates: bool = False,
     max_residual_m: float | None = 0.10,
     max_exclusions: int = 1,
     apply_tropo: bool = True,
@@ -316,6 +317,10 @@ def tdcp_from_rinex(
         Choose a healthy LNAV broadcast at the first transmission and
         check its age again at the second. Use ``"available"`` to exclude
         messages transmitted after the first endpoint.
+    respect_health_updates
+        Require ``selection="available"`` and retire earlier models after
+        an unhealthy transmission. For a prebuilt index, enable this
+        option when building the index.
     exclude_lnav_conflicts
         Apply the offline archive check described in :func:`gps_transmit_states`.
         This can use later messages even with ``selection="available"``.
@@ -411,7 +416,7 @@ def tdcp_from_rinex(
             breaks = np.cumsum(~continuous, axis=0)
             continuous[lag:] = breaks[lag:] == breaks[:-lag]
             continuous[:lag] = False
-        nav = _lnav_index(nav, exclude_lnav_conflicts)
+        nav = _lnav_index(nav, selection, exclude_lnav_conflicts, respect_health_updates)
         receiver = _receiver(obs, nav, receiver_ecef_m, selection, max_age_s)
         rotation, height = _frame(receiver)
         cutoff = max(3.0, elevation_mask_deg) if apply_tropo else elevation_mask_deg

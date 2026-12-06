@@ -334,6 +334,7 @@ def rtk_from_rinex(
     elevation_mask_deg: float = 10.0,
     selection: _Selection = "nearest",
     exclude_lnav_conflicts: bool = False,
+    respect_health_updates: bool = False,
     max_age_s: float = 7200.0,
     max_gap_s: float | None = None,
     sigma_pr: float = 0.5,
@@ -378,6 +379,10 @@ def rtk_from_rinex(
         and age limit follow :func:`rinexpy.gps_transmit_states`. Each
         receiver's transmission time, satellite clock and Earth rotation
         are evaluated independently before differencing.
+    respect_health_updates:
+        Require ``selection="available"`` and retire earlier models after
+        an unhealthy transmission. For a prebuilt index, enable this
+        option when building the index.
     exclude_lnav_conflicts:
         Apply the offline archive check described in :func:`gps_transmit_states`.
         This can use later messages even with ``selection="available"``.
@@ -437,7 +442,7 @@ def rtk_from_rinex(
                 rinexnav(nav, use="G", records=Path(nav).suffix.lower() != ".nc")
             )
         _require_gps_time(nav.attrs.get("time_system"), "RTK navigation")
-        nav = _lnav_index(nav, exclude_lnav_conflicts)
+        nav = _lnav_index(nav, selection, exclude_lnav_conflicts, respect_health_updates)
         if base_position_ecef is None:
             base_position_ecef = right.attrs.get("position")
         xyz = _xyz(base_position_ecef, "base_position_ecef")

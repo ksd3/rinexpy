@@ -232,6 +232,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     for command in (p_spp, p_rtk, p_tdcp):
         command.add_argument(
+            "--respect-health-updates",
+            action="store_true",
+            help="Retire models after a health warning (requires --selection available)",
+        )
+        command.add_argument(
             "--exclude-lnav-conflicts",
             action="store_true",
             help="Remove disputed LNAV issues using the entire archive, including later messages",
@@ -517,6 +522,8 @@ def _print_position(xyz, lla, clock_s: float | None = None) -> None:
 
 
 def _print_lnav_audit(attrs: dict) -> None:
+    if attrs.get("respect_health_updates"):
+        print("GPS health updates applied", file=sys.stderr)
     if "lnav_conflicts" in attrs:
         print(
             f"LNAV archive  {attrs['lnav_conflicts']} conflicting issues, "
@@ -544,6 +551,7 @@ def _cmd_spp(ns: argparse.Namespace) -> int:
         tropo_mapping="niell" if ns.tropo_mapping == "niell" else "saastamoinen",
         selection=ns.selection,
         exclude_lnav_conflicts=ns.exclude_lnav_conflicts,
+        respect_health_updates=ns.respect_health_updates,
     )
     _print_lnav_audit(track.attrs)
     fix = track.isel(time=0)
@@ -589,6 +597,7 @@ def _cmd_tdcp(ns: argparse.Namespace) -> int:
         elevation_mask_deg=ns.elevation_mask,
         max_residual_m=ns.max_residual,
         exclude_lnav_conflicts=ns.exclude_lnav_conflicts,
+        respect_health_updates=ns.respect_health_updates,
     )
     _print_lnav_audit(track.attrs)
     stamps = track.time.values.astype("datetime64[ns]").astype(str)
@@ -642,6 +651,7 @@ def _cmd_rtk(ns: argparse.Namespace) -> int:
         code=ns.code,
         selection=ns.selection,
         exclude_lnav_conflicts=ns.exclude_lnav_conflicts,
+        respect_health_updates=ns.respect_health_updates,
         elevation_mask_deg=ns.elevation_mask,
         sigma_pr=ns.sigma_pr,
         sigma_phase=ns.sigma_phase,

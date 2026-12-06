@@ -235,3 +235,40 @@ def test_offline_screen_propagates_to_positioning(method):
     xr.testing.assert_identical(expected, solve(*args, screened))
     with pytest.raises(ValueError, match="rebuild"):
         solve(*args, rp.BroadcastEphemeris(nav), exclude_lnav_conflicts=True)
+
+
+def test_health_update_retires_older_model_for_positioning():
+    nav = _copies()
+    nav.health.values[1] = 63
+    obs = xr.Dataset(
+        {"C1": (("time", "sv"), [[22e6]])},
+        coords={"time": [nav.time.values[0]], "sv": ["G13"]},
+    )
+    assert rp.gps_transmit_states(obs, nav, selection="available").valid.item()
+    checked = rp.gps_transmit_states(obs, nav, selection="available", respect_health_updates=True)
+    assert not checked.valid.item()
+    assert checked.attrs["respect_health_updates"] == 1
+    strict = rp.BroadcastEphemeris(nav, respect_health_updates=True)
+    xr.testing.assert_identical(checked, rp.gps_transmit_states(obs, strict, selection="available"))
+    with pytest.raises(ValueError, match="rebuild"):
+        rp.gps_transmit_states(
+            obs, rp.BroadcastEphemeris(nav), selection="available", respect_health_updates=True
+        )
+    with pytest.raises(ValueError, match="available"):
+        rp.gps_transmit_states(obs, strict)
+
+
+@pytest.mark.parametrize("method", ["spp_from_rinex", "tdcp_from_rinex", "rtk_from_rinex"])
+def test_health_update_policy_reaches_all_steps(method):
+    source = fixture("14601736.18o")
+    args = (source, source) if method == "rtk_from_rinex" else (source,)
+    solve = getattr(rp, method)
+    nav = rp.rinexnav(fixture("14601736.18n"), records=True)
+    kwargs = {"exclude_lnav_conflicts": True, "respect_health_updates": True}
+    expected = solve(*args, nav, selection="available", **kwargs)
+    assert expected.attrs["respect_health_updates"] == 1
+    assert expected.attrs["lnav_conflicts"] == 0
+    index = rp.BroadcastEphemeris(nav, **kwargs)
+    xr.testing.assert_identical(expected, solve(*args, index, selection="available"))
+    with pytest.raises(ValueError, match="available"):
+        solve(*args, nav, **kwargs)

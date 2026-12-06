@@ -331,3 +331,14 @@ def test_tdcp_csv_keeps_picoseconds(monkeypatch, capsys):
     rows = capsys.readouterr().out.splitlines()
     assert rows[1].startswith("2018-06-22T06:17:30.000000000002,")
     assert rows[3].startswith("2018-06-22T06:18:00.000000000919,")
+
+
+@pytest.mark.parametrize("command", ["spp", "rtk", "tdcp"])
+def test_cli_health_policy(command, capsys):
+    obs = str(fixture("14601736.18o"))
+    inputs = [obs, obs] if command == "rtk" else [obs]
+    args = [command, *inputs, str(fixture("14601736.18n")), "--respect-health-updates"]
+    assert main(args) == 1
+    assert capsys.readouterr().out == ""
+    assert main([*args, "--selection", "available"]) == 0
+    assert "GPS health updates applied" in capsys.readouterr().err

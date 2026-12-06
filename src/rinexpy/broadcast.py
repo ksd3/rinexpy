@@ -484,6 +484,7 @@ class BroadcastEphemeris(_Ephemeris):
         )
         self.lnav_unchecked_count: int | None = 0 if exclude_lnav_conflicts else None
         self._message_type = message_type
+        self._respect_health_updates = bool(respect_health_updates)
         self.attrs = {
             name: deepcopy(nav.attrs[name])
             for name in ("time_system", "ionospheric_corr_GPS")
@@ -536,6 +537,11 @@ class BroadcastEphemeris(_Ephemeris):
             failed = _Index(self._sv, self._transmission, self._allowed & ~self._healthy)
             if failed.rows.size:
                 self._health_updates = failed
+
+    @property
+    def respect_health_updates(self) -> bool:
+        """Whether available-message queries use later satellite health reports."""
+        return self._respect_health_updates
 
     def _exclude_conflicts(self, iode: np.ndarray, iodc: np.ndarray) -> None:
         """Find repeated issue keys before comparing individual model fields."""

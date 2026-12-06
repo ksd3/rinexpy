@@ -95,23 +95,39 @@ def _gps_ranges(
 
 
 def _lnav_index(
-    nav: xr.Dataset | BroadcastEphemeris, exclude_lnav_conflicts: bool
+    nav: xr.Dataset | BroadcastEphemeris,
+    selection: _Selection,
+    exclude_lnav_conflicts: bool,
+    respect_health_updates: bool,
 ) -> BroadcastEphemeris:
     """Share an LNAV index between stations and processing stages."""
+    if selection != "available" and (
+        respect_health_updates
+        or (isinstance(nav, BroadcastEphemeris) and nav.respect_health_updates)
+    ):
+        raise ValueError('respect_health_updates requires selection="available"')
     if isinstance(nav, BroadcastEphemeris):
+        if respect_health_updates and not nav.respect_health_updates:
+            raise ValueError("rebuild the GPS index with respect_health_updates=True")
         if nav._message_type != "LNAV":
             raise ValueError("GPS positioning requires an LNAV index")
         if exclude_lnav_conflicts and nav.lnav_conflicts is None:
             raise ValueError("rebuild the GPS index with exclude_lnav_conflicts=True")
         return nav
-    return BroadcastEphemeris(nav, exclude_lnav_conflicts=exclude_lnav_conflicts)
+    return BroadcastEphemeris(
+        nav,
+        exclude_lnav_conflicts=exclude_lnav_conflicts,
+        respect_health_updates=respect_health_updates,
+    )
 
 
 def _audit_attrs(index: BroadcastEphemeris) -> dict[str, int]:
     """Count archive issues separately from exclusions in a particular fix."""
+    attrs = {"respect_health_updates": 1} if index.respect_health_updates else {}
     if index.lnav_conflicts is None:
-        return {}
+        return attrs
     return {
+        **attrs,
         "lnav_conflicts": len(index.lnav_conflicts),
         "lnav_orbit_collisions": len(index.lnav_orbit_collisions or ()),
         "lnav_unchecked_count": index.lnav_unchecked_count or 0,
@@ -127,6 +143,7 @@ def gps_transmit_states(
     max_age_s: float = 7200.0,
     selection: _Selection = "nearest",
     exclude_lnav_conflicts: bool = False,
+    respect_health_updates: bool = False,
     receiver_ecef_m: tuple[float, float, float] | np.ndarray | None = None,
 ) -> xr.Dataset:
     """Match GPS ranges to healthy LNAV states at each signal's emission.
@@ -149,6 +166,10 @@ def gps_transmit_states(
     max_age_s, selection:
         Ephemeris age and lookup policy as in :meth:`BroadcastEphemeris.state`.
         Use ``selection="available"`` for causal message selection.
+    respect_health_updates:
+        Require ``selection="available"`` and retire earlier models after
+        an unhealthy transmission. For a prebuilt index, enable this
+        option when building the index.
     exclude_lnav_conflicts:
         Check all transmissions for contradictory issues and repeated orbits
         on different satellites. This offline check can use later messages
@@ -205,7 +226,7 @@ def gps_transmit_states(
     measured_ns = ranges[rows, cols] * (1e9 / _C) - residual[rows]
     epoch = times[rows]
     sv = labels[cols]
-    index = _lnav_index(nav, exclude_lnav_conflicts)
+    index = _lnav_index(nav, selection, exclude_lnav_conflicts, respect_health_updates)
     tx = epoch - np.rint(measured_ns).astype("timedelta64[ns]")
     for iteration in range(2):
         state = index.state(sv, tx, max_age_s=max_age_s, selection=selection)
@@ -337,6 +358,7 @@ def spp_from_rinex(
     max_age_s: float = 7200.0,
     selection: _Selection = "nearest",
     exclude_lnav_conflicts: bool = False,
+    respect_health_updates: bool = False,
     apply_tropo: bool = True,
     tropo_mapping: Literal["saastamoinen", "niell"] = "saastamoinen",
     apply_klobuchar: bool | None = None,
@@ -360,6 +382,10 @@ def spp_from_rinex(
         receivers. The time dimension is retained for a single result.
     dual_frequency, codes, max_age_s, selection:
         Code combination and ephemeris policy for :func:`gps_transmit_states`.
+    respect_health_updates:
+        Require ``selection="available"`` and retire earlier models after
+        an unhealthy transmission. For a prebuilt index, enable this
+        option when building the index.
     exclude_lnav_conflicts:
         Apply the offline archive check described in :func:`gps_transmit_states`.
         This can use later messages even with ``selection="available"``.
@@ -456,6 +482,7 @@ def spp_from_rinex(
             max_age_s=max_age_s,
             selection=selection,
             exclude_lnav_conflicts=exclude_lnav_conflicts,
+            respect_health_updates=respect_health_updates,
         ).load()
 
     xyz = data.position.values
