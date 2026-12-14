@@ -6,13 +6,11 @@ import numpy as np
 import pytest
 
 from rinexpy.glonass import (
+    C_M_PER_S,
     CHANNEL_MAX,
     CHANNEL_MIN,
-    C_M_PER_S,
     F_L1OF_BASE_HZ,
-    F_L1OF_STEP_HZ,
     F_L2OF_BASE_HZ,
-    F_L2OF_STEP_HZ,
     decode_glonass_string,
     decode_glonass_string1,
     decode_glonass_string2,

@@ -11,7 +11,7 @@ known truth station and verify the driver:
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 import numpy as np
 import pytest
@@ -214,7 +214,6 @@ def _elevation_dependent_antenna(zen_axis, slope_mm_per_deg=0.5):
     """Build a NOAZI-only ANTEX entry with PCV increasing linearly in
     zenith angle - elevation-dependent biases survive the receiver-clock
     sink, unlike constant biases which it absorbs."""
-    n = zen_axis.size
     noazi = slope_mm_per_deg * zen_axis
     return {
         "type": "TEST",
@@ -258,13 +257,12 @@ def test_ppp_solve_antenna_pcv_shifts_position_consistently():
 def test_ppp_solve_dcb_correction_shifts_pseudoranges():
     """A constant +1 ns satellite OSB on all SVs is absorbed into the
     receiver clock state, leaving position essentially unchanged."""
-    from datetime import timezone
 
     obs, sp3, clk, truth = _synth_session()
     # Synthetic OSB record: 1 ns OSB on each SV's C1C and C2W.
     # dcb.get_bias requires tz-aware start/end.
-    start = datetime(2024, 1, 1, tzinfo=timezone.utc)
-    end = datetime(2024, 12, 31, tzinfo=timezone.utc)
+    start = datetime(2024, 1, 1, tzinfo=UTC)
+    end = datetime(2024, 12, 31, tzinfo=UTC)
     dcb_records = []
     for i in range(8):
         sv = f"G{i + 1:02d}"

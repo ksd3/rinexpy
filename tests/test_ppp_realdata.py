@@ -10,7 +10,6 @@ Downloads are cached under ``/tmp/igs_real_cache/`` between runs.
 
 from __future__ import annotations
 
-import os
 import shutil
 import subprocess
 import urllib.request
@@ -46,7 +45,7 @@ def _download_to(url: str, dest: Path) -> bool:
     if dest.exists() and dest.stat().st_size > 100:
         return True
     try:
-        with urllib.request.urlopen(url, timeout=60) as r, open(dest, "wb") as f:
+        with urllib.request.urlopen(url, timeout=60) as r, dest.open("wb") as f:
             shutil.copyfileobj(r, f)
         return dest.stat().st_size > 100
     except Exception:
@@ -163,7 +162,7 @@ def test_ppp_recovers_abmf_marker_xyz_to_within_a_few_meters(igs_products):
     # standard atmosphere. Elevation is computed from the marker XYZ
     # since it's a fixed station; the small bias from using truth_rx
     # rather than a solved-for position is below the noise here.
-    lat, _, alt = ecef_to_lla(*truth_rx)
+    _, _, alt = ecef_to_lla(*truth_rx)
     _, el_deg = azimuth_elevation(truth_rx, sv_ecef)
     tropo_m = np.array([saastamoinen(float(e), alt) for e in el_deg])
 

@@ -7,7 +7,6 @@ import pytest
 
 from rinexpy.network_dd import network_dd_solve
 
-
 C = 299_792_458.0
 F_L1 = 1575.42e6
 LAMBDA_L1 = C / F_L1

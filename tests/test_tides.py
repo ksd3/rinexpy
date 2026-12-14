@@ -3,7 +3,7 @@ sun / moon ECEF helpers."""
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import numpy as np
 import pytest
@@ -25,7 +25,7 @@ _AU = 1.495978707e11
 
 def test_sun_distance_close_to_one_au():
     """Approximate sun position should land near 1 AU from Earth."""
-    epoch = datetime(2024, 6, 21, 12, 0, 0, tzinfo=timezone.utc)
+    epoch = datetime(2024, 6, 21, 12, 0, 0, tzinfo=UTC)
     pos = sun_position_ecef(epoch)
     r = np.linalg.norm(pos)
     # Earth-Sun distance varies between 0.983 AU (perihelion) and 1.017 AU.
@@ -34,7 +34,7 @@ def test_sun_distance_close_to_one_au():
 
 def test_moon_distance_in_expected_band():
     """Approximate moon position should land at 350,000 - 410,000 km."""
-    epoch = datetime(2024, 6, 21, 12, 0, 0, tzinfo=timezone.utc)
+    epoch = datetime(2024, 6, 21, 12, 0, 0, tzinfo=UTC)
     pos = moon_position_ecef(epoch)
     r = np.linalg.norm(pos)
     assert 3.4e8 < r < 4.2e8, f"moon distance {r / 1e3:.0f} km"
@@ -72,7 +72,7 @@ def test_solid_tide_uses_approximate_bodies_when_epoch_given():
     """If sun_ecef / moon_ecef aren't supplied, the function falls back
     to the approximate sun_position_ecef / moon_position_ecef helpers."""
     station = np.array(lla_to_ecef(40.0, -3.0, 100.0))
-    epoch = datetime(2024, 6, 21, 12, 0, 0, tzinfo=timezone.utc)
+    epoch = datetime(2024, 6, 21, 12, 0, 0, tzinfo=UTC)
     dr = solid_earth_tide_displacement(station, epoch=epoch)
     # Magnitude should be sub-meter on real geometries.
     assert 0.0 < np.linalg.norm(dr) < 1.0
@@ -108,7 +108,7 @@ def test_solid_tide_scales_with_mass_ratio():
 
 def test_constants_match_iers_2010():
     """Spot-check the IERS Conventions 2010 numerical values."""
-    assert GM_EARTH == approx(3.986004418e14)
-    assert GM_SUN == approx(1.32712442099e20)
-    assert GM_MOON == approx(4.9048695e12)
+    assert approx(3.986004418e14) == GM_EARTH
+    assert approx(1.32712442099e20) == GM_SUN
+    assert approx(4.9048695e12) == GM_MOON
     assert R_EARTH == 6378137.0

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import numpy as np
-import pytest
 from pytest import approx
 
 from rinexpy.geodesy import phase_wind_up_correction

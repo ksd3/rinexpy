@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-from pytest import approx
 
 from rinexpy.geodesy import lla_to_ecef
 from rinexpy.kalman import StaticPPPFilter
-from rinexpy.multifreq import F1, F2, LAMBDA_L1, LAMBDA_L2
+from rinexpy.multifreq import LAMBDA_L1, LAMBDA_L2
 
 
 def _synthetic_l1_l2_session(
@@ -130,7 +129,7 @@ def test_injected_cycle_slip_is_detected_and_reset():
         if slips.any():
             slip_epochs.append((k, np.where(slips)[0].tolist()))
     # The slip should fire at epoch 20 on SV 2 exactly once.
-    assert any(20 == k and 2 in svs for k, svs in slip_epochs), (
+    assert any(k == 20 and 2 in svs for k, svs in slip_epochs), (
         f"expected a slip at epoch 20 on SV 2; got {slip_epochs}"
     )
 

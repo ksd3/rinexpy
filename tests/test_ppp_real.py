@@ -37,7 +37,6 @@ def test_ppp_with_sp3_recovers_synthetic_position(sp3_fixture):
     # the SP3 sentinel 999999.999... (= 1.0 s scaled by 1e6 in microseconds).
     pos_km = sp3.position.sel(time=sp3_epoch).values  # (sv, 3)
     clk_us = sp3.clock.sel(time=sp3_epoch).values  # (sv,) in microseconds
-    sv_labels = sp3.sv.values
 
     # Convert and drop SVs that don't have a clean position or clock.
     pos_m = pos_km * 1000.0
@@ -49,7 +48,6 @@ def test_ppp_with_sp3_recovers_synthetic_position(sp3_fixture):
     )
     sv_ecef = pos_m[finite]
     sat_clock = clk_s[finite]
-    kept = [str(s) for s, ok in zip(sv_labels, finite) if ok]
 
     # Drop SVs below the horizon for the chosen receiver to keep the
     # geometry sane.

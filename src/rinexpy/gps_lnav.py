@@ -98,7 +98,7 @@ def _dispatch_native(words: list[int], expected_id: int) -> dict[str, Any]:
     except Exception as e:  # nanobind raises std::invalid_argument as ValueError
         msg = str(e)
         if "preamble" in msg.lower():
-            raise ValueError(f"bad GPS LNAV preamble") from None
+            raise ValueError("bad GPS LNAV preamble") from None
         if "id mismatch" in msg.lower() or "expected" in msg.lower():
             raise ValueError(f"expected subframe {expected_id}, got mismatch") from None
         raise

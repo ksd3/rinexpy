@@ -35,7 +35,7 @@ def _ensure_nav() -> Path:
     _CACHE.mkdir(exist_ok=True)
     z = _CACHE / "brdc1330.18n.Z"
     try:
-        with urllib.request.urlopen(_NAV_URL, timeout=60) as r, open(z, "wb") as f:
+        with urllib.request.urlopen(_NAV_URL, timeout=60) as r, z.open("wb") as f:
             shutil.copyfileobj(r, f)
     except Exception:
         if z.exists():

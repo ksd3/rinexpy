@@ -5,7 +5,6 @@ from __future__ import annotations
 from datetime import datetime
 
 import numpy as np
-from pytest import approx
 
 from rinexpy.antex import load_antex
 from rinexpy.antex_calibrate import calibrate_pcv, write_antex
@@ -26,7 +25,10 @@ def _synth_residuals(rng, n: int, pcv_model):
 def test_calibrate_pcv_returns_antex_shaped_entry():
     rng = np.random.default_rng(0)
     n = 2000
-    pcv_model = lambda elev, azi: 0.005 * np.cos(elev)  # mm-scale at zenith=0
+
+    def pcv_model(elev, azi):
+        return 0.005 * np.cos(elev)  # mm-scale at zenith=0
+
     r, elev, azi = _synth_residuals(rng, n, pcv_model)
 
     entry = calibrate_pcv(r, elev, azi, antenna_type="TESTANT")
@@ -39,9 +41,12 @@ def test_calibrate_pcv_returns_antex_shaped_entry():
 
 def test_calibrate_pcv_round_trips_through_antex_loader(tmp_path):
     rng = np.random.default_rng(11)
+
     # Pure elevation-dependent PCV (NOAZI signal) so the loader can
     # confirm the value.
-    pcv_model = lambda elev, azi: 0.005 * np.cos(elev) + 0.001 * np.cos(2 * azi)
+    def pcv_model(elev, azi):
+        return 0.005 * np.cos(elev) + 0.001 * np.cos(2 * azi)
+
     r, elev, azi = _synth_residuals(rng, 5000, pcv_model)
 
     entry = calibrate_pcv(
@@ -73,7 +78,10 @@ def test_calibrate_pcv_recovers_zenith_trend():
     """A pure zenith-only signal should appear in the NOAZI vector
     monotonically."""
     rng = np.random.default_rng(7)
-    pcv_model = lambda elev, azi: 0.010 * np.sin(0.5 * np.pi - elev)  # bigger at horizon
+
+    def pcv_model(elev, azi):
+        return 0.010 * np.sin(0.5 * np.pi - elev)  # bigger at horizon
+
     r, elev, azi = _synth_residuals(rng, 10000, pcv_model)
     entry = calibrate_pcv(r, elev, azi, antenna_type="TREND", dazi_deg=10, dzen_deg=5)
     noazi = entry["frequencies"]["G01"]["noazi"]

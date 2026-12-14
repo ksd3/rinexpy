@@ -8,7 +8,6 @@ Skipped when either rinexpy_native (for the C++ kernels) or hatanaka
 from __future__ import annotations
 
 import gzip
-from pathlib import Path
 
 import pytest
 

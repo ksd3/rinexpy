@@ -8,8 +8,6 @@ into spp_solve / ppp_solve_code_only.
 
 from __future__ import annotations
 
-import math
-
 import numpy as np
 import pytest
 
@@ -90,7 +88,6 @@ def test_pcv_applies_to_spp_pseudoranges():
 
     entry = _make_entry_noazi()
     # Place receiver near surface, 4 satellites at varying elevations.
-    rng = np.random.default_rng(42)
     station_true = np.array([6_378_137.0, 0.0, 0.0])
     sv = np.array(
         [

@@ -34,7 +34,6 @@ from typing import Any
 
 from .rtcm3 import _bits
 
-
 HAS_GNSS_NAMES = {0: "GPS", 1: "GLONASS", 2: "Galileo", 3: "BDS", 4: "SBAS", 5: "QZSS", 6: "NavIC"}
 
 # Validity-interval lookup (SDD Table 13): index -> seconds.

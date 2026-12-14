@@ -31,7 +31,7 @@ def _fetch(url: str, dest: Path) -> bool:
         return True
     _CACHE.mkdir(exist_ok=True)
     try:
-        with urllib.request.urlopen(url, timeout=60) as r, open(dest, "wb") as f:
+        with urllib.request.urlopen(url, timeout=60) as r, dest.open("wb") as f:
             shutil.copyfileobj(r, f)
         return dest.stat().st_size > 1000
     except Exception:

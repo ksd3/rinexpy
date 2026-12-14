@@ -91,9 +91,9 @@ def decode_d1_subframe1(words: list[int]) -> dict[str, Any]:
         except Exception as e:
             msg = str(e).lower()
             if "preamble" in msg:
-                raise ValueError(f"bad BeiDou preamble (native)") from None
+                raise ValueError("bad BeiDou preamble (native)") from None
             if "subframe" in msg:
-                raise ValueError(f"expected subframe 1 (native)") from None
+                raise ValueError("expected subframe 1 (native)") from None
             raise
     data = _strip_parity(words)
 
@@ -192,9 +192,9 @@ def decode_d2_page1(words: list[int]) -> dict[str, Any]:
         except Exception as e:
             msg = str(e).lower()
             if "preamble" in msg:
-                raise ValueError(f"bad BeiDou preamble (native)") from None
+                raise ValueError("bad BeiDou preamble (native)") from None
             if "frame" in msg or "page" in msg:
-                raise ValueError(f"expected D2 frame=1 page=1 (native)") from None
+                raise ValueError("expected D2 frame=1 page=1 (native)") from None
             raise
     data = _strip_parity(words)
 

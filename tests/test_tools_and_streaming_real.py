@@ -12,11 +12,6 @@ SP3 fixtures. Verifies:
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
-
-import numpy as np
-import pytest
-
 import rinexpy as rp
 from rinexpy.streaming import iter_obs3_epochs
 from rinexpy.tools import concat_files, diff_datasets, validate_file

@@ -156,16 +156,7 @@ def test_mt25_long_term_velocity_code_zero():
         (1, 2),
     ]
 
-    # Pad each half to 106 bits.
-    def total_bits(fs):
-        return sum(
-            n
-            for *_, n in (
-                ((v, n) if len(t) == 2 else (v, n)) for t in fs for v, n in [(t[0], t[1])]
-            )
-        )
-
-    # Build linear specs (n, value, signed?) flat.
+    # Normalize each half before padding to 106 bits.
     def normalize(fs):
         return [(t[0], t[1]) for t in fs]
 

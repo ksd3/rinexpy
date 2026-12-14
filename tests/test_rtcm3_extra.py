@@ -107,7 +107,7 @@ def test_decode_1029_ascii_text():
 
 def test_decode_1029_utf8_multibyte():
     """Multi-byte UTF-8 character ('é' = 0xC3 0xA9) decodes correctly."""
-    text_bytes = "café".encode("utf-8")
+    text_bytes = "café".encode()
     body = _pack(
         [
             (1, 12),

@@ -101,7 +101,7 @@ def decode_sbas_mt6(payload: bytes) -> dict[str, Any]:
 
 
 def decode_sbas_mt7(payload: bytes) -> dict[str, Any]:
-    """MT 7: Fast correction degradation factors (51 × 4-bit a_i_index)."""
+    """MT 7: Fast correction degradation factors (51 four-bit a_i_index fields)."""
     out = _decode_header(payload)
     bit = 14
     sys_latency = _bits(payload, bit, 4)
@@ -279,7 +279,7 @@ def _decode_long_term_half(half_bits: int) -> dict[str, Any]:
     """Decode one 106-bit MT 25 half-block. The leading bit is the
     velocity code; the rest of the layout depends on it.
 
-    velocity code 0: 2 SVs × (mask-prn 6b + IODE 8b + delta-X/Y/Z 9b
+    velocity code 0: 2 SVs with (mask-prn 6b + IODE 8b + delta-X/Y/Z 9b
     signed + delta-a-f0 10b signed) + IODP 2b + spare.
     velocity code 1: 1 SV with positions + velocities + clock + IODE +
     t_0 + IODP.

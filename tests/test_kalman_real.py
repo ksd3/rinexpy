@@ -73,7 +73,7 @@ def test_kalman_filter_on_real_abmf():
         sigma_clock_rate_m=1.0,
     )
 
-    lat, _, alt = ecef_to_lla(*truth_rx)
+    _, _, alt = ecef_to_lla(*truth_rx)
 
     prev_t = None
     n_steps = 0

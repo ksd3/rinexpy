@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import numpy as np
 import pytest
@@ -14,7 +14,7 @@ from rinexpy.geodesy import ecef_to_eci, eci_to_ecef
 def test_round_trip_no_eop():
     """ECEF -> ECI -> ECEF returns the original point to numerical precision."""
     pos = np.array([4.0e6, 1.0e6, 3.0e6])
-    epoch = datetime(2024, 6, 21, 12, 0, 0, tzinfo=timezone.utc)
+    epoch = datetime(2024, 6, 21, 12, 0, 0, tzinfo=UTC)
     eci = ecef_to_eci(pos, epoch)
     back = eci_to_ecef(eci, epoch)
     np.testing.assert_allclose(back, pos, atol=1e-6)
@@ -29,7 +29,7 @@ def test_round_trip_batched():
             [-3.0e6, 4.0e6, 0.0],
         ]
     )
-    epoch = datetime(2024, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+    epoch = datetime(2024, 1, 1, 0, 0, 0, tzinfo=UTC)
     eci = ecef_to_eci(pts, epoch)
     assert eci.shape == (3, 3)
     back = eci_to_ecef(eci, epoch)
@@ -39,7 +39,7 @@ def test_round_trip_batched():
 def test_z_axis_invariant():
     """The Earth's polar axis (z) is shared between ECEF and ECI."""
     z_only = np.array([0.0, 0.0, 6371e3])
-    epoch = datetime(2024, 6, 21, 12, 0, 0, tzinfo=timezone.utc)
+    epoch = datetime(2024, 6, 21, 12, 0, 0, tzinfo=UTC)
     eci = ecef_to_eci(z_only, epoch)
     assert eci[0] == approx(0.0, abs=1e-6)
     assert eci[1] == approx(0.0, abs=1e-6)
@@ -57,7 +57,7 @@ def test_rotation_at_unique_epoch():
     import math
 
     x_hat = np.array([1.0, 0.0, 0.0])
-    epoch = datetime(2000, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+    epoch = datetime(2000, 1, 1, 12, 0, 0, tzinfo=UTC)
     eci = ecef_to_eci(x_hat, epoch)
     angle_deg = math.degrees(math.atan2(eci[1], eci[0]))
     # GMST at J2000.0 noon UT1 is roughly 18h 41m 50.5s, which is
@@ -68,9 +68,7 @@ def test_rotation_at_unique_epoch():
 def test_polar_motion_correction_is_small():
     """Applying polar motion via EOP changes the result by at most a meter or
     so on Earth's surface (polar motion is sub-arcsec)."""
-    import math
     import xarray as xr
-    from rinexpy.eop import load_eop
 
     # Build a tiny in-memory EOP-like dataset.
     times = np.array(
@@ -95,7 +93,7 @@ def test_polar_motion_correction_is_small():
         coords={"time": times},
     )
     pos = np.array([6.378e6, 0.0, 0.0])
-    epoch = datetime(2024, 6, 21, 0, 0, 0, tzinfo=timezone.utc)
+    epoch = datetime(2024, 6, 21, 0, 0, 0, tzinfo=UTC)
     no_eop = ecef_to_eci(pos, epoch)
     with_eop = ecef_to_eci(pos, epoch, eop=eop)
     diff = np.linalg.norm(with_eop - no_eop)
@@ -105,12 +103,12 @@ def test_polar_motion_correction_is_small():
 
 
 def test_ecef_to_eci_rejects_bad_shape():
-    epoch = datetime(2024, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+    epoch = datetime(2024, 1, 1, 0, 0, 0, tzinfo=UTC)
     with pytest.raises(ValueError, match=r"must be \(3,\)"):
         ecef_to_eci(np.array([1.0, 2.0]), epoch)
 
 
 def test_eci_to_ecef_rejects_bad_shape():
-    epoch = datetime(2024, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+    epoch = datetime(2024, 1, 1, 0, 0, 0, tzinfo=UTC)
     with pytest.raises(ValueError, match=r"must be \(3,\)"):
         eci_to_ecef(np.zeros((3, 2)), epoch)

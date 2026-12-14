@@ -6,11 +6,8 @@ import pytest
 
 from rinexpy.has import (
     HAS_VALIDITY_S,
-    decode_has_clock_full,
     decode_has_header,
-    decode_has_mask,
     decode_has_message,
-    decode_has_orbit,
 )
 
 

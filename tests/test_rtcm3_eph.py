@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import math
-
 from pytest import approx
 
 from rinexpy.rtcm3 import decode_message

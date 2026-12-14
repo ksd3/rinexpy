@@ -40,7 +40,7 @@ def _ensure_capture() -> Path:
     if _LOCAL.exists() and _LOCAL.stat().st_size > 1000:
         return _LOCAL
     try:
-        with urllib.request.urlopen(_URL, timeout=30) as r, open(_LOCAL, "wb") as f:
+        with urllib.request.urlopen(_URL, timeout=30) as r, _LOCAL.open("wb") as f:
             shutil.copyfileobj(r, f)
     except Exception:
         if _LOCAL.exists():
@@ -54,7 +54,7 @@ def _ensure_capture() -> Path:
 @pytest.fixture(scope="module")
 def rtcm3_messages():
     path = _ensure_capture()
-    with open(path, "rb") as f:
+    with path.open("rb") as f:
         return list(iter_messages(f))
 
 

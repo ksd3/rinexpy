@@ -8,7 +8,6 @@ from pytest import approx
 
 from rinexpy.geodesy import lla_to_ecef
 from rinexpy.kalman import StaticPPPFilter
-from rinexpy.multifreq import F1, F2, LAMBDA_L1, LAMBDA_L2
 
 _C = 299_792_458.0
 

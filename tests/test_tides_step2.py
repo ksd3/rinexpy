@@ -11,21 +11,20 @@ limit, vanishing case when polar motion equals the mean pole).
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import numpy as np
-import pytest
 import xarray as xr
 
 from rinexpy.geodesy import lla_to_ecef
 from rinexpy.tides import (
+    _step2_diurnal_core,
+    _step2_long_period_core,
     pole_tide_displacement,
-    step2_diurnal_displacement,
     step2_displacement,
+    step2_diurnal_displacement,
     step2_long_period_displacement,
 )
-from rinexpy.tides import _step2_diurnal_core, _step2_long_period_core
-
 
 # ---------- IERS reference test cases (bit-for-bit) ----------
 
@@ -71,7 +70,7 @@ def test_diurnal_runs_from_datetime():
     (sub-cm) displacement."""
     station = np.array(lla_to_ecef(40.0, -3.0, 100.0))
     for hour in (0, 6, 12, 18):
-        epoch = datetime(2024, 6, 21, hour, 0, 0, tzinfo=timezone.utc)
+        epoch = datetime(2024, 6, 21, hour, 0, 0, tzinfo=UTC)
         dr = step2_diurnal_displacement(station, epoch)
         assert dr.shape == (3,)
         # Diurnal step-2 magnitude stays inside a few mm.
@@ -81,7 +80,7 @@ def test_diurnal_runs_from_datetime():
 def test_long_period_runs_from_datetime():
     """Long-period high-level entry."""
     station = np.array(lla_to_ecef(40.0, -3.0, 100.0))
-    epoch = datetime(2024, 3, 21, 12, 0, 0, tzinfo=timezone.utc)
+    epoch = datetime(2024, 3, 21, 12, 0, 0, tzinfo=UTC)
     dr = step2_long_period_displacement(station, epoch)
     assert dr.shape == (3,)
     # Long-period amplitudes are all sub-mm in the table.
@@ -91,7 +90,7 @@ def test_long_period_runs_from_datetime():
 def test_total_step2_matches_sum_of_bands():
     """step2_displacement is just diurnal + long-period."""
     station = np.array(lla_to_ecef(45.0, 30.0, 50.0))
-    epoch = datetime(2024, 9, 15, 8, 30, 0, tzinfo=timezone.utc)
+    epoch = datetime(2024, 9, 15, 8, 30, 0, tzinfo=UTC)
     a = step2_diurnal_displacement(station, epoch)
     b = step2_long_period_displacement(station, epoch)
     c = step2_displacement(station, epoch)
@@ -135,7 +134,7 @@ def _toy_eop(year=2024) -> xr.Dataset:
 def test_pole_tide_amplitude_is_in_centimeter_band():
     eop = _toy_eop()
     station = np.array(lla_to_ecef(45.0, 30.0, 0.0))
-    epoch = datetime(2024, 6, 21, 0, 0, 0, tzinfo=timezone.utc)
+    epoch = datetime(2024, 6, 21, 0, 0, 0, tzinfo=UTC)
     dr = pole_tide_displacement(station, eop, epoch)
     assert dr.shape == (3,)
     mag = np.linalg.norm(dr)
@@ -145,7 +144,7 @@ def test_pole_tide_amplitude_is_in_centimeter_band():
 def test_pole_tide_vanishes_at_equator():
     eop = _toy_eop()
     eq_station = np.array(lla_to_ecef(0.0, 30.0, 0.0))
-    epoch = datetime(2024, 6, 21, 12, 0, 0, tzinfo=timezone.utc)
+    epoch = datetime(2024, 6, 21, 12, 0, 0, tzinfo=UTC)
     dr = pole_tide_displacement(eq_station, eop, epoch)
     assert np.linalg.norm(dr) < 0.01
 
@@ -153,7 +152,7 @@ def test_pole_tide_vanishes_at_equator():
 def test_pole_tide_returns_zero_with_zero_polar_motion():
     """When polar motion equals the mean-pole model exactly, the pole
     tide vanishes."""
-    epoch = datetime(2024, 6, 21, 0, 0, 0, tzinfo=timezone.utc)
+    epoch = datetime(2024, 6, 21, 0, 0, 0, tzinfo=UTC)
     t_years = 24.5
     x_mean = 0.0230 + 7.6e-3 * t_years
     y_mean = 0.3543 - 0.6e-3 * t_years

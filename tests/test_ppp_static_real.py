@@ -83,7 +83,7 @@ def test_static_batch_runs_on_real_abmf():
     phase_if = np.empty((n_epoch, n_sv))
     tropo = np.empty((n_epoch, n_sv))
 
-    lat, _, alt = ecef_to_lla(*truth_rx)
+    _, _, alt = ecef_to_lla(*truth_rx)
     for ki, t in enumerate(obs.time.values):
         epoch_ns = np.datetime64(t, "ns")
         for ji, sv in enumerate(kept):

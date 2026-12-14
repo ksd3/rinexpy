@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import numpy as np
-import pytest
 
 from rinexpy.qc import (
-    detect_slips_mw,
     detect_slips_phase_only,
     repair_slips,
     repair_slips_dual,

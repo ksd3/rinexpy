@@ -20,10 +20,10 @@ missing so the numbers it prints are still meaningful, just not
 
 from __future__ import annotations
 
-import os
 import random
 import statistics
 import time
+from datetime import UTC
 from pathlib import Path
 
 import numpy as np
@@ -85,7 +85,7 @@ def _load_rtcm3_bytes() -> tuple[bytes, str]:
 
 def bench_rtcm3() -> None:
     data, label = _load_rtcm3_bytes()
-    print(f"\n== RTCM3 inner loops ==")
+    print("\n== RTCM3 inner loops ==")
     print(f"  corpus: {label}")
 
     # 1. crc24q over the entire buffer.
@@ -241,7 +241,7 @@ def bench_interp_sp3() -> None:
     igs_path = Path("/tmp/igs_real_cache/igs20010.sp3")
     bundled = Path(__file__).resolve().parent.parent / "tests" / "data" / "igs19362.sp3c"
     sp3_path = igs_path if igs_path.exists() else bundled
-    print(f"\n== SP3 Lagrange interpolation (order=10) ==")
+    print("\n== SP3 Lagrange interpolation (order=10) ==")
     print(f"  corpus: {sp3_path.name}")
 
     sp3 = rp.load_sp3(sp3_path)
@@ -352,6 +352,7 @@ def bench_kalman_update() -> None:
     a ~10-minute 1 Hz multi-GNSS PPP replay.
     """
     import copy
+
     from rinexpy.kalman import StaticPPPFilter
 
     print("\n== Kalman scalar update (static PPP) ==")
@@ -383,7 +384,8 @@ def bench_kalman_update() -> None:
 
 def bench_ssr_apply() -> None:
     """Time SSR orbit + clock correction application."""
-    from datetime import datetime, timezone
+    from datetime import datetime
+
     from rinexpy.realtime import (
         RealtimeOrbitClock,
         _SSREntry,
@@ -391,7 +393,7 @@ def bench_ssr_apply() -> None:
 
     print("\n== SSR correction application ==")
     cache = RealtimeOrbitClock()
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     for prn in range(1, 33):
         cache.ssr_orbit[prn] = _SSREntry(
             received=now,

@@ -134,7 +134,6 @@ def test_static_drift_corrected_by_gnss():
     f.P[9:12, 9:12] = np.eye(3) * 0.01  # allow bias to learn
     reported_accel = -f.gravity + np.array([0.05, 0.0, 0.0])  # 0.05 m/s² bias
     dt_imu = 0.01  # 100 Hz IMU
-    dt_gnss = 1.0  # 1 Hz GNSS
     t = 0.0
     while t < 30.0:
         f.predict(reported_accel, np.zeros(3), dt=dt_imu)

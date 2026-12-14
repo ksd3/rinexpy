@@ -34,7 +34,7 @@ def _capture() -> Path:
         return path
     _CACHE.mkdir(exist_ok=True)
     try:
-        with urllib.request.urlopen(_URL, timeout=60) as r, open(path, "wb") as f:
+        with urllib.request.urlopen(_URL, timeout=60) as r, path.open("wb") as f:
             shutil.copyfileobj(r, f)
     except Exception:
         if path.exists():
@@ -46,14 +46,14 @@ def _capture() -> Path:
 @pytest.fixture(scope="module")
 def gw10_frames():
     path = _capture()
-    with open(path, "rb") as f:
+    with path.open("rb") as f:
         return list(iter_frames(f))
 
 
 @pytest.fixture(scope="module")
 def sbas_messages():
     path = _capture()
-    with open(path, "rb") as f:
+    with path.open("rb") as f:
         return list(iter_sbas_messages(f))
 
 
@@ -97,7 +97,7 @@ def test_sbas_messages_have_real_preambles(sbas_messages):
 
 def test_sbas_prns_in_geo_band(sbas_messages):
     """SBAS GEO satellites have PRN 120-158."""
-    prns = set(m["prn"] for m in sbas_messages)
+    prns = {m["prn"] for m in sbas_messages}
     out_of_band = [p for p in prns if not (120 <= p <= 158)]
     assert not out_of_band, f"unexpected PRNs: {out_of_band}"
 

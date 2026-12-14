@@ -7,7 +7,6 @@ internet is available the cache path is verified to exist.
 
 from __future__ import annotations
 
-import os
 import socket
 from datetime import date, datetime
 
@@ -52,7 +51,7 @@ def test_url_rejects_unknown_source():
 def _internet_ok() -> bool:
     try:
         s = socket.create_connection(("cddis.nasa.gov", 443), timeout=5)
-    except (OSError, socket.timeout):
+    except (TimeoutError, OSError):
         return False
     s.close()
     return True

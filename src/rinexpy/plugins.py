@@ -89,7 +89,7 @@ def load_with_plugins(
         return _builtin_load(path)
     except (ValueError, NotImplementedError, OSError) as builtin_err:
         readers = plugin_readers if plugin_readers is not None else discover_plugins()
-        for name, reader in readers.items():
+        for reader in readers.values():
             try:
                 return reader(path)
             except (ValueError, NotImplementedError, OSError):

@@ -5,7 +5,7 @@ Skipped when rinexpy_native isn't importable.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 
 import numpy as np
@@ -16,7 +16,7 @@ from rinexpy.interp import interpolate_sp3
 
 pytest.importorskip("rinexpy_native")
 
-from .conftest import fixture  # noqa: E402
+from .conftest import fixture
 
 
 def _force(native_on: bool) -> None:

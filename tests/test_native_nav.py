@@ -5,12 +5,11 @@ Skipped when rinexpy_native isn't importable.
 
 from __future__ import annotations
 
-import numpy as np
 import pytest
 
-from rinexpy import _native
 import rinexpy.beidou as bd
 import rinexpy.gps_lnav as ln
+from rinexpy import _native
 
 pytest.importorskip("rinexpy_native")
 

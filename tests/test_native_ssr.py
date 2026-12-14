@@ -5,7 +5,7 @@ Skipped when rinexpy_native isn't importable.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import numpy as np
 import pytest
@@ -29,7 +29,7 @@ def test_native_apply_ssr_available():
 
 def _build_cache():
     cache = RealtimeOrbitClock()
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     cache.ssr_orbit[5] = _SSREntry(
         received=now,
         iod=0,

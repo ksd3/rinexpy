@@ -92,11 +92,9 @@ def igs_daily_url(
 
 def _cache_path(url: str) -> Path:
     """Translate a remote URL into a stable cache filename."""
-    base = Path(
-        os.environ.get(
-            "RINEXPY_CACHE_DIR",
-            os.path.expanduser("~/.cache/rinexpy/cors"),
-        )
+    configured = os.environ.get("RINEXPY_CACHE_DIR")
+    base = (
+        Path(configured) if configured is not None else Path.home() / ".cache" / "rinexpy" / "cors"
     )
     base.mkdir(parents=True, exist_ok=True)
     name = url.rsplit("/", 1)[-1]

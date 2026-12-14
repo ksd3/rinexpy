@@ -30,16 +30,15 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+from collections.abc import Iterator
 from contextlib import closing
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
-from typing import Any, Iterator
+from datetime import UTC, datetime
+from typing import Any
 
 import numpy as np
 
 from . import _native
-from .has import decode_has_message
-from .keplerian import keplerian2ecef
 from .rtcm3 import iter_messages
 
 log = logging.getLogger(__name__)
@@ -95,7 +94,7 @@ class RealtimeOrbitClock:
         (for HAS messages). Unknown payloads are silently ignored.
         """
         mid = msg.get("msg_id")
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         if mid == 1057:
             for s in msg.get("satellites", []):
                 self.ssr_orbit[int(s["prn"])] = _SSREntry(
@@ -143,7 +142,7 @@ class RealtimeOrbitClock:
         entry = self.ssr_orbit.get(int(prn))
         if entry is None:
             return None
-        if (datetime.now(timezone.utc) - entry.received).total_seconds() > self.ssr_validity_s:
+        if (datetime.now(UTC) - entry.received).total_seconds() > self.ssr_validity_s:
             return None
         return entry
 
@@ -151,7 +150,7 @@ class RealtimeOrbitClock:
         entry = self.ssr_clock.get(int(prn))
         if entry is None:
             return None
-        if (datetime.now(timezone.utc) - entry.received).total_seconds() > self.ssr_validity_s:
+        if (datetime.now(UTC) - entry.received).total_seconds() > self.ssr_validity_s:
             return None
         return entry
 

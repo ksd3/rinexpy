@@ -35,7 +35,7 @@ def _fetch(url: str, dest: Path) -> bool:
         return True
     _CACHE.mkdir(exist_ok=True)
     try:
-        with urllib.request.urlopen(url, timeout=60) as r, open(dest, "wb") as f:
+        with urllib.request.urlopen(url, timeout=60) as r, dest.open("wb") as f:
             shutil.copyfileobj(r, f)
         return dest.stat().st_size > 1000
     except Exception:
@@ -55,21 +55,21 @@ def _capture(key: str) -> Path:
 @pytest.fixture(scope="module")
 def ubx_messages():
     path = _capture("ubx")
-    with open(path, "rb") as f:
+    with path.open("rb") as f:
         return list(ubx_iter(f, check_crc=False))
 
 
 @pytest.fixture(scope="module")
 def novatel_messages():
     path = _capture("novatel")
-    with open(path, "rb") as f:
+    with path.open("rb") as f:
         return list(novatel_iter(f, check_crc=False))
 
 
 @pytest.fixture(scope="module")
 def rtcm2_messages():
     path = _capture("rtcm2")
-    with open(path, "rb") as f:
+    with path.open("rb") as f:
         return list(rtcm2_iter(f))
 
 

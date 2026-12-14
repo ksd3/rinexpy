@@ -23,7 +23,7 @@ def _fetch_eop() -> Path:
         return path
     _CACHE.mkdir(exist_ok=True)
     try:
-        with urllib.request.urlopen(_URL, timeout=60) as r, open(path, "wb") as f:
+        with urllib.request.urlopen(_URL, timeout=60) as r, path.open("wb") as f:
             shutil.copyfileobj(r, f)
     except Exception:
         if path.exists():

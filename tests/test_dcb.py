@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -14,7 +14,6 @@ from rinexpy.dcb import (
     read_bsx,
     read_code_dcb,
 )
-
 
 SAMPLE_BSX = """\
 %=BIA 1.00 IGS 2024:047:00000 IGS 2024:040:00000 2024:046:86399 R 00000003
@@ -59,7 +58,7 @@ def test_read_bsx_parses_fields(bsx_file: Path):
     assert r["unit"] == "ns"
     assert r["value"] == pytest.approx(-7.1234)
     assert r["stddev"] == pytest.approx(0.0123)
-    assert r["start"] == datetime(2024, 2, 9, tzinfo=timezone.utc)
+    assert r["start"] == datetime(2024, 2, 9, tzinfo=UTC)
 
 
 def test_read_bsx_station_bias_parses_station_code(bsx_file: Path):
@@ -79,13 +78,13 @@ def test_get_bias_returns_value_in_meters(bsx_file: Path):
 
 def test_get_bias_returns_none_outside_validity_window(bsx_file: Path):
     records = read_bsx(bsx_file)
-    epoch = datetime(2023, 1, 1, tzinfo=timezone.utc)
+    epoch = datetime(2023, 1, 1, tzinfo=UTC)
     assert get_bias(records, prn="G05", obs1="C1W", epoch=epoch) is None
 
 
 def test_get_bias_returns_value_inside_window(bsx_file: Path):
     records = read_bsx(bsx_file)
-    epoch = datetime(2024, 2, 12, 12, 0, 0, tzinfo=timezone.utc)
+    epoch = datetime(2024, 2, 12, 12, 0, 0, tzinfo=UTC)
     b = get_bias(records, prn="G05", obs1="C1W", epoch=epoch)
     assert b is not None
     assert b == pytest.approx(-7.1234 * C_M_PER_S * 1e-9)
@@ -127,6 +126,7 @@ def test_spp_solve_applies_dcb_records(bsx_file: Path):
     should produce a clock-bias offset opposite to the common bias
     when every SV has the same OSB."""
     import numpy as np
+
     from rinexpy.geodesy import lla_to_ecef
     from rinexpy.positioning import spp_solve
 
@@ -165,6 +165,7 @@ def test_spp_solve_applies_tgd_map(bsx_file: Path):
     """spp_solve(tgd_map=..., sv_labels=...) subtracts c*gamma*TGD per
     SV, shifting the receiver-clock estimate."""
     import numpy as np
+
     from rinexpy.geodesy import lla_to_ecef
     from rinexpy.positioning import spp_solve
 
@@ -180,7 +181,7 @@ def test_spp_solve_applies_tgd_map(bsx_file: Path):
     )
     sv_labels = ["G01", "G02", "G03", "G04", "G05"]
     pr = np.linalg.norm(sv - truth, axis=1)
-    tgd_map = {s: 5e-9 for s in sv_labels}  # 5 ns common TGD
+    tgd_map = dict.fromkeys(sv_labels, 5e-09)  # 5 ns common TGD
 
     sol_off = spp_solve(sv, pr)
     sol_on = spp_solve(sv, pr.copy(), sv_labels=sv_labels, tgd_map=tgd_map)
@@ -191,6 +192,7 @@ def test_spp_solve_applies_tgd_map(bsx_file: Path):
 
 def test_spp_solve_dcb_requires_sv_labels(bsx_file: Path):
     import numpy as np
+
     from rinexpy.positioning import spp_solve
 
     sv = np.zeros((5, 3))
