@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import warnings
 from collections.abc import Generator, Iterator
@@ -12,11 +13,20 @@ from itertools import islice
 from threading import Event, Thread
 from typing import IO
 
+import numpy as np
+
 from .crinex import _LINE_LIMIT, _iter_crinex
 
 _INPUT_BLOCK = 32768
 _DIAGNOSTICS = 16384
 _BODY_BYTES = b"0123456789 -+&>GRECJSI\r\n"
+_CLASSES = bytes.maketrans(b"123456789+GRECJSI\r", b"000000000-GGGGGGG\n")
+# After translation each 0 stands for any digit. In the first slot
+# reject extra order digits, an empty value or a second ampersand.
+# The indicator suffix can legitimately contain a token like 6&.
+_INVALID_INITIALIZER = re.compile(rb"\n(?:00+&|0&(?:[ \n]|-?0+&))")
+_DIGIT = ord("0")
+_SIGN = ord("-")
 _MARKER = ord(">")
 _NEWLINE = ord("\n")
 
@@ -26,17 +36,35 @@ class _Replay(Exception):
 
 
 def _needs_strict_parser(payload: bytes) -> bool:
-    """Use a single bulk check for ordinary blocks of integer differences."""
-    if not payload.translate(None, _BODY_BYTES):
-        return False
-    for line in payload.splitlines():
-        if not line.translate(None, _BODY_BYTES):
-            continue
-        # Full epochs include a decimal point. Station receivers can
-        # also insert free-form comments each hour.
-        if not line.startswith((b">", b"&")) and line[60:80].strip() != b"COMMENT":
+    """Catch common integer errors that RNXCMP silently treats as zero or a prefix."""
+    if payload.translate(None, _BODY_BYTES):
+        ordinary = []
+        for line in payload.splitlines():
+            if not line.translate(None, _BODY_BYTES):
+                ordinary.append(line)
+            # Full epochs include a decimal point. Station receivers can
+            # also insert free-form comments each hour.
+            elif not line.startswith((b">", b"&")) and line[60:80].strip() != b"COMMENT":
+                return True
+        payload = b"\n".join(ordinary)
+
+    # A system letter can occur in a differential satellite list at
+    # offsets 32, 35, ... (legacy) or 41, 44, ... (modern). Elsewhere
+    # even a one-letter typo can turn a difference into a plausible zero.
+    text = b"\n" + payload.translate(_CLASSES) + b"\n"
+    pos = text.find(b"G")
+    while pos >= 0:
+        column = pos - text.rfind(b"\n", 0, pos) - 1
+        if column < 32 or (column - 32) % 3:
             return True
-    return False
+        pos = text.find(b"G", pos + 1)
+
+    # Check adjacent byte classes over the entire input block. A sign
+    # needs a following digit and cannot occur inside a number.
+    data = np.frombuffer(text, dtype=np.uint8)
+    if ((data[1:-1] == _SIGN) & ((data[2:] != _DIGIT) | (data[:-2] == _DIGIT))).any():
+        return True
+    return b"&" in text and _INVALID_INITIALIZER.search(text) is not None
 
 
 def reference_records(source: IO[str]) -> Iterator[str]:

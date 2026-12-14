@@ -13,7 +13,7 @@ import xarray as xr
 
 import rinexpy as rp
 from rinexpy import _native
-from rinexpy._crinex_process import reference_records
+from rinexpy._crinex_process import _needs_strict_parser, reference_records
 from rinexpy.crinex import crx2rnx
 
 from .conftest import fixture
@@ -152,7 +152,31 @@ def test_omitted_initial_indicators_do_not_merge_records(tmp_path, processes, la
     assert processes
 
 
-@pytest.mark.parametrize("delta", ["invalid", "1.5", "1_0", "23x"])
+@pytest.mark.parametrize(
+    "delta",
+    [
+        "invalid",
+        "1.5",
+        "1_0",
+        "23x",
+        "G",
+        "2G",
+        "1-2",
+        "--2",
+        "-",
+        "+",
+        "+-1",
+        "++234",
+        "1+",
+        "3&",
+        "3&-",
+        "00&66",
+        "0&0&",
+        "123&66",
+        "3&100&",
+        "3&1&2",
+    ],
+)
 def test_non_integer_differences_are_not_coerced_by_the_executable(tmp_path, processes, delta):
     raw = compact3(
         "> 2019 07 19 00 00 00.0000000  0  1      G01\n\n3&1000 &7\n"
@@ -163,6 +187,20 @@ def test_non_integer_differences_are_not_coerced_by_the_executable(tmp_path, pro
     with pytest.raises(ValueError, match="invalid CRINEX integer"):
         rp.load(path)
     assert len(processes) == 1
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        b"3&-1254 3&+26154 6&      6",
+        b"-1633 -4914  -1683 -39587  1700 -1600   5     5&",
+        b" " * 32 + b"G01R02",
+        b" " * 41 + b"E02  1J01",
+        b"",
+    ],
+)
+def test_valid_indicator_changes_and_satellite_lists_avoid_replay(row):
+    assert not _needs_strict_parser(row + b"\n")
 
 
 def test_modern_lazy_index_defers_compact_measurements_with_external_extra(tmp_path, processes):
