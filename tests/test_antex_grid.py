@@ -278,3 +278,40 @@ def test_write_rejects_invalid_calibration_without_truncating_file(tmp_path, fau
         write_antex(entries, path)
     assert path.read_text() == "previous contents"
     assert list(tmp_path.iterdir()) == [path]
+
+
+def test_receiver_selects_calibration_at_exact_antex_endpoints():
+    import xarray as xr
+
+    from rinexpy import find_antenna, receiver_antenna
+
+    model = "CAL-A           NONE"
+    epoch = datetime(2024, 4, 2)
+    dated = {
+        "type": model,
+        "serial": "42",
+        "valid_from": epoch,
+        "valid_from_extra_ns": 200,
+        "valid_until": epoch,
+        "valid_until_extra_ns": 800,
+    }
+    fallback = {"type": model, "serial": ""}
+    rows = [fallback, dated]
+    ref = np.datetime64(epoch, "ns")
+    for ns, ps, chosen in [
+        (199, 999, fallback),
+        (200, 0, dated),
+        (800, 0, dated),
+        (800, 1, fallback),
+    ]:
+        stamp = ref + np.timedelta64(ns, "ns")
+        session = xr.Dataset(
+            coords={"time": [stamp], "time_residual_ps": ("time", [ps])},
+            attrs={"antenna": f"{'42':20s}{model}"},
+        )
+        assert receiver_antenna(rows, session) is chosen
+        assert receiver_antenna(rows, session, epoch=ref + np.timedelta64(200, "ns")) is dated
+    with pytest.raises(ValueError, match="NaT"):
+        find_antenna(rows, model, epoch=np.datetime64("NaT"))
+    with pytest.raises(ValueError, match="time_residual_ps"):
+        find_antenna(rows, model, epoch=ref, time_residual_ps=1000)

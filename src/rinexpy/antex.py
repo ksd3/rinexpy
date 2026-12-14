@@ -210,12 +210,22 @@ def _parse_atx_epoch(line: str) -> tuple[datetime | None, int]:
         return None, 0
 
 
+def _validity_epoch(entry: dict[str, Any], field: str) -> np.datetime64:
+    """Restore the seventh fractional second digit of ANTEX F13.7."""
+    base = np.datetime64(_naive_time(entry[field]))
+    extra_ns = entry.get(field + "_extra_ns", 0)
+    if extra_ns not in range(0, 1000, 100):
+        raise ValueError("ANTEX sub-microsecond time must be a multiple of 100 ns")
+    return base + np.timedelta64(int(extra_ns), "ns") if extra_ns else base
+
+
 def find_antenna(
     entries: list[dict[str, Any]],
     type_code: str,
     *,
     serial: str | None = None,
-    epoch: datetime | None = None,
+    epoch: datetime | np.datetime64 | None = None,
+    time_residual_ps: int = 0,
 ) -> dict[str, Any] | None:
     """Find an ANTEX entry by type code (and optionally serial / epoch).
 
@@ -233,12 +243,23 @@ def find_antenna(
         entry takes precedence over a generic undated calibration.
         Naive times are compared as supplied. Aware times are converted
         to UTC before comparison. No GNSS time-scale conversion is made.
+        A NumPy datetime retains nanosecond precision.
+    time_residual_ps:
+        Additional picoseconds (0-999) after the supplied epoch, as in
+        a RINEX 4 observation. Both calibration endpoints are inclusive.
 
     Returns
     -------
     dict | None
         The first matching entry, or ``None`` if no match.
     """
+    if (
+        isinstance(time_residual_ps, bool)
+        or not isinstance(time_residual_ps, (int, np.integer))
+        or not 0 <= time_residual_ps < 1000
+        or (time_residual_ps and epoch is None)
+    ):
+        raise ValueError("time_residual_ps must be 0-999 with an epoch")
     candidates = [e for e in entries if e.get("type", "").rstrip() == type_code.rstrip()]
     if serial is not None:
         candidates = [e for e in candidates if e.get("serial", "").rstrip() == serial.rstrip()]
@@ -246,7 +267,9 @@ def find_antenna(
         return None
     if epoch is None:
         return candidates[0]
-    target = _naive_time(epoch)
+    target = epoch if isinstance(epoch, np.datetime64) else np.datetime64(_naive_time(epoch))
+    if np.isnat(target):
+        raise ValueError("antenna epoch cannot be NaT")
     undated = None
     for entry in candidates:
         start = entry.get("valid_from")
@@ -254,10 +277,14 @@ def find_antenna(
         if start is None and end is None:
             if undated is None:
                 undated = entry
-        elif (start is None or _naive_time(start) <= target) and (
-            end is None or target <= _naive_time(end)
-        ):
-            return entry
+            continue
+        if start is not None and target < _validity_epoch(entry, "valid_from"):
+            continue
+        if end is not None:
+            stop = _validity_epoch(entry, "valid_until")
+            if target > stop or (target == stop and time_residual_ps):
+                continue
+        return entry
     return undated
 
 
@@ -271,7 +298,7 @@ def receiver_antenna(
     entries: list[dict[str, Any]],
     obs: xr.Dataset,
     *,
-    epoch: datetime | None = None,
+    epoch: datetime | np.datetime64 | None = None,
 ) -> dict[str, Any] | None:
     """Find the calibration matching a RINEX receiver antenna and radome.
 
@@ -285,8 +312,9 @@ def receiver_antenna(
         over a generic calibration. The radome must also agree.
     epoch:
         Observation time for calibration selection. Defaults to the
-        first sample. A session spanning equipment or calibration changes
-        should be split before applying the selected calibration.
+        first sample with any picosecond remainder. A session spanning
+        equipment or calibration changes should be split before applying
+        the selected calibration.
 
     Returns
     -------
@@ -298,13 +326,16 @@ def receiver_antenna(
     model = header[20:40].strip()
     if not model:
         return None
+    residual = 0
     if epoch is None and obs.sizes.get("time", 0):
-        epoch = obs.time.values[0].astype("datetime64[us]").astype(object)
-    if serial:
-        match = find_antenna(entries, model, serial=serial, epoch=epoch)
+        epoch = obs.time.values[0]
+        if "time_residual_ps" in obs.coords:
+            residual = obs.time_residual_ps.values[0]
+    for tag in (serial, "") if serial else ("",):
+        match = find_antenna(entries, model, serial=tag, epoch=epoch, time_residual_ps=residual)
         if match is not None:
             return match
-    return find_antenna(entries, model, serial="", epoch=epoch)
+    return None
 
 
 def receiver_offset_enu(

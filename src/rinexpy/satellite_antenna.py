@@ -11,7 +11,7 @@ import numpy as np
 import xarray as xr
 from numpy.typing import ArrayLike
 
-from .antex import _naive_time, _weights
+from .antex import _validity_epoch, _weights
 from .gpstime import _require_gps_time, gpst_to_utc
 from .multifreq import F1, F2
 from .sp3 import _xyz_order
@@ -68,15 +68,6 @@ class _SatelliteGrid:
         pcv = (1 - weight) * self.pcv[index, lower] + weight * self.pcv[index, upper]
         pcv[~np.isfinite(nadir)] = np.nan
         return pco, pcv, nadir
-
-
-def _validity_epoch(entry: dict[str, Any], field: str) -> np.datetime64:
-    """Restore the seventh fractional second digit of ANTEX F13.7."""
-    base = np.datetime64(_naive_time(entry[field]))
-    extra_ns = entry.get(field + "_extra_ns", 0)
-    if extra_ns not in range(0, 1000, 100):
-        raise ValueError("ANTEX sub-microsecond time must be a multiple of 100 ns")
-    return base + np.timedelta64(int(extra_ns), "ns") if extra_ns else base
 
 
 def _satellite_grid(
