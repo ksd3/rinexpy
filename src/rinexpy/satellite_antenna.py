@@ -70,6 +70,15 @@ class _SatelliteGrid:
         return pco, pcv, nadir
 
 
+def _validity_epoch(entry: dict[str, Any], field: str) -> np.datetime64:
+    """Restore the seventh fractional second digit of ANTEX F13.7."""
+    base = np.datetime64(_naive_time(entry[field]))
+    extra_ns = entry.get(field + "_extra_ns", 0)
+    if extra_ns not in range(0, 1000, 100):
+        raise ValueError("ANTEX sub-microsecond time must be a multiple of 100 ns")
+    return base + np.timedelta64(int(extra_ns), "ns") if extra_ns else base
+
+
 def _satellite_grid(
     entries: Iterable[dict[str, Any]], times: np.ndarray, labels: Sequence[str]
 ) -> _SatelliteGrid:
@@ -86,9 +95,9 @@ def _satellite_grid(
             continue
         valid = ~np.isnat(times)
         if entry.get("valid_from") is not None:
-            valid &= times >= np.datetime64(_naive_time(entry["valid_from"]))
+            valid &= times >= _validity_epoch(entry, "valid_from")
         if entry.get("valid_until") is not None:
-            valid &= times <= np.datetime64(_naive_time(entry["valid_until"]))
+            valid &= times <= _validity_epoch(entry, "valid_until")
         if not valid.any():
             continue
         freqs = entry.get("frequencies", {})
@@ -150,6 +159,7 @@ def gps_antenna_corrections(
     entries : iterable of dict
         Matching ANTEX calibrations from ``load_antex``. The satellite PRN
         and validity period select each calibration, including replacements.
+        Both endpoints are inclusive at the ANTEX resolution of 100 ns.
     receiver_ecef_m : array_like
         Station geocentric XYZ in metres, shape (3,).
     sun_ecef_m : array_like, optional

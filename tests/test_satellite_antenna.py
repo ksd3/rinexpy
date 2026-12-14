@@ -83,6 +83,24 @@ def test_satellite_replacement_missing_antenna_and_invalid_orbit():
         rp.gps_antenna_corrections(orb, [a, a], [6378137, 0, 0])
 
 
+def test_satellite_calibration_uses_full_antex_validity_precision():
+    old, new = _entry("G01"), _entry("G01", up=900)
+    old.update(valid_until=datetime(2018, 7, 18, 23, 59, 59, 999999), valid_until_extra_ns=900)
+    new.update(valid_from=datetime(2018, 7, 19), valid_from_extra_ns=100)
+    times = np.datetime64("2018-07-19", "ns") + np.array(
+        [-100, -99, 0, 99, 100], dtype="timedelta64[ns]"
+    )
+    orbit = _orbit(5).assign_coords(time=times)
+    got = rp.gps_antenna_corrections(orbit, [new, old], [6378137, 0, 0], sun_ecef_m=[0, 1.5e11, 0])
+    np.testing.assert_array_equal(got.calibrated.sel(sv="G01"), [1, 0, 0, 0, 1])
+    np.testing.assert_allclose(
+        got.offset_ecef_m.sel(sv="G01", ECEF="x"), [-1, np.nan, np.nan, np.nan, -0.9]
+    )
+    old["valid_until_extra_ns"] = 999
+    with pytest.raises(ValueError, match="100 ns"):
+        rp.gps_antenna_corrections(orbit, [old], [6378137, 0, 0])
+
+
 def test_radial_offset_does_not_require_yaw():
     a, b = _entry("G01", x=0, y=0), _entry("G02")
     orb = _orbit(1, ("G01", "G02"))

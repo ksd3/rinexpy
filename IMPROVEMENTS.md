@@ -540,6 +540,7 @@
 178. **Keep satellite names with a virtual station.** When stations supply the same labels, `synthesize_vrs` returns an independent copy of the satellite axis with the synthesized ranges and phase. Missing, blank, repeated or reordered labels raise an error so a downstream baseline cannot silently mix two satellites.
 179. **Leave outages visible on a sky plot.** A satellite that disappeared below the elevation mask used to appear to travel straight across the sky to its next visible point. The plot now breaks lines at masked or nonfinite samples and marks the first valid point. Shape checks run before a figure is created.
 180. **Reject unusable fixes before inertial fusion.** A NaN position or a wrongly shaped noise matrix could silently corrupt every later position from `LooseINS15`. Validate three finite coordinates and accept one variance, three diagonal variances or a symmetric positive semidefinite 3 × 3 covariance. Solve only the observed position block and compare against a full Joseph update. Also clarify that both inertial filters use the supplied constant gravity vector and make the array returned by the tight filter’s QR reduction explicit for type checking.
+181. **Use the seventh time digit for GPS satellite antenna selection.** Use 100 ns resolution at both inclusive validity endpoints when choosing the antenna for orbit comparisons and precise positioning. All 80 GPS sub-microsecond end dates in `igs20_2309.atx` passed checks at the final nanosecond and on either side.
 
 ## Measurements and verification
 
