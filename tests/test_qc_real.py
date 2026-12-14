@@ -73,9 +73,7 @@ def _longest_contiguous_arc(obs, *vars_, min_len: int = 30):
             i = int(lens.argmax())
             best = (str(sv), int(starts[i]), int(ends[i]))
     if best is None or best_len < min_len:
-        pytest.skip(
-            f"No SV has a contiguous arc >= {min_len} epochs across {vars_}"
-        )
+        pytest.skip(f"No SV has a contiguous arc >= {min_len} epochs across {vars_}")
     return best
 
 
@@ -112,9 +110,7 @@ def test_real_galileo_mw_runs_and_returns_sane_shape(ceda_obs):
     phi2 = ceda_obs["L5Q"].sel(sv=sv).values[s:e]
     p1 = ceda_obs["C1C"].sel(sv=sv).values[s:e]
     p2 = ceda_obs["C5Q"].sel(sv=sv).values[s:e]
-    slips = detect_slips_mw(
-        phi1, phi2, p1, p2, f1=_F_E1, f2=_F_E5A, threshold_cycles=20.0
-    )
+    slips = detect_slips_mw(phi1, phi2, p1, p2, f1=_F_E1, f2=_F_E5A, threshold_cycles=20.0)
     assert slips.shape == phi1.shape
     assert slips.dtype == bool
     # At a 20-cycle threshold the detector should be silent on a clean arc.
@@ -141,9 +137,7 @@ def test_real_galileo_divergence_correction_matches_geometry_free_drift(ceda_obs
     second = segment.L5Q.values * _LAMBDA_E5A
     code = segment.C1C.values
     single = hatch_filter(code, first, window=len(code))
-    dual = hatch_filter_divergence_free(
-        code, first, second, window=len(code), f1=_F_E1, f2=_F_E5A
-    )
+    dual = hatch_filter_divergence_free(code, first, second, window=len(code), f1=_F_E1, f2=_F_E5A)
     # Throughout the window ramp the difference must track the weighted
     # geometry-free phase minus its cumulative mean, even on noisy data.
     gf = first - second

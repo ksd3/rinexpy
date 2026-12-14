@@ -23,9 +23,7 @@ from rinexpy.sbas import (
 
 
 def _pack(field_specs: list[tuple[int, int]]) -> bytes:
-    bits = "".join(
-        f"{value & ((1 << n) - 1):0{n}b}" for value, n in field_specs if n > 0
-    )
+    bits = "".join(f"{value & ((1 << n) - 1):0{n}b}" for value, n in field_specs if n > 0)
     pad = (-len(bits)) % 8
     bits += "0" * pad
     return bytes(int(bits[i : i + 8], 2) for i in range(0, len(bits), 8))
@@ -61,20 +59,20 @@ def test_mt2_5_fast_corrections_round_trip():
 
 def test_mt9_geo_navigation_round_trip():
     specs = _h(9) + [
-        (0, 8),         # reserved data ID
-        (100, 13),      # t_0 -> 1600 s
-        (5, 4),         # URA
-        (1000, 30),     # X -> 80 m
-        (-2000, 30),    # Y -> -160 m
-        (3000, 25),     # Z -> 1200 m
-        (10, 17),       # X_dot
-        (-20, 17),      # Y_dot
-        (30, 18),       # Z_dot
-        (1, 10),        # X_acc
-        (-2, 10),       # Y_acc
-        (3, 10),        # Z_acc
-        (-100, 12),     # a_Gf0
-        (5, 8),         # a_Gf1
+        (0, 8),  # reserved data ID
+        (100, 13),  # t_0 -> 1600 s
+        (5, 4),  # URA
+        (1000, 30),  # X -> 80 m
+        (-2000, 30),  # Y -> -160 m
+        (3000, 25),  # Z -> 1200 m
+        (10, 17),  # X_dot
+        (-20, 17),  # Y_dot
+        (30, 18),  # Z_dot
+        (1, 10),  # X_acc
+        (-2, 10),  # Y_acc
+        (3, 10),  # Z_acc
+        (-100, 12),  # a_Gf0
+        (5, 8),  # a_Gf1
     ]
     out = decode_sbas_mt9(_pack(specs))
     assert out["t_0_s"] == 1600
@@ -84,24 +82,24 @@ def test_mt9_geo_navigation_round_trip():
     assert out["z_m"] == approx(3000 * 0.4)
     assert out["x_dot_m_s"] == approx(10 * 0.000625)
     assert out["z_ddot_m_s2"] == approx(3 * 0.0000625)
-    assert out["a_Gf0_s"] == approx(-100 * 2 ** -31)
+    assert out["a_Gf0_s"] == approx(-100 * 2**-31)
 
 
 def test_mt17_geo_almanac_round_trip():
     specs = _h(17)
     for k in range(3):
         specs += [
-            (0, 2),                 # reserved data ID
-            (120 + k, 8),           # PRN
-            (0, 8),                 # health
-            (100 + k, 15),          # X_G
-            (-(50 + k), 15),        # Y_G
-            (10 + k, 9),            # Z_G
-            (1, 3),                 # X_dot
-            (-1, 3),                # Y_dot
-            (2, 4),                 # Z_dot
+            (0, 2),  # reserved data ID
+            (120 + k, 8),  # PRN
+            (0, 8),  # health
+            (100 + k, 15),  # X_G
+            (-(50 + k), 15),  # Y_G
+            (10 + k, 9),  # Z_G
+            (1, 3),  # X_dot
+            (-1, 3),  # Y_dot
+            (2, 4),  # Z_dot
         ]
-    specs += [(5, 11)]              # t_0 -> 320 s
+    specs += [(5, 11)]  # t_0 -> 320 s
     out = decode_sbas_mt17(_pack(specs))
     assert len(out["entries"]) == 3
     assert out["entries"][0]["PRN"] == 120
@@ -126,23 +124,51 @@ def test_mt18_iono_grid_mask_round_trip():
 def test_mt25_long_term_velocity_code_zero():
     # Two entries per half, two halves.
     half_a = [
-        (0, 1),        # velocity code
-        (5, 6), (123, 8), (10, 9, True), (-20, 9, True), (30, 9, True), (-100, 10, True),
-        (7, 6), (200, 8), (-5, 9, True), (15, 9, True), (-25, 9, True), (50, 10, True),
-        (2, 2),        # IODP
+        (0, 1),  # velocity code
+        (5, 6),
+        (123, 8),
+        (10, 9, True),
+        (-20, 9, True),
+        (30, 9, True),
+        (-100, 10, True),
+        (7, 6),
+        (200, 8),
+        (-5, 9, True),
+        (15, 9, True),
+        (-25, 9, True),
+        (50, 10, True),
+        (2, 2),  # IODP
     ]
     half_b = [
         (0, 1),
-        (1, 6), (1, 8), (1, 9, True), (1, 9, True), (1, 9, True), (1, 10, True),
-        (2, 6), (2, 8), (-1, 9, True), (-1, 9, True), (-1, 9, True), (-1, 10, True),
+        (1, 6),
+        (1, 8),
+        (1, 9, True),
+        (1, 9, True),
+        (1, 9, True),
+        (1, 10, True),
+        (2, 6),
+        (2, 8),
+        (-1, 9, True),
+        (-1, 9, True),
+        (-1, 9, True),
+        (-1, 10, True),
         (1, 2),
     ]
+
     # Pad each half to 106 bits.
     def total_bits(fs):
-        return sum(n for *_, n in (((v, n) if len(t) == 2 else (v, n)) for t in fs for v, n in [(t[0], t[1])]))
+        return sum(
+            n
+            for *_, n in (
+                ((v, n) if len(t) == 2 else (v, n)) for t in fs for v, n in [(t[0], t[1])]
+            )
+        )
+
     # Build linear specs (n, value, signed?) flat.
     def normalize(fs):
         return [(t[0], t[1]) for t in fs]
+
     half_a_specs = normalize(half_a)
     half_b_specs = normalize(half_b)
     pad_a = max(0, 106 - sum(n for _, n in half_a_specs))
@@ -154,7 +180,7 @@ def test_mt25_long_term_velocity_code_zero():
     assert out["halves"][0]["entries"][0]["mask_prn_slot"] == 5
     assert out["halves"][0]["entries"][0]["IODE"] == 123
     assert out["halves"][0]["entries"][0]["delta_x_m"] == approx(10 * 0.125)
-    assert out["halves"][0]["entries"][0]["delta_a_f0_s"] == approx(-100 * 2 ** -31)
+    assert out["halves"][0]["entries"][0]["delta_a_f0_s"] == approx(-100 * 2**-31)
     assert out["halves"][0]["IODP"] == 2
 
 

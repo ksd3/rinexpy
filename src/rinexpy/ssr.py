@@ -52,34 +52,75 @@ _C_M_PER_S = 299_792_458.0
 #: Tables 3.5-91 through 3.5-95.
 _DEFAULT_SIGNAL_MAP: dict[str, dict[int, str]] = {
     "G": {
-        0: "C1C", 1: "C1P", 2: "C1W",
-        5: "C2C", 6: "C2D", 7: "C2S", 8: "C2L", 9: "C2X",
-        10: "C2P", 11: "C2W",
-        14: "C5I", 15: "C5Q", 16: "C5X",
+        0: "C1C",
+        1: "C1P",
+        2: "C1W",
+        5: "C2C",
+        6: "C2D",
+        7: "C2S",
+        8: "C2L",
+        9: "C2X",
+        10: "C2P",
+        11: "C2W",
+        14: "C5I",
+        15: "C5Q",
+        16: "C5X",
     },
     "E": {
-        0: "C1A", 1: "C1B", 2: "C1C", 3: "C1X", 4: "C1Z",
-        5: "C5I", 6: "C5Q", 7: "C5X",
-        8: "C7I", 9: "C7Q", 10: "C7X",
-        11: "C8I", 12: "C8Q", 13: "C8X",
-        14: "C6A", 15: "C6B", 16: "C6C", 17: "C6X", 18: "C6Z",
+        0: "C1A",
+        1: "C1B",
+        2: "C1C",
+        3: "C1X",
+        4: "C1Z",
+        5: "C5I",
+        6: "C5Q",
+        7: "C5X",
+        8: "C7I",
+        9: "C7Q",
+        10: "C7X",
+        11: "C8I",
+        12: "C8Q",
+        13: "C8X",
+        14: "C6A",
+        15: "C6B",
+        16: "C6C",
+        17: "C6X",
+        18: "C6Z",
     },
     "R": {
-        0: "C1C", 1: "C1P",
-        2: "C2C", 3: "C2P",
+        0: "C1C",
+        1: "C1P",
+        2: "C2C",
+        3: "C2P",
     },
     "J": {
-        0: "C1C", 1: "C1S", 2: "C1L", 3: "C1X",
-        4: "C2S", 5: "C2L", 6: "C2X",
-        7: "C5I", 8: "C5Q", 9: "C5X",
+        0: "C1C",
+        1: "C1S",
+        2: "C1L",
+        3: "C1X",
+        4: "C2S",
+        5: "C2L",
+        6: "C2X",
+        7: "C5I",
+        8: "C5Q",
+        9: "C5X",
     },
     "C": {
-        0: "C2I", 1: "C2Q", 2: "C2X",
-        3: "C6I", 4: "C6Q", 5: "C6X",
-        6: "C7I", 7: "C7Q", 8: "C7X",
+        0: "C2I",
+        1: "C2Q",
+        2: "C2X",
+        3: "C6I",
+        4: "C6Q",
+        5: "C6X",
+        6: "C7I",
+        7: "C7Q",
+        8: "C7X",
     },
     "S": {
-        0: "C1C", 1: "C5I", 2: "C5Q", 3: "C5X",
+        0: "C1C",
+        1: "C5I",
+        2: "C5Q",
+        3: "C5X",
     },
 }
 
@@ -215,8 +256,12 @@ class SSRCorrections:
         else:
             dt = float(epoch_seconds_of_week) - float(epoch_s)
         d_r = rec.get("delta_radial_m", 0.0) + rec.get("dot_delta_radial_m_per_s", 0.0) * dt
-        d_a = rec.get("delta_along_track_m", 0.0) + rec.get("dot_delta_along_track_m_per_s", 0.0) * dt
-        d_c = rec.get("delta_cross_track_m", 0.0) + rec.get("dot_delta_cross_track_m_per_s", 0.0) * dt
+        d_a = (
+            rec.get("delta_along_track_m", 0.0) + rec.get("dot_delta_along_track_m_per_s", 0.0) * dt
+        )
+        d_c = (
+            rec.get("delta_cross_track_m", 0.0) + rec.get("dot_delta_cross_track_m_per_s", 0.0) * dt
+        )
 
         pos = np.asarray(sat_pos_ecef, dtype=float)
         vel = np.asarray(sat_vel_ecef, dtype=float)
@@ -233,9 +278,7 @@ class SSRCorrections:
         along = np.cross(cross_unit, radial)
         return d_r * radial + d_a * along + d_c * cross_unit
 
-    def clock_correction_s(
-        self, sv: str, epoch_seconds_of_week: float
-    ) -> float:
+    def clock_correction_s(self, sv: str, epoch_seconds_of_week: float) -> float:
         """Return seconds to add to the satellite-minus-system clock bias."""
         rec = self._clock.get(sv)
         if rec is None:
@@ -257,9 +300,7 @@ class SSRCorrections:
 
     def known_satellites(self) -> list[str]:
         """Set of SVs for which any correction has been absorbed."""
-        return sorted(
-            set(self._orbit) | set(self._clock) | {sv for sv, _ in self._code_bias}
-        )
+        return sorted(set(self._orbit) | set(self._clock) | {sv for sv, _ in self._code_bias})
 
     def has_clock(self, sv: str) -> bool:
         return sv in self._clock

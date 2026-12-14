@@ -87,14 +87,11 @@ def decode_d1_subframe1(words: list[int]) -> dict[str, Any]:
         raise ValueError("D1 subframe needs 10 words")
     if _native.have_decode_beidou_d1_sf1():
         try:
-            return _native.decode_beidou_d1_sf1(
-                _PACK_10_U32.pack(*words[:10]))
+            return _native.decode_beidou_d1_sf1(_PACK_10_U32.pack(*words[:10]))
         except Exception as e:
             msg = str(e).lower()
             if "preamble" in msg:
-                raise ValueError(
-                    f"bad BeiDou preamble (native)"
-                ) from None
+                raise ValueError(f"bad BeiDou preamble (native)") from None
             if "subframe" in msg:
                 raise ValueError(f"expected subframe 1 (native)") from None
             raise
@@ -191,18 +188,13 @@ def decode_d2_page1(words: list[int]) -> dict[str, Any]:
         raise ValueError("D2 page needs 10 words")
     if _native.have_decode_beidou_d2_page1():
         try:
-            return _native.decode_beidou_d2_page1(
-                _PACK_10_U32.pack(*words[:10]))
+            return _native.decode_beidou_d2_page1(_PACK_10_U32.pack(*words[:10]))
         except Exception as e:
             msg = str(e).lower()
             if "preamble" in msg:
-                raise ValueError(
-                    f"bad BeiDou preamble (native)"
-                ) from None
+                raise ValueError(f"bad BeiDou preamble (native)") from None
             if "frame" in msg or "page" in msg:
-                raise ValueError(
-                    f"expected D2 frame=1 page=1 (native)"
-                ) from None
+                raise ValueError(f"expected D2 frame=1 page=1 (native)") from None
             raise
     data = _strip_parity(words)
 
@@ -219,9 +211,7 @@ def decode_d2_page1(words: list[int]) -> dict[str, Any]:
     fra_id = _bits(data, 23, 3)
     page_num = _bits(data, 38, 4)
     if fra_id != 1 or page_num != 1:
-        raise ValueError(
-            f"expected D2 frame=1 page=1, got frame={fra_id} page={page_num}"
-        )
+        raise ValueError(f"expected D2 frame=1 page=1, got frame={fra_id} page={page_num}")
 
     sath1 = _bits(data, 42, 1)
     aodc = _bits(data, 43, 5)

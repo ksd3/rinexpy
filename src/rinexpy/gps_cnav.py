@@ -63,37 +63,53 @@ def decode_cnav_mt10(payload: bytes) -> dict[str, Any]:
     """
     out = _decode_cnav_header(payload)
     bit = 38
-    week = _bits(payload, bit, 13); bit += 13
-    health_l1 = _bits(payload, bit, 1); bit += 1
-    health_l2 = _bits(payload, bit, 1); bit += 1
-    health_l5 = _bits(payload, bit, 1); bit += 1
-    ura_index = _bits(payload, bit, 5, signed=True); bit += 5
-    t_op_s = _bits(payload, bit, 11) * 300; bit += 11
-    t_oe_s = _bits(payload, bit, 11) * 300; bit += 11
+    week = _bits(payload, bit, 13)
+    bit += 13
+    health_l1 = _bits(payload, bit, 1)
+    bit += 1
+    health_l2 = _bits(payload, bit, 1)
+    bit += 1
+    health_l5 = _bits(payload, bit, 1)
+    bit += 1
+    ura_index = _bits(payload, bit, 5, signed=True)
+    bit += 5
+    t_op_s = _bits(payload, bit, 11) * 300
+    bit += 11
+    t_oe_s = _bits(payload, bit, 11) * 300
+    bit += 11
     # Delta_A from semi-major axis reference (a_ref = 26559710 m).
-    delta_a_m = _bits(payload, bit, 26, signed=True) * 2 ** -9; bit += 26
-    Adot_m_s = _bits(payload, bit, 25, signed=True) * 2 ** -21; bit += 25
-    delta_n0 = _bits(payload, bit, 17, signed=True) * 2 ** -44; bit += 17
-    delta_n0_dot = _bits(payload, bit, 23, signed=True) * 2 ** -57; bit += 23
-    m0_n = _bits(payload, bit, 33, signed=True) * 2 ** -32; bit += 33
-    e_n = _bits(payload, bit, 33) * 2 ** -34; bit += 33
-    omega_n = _bits(payload, bit, 33, signed=True) * 2 ** -32; bit += 33
-    out.update({
-        "week": week,
-        "SV_health_L1": health_l1,
-        "SV_health_L2": health_l2,
-        "SV_health_L5": health_l5,
-        "URA_index": ura_index,
-        "t_op_s": t_op_s,
-        "t_oe_s": t_oe_s,
-        "delta_A_m": delta_a_m,
-        "Adot_m_per_s": Adot_m_s,
-        "delta_n0_semicircles_per_s": delta_n0,
-        "delta_n0_dot_semicircles_per_s2": delta_n0_dot,
-        "M_0_n_semicircles": m0_n,
-        "e_n": e_n,
-        "omega_n_semicircles": omega_n,
-    })
+    delta_a_m = _bits(payload, bit, 26, signed=True) * 2**-9
+    bit += 26
+    Adot_m_s = _bits(payload, bit, 25, signed=True) * 2**-21
+    bit += 25
+    delta_n0 = _bits(payload, bit, 17, signed=True) * 2**-44
+    bit += 17
+    delta_n0_dot = _bits(payload, bit, 23, signed=True) * 2**-57
+    bit += 23
+    m0_n = _bits(payload, bit, 33, signed=True) * 2**-32
+    bit += 33
+    e_n = _bits(payload, bit, 33) * 2**-34
+    bit += 33
+    omega_n = _bits(payload, bit, 33, signed=True) * 2**-32
+    bit += 33
+    out.update(
+        {
+            "week": week,
+            "SV_health_L1": health_l1,
+            "SV_health_L2": health_l2,
+            "SV_health_L5": health_l5,
+            "URA_index": ura_index,
+            "t_op_s": t_op_s,
+            "t_oe_s": t_oe_s,
+            "delta_A_m": delta_a_m,
+            "Adot_m_per_s": Adot_m_s,
+            "delta_n0_semicircles_per_s": delta_n0,
+            "delta_n0_dot_semicircles_per_s2": delta_n0_dot,
+            "M_0_n_semicircles": m0_n,
+            "e_n": e_n,
+            "omega_n_semicircles": omega_n,
+        }
+    )
     return out
 
 
@@ -103,28 +119,40 @@ def decode_cnav_mt11(payload: bytes) -> dict[str, Any]:
     out = _decode_cnav_header(payload)
     bit = 38
     bit += 11  # t_oe (redundant with MT10)
-    omega_0_n = _bits(payload, bit, 33, signed=True) * 2 ** -32; bit += 33
-    i_0_n = _bits(payload, bit, 33, signed=True) * 2 ** -32; bit += 33
-    delta_omega_dot = _bits(payload, bit, 17, signed=True) * 2 ** -44; bit += 17
-    idot = _bits(payload, bit, 15, signed=True) * 2 ** -44; bit += 15
-    cis = _bits(payload, bit, 16, signed=True) * 2 ** -30; bit += 16
-    cic = _bits(payload, bit, 16, signed=True) * 2 ** -30; bit += 16
-    crs = _bits(payload, bit, 24, signed=True) * 2 ** -8; bit += 24
-    crc = _bits(payload, bit, 24, signed=True) * 2 ** -8; bit += 24
-    cus = _bits(payload, bit, 21, signed=True) * 2 ** -30; bit += 21
-    cuc = _bits(payload, bit, 21, signed=True) * 2 ** -30; bit += 21
-    out.update({
-        "Omega_0_n_semicircles": omega_0_n,
-        "i_0_n_semicircles": i_0_n,
-        "delta_Omega_dot_semicircles_per_s": delta_omega_dot,
-        "IDOT_semicircles_per_s": idot,
-        "C_is_rad": cis,
-        "C_ic_rad": cic,
-        "C_rs_m": crs,
-        "C_rc_m": crc,
-        "C_us_rad": cus,
-        "C_uc_rad": cuc,
-    })
+    omega_0_n = _bits(payload, bit, 33, signed=True) * 2**-32
+    bit += 33
+    i_0_n = _bits(payload, bit, 33, signed=True) * 2**-32
+    bit += 33
+    delta_omega_dot = _bits(payload, bit, 17, signed=True) * 2**-44
+    bit += 17
+    idot = _bits(payload, bit, 15, signed=True) * 2**-44
+    bit += 15
+    cis = _bits(payload, bit, 16, signed=True) * 2**-30
+    bit += 16
+    cic = _bits(payload, bit, 16, signed=True) * 2**-30
+    bit += 16
+    crs = _bits(payload, bit, 24, signed=True) * 2**-8
+    bit += 24
+    crc = _bits(payload, bit, 24, signed=True) * 2**-8
+    bit += 24
+    cus = _bits(payload, bit, 21, signed=True) * 2**-30
+    bit += 21
+    cuc = _bits(payload, bit, 21, signed=True) * 2**-30
+    bit += 21
+    out.update(
+        {
+            "Omega_0_n_semicircles": omega_0_n,
+            "i_0_n_semicircles": i_0_n,
+            "delta_Omega_dot_semicircles_per_s": delta_omega_dot,
+            "IDOT_semicircles_per_s": idot,
+            "C_is_rad": cis,
+            "C_ic_rad": cic,
+            "C_rs_m": crs,
+            "C_rc_m": crc,
+            "C_us_rad": cus,
+            "C_uc_rad": cuc,
+        }
+    )
     return out
 
 

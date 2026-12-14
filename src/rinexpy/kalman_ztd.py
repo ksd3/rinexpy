@@ -93,15 +93,15 @@ class StaticPPPFilterZTD:
             sigma_ambig_init_m=sigma_ambig_init_m,
         )
         self.n_sv = n_sv
-        self._n_state = 5 + n_sv   # +1 for ZWD
+        self._n_state = 5 + n_sv  # +1 for ZWD
         self.x = np.zeros(self._n_state)
         self.x[:3] = np.asarray(initial_position, dtype=float)
         self.x[4] = initial_zwd_m
         var = np.empty(self._n_state)
-        var[:3] = sigma_position_init ** 2
-        var[3] = sigma_clock_init ** 2
-        var[4] = sigma_zwd_init ** 2
-        var[5:] = sigma_ambig_init_m ** 2
+        var[:3] = sigma_position_init**2
+        var[3] = sigma_clock_init**2
+        var[4] = sigma_zwd_init**2
+        var[5:] = sigma_ambig_init_m**2
         self.P = np.diag(var)
         self.sigma_code = sigma_code
         self.sigma_phase = sigma_phase
@@ -144,10 +144,10 @@ class StaticPPPFilterZTD:
         (rate ``sigma_position_rate_m``).
         """
         check_step(dt)
-        self.P[3, 3] += self.sigma_clock_rate_m ** 2 * dt
-        self.P[4, 4] += self.sigma_zwd_rate_m_per_sqrt_s ** 2 * dt
+        self.P[3, 3] += self.sigma_clock_rate_m**2 * dt
+        self.P[4, 4] += self.sigma_zwd_rate_m_per_sqrt_s**2 * dt
         if self.sigma_position_rate_m > 0.0:
-            growth = self.sigma_position_rate_m ** 2 * dt
+            growth = self.sigma_position_rate_m**2 * dt
             for i in range(3):
                 self.P[i, i] += growth
 
@@ -157,7 +157,7 @@ class StaticPPPFilterZTD:
         self.x[i] = 0.0
         self.P[i, :] = 0.0
         self.P[:, i] = 0.0
-        self.P[i, i] = self.sigma_ambig_init_m ** 2
+        self.P[i, i] = self.sigma_ambig_init_m**2
         self._ambig_initialised[sv_index] = False
 
     def reset_ambiguities(self, sv_indices: Iterable[int]) -> None:
@@ -202,11 +202,17 @@ class StaticPPPFilterZTD:
             n_sv, sv_ecef, sat_clock_s, pr_if, phase_if, tropo_apriori_m, mw
         )
         if try_epoch_update(
-            self.x, self.P, self._ambig_initialised, sv, pr_corr, ph_corr,
-            self.sigma_code, self.sigma_phase, mw,
+            self.x,
+            self.P,
+            self._ambig_initialised,
+            sv,
+            pr_corr,
+            ph_corr,
+            self.sigma_code,
+            self.sigma_phase,
+            mw,
         ):
             return
-
 
         # Pass 1: code observations (no ambiguity dependence).
         for j in range(n_sv):
@@ -217,8 +223,7 @@ class StaticPPPFilterZTD:
             if rho == 0.0 or not isfinite(rho):
                 continue
             u = -diff / rho
-            self._scalar_update(u, code=True, sv_index=j,
-                                obs=pr_corr[j], rho=rho, m_wet=mw[j])
+            self._scalar_update(u, code=True, sv_index=j, obs=pr_corr[j], rho=rho, m_wet=mw[j])
 
         # Pass 2: initialise any not-yet-initialised ambiguities.
         for j in range(n_sv):
@@ -231,9 +236,7 @@ class StaticPPPFilterZTD:
             if rho == 0.0 or not isfinite(rho):
                 continue
             # phi = rho + clock + m_wet * ZWD + amb
-            self.x[5 + j] = (
-                ph_corr[j] - rho - self.x[3] - mw[j] * self.x[4]
-            )
+            self.x[5 + j] = ph_corr[j] - rho - self.x[3] - mw[j] * self.x[4]
             self._ambig_initialised[j] = True
 
         # Pass 3: phase observations.
@@ -245,8 +248,7 @@ class StaticPPPFilterZTD:
             if rho == 0.0 or not isfinite(rho):
                 continue
             u = -diff / rho
-            self._scalar_update(u, code=False, sv_index=j,
-                                obs=ph_corr[j], rho=rho, m_wet=mw[j])
+            self._scalar_update(u, code=False, sv_index=j, obs=ph_corr[j], rho=rho, m_wet=mw[j])
 
     def _scalar_update(
         self,
@@ -259,10 +261,10 @@ class StaticPPPFilterZTD:
         m_wet: float,
     ) -> None:
         if code:
-            r = self.sigma_code ** 2
+            r = self.sigma_code**2
             pred = rho + self.x[3] + m_wet * self.x[4]
         else:
-            r = self.sigma_phase ** 2
+            r = self.sigma_phase**2
             pred = rho + self.x[3] + m_wet * self.x[4] + self.x[5 + sv_index]
         innovation = obs - pred
 
@@ -272,14 +274,18 @@ class StaticPPPFilterZTD:
                 val = np.array([u[0], u[1], u[2], 1.0, m_wet], dtype=np.float64)
             else:
                 idx = np.array([0, 1, 2, 3, 4, 5 + sv_index], dtype=np.int32)
-                val = np.array([u[0], u[1], u[2], 1.0, m_wet, 1.0],
-                               dtype=np.float64)
+                val = np.array([u[0], u[1], u[2], 1.0, m_wet, 1.0], dtype=np.float64)
             if not (self.x.flags.c_contiguous and self.x.dtype == np.float64):
                 self.x = np.ascontiguousarray(self.x, dtype=np.float64)
             if not (self.P.flags.c_contiguous and self.P.dtype == np.float64):
                 self.P = np.ascontiguousarray(self.P, dtype=np.float64)
             _native.kalman_scalar_update_sparse(
-                self.x, self.P, idx, val, float(innovation), r,
+                self.x,
+                self.P,
+                idx,
+                val,
+                float(innovation),
+                r,
             )
             return
 
@@ -287,7 +293,7 @@ class StaticPPPFilterZTD:
         h = np.zeros(n)
         h[:3] = u
         h[3] = 1.0
-        h[4] = m_wet     # ZWD column
+        h[4] = m_wet  # ZWD column
         if not code:
             h[5 + sv_index] = 1.0
 

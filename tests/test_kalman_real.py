@@ -45,9 +45,7 @@ _ABMF = "tests/data/ABMF00GLP_R_20181330000_01D_30S_MO.zip"
 def test_kalman_filter_on_real_abmf():
     """Real ABMF + IGS SP3 + IGS CLK fed through StaticPPPFilter."""
     if not _SP3.exists() or not _CLK.exists():
-        pytest.skip(
-            "IGS SP3/CLK not cached; run test_ppp_realdata first to fetch"
-        )
+        pytest.skip("IGS SP3/CLK not cached; run test_ppp_realdata first to fetch")
     sp3 = rp.load_sp3(str(_SP3))
     clk = rp.load_clk(str(_CLK))
     obs = rp.load(_ABMF, use="G")
@@ -91,8 +89,7 @@ def test_kalman_filter_on_real_abmf():
             p2 = float(obs["C2W"].sel(time=t, sv=sv).values)
             l1c = float(obs["L1C"].sel(time=t, sv=sv).values)
             l2c = float(obs["L2W"].sel(time=t, sv=sv).values)
-            if not (np.isfinite(p1) and np.isfinite(p2)
-                    and np.isfinite(l1c) and np.isfinite(l2c)):
+            if not (np.isfinite(p1) and np.isfinite(p2) and np.isfinite(l1c) and np.isfinite(l2c)):
                 pr_if[ji] = np.nan
                 phase_if[ji] = np.nan
                 sv_ecef[ji] = 0.0
@@ -102,9 +99,7 @@ def test_kalman_filter_on_real_abmf():
             l1_m = l1c * _LAMBDA_L1
             l2_m = l2c * _LAMBDA_L2
             phase_if[ji] = iono_free_phase(np.array([l1_m]), np.array([l2_m]))[0]
-            sv_ecef[ji] = apply_light_time_and_earth_rotation(
-                sp3, epoch_ns, flt.position, sv
-            )
+            sv_ecef[ji] = apply_light_time_and_earth_rotation(sp3, epoch_ns, flt.position, sv)
             try:
                 sat_clk[ji] = float(
                     rp.interpolate_clk(clk, sv, t.astype("datetime64[us]").tolist())
@@ -115,9 +110,7 @@ def test_kalman_filter_on_real_abmf():
         _, el_deg = azimuth_elevation(np.array(flt.position), sv_ecef)
         tropo = np.array([saastamoinen(float(e), alt) for e in el_deg])
 
-        dt = 0.0 if prev_t is None else float(
-            (t - prev_t) / np.timedelta64(1, "s")
-        )
+        dt = 0.0 if prev_t is None else float((t - prev_t) / np.timedelta64(1, "s"))
         flt.predict(dt=max(dt, 0.0))
         flt.update(sv_ecef, sat_clk, pr_if, phase_if, tropo_m=tropo)
         prev_t = t

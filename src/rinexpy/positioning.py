@@ -63,9 +63,7 @@ def _chi2_threshold(p_fa: float, df: int) -> float:
 
     # Start the recurrence at shape 1/2 or 1. Evaluate each subsequent
     # term in log space to avoid underflow for many degrees of freedom.
-    terms = [
-        (k * 0.5, math.lgamma(k * 0.5 + 1.0)) for k in range(1 if df % 2 else 2, df, 2)
-    ]
+    terms = [(k * 0.5, math.lgamma(k * 0.5 + 1.0)) for k in range(1 if df % 2 else 2, df, 2)]
 
     def upper_tail(x: float) -> float:
         z = x * 0.5
@@ -196,15 +194,21 @@ def spp_solve(
                 )
         if tgd_map is not None:
             pseudoranges = apply_tgd_correction(
-                pseudoranges, labels, tgd_map, gamma=tgd_gamma,
+                pseudoranges,
+                labels,
+                tgd_map,
+                gamma=tgd_gamma,
             )
 
     if raim:
         return spp_solve_raim(
-            sv_ecef, pseudoranges,
+            sv_ecef,
+            pseudoranges,
             initial_guess=initial_guess,
-            max_iter=max_iter, tol=tol,
-            sigma_pr=sigma_pr, p_fa=p_fa,
+            max_iter=max_iter,
+            tol=tol,
+            sigma_pr=sigma_pr,
+            p_fa=p_fa,
             max_exclusions=max_exclusions,
         )
     return _solve_ranges(sv_ecef, pseudoranges, initial_guess, max_iter, tol)
@@ -230,7 +234,11 @@ def _solve_ranges(sv_ecef, pseudoranges, initial_guess, max_iter, tol) -> dict:
 
     if _native.have_spp_solve():
         x, y, z, dt_s, n_iter, conv, residuals = _native.spp_solve(
-            sv, pr, init, tol, int(max_iter),
+            sv,
+            pr,
+            init,
+            tol,
+            int(max_iter),
         )
         if not conv:
             if np.count_nonzero(np.isfinite(pr) & np.isfinite(sv).all(axis=1)) < 4:
@@ -439,7 +447,9 @@ def spp_solve_raim(
         # Removing an observation with unit leverage destroys observability.
         scores = np.full(len(kept), -np.inf)
         np.divide(
-            residuals * residuals, variance, out=scores,
+            residuals * residuals,
+            variance,
+            out=scores,
             where=variance > 64 * np.finfo(float).eps,
         )
         worst = int(np.argmax(scores))
@@ -806,8 +816,15 @@ def apply_light_time_and_earth_rotation(
         for start in range(0, query.size, 32_768):
             rows = slice(start, start + 32_768)
             _correct_flight_track(
-                source, orbit, span, query[rows], receivers[rows], result[rows, j],
-                max_iter=max_iter, extrapolate=extrapolate, max_gap=max_gap,
+                source,
+                orbit,
+                span,
+                query[rows],
+                receivers[rows],
+                result[rows, j],
+                max_iter=max_iter,
+                extrapolate=extrapolate,
+                max_gap=max_gap,
             )
     return result.reshape((*times.shape, *labels.shape, 3))
 
@@ -1103,10 +1120,19 @@ def ppp_solve_static_batch(
         If the geometry is rank deficient or the position fails to converge.
     """
     return _ppp_solve_static_batch_with_constraints(
-        pr_if, phase_if, sv_ecef, sat_clock_s,
-        tropo=tropo, initial_position=initial_position,
-        sigma_code=sigma_code, sigma_phase=sigma_phase, ambig_constraints={},
-        max_iter=max_iter, tol=tol, slip_mask=slip_mask, split_on_gaps=split_on_gaps,
+        pr_if,
+        phase_if,
+        sv_ecef,
+        sat_clock_s,
+        tropo=tropo,
+        initial_position=initial_position,
+        sigma_code=sigma_code,
+        sigma_phase=sigma_phase,
+        ambig_constraints={},
+        max_iter=max_iter,
+        tol=tol,
+        slip_mask=slip_mask,
+        split_on_gaps=split_on_gaps,
     )
 
 
@@ -1184,12 +1210,18 @@ def ppp_solve_static_batch_with_ar(
     if any(x.shape != shape for x in raw):
         raise ValueError("raw code and phase arrays must match pr_if shape")
     float_sol = ppp_solve_static_batch(
-        pr_if, phase_if, sv_ecef, sat_clock_s,
+        pr_if,
+        phase_if,
+        sv_ecef,
+        sat_clock_s,
         tropo=tropo,
         initial_position=initial_position,
-        sigma_code=sigma_code, sigma_phase=sigma_phase,
-        max_iter=max_iter, tol=tol,
-        slip_mask=slip_mask, split_on_gaps=split_on_gaps,
+        sigma_code=sigma_code,
+        sigma_phase=sigma_phase,
+        max_iter=max_iter,
+        tol=tol,
+        slip_mask=slip_mask,
+        split_on_gaps=split_on_gaps,
     )
 
     n_sv = shape[1]
@@ -1212,7 +1244,11 @@ def ppp_solve_static_batch_with_ar(
         else:
             samples = [x[:, group] for x in raw]
         ar = fix_iono_free_ambiguity(
-            samples[0], samples[1], samples[2], samples[3], float(ambiguity),
+            samples[0],
+            samples[1],
+            samples[2],
+            samples[3],
+            float(ambiguity),
             sigma_wl_cycles=sigma_wl_cycles,
             sigma_nl_cycles=sigma_nl_cycles,
         )
@@ -1225,12 +1261,19 @@ def ppp_solve_static_batch_with_ar(
     fixed_sol = float_sol
     if constraints:
         fixed_sol = _ppp_solve_static_batch_with_constraints(
-            pr_if, phase_if, sv_ecef, sat_clock_s,
-            tropo=tropo, initial_position=float_sol["position"],
-            sigma_code=sigma_code, sigma_phase=sigma_phase,
+            pr_if,
+            phase_if,
+            sv_ecef,
+            sat_clock_s,
+            tropo=tropo,
+            initial_position=float_sol["position"],
+            sigma_code=sigma_code,
+            sigma_phase=sigma_phase,
             ambig_constraints=constraints,
-            max_iter=max_iter, tol=tol,
-            slip_mask=slip_mask, split_on_gaps=split_on_gaps,
+            max_iter=max_iter,
+            tol=tol,
+            slip_mask=slip_mask,
+            split_on_gaps=split_on_gaps,
         )
     result = {
         "float": float_sol,
@@ -1401,8 +1444,8 @@ def _ppp_solve_static_batch_with_constraints(
         normal = np.empty((3, 3))
     else:
         normal = np.empty((n_state, n_state))
-        normal[3:, 3:] = (
-            np.diag(coupling.sum(axis=0) + prior) - coupling.T @ (coupling * inverse[:, None])
+        normal[3:, 3:] = np.diag(coupling.sum(axis=0) + prior) - coupling.T @ (
+            coupling * inverse[:, None]
         )
     del coupling
     rhs = np.empty(normal.shape[0])

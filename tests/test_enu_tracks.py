@@ -67,7 +67,9 @@ def test_enu_empty_shapes_nonfinite_and_mismatched_tracks():
     ready[3, 1] = np.nan
     for transform in (enu_to_ecef, ecef_to_enu):
         actual = transform(ready, ref)
-        np.testing.assert_array_equal(np.isnan(actual).all(axis=1), [False, True, False, True, False])
+        np.testing.assert_array_equal(
+            np.isnan(actual).all(axis=1), [False, True, False, True, False]
+        )
         assert transform(ready[:0], ref[:0]).shape == (0, 3)
         assert transform(np.empty((0, 5, 3)), ref).shape == (0, 5, 3)
         with pytest.raises(ValueError):

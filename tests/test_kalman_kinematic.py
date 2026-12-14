@@ -14,7 +14,11 @@ _C = 299_792_458.0
 
 def _make_session(
     velocity_m_s,
-    n_epoch=200, n_sv=8, sigma_code_m=0.5, sigma_phase_m=0.005, seed=0,
+    n_epoch=200,
+    n_sv=8,
+    sigma_code_m=0.5,
+    sigma_phase_m=0.005,
+    seed=0,
 ):
     """Synthetic dual-frequency session with optional linear receiver motion.
 
@@ -38,7 +42,7 @@ def _make_session(
     sv_ecef = np.empty((n_epoch, n_sv, 3))
     truth_rx_t = np.empty((n_epoch, 3))
     for k in range(n_epoch):
-        truth_rx_t[k] = base_rx + v * k    # dt=1 s, so k seconds elapsed
+        truth_rx_t[k] = base_rx + v * k  # dt=1 s, so k seconds elapsed
         az = base_az + az_rate * k
         el = np.clip(base_el + el_rate * k, np.deg2rad(5), np.deg2rad(90))
         e_e = sat_alt * np.cos(el) * np.sin(az)
@@ -73,8 +77,7 @@ def _make_session(
 def test_kinematic_filter_tracks_constant_velocity_receiver():
     """A receiver moving at 1 m/s should be tracked by the filter to ~few m
     when sigma_position_rate is tuned to that motion scale."""
-    s = _make_session(velocity_m_s=(1.0, 0.0, 0.0),
-                      n_epoch=200, n_sv=8)
+    s = _make_session(velocity_m_s=(1.0, 0.0, 0.0), n_epoch=200, n_sv=8)
     # process noise > expected velocity * sqrt(dt) so the filter doesn't
     # damp out real motion.
     flt = StaticPPPFilter(
@@ -85,8 +88,13 @@ def test_kinematic_filter_tracks_constant_velocity_receiver():
     final_errs = []
     for k in range(200):
         flt.predict(dt=1.0)
-        flt.update(s["sv_ecef"][k], s["sat_clock"][k],
-                   s["pr_if"][k], s["phase_if"][k], tropo_m=s["tropo"][k])
+        flt.update(
+            s["sv_ecef"][k],
+            s["sat_clock"][k],
+            s["pr_if"][k],
+            s["phase_if"][k],
+            tropo_m=s["tropo"][k],
+        )
         err = np.linalg.norm(np.array(flt.position) - s["truth_rx_t"][k])
         final_errs.append(err)
     # Steady-state error (after burn-in) should be small.
@@ -98,8 +106,7 @@ def test_kinematic_filter_tracks_constant_velocity_receiver():
 def test_static_filter_lags_a_moving_receiver():
     """A truly-static filter (sigma_position_rate_m=0) on moving data
     builds up a tracking error roughly equal to the cumulative motion."""
-    s = _make_session(velocity_m_s=(1.0, 0.0, 0.0),
-                      n_epoch=200, n_sv=8)
+    s = _make_session(velocity_m_s=(1.0, 0.0, 0.0), n_epoch=200, n_sv=8)
     flt = StaticPPPFilter(
         n_sv=8,
         initial_position=tuple(s["truth_rx_t"][0]),
@@ -107,13 +114,16 @@ def test_static_filter_lags_a_moving_receiver():
     )
     for k in range(200):
         flt.predict(dt=1.0)
-        flt.update(s["sv_ecef"][k], s["sat_clock"][k],
-                   s["pr_if"][k], s["phase_if"][k], tropo_m=s["tropo"][k])
+        flt.update(
+            s["sv_ecef"][k],
+            s["sat_clock"][k],
+            s["pr_if"][k],
+            s["phase_if"][k],
+            tropo_m=s["tropo"][k],
+        )
     final_err = np.linalg.norm(np.array(flt.position) - s["truth_rx_t"][-1])
     # Truth moved 200 m; filter held near the start, so error >> 100 m.
-    assert final_err > 50.0, (
-        f"static filter should lag a 200 m motion; got err = {final_err:.3f} m"
-    )
+    assert final_err > 50.0, f"static filter should lag a 200 m motion; got err = {final_err:.3f} m"
 
 
 def test_position_variance_grows_when_kinematic():
@@ -126,13 +136,14 @@ def test_position_variance_grows_when_kinematic():
     v0 = flt.P[0, 0]
     flt.predict(dt=5.0)
     v1 = flt.P[0, 0]
-    assert v1 == approx(v0 + 2.0 ** 2 * 5.0)
+    assert v1 == approx(v0 + 2.0**2 * 5.0)
 
 
 def test_kinematic_filter_rejects_negative_rate():
     with pytest.raises(ValueError, match="sigma_position_rate_m"):
         StaticPPPFilter(
-            n_sv=4, initial_position=(0.0, 0.0, 0.0),
+            n_sv=4,
+            initial_position=(0.0, 0.0, 0.0),
             sigma_position_rate_m=-1.0,
         )
 

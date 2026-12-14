@@ -26,7 +26,7 @@ def _synth_residuals(rng, n: int, pcv_model):
 def test_calibrate_pcv_returns_antex_shaped_entry():
     rng = np.random.default_rng(0)
     n = 2000
-    pcv_model = lambda elev, azi: 0.005 * np.cos(elev)   # mm-scale at zenith=0
+    pcv_model = lambda elev, azi: 0.005 * np.cos(elev)  # mm-scale at zenith=0
     r, elev, azi = _synth_residuals(rng, n, pcv_model)
 
     entry = calibrate_pcv(r, elev, azi, antenna_type="TESTANT")
@@ -45,7 +45,9 @@ def test_calibrate_pcv_round_trips_through_antex_loader(tmp_path):
     r, elev, azi = _synth_residuals(rng, 5000, pcv_model)
 
     entry = calibrate_pcv(
-        r, elev, azi,
+        r,
+        elev,
+        azi,
         antenna_type="RT_TEST",
         serial="SN001",
         valid_from=datetime(2024, 1, 1),
@@ -62,9 +64,7 @@ def test_calibrate_pcv_round_trips_through_antex_loader(tmp_path):
     # NOAZI shape matches.
     assert g01["noazi"].shape == entry["frequencies"]["G01"]["noazi"].shape
     # NOAZI values are the same (to within float-round-trip).
-    np.testing.assert_allclose(
-        g01["noazi"], entry["frequencies"]["G01"]["noazi"], atol=0.01
-    )
+    np.testing.assert_allclose(g01["noazi"], entry["frequencies"]["G01"]["noazi"], atol=0.01)
     # 2-D PCV grid shape matches.
     assert g01["pcv"].shape == entry["frequencies"]["G01"]["pcv"].shape
 
@@ -73,7 +73,7 @@ def test_calibrate_pcv_recovers_zenith_trend():
     """A pure zenith-only signal should appear in the NOAZI vector
     monotonically."""
     rng = np.random.default_rng(7)
-    pcv_model = lambda elev, azi: 0.010 * np.sin(0.5 * np.pi - elev)   # bigger at horizon
+    pcv_model = lambda elev, azi: 0.010 * np.sin(0.5 * np.pi - elev)  # bigger at horizon
     r, elev, azi = _synth_residuals(rng, 10000, pcv_model)
     entry = calibrate_pcv(r, elev, azi, antenna_type="TREND", dazi_deg=10, dzen_deg=5)
     noazi = entry["frequencies"]["G01"]["noazi"]
@@ -91,5 +91,6 @@ def test_calibrate_pcv_recovers_zenith_trend():
 
 def test_calibrate_pcv_dimensional_mismatch_raises():
     import pytest
+
     with pytest.raises(ValueError):
         calibrate_pcv(np.zeros(5), np.zeros(4), np.zeros(5), antenna_type="X")

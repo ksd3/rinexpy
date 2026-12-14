@@ -36,11 +36,13 @@ GRAVITY_M_PER_S2 = 9.80665  # Standard gravity
 def _skew(v: np.ndarray) -> np.ndarray:
     """Return the 3x3 skew-symmetric matrix of a 3-vector."""
     x, y, z = float(v[0]), float(v[1]), float(v[2])
-    return np.array([
-        [0.0, -z,  y],
-        [z,  0.0, -x],
-        [-y,  x, 0.0],
-    ])
+    return np.array(
+        [
+            [0.0, -z, y],
+            [z, 0.0, -x],
+            [-y, x, 0.0],
+        ]
+    )
 
 
 def quat_normalize(q: np.ndarray) -> np.ndarray:
@@ -58,23 +60,27 @@ def quat_to_matrix(q: np.ndarray) -> np.ndarray:
     frame vector into the reference frame as ``v_ref = R * v_body``.
     """
     w, x, y, z = q
-    return np.array([
-        [1 - 2*(y*y + z*z),   2*(x*y - z*w),     2*(x*z + y*w)],
-        [    2*(x*y + z*w), 1 - 2*(x*x + z*z),   2*(y*z - x*w)],
-        [    2*(x*z - y*w),   2*(y*z + x*w), 1 - 2*(x*x + y*y)],
-    ])
+    return np.array(
+        [
+            [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+        ]
+    )
 
 
 def quat_mul(p: np.ndarray, q: np.ndarray) -> np.ndarray:
     """Hamilton quaternion product ``p ⊗ q`` (4-vector inputs)."""
     pw, px, py, pz = p
     qw, qx, qy, qz = q
-    return np.array([
-        pw*qw - px*qx - py*qy - pz*qz,
-        pw*qx + px*qw + py*qz - pz*qy,
-        pw*qy - px*qz + py*qw + pz*qx,
-        pw*qz + px*qy - py*qx + pz*qw,
-    ])
+    return np.array(
+        [
+            pw * qw - px * qx - py * qy - pz * qz,
+            pw * qx + px * qw + py * qz - pz * qy,
+            pw * qy - px * qz + py * qw + pz * qx,
+            pw * qz + px * qy - py * qx + pz * qw,
+        ]
+    )
 
 
 def quat_from_axis_angle(axis_angle: np.ndarray) -> np.ndarray:
@@ -150,9 +156,7 @@ class LooseINS15:
         # Strapdown integration of the nominal state.
         self.position = self.position + self.velocity * dt + 0.5 * a_nav * dt * dt
         self.velocity = self.velocity + a_nav * dt
-        self.quaternion = quat_normalize(
-            quat_mul(self.quaternion, quat_from_axis_angle(w * dt))
-        )
+        self.quaternion = quat_normalize(quat_mul(self.quaternion, quat_from_axis_angle(w * dt)))
 
         # Error-state continuous-time Jacobian F:
         #   d/dt[delta_p, delta_v, delta_theta, delta_b_a, delta_b_g] =
@@ -172,10 +176,10 @@ class LooseINS15:
 
         # Process noise covariance Q (discretized white-noise model).
         Q = np.zeros((15, 15))
-        Q[3:6, 3:6] = (self.sigma_accel ** 2) * dt * np.eye(3)
-        Q[6:9, 6:9] = (self.sigma_gyro ** 2) * dt * np.eye(3)
-        Q[9:12, 9:12] = (self.sigma_accel_bias_rw ** 2) * dt * np.eye(3)
-        Q[12:15, 12:15] = (self.sigma_gyro_bias_rw ** 2) * dt * np.eye(3)
+        Q[3:6, 3:6] = (self.sigma_accel**2) * dt * np.eye(3)
+        Q[6:9, 6:9] = (self.sigma_gyro**2) * dt * np.eye(3)
+        Q[9:12, 9:12] = (self.sigma_accel_bias_rw**2) * dt * np.eye(3)
+        Q[12:15, 12:15] = (self.sigma_gyro_bias_rw**2) * dt * np.eye(3)
 
         self.P = Phi @ self.P @ Phi.T + Q
 
@@ -228,9 +232,7 @@ class LooseINS15:
         self.position += dx[0:3]
         self.velocity += dx[3:6]
         # Attitude error -> quaternion update (small-angle).
-        self.quaternion = quat_normalize(
-            quat_mul(self.quaternion, quat_from_axis_angle(dx[6:9]))
-        )
+        self.quaternion = quat_normalize(quat_mul(self.quaternion, quat_from_axis_angle(dx[6:9])))
         self.accel_bias += dx[9:12]
         self.gyro_bias += dx[12:15]
         # Joseph-form covariance update for symmetry / positive-definiteness.

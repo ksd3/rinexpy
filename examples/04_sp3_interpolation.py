@@ -30,8 +30,10 @@ def main() -> None:
     ns = parser.parse_args()
 
     sp3 = rp.load_sp3(ns.file)
-    print(f"Loaded {sp3.sv.size} SVs over {sp3.time.size} epochs "
-          f"({sp3.time.values[0]} -> {sp3.time.values[-1]})")
+    print(
+        f"Loaded {sp3.sv.size} SVs over {sp3.time.size} epochs "
+        f"({sp3.time.values[0]} -> {sp3.time.values[-1]})"
+    )
 
     # Interpolate at one second past the first epoch — well inside the
     # file's time range.
@@ -43,8 +45,7 @@ def main() -> None:
     interp = rp.interpolate_sp3(sp3, queries)
     sv_pos = interp.position.sel(sv=ns.sv).values  # (3 query times, 3 ECEF)
     for q, p in zip(queries, sv_pos):
-        print(f"  {q}  {ns.sv} ECEF (km): "
-              f"({p[0]:10.3f}, {p[1]:10.3f}, {p[2]:10.3f})")
+        print(f"  {q}  {ns.sv} ECEF (km): ({p[0]:10.3f}, {p[1]:10.3f}, {p[2]:10.3f})")
 
 
 if __name__ == "__main__":

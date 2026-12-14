@@ -44,22 +44,22 @@ def test_decode_nav_pvt_round_trip():
     we assert against — everything else stays zero.
     """
     payload = bytearray(92)
-    struct.pack_into("<I", payload, 0, 100)         # itow
-    struct.pack_into("<H", payload, 4, 2024)        # year
-    payload[6] = 3                                  # month
-    payload[7] = 14                                 # day
-    payload[8] = 1                                  # hour
-    payload[9] = 2                                  # minute
-    payload[10] = 3                                 # second
-    payload[20] = 3                                 # fix_type (3D)
-    payload[23] = 7                                 # n_sat
-    struct.pack_into("<i", payload, 24, -30_000_000)   # lon * 1e-7 -> -3 deg
-    struct.pack_into("<i", payload, 28, 400_000_000)   # lat * 1e-7 -> 40 deg
-    struct.pack_into("<i", payload, 32, 100_000)       # height (mm)
-    struct.pack_into("<i", payload, 36, 100_000)       # h_msl
-    struct.pack_into("<I", payload, 40, 500)           # h_acc
-    struct.pack_into("<I", payload, 44, 1000)          # v_acc
-    struct.pack_into("<H", payload, 76, 150)           # pdop * 0.01 -> 1.50
+    struct.pack_into("<I", payload, 0, 100)  # itow
+    struct.pack_into("<H", payload, 4, 2024)  # year
+    payload[6] = 3  # month
+    payload[7] = 14  # day
+    payload[8] = 1  # hour
+    payload[9] = 2  # minute
+    payload[10] = 3  # second
+    payload[20] = 3  # fix_type (3D)
+    payload[23] = 7  # n_sat
+    struct.pack_into("<i", payload, 24, -30_000_000)  # lon * 1e-7 -> -3 deg
+    struct.pack_into("<i", payload, 28, 400_000_000)  # lat * 1e-7 -> 40 deg
+    struct.pack_into("<i", payload, 32, 100_000)  # height (mm)
+    struct.pack_into("<i", payload, 36, 100_000)  # h_msl
+    struct.pack_into("<I", payload, 40, 500)  # h_acc
+    struct.pack_into("<I", payload, 44, 1000)  # v_acc
+    struct.pack_into("<H", payload, 76, 150)  # pdop * 0.01 -> 1.50
 
     frame = _build_frame(0x01, 0x07, bytes(payload))
     msg = next(iter(iter_messages(io.BytesIO(frame))))

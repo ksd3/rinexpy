@@ -51,7 +51,7 @@ def test_predict_no_motion_no_gravity_stays_still():
 def test_predict_freefall_drops_under_gravity():
     """Zero specific-force IMU (the body's accelerating with the freely
     falling frame) leads to velocity accruing under gravity."""
-    f = LooseINS15()   # default gravity = [0, 0, -g]
+    f = LooseINS15()  # default gravity = [0, 0, -g]
     f.position = np.array([0.0, 0.0, 1000.0])
     for _ in range(100):
         f.predict(np.zeros(3), np.zeros(3), dt=0.01)
@@ -67,7 +67,7 @@ def test_predict_balanced_accel_holds_still():
     'up') exactly balances gravity; the body stays still."""
     f = LooseINS15()
     # Body frame is the navigation frame here -> specific force == -g.
-    accel = -f.gravity   # = [0, 0, +g]
+    accel = -f.gravity  # = [0, 0, +g]
     for _ in range(100):
         f.predict(accel, np.zeros(3), dt=0.01)
     np.testing.assert_allclose(f.position, [0.0, 0.0, 0.0], atol=1e-9)
@@ -78,7 +78,7 @@ def test_gnss_update_pulls_position_toward_measurement():
     """A GNSS fix offset from the predicted position pulls the state."""
     f = LooseINS15()
     f.position = np.array([10.0, 20.0, 30.0])
-    f.P = np.eye(15) * 1.0   # large prior uncertainty
+    f.P = np.eye(15) * 1.0  # large prior uncertainty
     z = np.array([15.0, 22.0, 28.0])
     f.update_gnss(z, R_gnss=1e-4)
     # After update, position should be very close to z because R << P
@@ -107,8 +107,8 @@ def test_bias_estimation_converges():
     drift toward (0.1, 0, 0).
     """
     f = LooseINS15(
-        sigma_accel=0.001,            # tight on the IMU noise
-        sigma_accel_bias_rw=1e-3,     # let the bias move
+        sigma_accel=0.001,  # tight on the IMU noise
+        sigma_accel_bias_rw=1e-3,  # let the bias move
     )
     # Inflate the bias-state covariance so the filter is willing to learn it.
     f.P[9:12, 9:12] = np.eye(3) * 1.0
@@ -131,10 +131,10 @@ def test_static_drift_corrected_by_gnss():
     f = LooseINS15()
     f.position = truth.copy()
     f.P = np.eye(15) * 1e-3
-    f.P[9:12, 9:12] = np.eye(3) * 0.01   # allow bias to learn
+    f.P[9:12, 9:12] = np.eye(3) * 0.01  # allow bias to learn
     reported_accel = -f.gravity + np.array([0.05, 0.0, 0.0])  # 0.05 m/s² bias
-    dt_imu = 0.01      # 100 Hz IMU
-    dt_gnss = 1.0      # 1 Hz GNSS
+    dt_imu = 0.01  # 100 Hz IMU
+    dt_gnss = 1.0  # 1 Hz GNSS
     t = 0.0
     while t < 30.0:
         f.predict(reported_accel, np.zeros(3), dt=dt_imu)
@@ -142,4 +142,4 @@ def test_static_drift_corrected_by_gnss():
         if abs(round(t) - t) < 1e-9 and round(t) >= 1:
             f.update_gnss(truth, R_gnss=0.01)
     err = np.linalg.norm(f.position - truth)
-    assert err < 5.0   # well under the open-loop 25 m drift
+    assert err < 5.0  # well under the open-loop 25 m drift

@@ -92,16 +92,15 @@ def _dispatch_native(words: list[int], expected_id: int) -> dict[str, Any]:
     error-path messages so callers can't tell which path executed."""
     try:
         return _native.decode_lnav_subframe(
-            _PACK_10_U32.pack(*words[:10]), expected_id,
+            _PACK_10_U32.pack(*words[:10]),
+            expected_id,
         )
     except Exception as e:  # nanobind raises std::invalid_argument as ValueError
         msg = str(e)
         if "preamble" in msg.lower():
             raise ValueError(f"bad GPS LNAV preamble") from None
         if "id mismatch" in msg.lower() or "expected" in msg.lower():
-            raise ValueError(
-                f"expected subframe {expected_id}, got mismatch"
-            ) from None
+            raise ValueError(f"expected subframe {expected_id}, got mismatch") from None
         raise
 
 

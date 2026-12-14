@@ -482,8 +482,21 @@ def _prefit(
     """
     if _native.ppp_prefit is not None:
         return _native.ppp_prefit(
-            receiver, orbit, target, elevation, min_elevation, clocks, tropo, wet, zwd,
-            code, phase, ambiguities, tracking, start, prior,
+            receiver,
+            orbit,
+            target,
+            elevation,
+            min_elevation,
+            clocks,
+            tropo,
+            wet,
+            zwd,
+            code,
+            phase,
+            ambiguities,
+            tracking,
+            start,
+            prior,
         )
     masked = (
         ~np.isfinite(elevation)
@@ -1230,10 +1243,21 @@ def ppp_solve(
             wet, zwd = _EMPTY_DELAY, 0.0
         consecutive = k == last_index + 1
         rows, low, high, code_change = _prefit(
-            rx_guess, sv_ecef, range_targets, elev_deg, effective_mask, sat_clock_s,
-            tropo_m, wet, zwd, pr_if, ph_if, flt.ambiguities_m,
+            rx_guess,
+            sv_ecef,
+            range_targets,
+            elev_deg,
+            effective_mask,
+            sat_clock_s,
+            tropo_m,
+            wet,
+            zwd,
+            pr_if,
+            ph_if,
+            flt.ambiguities_m,
             tracking if consecutive else _EMPTY_TRACKING,
-            starts[k], prior_clock,
+            starts[k],
+            prior_clock,
         )
         pr_if, ph_if, code_clock, phase_clock = rows
         outliers: list[str] = []

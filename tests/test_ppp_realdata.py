@@ -70,9 +70,7 @@ def igs_products():
         # uncompress is the system tool for .Z (LZW); fall back to ncompress.
         for tool in ("uncompress", "gzip"):
             try:
-                subprocess.run(
-                    [tool, "-d", "-f", str(sp3_z)], check=True, timeout=30
-                )
+                subprocess.run([tool, "-d", "-f", str(sp3_z)], check=True, timeout=30)
                 break
             except (FileNotFoundError, subprocess.CalledProcessError):
                 continue
@@ -83,9 +81,7 @@ def igs_products():
             pytest.skip(f"Cannot reach {_CLK_URL}; skip real-data PPP test")
         for tool in ("uncompress", "gzip"):
             try:
-                subprocess.run(
-                    [tool, "-d", "-f", str(clk_z)], check=True, timeout=30
-                )
+                subprocess.run([tool, "-d", "-f", str(clk_z)], check=True, timeout=30)
                 break
             except (FileNotFoundError, subprocess.CalledProcessError):
                 continue
@@ -146,25 +142,18 @@ def test_ppp_recovers_abmf_marker_xyz_to_within_a_few_meters(igs_products):
     # fixed-point loop and the Earth-rotation correction during light
     # time. Both are mandatory for sub-meter PPP.
     sv_ecef = np.array(
-        [
-            apply_light_time_and_earth_rotation(sp3, epoch, truth_rx, sv)
-            for sv in kept
-        ]
+        [apply_light_time_and_earth_rotation(sp3, epoch, truth_rx, sv) for sv in kept]
     )
 
     # Precise satellite clocks at the receive epoch from CLK. The variable
     # name in load_clk's output is 'bias', not 'clock'.
     clk_at_epoch = clk["bias"].sel(time=epoch)
-    sat_clock_s = np.array(
-        [float(clk_at_epoch.sel(sv=sv).values) for sv in kept]
-    )
+    sat_clock_s = np.array([float(clk_at_epoch.sel(sv=sv).values) for sv in kept])
 
     # Drop any SV whose precise clock isn't available at this epoch.
     keep_mask = np.isfinite(sat_clock_s) & np.all(np.isfinite(sv_ecef), axis=1)
     if keep_mask.sum() < 4:
-        pytest.skip(
-            f"only {keep_mask.sum()} SVs have full SP3+CLK at the first epoch"
-        )
+        pytest.skip(f"only {keep_mask.sum()} SVs have full SP3+CLK at the first epoch")
     sv_ecef = sv_ecef[keep_mask]
     sat_clock_s = sat_clock_s[keep_mask]
     p1 = np.asarray(p1_kept, float)[keep_mask]
@@ -194,8 +183,7 @@ def test_ppp_recovers_abmf_marker_xyz_to_within_a_few_meters(igs_products):
     # for the few-second offset between OBS time and clock time, and
     # DCBs. We expect a few meters on a clean station.
     assert err < 10.0, (
-        f"PPP recovered {sol['position']} vs marker {tuple(truth_rx)}; "
-        f"err = {err:.2f} m"
+        f"PPP recovered {sol['position']} vs marker {tuple(truth_rx)}; err = {err:.2f} m"
     )
 
 
@@ -207,7 +195,9 @@ def test_ppp_driver_on_interrupted_abmf_observations(igs_products):
     obs = rp.load(_ABMF_FIXTURE, use="G", useindicators=True)
     marker = np.asarray(obs.attrs["position"])
     result = ppp_solve(
-        obs, rp.load_sp3(sp3_path), rp.load_clk(clk_path),
+        obs,
+        rp.load_sp3(sp3_path),
+        rp.load_clk(clk_path),
         initial_position_ecef=tuple(marker + [10, -15, 20]),
     )
     assert result["n_epochs"] == 2  # the middle epoch is missing GPS

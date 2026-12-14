@@ -114,10 +114,9 @@ def test_track_preserves_missing_values_order_and_repeated_queries(monkeypatch, 
     receivers = np.tile(_RX, (t.size, 1)) + np.arange(t.size)[:, None] * [8.0, -20.0, 5.0]
     receivers[2] = np.nan
     receivers[4] = np.inf
-    expected = np.array([
-        [flight(ds, q, rx, name) for name in labels]
-        for q, rx in zip(t, receivers, strict=True)
-    ])
+    expected = np.array(
+        [[flight(ds, q, rx, name) for name in labels] for q, rx in zip(t, receivers, strict=True)]
+    )
     actual = flight(ds, t, receivers, labels)
     assert actual.shape == (t.size, labels.size, 3)
     np.testing.assert_array_equal(actual, expected)

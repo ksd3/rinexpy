@@ -104,8 +104,12 @@ def test_astream_passes_basic_auth_header():
         server, port = await _serve_once(handler)
         async with server:
             async for _ in astream(
-                "127.0.0.1", "M", user="alice", password="hunter2",
-                port=port, timeout=5.0,
+                "127.0.0.1",
+                "M",
+                user="alice",
+                password="hunter2",
+                port=port,
+                timeout=5.0,
             ):
                 pass
 

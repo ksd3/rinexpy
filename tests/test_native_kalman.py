@@ -18,9 +18,7 @@ pytest.importorskip("rinexpy_native")
 
 def _force(native_on: bool) -> None:
     if native_on:
-        _native.have_kalman_scalar_update = (
-            lambda: _native._kalman_scalar_update_sparse is not None
-        )
+        _native.have_kalman_scalar_update = lambda: _native._kalman_scalar_update_sparse is not None
     else:
         _native.have_kalman_scalar_update = lambda: False
 
@@ -35,9 +33,7 @@ def test_scalar_update_matches_python_code_obs():
     n_sv = 8
     f_base = StaticPPPFilter(n_sv=n_sv, initial_position=(4e6, 2e6, 4e6))
     rng = np.random.default_rng(0)
-    f_base.x = rng.normal(scale=10.0, size=4 + n_sv) + np.array(
-        [4e6, 2e6, 4e6, 0.0] + [0.0] * n_sv
-    )
+    f_base.x = rng.normal(scale=10.0, size=4 + n_sv) + np.array([4e6, 2e6, 4e6, 0.0] + [0.0] * n_sv)
     f_base.P = rng.normal(size=(4 + n_sv, 4 + n_sv))
     f_base.P = f_base.P @ f_base.P.T + np.eye(4 + n_sv) * 1e-3
 
@@ -63,9 +59,7 @@ def test_scalar_update_matches_python_phase_obs():
     n_sv = 8
     f_base = StaticPPPFilter(n_sv=n_sv, initial_position=(4e6, 2e6, 4e6))
     rng = np.random.default_rng(7)
-    f_base.x = rng.normal(scale=10.0, size=4 + n_sv) + np.array(
-        [4e6, 2e6, 4e6, 0.0] + [0.0] * n_sv
-    )
+    f_base.x = rng.normal(scale=10.0, size=4 + n_sv) + np.array([4e6, 2e6, 4e6, 0.0] + [0.0] * n_sv)
     f_base.P = rng.normal(size=(4 + n_sv, 4 + n_sv))
     f_base.P = f_base.P @ f_base.P.T + np.eye(4 + n_sv) * 1e-3
 

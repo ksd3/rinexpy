@@ -47,7 +47,7 @@ def read_ubnxi(stream: BinaryIO) -> int | None:
     """
     value = 0
     shift = 0
-    for _ in range(8):                  # at most 8 bytes per ubnxi
+    for _ in range(8):  # at most 8 bytes per ubnxi
         b = stream.read(1)
         if not b:
             return None

@@ -78,7 +78,7 @@ def test_iono_free_pseudorange_matches_scalar_formula():
     p2 = np.array([23_000_010.0, 23_500_010.0])
     ifree = iono_free_pseudorange(p1, p2, chans)
     f1, f2 = frequencies_array(chans)
-    expected = (f1 ** 2 * p1 - f2 ** 2 * p2) / (f1 ** 2 - f2 ** 2)
+    expected = (f1**2 * p1 - f2**2 * p2) / (f1**2 - f2**2)
     np.testing.assert_allclose(ifree, expected)
 
 
@@ -88,13 +88,13 @@ def test_iono_free_phase_matches_scalar_formula():
     l2 = np.array([23_000_010.0, 23_500_010.0, 24_000_010.0])
     ifree = iono_free_phase(l1, l2, chans)
     f1, f2 = frequencies_array(chans)
-    expected = (f1 ** 2 * l1 - f2 ** 2 * l2) / (f1 ** 2 - f2 ** 2)
+    expected = (f1**2 * l1 - f2**2 * l2) / (f1**2 - f2**2)
     np.testing.assert_allclose(ifree, expected)
 
 
 def test_phase_cycles_to_meters_uses_per_sv_wavelength():
     chans = np.array([0, -5])
-    phi = np.array([100_000.0, 100_000.0])    # same cycle count
+    phi = np.array([100_000.0, 100_000.0])  # same cycle count
     result = phase_cycles_to_meters(phi, chans, band="L1")
     # Different channels -> different wavelengths -> different meters.
     assert result[0] != result[1]
@@ -143,44 +143,50 @@ def _pack_string(fields: list[tuple[int, int, int]]) -> bytes:
 
 def test_glonass_string1_round_trip():
     # X = -1234 km magnitude, X_dot = 0.5 km/s, X_dot_dot = -0.001 km/s^2
-    x_raw = _sm_encode(-1234 * (1 << 11), 27)              # 2^-11 km
-    xdot_raw = _sm_encode(int(0.5 * (1 << 20)), 24)        # 2^-20 km/s
-    xddot_raw = _sm_encode(-(int(0.001 * (1 << 30))) >> 25, 5)  # not great; pick a small fittable value
+    x_raw = _sm_encode(-1234 * (1 << 11), 27)  # 2^-11 km
+    xdot_raw = _sm_encode(int(0.5 * (1 << 20)), 24)  # 2^-20 km/s
+    xddot_raw = _sm_encode(
+        -(int(0.001 * (1 << 30))) >> 25, 5
+    )  # not great; pick a small fittable value
     # use exact representable: 3 * 2^-30 km/s^2
     xddot_raw = _sm_encode(3, 5)
     # t_k: 12h 30min 30s -> raw = (12<<7) | (30<<1) | 1 = 1536 | 60 | 1 = 1597
     t_k_h, t_k_m, t_k_30 = 12, 30, 1
     t_k_raw = (t_k_h << 7) | (t_k_m << 1) | t_k_30
-    payload = _pack_string([
-        (84, 4, 1),                # m = 1
-        (78, 2, 2),                # P1
-        (76, 12, t_k_raw),         # t_k
-        (64, 24, xdot_raw),
-        (40, 5, xddot_raw),
-        (35, 27, x_raw),
-    ])
+    payload = _pack_string(
+        [
+            (84, 4, 1),  # m = 1
+            (78, 2, 2),  # P1
+            (76, 12, t_k_raw),  # t_k
+            (64, 24, xdot_raw),
+            (40, 5, xddot_raw),
+            (35, 27, x_raw),
+        ]
+    )
     out = decode_glonass_string1(payload)
     assert out["string"] == 1
     assert out["P1"] == 2
     assert out["t_k_s"] == 12 * 3600 + 30 * 60 + 30
     assert out["x_m"] == pytest.approx(-1234.0 * 1000.0)
     assert out["x_dot_m_s"] == pytest.approx(0.5 * 1000.0)
-    assert out["x_dot_dot_m_s2"] == pytest.approx(3 * 2 ** -30 * 1000.0)
+    assert out["x_dot_dot_m_s2"] == pytest.approx(3 * 2**-30 * 1000.0)
 
 
 def test_glonass_string2_round_trip():
     y_raw = _sm_encode(5000 * (1 << 11), 27)
     ydot_raw = _sm_encode(-int(0.25 * (1 << 20)), 24)
     yddot_raw = _sm_encode(-2, 5)
-    payload = _pack_string([
-        (84, 4, 2),
-        (80, 3, 4),                # B_n
-        (77, 1, 1),                # P2
-        (76, 7, 48),               # t_b = 48 * 15 min = 12h
-        (64, 24, ydot_raw),
-        (40, 5, yddot_raw),
-        (35, 27, y_raw),
-    ])
+    payload = _pack_string(
+        [
+            (84, 4, 2),
+            (80, 3, 4),  # B_n
+            (77, 1, 1),  # P2
+            (76, 7, 48),  # t_b = 48 * 15 min = 12h
+            (64, 24, ydot_raw),
+            (40, 5, yddot_raw),
+            (35, 27, y_raw),
+        ]
+    )
     out = decode_glonass_string2(payload)
     assert out["string"] == 2
     assert out["B_n"] == 4
@@ -188,7 +194,7 @@ def test_glonass_string2_round_trip():
     assert out["t_b_s"] == 48 * 15 * 60
     assert out["y_m"] == pytest.approx(5000.0 * 1000.0)
     assert out["y_dot_m_s"] == pytest.approx(-0.25 * 1000.0)
-    assert out["y_dot_dot_m_s2"] == pytest.approx(-2 * 2 ** -30 * 1000.0)
+    assert out["y_dot_dot_m_s2"] == pytest.approx(-2 * 2**-30 * 1000.0)
 
 
 def test_glonass_string3_round_trip():
@@ -197,25 +203,27 @@ def test_glonass_string3_round_trip():
     zdot_raw = _sm_encode(zdot_km_s_quanta, 24)
     zddot_raw = _sm_encode(1, 5)
     gamma_raw = _sm_encode(-3, 11)
-    payload = _pack_string([
-        (84, 4, 3),
-        (80, 1, 1),                # P3
-        (79, 11, gamma_raw),
-        (67, 2, 2),                # P (mode flag)
-        (65, 1, 0),                # l_n
-        (64, 24, zdot_raw),
-        (40, 5, zddot_raw),
-        (35, 27, z_raw),
-    ])
+    payload = _pack_string(
+        [
+            (84, 4, 3),
+            (80, 1, 1),  # P3
+            (79, 11, gamma_raw),
+            (67, 2, 2),  # P (mode flag)
+            (65, 1, 0),  # l_n
+            (64, 24, zdot_raw),
+            (40, 5, zddot_raw),
+            (35, 27, z_raw),
+        ]
+    )
     out = decode_glonass_string3(payload)
     assert out["string"] == 3
     assert out["P3"] == 1
     assert out["P"] == 2
     assert out["l_n"] == 0
-    assert out["gamma_n"] == pytest.approx(-3 * 2 ** -40)
+    assert out["gamma_n"] == pytest.approx(-3 * 2**-40)
     assert out["z_m"] == pytest.approx(-7777.0 * 1000.0)
-    assert out["z_dot_m_s"] == pytest.approx(zdot_km_s_quanta * 2 ** -20 * 1000.0)
-    assert out["z_dot_dot_m_s2"] == pytest.approx(2 ** -30 * 1000.0)
+    assert out["z_dot_m_s"] == pytest.approx(zdot_km_s_quanta * 2**-20 * 1000.0)
+    assert out["z_dot_dot_m_s2"] == pytest.approx(2**-30 * 1000.0)
 
 
 def test_glonass_dispatch_unknown_string_returns_raw():

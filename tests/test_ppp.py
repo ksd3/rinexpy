@@ -96,9 +96,7 @@ def test_ppp_applies_tropospheric_correction():
     tropo = np.array([2.5, 4.0, 3.2, 6.0, 2.8])
     pr = rho + tropo  # observed = range + tropo
     sat_clock = np.zeros(SV_GEOM.shape[0])
-    sol = ppp_solve_code_only(
-        pr, SV_GEOM, sat_clock, tropospheric_delay_m=tropo
-    )
+    sol = ppp_solve_code_only(pr, SV_GEOM, sat_clock, tropospheric_delay_m=tropo)
     for i in range(3):
         assert sol["position"][i] == approx(truth[i], abs=1e-3)
 
@@ -115,9 +113,7 @@ def test_ppp_full_correction_stack():
     p1 = rho + iono + tropo - _C * sat_clock
     p2 = rho + alpha * iono + tropo - _C * sat_clock
     pr_if = iono_free_pseudorange(p1, p2)
-    sol = ppp_solve_code_only(
-        pr_if, SV_GEOM, sat_clock, tropospheric_delay_m=tropo
-    )
+    sol = ppp_solve_code_only(pr_if, SV_GEOM, sat_clock, tropospheric_delay_m=tropo)
     err = np.linalg.norm(np.array(sol["position"]) - truth)
     assert err < 0.01
 
@@ -166,9 +162,7 @@ def test_light_time_correction_on_synthetic_sp3():
         coords={"time": times, "sv": ["G99"], "ECEF": ["x", "y", "z"]},
     )
     rx = np.array([0.0, 0.0, 0.0])
-    pos_m = apply_light_time_and_earth_rotation(
-        sp3, times[1], rx, "G99"
-    )
+    pos_m = apply_light_time_and_earth_rotation(sp3, times[1], rx, "G99")
     assert pos_m.shape == (3,)
     # Stationary SV in inertial frame: after the iteration, the ECEF
     # position has rotated by Omega * light_time. The magnitude is
@@ -193,10 +187,6 @@ def test_light_time_iteration_converges():
     )
     rx = np.array([1e6, 2e6, 5e6])
     # max_iter=1 vs max_iter=3 should converge to the same answer.
-    pos_one = apply_light_time_and_earth_rotation(
-        sp3, times[1], rx, "G99", max_iter=1
-    )
-    pos_three = apply_light_time_and_earth_rotation(
-        sp3, times[1], rx, "G99", max_iter=3
-    )
+    pos_one = apply_light_time_and_earth_rotation(sp3, times[1], rx, "G99", max_iter=1)
+    pos_three = apply_light_time_and_earth_rotation(sp3, times[1], rx, "G99", max_iter=3)
     assert np.allclose(pos_one, pos_three, atol=1e-6)

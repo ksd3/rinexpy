@@ -110,9 +110,7 @@ def test_skyplot_separates_passes_and_marks_the_first_visible_point():
     elevation = np.array([50, 45, -1, 60, 60, 45])
     ax = skyplot({"G02": (azimuth, elevation), "G03": ([np.inf], [60])})
     line, marker = ax.lines
-    np.testing.assert_allclose(
-        np.degrees(line.get_xdata()), [np.nan, 15, np.nan, 45, np.nan, 80]
-    )
+    np.testing.assert_allclose(np.degrees(line.get_xdata()), [np.nan, 15, np.nan, 45, np.nan, 80])
     np.testing.assert_allclose(line.get_ydata(), [np.nan, 0.5, np.nan, 1 / 3, np.nan, 0.5])
     np.testing.assert_allclose(marker.get_xydata(), [[np.radians(15), 0.5]])
 

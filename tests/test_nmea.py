@@ -60,7 +60,10 @@ def test_parse_gsv_satellites():
     assert msg is not None
     assert msg["sv_in_view"] == 8
     assert msg["satellites"][0] == {
-        "prn": 1, "elevation_deg": 40, "azimuth_deg": 83, "snr_dbhz": 46,
+        "prn": 1,
+        "elevation_deg": 40,
+        "azimuth_deg": 83,
+        "snr_dbhz": 46,
     }
 
 

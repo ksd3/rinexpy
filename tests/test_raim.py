@@ -65,9 +65,7 @@ def test_raim_gives_up_after_too_many_exclusions():
     pr = _synthetic_pseudoranges(truth, SV_GEOMETRY)
     pr[2] += 200.0
     pr[5] += 200.0
-    sol = spp_solve_raim(
-        SV_GEOMETRY, pr, sigma_pr=5.0, p_fa=1e-4, max_exclusions=1
-    )
+    sol = spp_solve_raim(SV_GEOMETRY, pr, sigma_pr=5.0, p_fa=1e-4, max_exclusions=1)
     assert sol["fault_detected"]
     assert sol["raim_failed"]
     assert len(sol["excluded_svs"]) == 1

@@ -39,9 +39,22 @@ HAS_GNSS_NAMES = {0: "GPS", 1: "GLONASS", 2: "Galileo", 3: "BDS", 4: "SBAS", 5: 
 
 # Validity-interval lookup (SDD Table 13): index -> seconds.
 HAS_VALIDITY_S = {
-    0: 5, 1: 10, 2: 15, 3: 20, 4: 30, 5: 60, 6: 90, 7: 120,
-    8: 180, 9: 240, 10: 300, 11: 600, 12: 900, 13: 1800, 14: 3600,
-    15: 0,    # 'undefined / use default'
+    0: 5,
+    1: 10,
+    2: 15,
+    3: 20,
+    4: 30,
+    5: 60,
+    6: 90,
+    7: 120,
+    8: 180,
+    9: 240,
+    10: 300,
+    11: 600,
+    12: 900,
+    13: 1800,
+    14: 3600,
+    15: 0,  # 'undefined / use default'
 }
 
 
@@ -66,14 +79,21 @@ def decode_has_header(body: bytes) -> tuple[dict[str, Any], int]:
         per-MT payload decoder can pick up.
     """
     bit = 0
-    status = _bits(body, bit, 2); bit += 2
-    bit += 2   # reserved
-    mt = _bits(body, bit, 4); bit += 4
-    mid = _bits(body, bit, 5); bit += 5
-    page_count = _bits(body, bit, 5); bit += 5
-    page_id = _bits(body, bit, 5); bit += 5
-    mask_id = _bits(body, bit, 5); bit += 5
-    iod_set = _bits(body, bit, 4); bit += 4
+    status = _bits(body, bit, 2)
+    bit += 2
+    bit += 2  # reserved
+    mt = _bits(body, bit, 4)
+    bit += 4
+    mid = _bits(body, bit, 5)
+    bit += 5
+    page_count = _bits(body, bit, 5)
+    bit += 5
+    page_id = _bits(body, bit, 5)
+    bit += 5
+    mask_id = _bits(body, bit, 5)
+    bit += 5
+    iod_set = _bits(body, bit, 4)
+    bit += 4
     return {
         "status": status,
         "message_type": mt,
@@ -103,15 +123,20 @@ def decode_has_mask(body: bytes, bit: int) -> dict[str, Any]:
     Returns a dict listing the masked GNSS systems and their selected
     PRNs / signals / cells.
     """
-    valid_idx = _bits(body, bit, 4); bit += 4
-    gnss_mask = _bits(body, bit, 4); bit += 4
+    valid_idx = _bits(body, bit, 4)
+    bit += 4
+    gnss_mask = _bits(body, bit, 4)
+    bit += 4
     gnss_entries = []
     for gnss_bit in range(4):
         if not (gnss_mask >> (3 - gnss_bit)) & 1:
             continue
-        sat_mask = _bits(body, bit, 40); bit += 40
-        sig_mask = _bits(body, bit, 16); bit += 16
-        cell_flag = _bits(body, bit, 1); bit += 1
+        sat_mask = _bits(body, bit, 40)
+        bit += 40
+        sig_mask = _bits(body, bit, 16)
+        bit += 16
+        cell_flag = _bits(body, bit, 1)
+        bit += 1
         sats = [i + 1 for i in range(40) if (sat_mask >> (39 - i)) & 1]
         sigs = [i for i in range(16) if (sig_mask >> (15 - i)) & 1]
         cells = None
@@ -120,19 +145,23 @@ def decode_has_mask(body: bytes, bit: int) -> dict[str, Any]:
             for _ in range(len(sats)):
                 row = []
                 for _s in range(len(sigs)):
-                    row.append(_bits(body, bit, 1)); bit += 1
+                    row.append(_bits(body, bit, 1))
+                    bit += 1
                 cells.append(row)
-        nav_msg = _bits(body, bit, 3); bit += 3
-        gnss_entries.append({
-            "gnss_id": gnss_bit,
-            "gnss_name": HAS_GNSS_NAMES.get(gnss_bit, f"GNSS_{gnss_bit}"),
-            "satellite_mask": sat_mask,
-            "signal_mask": sig_mask,
-            "satellites": sats,
-            "signals": sigs,
-            "cell_mask": cells,
-            "nav_message_type": nav_msg,
-        })
+        nav_msg = _bits(body, bit, 3)
+        bit += 3
+        gnss_entries.append(
+            {
+                "gnss_id": gnss_bit,
+                "gnss_name": HAS_GNSS_NAMES.get(gnss_bit, f"GNSS_{gnss_bit}"),
+                "satellite_mask": sat_mask,
+                "signal_mask": sig_mask,
+                "satellites": sats,
+                "signals": sigs,
+                "cell_mask": cells,
+                "nav_message_type": nav_msg,
+            }
+        )
     return {
         "validity_interval_s": HAS_VALIDITY_S.get(valid_idx, 0),
         "validity_interval_index": valid_idx,
@@ -155,25 +184,32 @@ def decode_has_orbit(body: bytes, bit: int, mask: dict[str, Any]) -> dict[str, A
     The IOD width is 8 bits for GPS / Galileo and 10 bits for BeiDou
     (SDD Table 17). We honor that distinction.
     """
-    valid_idx = _bits(body, bit, 4); bit += 4
+    valid_idx = _bits(body, bit, 4)
+    bit += 4
     out: list[dict[str, Any]] = []
     for ge in mask["gnss_entries"]:
         gnss = ge["gnss_id"]
         iod_bits = 10 if gnss == 3 else 8
         for sat in ge["satellites"]:
-            iod = _bits(body, bit, iod_bits); bit += iod_bits
-            d_radial = _bits(body, bit, 13, signed=True); bit += 13
-            d_along = _bits(body, bit, 12, signed=True); bit += 12
-            d_cross = _bits(body, bit, 12, signed=True); bit += 12
-            out.append({
-                "gnss_id": gnss,
-                "gnss_name": ge["gnss_name"],
-                "prn": sat,
-                "iod": iod,
-                "delta_radial_m": d_radial * 0.0025,
-                "delta_along_track_m": d_along * 0.0080,
-                "delta_cross_track_m": d_cross * 0.0080,
-            })
+            iod = _bits(body, bit, iod_bits)
+            bit += iod_bits
+            d_radial = _bits(body, bit, 13, signed=True)
+            bit += 13
+            d_along = _bits(body, bit, 12, signed=True)
+            bit += 12
+            d_cross = _bits(body, bit, 12, signed=True)
+            bit += 12
+            out.append(
+                {
+                    "gnss_id": gnss,
+                    "gnss_name": ge["gnss_name"],
+                    "prn": sat,
+                    "iod": iod,
+                    "delta_radial_m": d_radial * 0.0025,
+                    "delta_along_track_m": d_along * 0.0080,
+                    "delta_cross_track_m": d_cross * 0.0080,
+                }
+            )
     return {
         "validity_interval_s": HAS_VALIDITY_S.get(valid_idx, 0),
         "satellites": out,
@@ -195,23 +231,28 @@ def decode_has_clock_full(body: bytes, bit: int, mask: dict[str, Any]) -> dict[s
     range can represent clocks up to ~80 m at 0.02 m resolution when
     needed.
     """
-    valid_idx = _bits(body, bit, 4); bit += 4
+    valid_idx = _bits(body, bit, 4)
+    bit += 4
     multipliers: dict[int, int] = {}
     for ge in mask["gnss_entries"]:
-        m = _bits(body, bit, 2); bit += 2
+        m = _bits(body, bit, 2)
+        bit += 2
         multipliers[ge["gnss_id"]] = [1, 2, 4, 8][m]
     out: list[dict[str, Any]] = []
     for ge in mask["gnss_entries"]:
         mult = multipliers[ge["gnss_id"]]
         for sat in ge["satellites"]:
-            c0 = _bits(body, bit, 13, signed=True); bit += 13
-            out.append({
-                "gnss_id": ge["gnss_id"],
-                "gnss_name": ge["gnss_name"],
-                "prn": sat,
-                "delta_clock_c0_m": c0 * 0.0025 * mult,
-                "multiplier": mult,
-            })
+            c0 = _bits(body, bit, 13, signed=True)
+            bit += 13
+            out.append(
+                {
+                    "gnss_id": ge["gnss_id"],
+                    "gnss_name": ge["gnss_name"],
+                    "prn": sat,
+                    "delta_clock_c0_m": c0 * 0.0025 * mult,
+                    "multiplier": mult,
+                }
+            )
     return {
         "validity_interval_s": HAS_VALIDITY_S.get(valid_idx, 0),
         "satellites": out,
@@ -235,34 +276,43 @@ def decode_has_clock_subset(body: bytes, bit: int, mask: dict[str, Any]) -> dict
     Unlike MT 3, MT 4 carries its own per-message GNSS / satellite
     subset masks (which must be subsets of the MT-1 master mask).
     """
-    valid_idx = _bits(body, bit, 4); bit += 4
-    gnss_subset = _bits(body, bit, 4); bit += 4
+    valid_idx = _bits(body, bit, 4)
+    bit += 4
+    gnss_subset = _bits(body, bit, 4)
+    bit += 4
     multipliers: dict[int, int] = {}
     per_gnss: list[dict[str, Any]] = []
     out_sats: list[dict[str, Any]] = []
     for gnss_bit in range(4):
         if not (gnss_subset >> (3 - gnss_bit)) & 1:
             continue
-        m = _bits(body, bit, 2); bit += 2
+        m = _bits(body, bit, 2)
+        bit += 2
         mult = [1, 2, 4, 8][m]
-        sat_mask = _bits(body, bit, 40); bit += 40
+        sat_mask = _bits(body, bit, 40)
+        bit += 40
         sats = [i + 1 for i in range(40) if (sat_mask >> (39 - i)) & 1]
         multipliers[gnss_bit] = mult
-        per_gnss.append({
-            "gnss_id": gnss_bit,
-            "gnss_name": HAS_GNSS_NAMES.get(gnss_bit, f"GNSS_{gnss_bit}"),
-            "satellites": sats,
-            "multiplier": mult,
-        })
-        for sat in sats:
-            c0 = _bits(body, bit, 13, signed=True); bit += 13
-            out_sats.append({
+        per_gnss.append(
+            {
                 "gnss_id": gnss_bit,
                 "gnss_name": HAS_GNSS_NAMES.get(gnss_bit, f"GNSS_{gnss_bit}"),
-                "prn": sat,
-                "delta_clock_c0_m": c0 * 0.0025 * mult,
+                "satellites": sats,
                 "multiplier": mult,
-            })
+            }
+        )
+        for sat in sats:
+            c0 = _bits(body, bit, 13, signed=True)
+            bit += 13
+            out_sats.append(
+                {
+                    "gnss_id": gnss_bit,
+                    "gnss_name": HAS_GNSS_NAMES.get(gnss_bit, f"GNSS_{gnss_bit}"),
+                    "prn": sat,
+                    "delta_clock_c0_m": c0 * 0.0025 * mult,
+                    "multiplier": mult,
+                }
+            )
     return {
         "validity_interval_s": HAS_VALIDITY_S.get(valid_idx, 0),
         "gnss_subset": per_gnss,
@@ -303,17 +353,21 @@ def decode_has_code_bias(body: bytes, bit: int, mask: dict[str, Any]) -> dict[st
         (in the iteration order produced by :func:`_iter_cells`):
             CodeBias (11 bits signed, 0.01 m / LSB)
     """
-    valid_idx = _bits(body, bit, 4); bit += 4
+    valid_idx = _bits(body, bit, 4)
+    bit += 4
     out: list[dict[str, Any]] = []
     for gnss_id, prn, sig in _iter_cells(mask):
-        b = _bits(body, bit, 11, signed=True); bit += 11
-        out.append({
-            "gnss_id": gnss_id,
-            "gnss_name": HAS_GNSS_NAMES.get(gnss_id, f"GNSS_{gnss_id}"),
-            "prn": prn,
-            "signal_index": sig,
-            "code_bias_m": b * 0.01,
-        })
+        b = _bits(body, bit, 11, signed=True)
+        bit += 11
+        out.append(
+            {
+                "gnss_id": gnss_id,
+                "gnss_name": HAS_GNSS_NAMES.get(gnss_id, f"GNSS_{gnss_id}"),
+                "prn": prn,
+                "signal_index": sig,
+                "code_bias_m": b * 0.01,
+            }
+        )
     return {
         "validity_interval_s": HAS_VALIDITY_S.get(valid_idx, 0),
         "biases": out,
@@ -334,19 +388,24 @@ def decode_has_phase_bias(body: bytes, bit: int, mask: dict[str, Any]) -> dict[s
     each time the satellite's phase reference resets; the consumer
     uses it to know when to re-initialize integer ambiguities.
     """
-    valid_idx = _bits(body, bit, 4); bit += 4
+    valid_idx = _bits(body, bit, 4)
+    bit += 4
     out: list[dict[str, Any]] = []
     for gnss_id, prn, sig in _iter_cells(mask):
-        b = _bits(body, bit, 11, signed=True); bit += 11
-        disc = _bits(body, bit, 2); bit += 2
-        out.append({
-            "gnss_id": gnss_id,
-            "gnss_name": HAS_GNSS_NAMES.get(gnss_id, f"GNSS_{gnss_id}"),
-            "prn": prn,
-            "signal_index": sig,
-            "phase_bias_cycles": b * 0.01,
-            "discontinuity_indicator": disc,
-        })
+        b = _bits(body, bit, 11, signed=True)
+        bit += 11
+        disc = _bits(body, bit, 2)
+        bit += 2
+        out.append(
+            {
+                "gnss_id": gnss_id,
+                "gnss_name": HAS_GNSS_NAMES.get(gnss_id, f"GNSS_{gnss_id}"),
+                "prn": prn,
+                "signal_index": sig,
+                "phase_bias_cycles": b * 0.01,
+                "discontinuity_indicator": disc,
+            }
+        )
     return {
         "validity_interval_s": HAS_VALIDITY_S.get(valid_idx, 0),
         "biases": out,
@@ -365,17 +424,21 @@ def decode_has_ura(body: bytes, bit: int, mask: dict[str, Any]) -> dict[str, Any
     The URA value is an index into the SSR URA table (RTCM 3.x table
     3.5-87); see the SDD for the mapping to a 1-sigma range error.
     """
-    valid_idx = _bits(body, bit, 4); bit += 4
+    valid_idx = _bits(body, bit, 4)
+    bit += 4
     out: list[dict[str, Any]] = []
     for ge in mask["gnss_entries"]:
         for sat in ge["satellites"]:
-            u = _bits(body, bit, 4); bit += 4
-            out.append({
-                "gnss_id": ge["gnss_id"],
-                "gnss_name": ge["gnss_name"],
-                "prn": sat,
-                "ura_index": u,
-            })
+            u = _bits(body, bit, 4)
+            bit += 4
+            out.append(
+                {
+                    "gnss_id": ge["gnss_id"],
+                    "gnss_name": ge["gnss_name"],
+                    "prn": sat,
+                    "ura_index": u,
+                }
+            )
     return {
         "validity_interval_s": HAS_VALIDITY_S.get(valid_idx, 0),
         "satellites": out,
@@ -405,7 +468,9 @@ def decode_has_message(body: bytes, mask: dict[str, Any] | None = None) -> dict[
             raise ValueError("MT-3 (clock) requires a decoded mask (MT-1) first")
         payload = decode_has_clock_full(body, bit, mask)
     elif mt == 4:
-        payload = decode_has_clock_subset(body, bit, mask if mask is not None else {"gnss_entries": []})
+        payload = decode_has_clock_subset(
+            body, bit, mask if mask is not None else {"gnss_entries": []}
+        )
     elif mt == 5:
         if mask is None:
             raise ValueError("MT-5 (code bias) requires a decoded mask (MT-1) first")

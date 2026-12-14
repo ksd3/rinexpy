@@ -28,9 +28,7 @@ def _make_baseline(
     rho_r = np.linalg.norm(sv - rover_pos, axis=1)
     rover_pr = rho_r + rng.normal(0.0, pr_noise_m, n)
     base_pr = rho_b + rng.normal(0.0, pr_noise_m, n)
-    rover_phase = (
-        rho_r / LAMBDA_L1 + ambs + rng.normal(0.0, phase_noise_cycles, n)
-    )
+    rover_phase = rho_r / LAMBDA_L1 + ambs + rng.normal(0.0, phase_noise_cycles, n)
     base_phase = rho_b / LAMBDA_L1 + rng.normal(0.0, phase_noise_cycles, n)
     return {
         "base_position": base_pos,
@@ -43,16 +41,18 @@ def _make_baseline(
 
 
 def _make_sky() -> np.ndarray:
-    return np.array([
-        [ 1.5e7,  0.0,    2.0e7],
-        [-1.5e7,  0.5e7,  2.0e7],
-        [ 0.5e7,  1.5e7,  1.8e7],
-        [-0.5e7, -1.5e7,  1.5e7],
-        [ 2.0e7, -0.5e7,  1.0e7],
-        [-2.0e7,  1.0e7,  0.8e7],
-        [ 1.0e7, -1.7e7,  1.2e7],
-        [-1.0e7,  0.0,    2.2e7],
-    ])
+    return np.array(
+        [
+            [1.5e7, 0.0, 2.0e7],
+            [-1.5e7, 0.5e7, 2.0e7],
+            [0.5e7, 1.5e7, 1.8e7],
+            [-0.5e7, -1.5e7, 1.5e7],
+            [2.0e7, -0.5e7, 1.0e7],
+            [-2.0e7, 1.0e7, 0.8e7],
+            [1.0e7, -1.7e7, 1.2e7],
+            [-1.0e7, 0.0, 2.2e7],
+        ]
+    )
 
 
 def test_noise_free_fixes_with_unit_ratio_inf():
@@ -64,8 +64,11 @@ def test_noise_free_fixes_with_unit_ratio_inf():
     truth_ambs = np.array([10, -5, 22, 8, -3, 7, 15, -12], dtype=float)
     bl = _make_baseline(base, rover, sv, truth_ambs)
     sol = network_dd_solve_ar(
-        [bl], wavelength=LAMBDA_L1, initial_rover=tuple(base),
-        sigma_pr_m=1.0, sigma_phase_cycles=1e-5,
+        [bl],
+        wavelength=LAMBDA_L1,
+        initial_rover=tuple(base),
+        sigma_pr_m=1.0,
+        sigma_phase_cycles=1e-5,
     )
     assert sol["all_fixed"]
     np.testing.assert_allclose(sol["fixed_rover_position"], rover, atol=1e-6)
@@ -104,8 +107,11 @@ def test_two_baselines_share_rover_and_both_fix():
     bl_a = _make_baseline(base_a, rover, sv, ambs_a, seed=100)
     bl_b = _make_baseline(base_b, rover, sv, ambs_b, seed=200)
     sol = network_dd_solve_ar(
-        [bl_a, bl_b], wavelength=LAMBDA_L1, initial_rover=tuple(base_a),
-        sigma_pr_m=1.0, sigma_phase_cycles=1e-5,
+        [bl_a, bl_b],
+        wavelength=LAMBDA_L1,
+        initial_rover=tuple(base_a),
+        sigma_pr_m=1.0,
+        sigma_phase_cycles=1e-5,
     )
     assert sol["all_fixed"]
     assert len(sol["integer_ambiguities"]) == 2
@@ -120,11 +126,20 @@ def test_high_noise_does_not_fix():
     sv = _make_sky()
     truth_ambs = np.array([10, -5, 22, 8, -3, 7, 15, -12], dtype=float)
     bl = _make_baseline(
-        base, rover, sv, truth_ambs, phase_noise_cycles=0.5, seed=99,
+        base,
+        rover,
+        sv,
+        truth_ambs,
+        phase_noise_cycles=0.5,
+        seed=99,
     )
     sol = network_dd_solve_ar(
-        [bl], wavelength=LAMBDA_L1, initial_rover=tuple(base),
-        sigma_pr_m=1.0, sigma_phase_cycles=0.5, ratio_threshold=3.0,
+        [bl],
+        wavelength=LAMBDA_L1,
+        initial_rover=tuple(base),
+        sigma_pr_m=1.0,
+        sigma_phase_cycles=0.5,
+        ratio_threshold=3.0,
     )
     # With 0.5-cycle phase noise the ratio test should fail.
     assert sol["all_fixed"] is False
@@ -139,8 +154,11 @@ def test_returns_per_baseline_ratios():
     truth_ambs = np.array([10, -5, 22, 8, -3, 7, 15, -12], dtype=float)
     bl = _make_baseline(base, rover, sv, truth_ambs)
     sol = network_dd_solve_ar(
-        [bl], wavelength=LAMBDA_L1, initial_rover=tuple(base),
-        sigma_pr_m=1.0, sigma_phase_cycles=1e-5,
+        [bl],
+        wavelength=LAMBDA_L1,
+        initial_rover=tuple(base),
+        sigma_pr_m=1.0,
+        sigma_phase_cycles=1e-5,
     )
     assert isinstance(sol["ratios"], list)
     assert len(sol["ratios"]) == 1

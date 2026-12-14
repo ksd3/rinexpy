@@ -64,9 +64,7 @@ def test_eop_interp_matches_known_date(eop_real):
     out = interp_eop(eop_real, t)
     assert out["x"] == pytest.approx(float(eop_real["x"].isel(time=idx).values))
     assert out["y"] == pytest.approx(float(eop_real["y"].isel(time=idx).values))
-    assert out["ut1_utc"] == pytest.approx(
-        float(eop_real["ut1_utc"].isel(time=idx).values)
-    )
+    assert out["ut1_utc"] == pytest.approx(float(eop_real["ut1_utc"].isel(time=idx).values))
 
 
 def test_eop_interp_between_two_days_is_a_mean(eop_real):
@@ -77,8 +75,7 @@ def test_eop_interp_between_two_days_is_a_mean(eop_real):
     mid = t0 + (t1 - t0) // 2
     mid_out = interp_eop(eop_real, mid)
     avg_x = 0.5 * (
-        float(eop_real["x"].isel(time=100).values)
-        + float(eop_real["x"].isel(time=101).values)
+        float(eop_real["x"].isel(time=100).values) + float(eop_real["x"].isel(time=101).values)
     )
     assert mid_out["x"] == pytest.approx(avg_x, rel=1e-6)
 

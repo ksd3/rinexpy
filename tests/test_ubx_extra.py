@@ -12,12 +12,13 @@ from rinexpy.ubx import decode_message
 def test_nav_clock_round_trips_signed_fields():
     """Pack NAV-CLOCK with known fields and verify the unit conversions."""
     itow = 123_456_789
-    clk_bias_ns = -42_000        # -42 us
-    clk_drift_ns_per_s = 1_500   # +1.5 us/s
+    clk_bias_ns = -42_000  # -42 us
+    clk_drift_ns_per_s = 1_500  # +1.5 us/s
     t_acc_ns = 25
     f_acc_ps_per_s = 7
-    payload = struct.pack("<I i i I I", itow, clk_bias_ns,
-                          clk_drift_ns_per_s, t_acc_ns, f_acc_ps_per_s)
+    payload = struct.pack(
+        "<I i i I I", itow, clk_bias_ns, clk_drift_ns_per_s, t_acc_ns, f_acc_ps_per_s
+    )
     out = decode_message(0x01, 0x22, payload)
     assert out["itow"] == itow
     assert out["clock_bias_s"] == approx(-42e-6, abs=1e-12)
@@ -35,15 +36,14 @@ def test_nav_clock_truncated_payload():
 def test_nav_dop_unit_conversion():
     """All DOP values come back as float scaled by 0.01."""
     itow = 100
-    gdop = 250   # 2.50
-    pdop = 200   # 2.00
-    tdop = 100   # 1.00
-    vdop = 150   # 1.50
-    hdop = 150   # 1.50
-    ndop = 120   # 1.20
-    edop = 90    # 0.90
-    payload = struct.pack("<I H H H H H H H", itow,
-                          gdop, pdop, tdop, vdop, hdop, ndop, edop)
+    gdop = 250  # 2.50
+    pdop = 200  # 2.00
+    tdop = 100  # 1.00
+    vdop = 150  # 1.50
+    hdop = 150  # 1.50
+    ndop = 120  # 1.20
+    edop = 90  # 0.90
+    payload = struct.pack("<I H H H H H H H", itow, gdop, pdop, tdop, vdop, hdop, ndop, edop)
     out = decode_message(0x01, 0x04, payload)
     assert out["itow"] == itow
     assert out["GDOP"] == 2.50
@@ -64,15 +64,15 @@ def test_nav_velned_round_trips_velocities():
     """Velocity components and accuracy fields decode in m/s and degrees."""
     payload = struct.pack(
         "<I i i i I I i I I",
-        500_000,    # iTOW
-        100,        # velN: 1.00 m/s
-        -200,       # velE: -2.00 m/s
-        50,         # velD: 0.50 m/s
-        225,        # speed_3d: 2.25 m/s
-        220,        # speed_2d: 2.20 m/s
-        12345678,   # heading: 123.45678 deg
-        10,         # sAcc: 0.10 m/s
-        20000,      # cAcc: 0.20000 deg
+        500_000,  # iTOW
+        100,  # velN: 1.00 m/s
+        -200,  # velE: -2.00 m/s
+        50,  # velD: 0.50 m/s
+        225,  # speed_3d: 2.25 m/s
+        220,  # speed_2d: 2.20 m/s
+        12345678,  # heading: 123.45678 deg
+        10,  # sAcc: 0.10 m/s
+        20000,  # cAcc: 0.20000 deg
     )
     out = decode_message(0x01, 0x12, payload)
     assert out["itow"] == 500_000
@@ -95,14 +95,16 @@ def test_nav_timeutc_decodes_utc_components():
     """NAV-TIMEUTC reads year/month/day/h/m/s and the valid-flag bits."""
     payload = struct.pack(
         "<I I i H B B B B B B",
-        100_000_000,    # iTOW
-        50,             # tAcc 50 ns
-        -200,           # nano: -200 ns offset
+        100_000_000,  # iTOW
+        50,  # tAcc 50 ns
+        -200,  # nano: -200 ns offset
         2024,
-        6,              # month
-        21,             # day
-        14, 30, 45,
-        0x07,           # valid: TOW + WKN + UTC bits set
+        6,  # month
+        21,  # day
+        14,
+        30,
+        45,
+        0x07,  # valid: TOW + WKN + UTC bits set
     )
     out = decode_message(0x01, 0x21, payload)
     assert out["year"] == 2024

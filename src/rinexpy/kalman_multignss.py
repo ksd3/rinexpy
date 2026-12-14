@@ -99,9 +99,7 @@ class StaticPPPFilterMultiGNSS:
         )
         consts = list(constellations)
         if len(consts) != n_sv:
-            raise ValueError(
-                f"constellations length {len(consts)} != n_sv {n_sv}"
-            )
+            raise ValueError(f"constellations length {len(consts)} != n_sv {n_sv}")
         self.n_sv = n_sv
         self.constellations = consts
         # Build the ISB index map: every non-'G' label that appears
@@ -126,12 +124,12 @@ class StaticPPPFilterMultiGNSS:
         self.x[:3] = np.asarray(initial_position, dtype=float)
         self.x[self._idx_zwd] = initial_zwd_m
         var = np.empty(self._n_state)
-        var[:3] = sigma_position_init ** 2
-        var[self._idx_clock] = sigma_clock_init ** 2
-        var[self._idx_zwd] = sigma_zwd_init ** 2
+        var[:3] = sigma_position_init**2
+        var[self._idx_clock] = sigma_clock_init**2
+        var[self._idx_zwd] = sigma_zwd_init**2
         if self.n_isb:
-            var[self._idx_isb_start : self._idx_amb_start] = sigma_isb_init ** 2
-        var[self._idx_amb_start :] = sigma_ambig_init_m ** 2
+            var[self._idx_isb_start : self._idx_amb_start] = sigma_isb_init**2
+        var[self._idx_amb_start :] = sigma_ambig_init_m**2
         self.P = np.diag(var)
 
         self.sigma_code = sigma_code
@@ -185,17 +183,13 @@ class StaticPPPFilterMultiGNSS:
 
     def predict(self, dt: float) -> None:
         check_step(dt)
-        self.P[self._idx_clock, self._idx_clock] += (
-            self.sigma_clock_rate_m ** 2 * dt
-        )
-        self.P[self._idx_zwd, self._idx_zwd] += (
-            self.sigma_zwd_rate_m_per_sqrt_s ** 2 * dt
-        )
+        self.P[self._idx_clock, self._idx_clock] += self.sigma_clock_rate_m**2 * dt
+        self.P[self._idx_zwd, self._idx_zwd] += self.sigma_zwd_rate_m_per_sqrt_s**2 * dt
         for k in range(self.n_isb):
             i = self._idx_isb_start + k
-            self.P[i, i] += self.sigma_isb_rate_m_per_sqrt_s ** 2 * dt
+            self.P[i, i] += self.sigma_isb_rate_m_per_sqrt_s**2 * dt
         if self.sigma_position_rate_m > 0.0:
-            growth = self.sigma_position_rate_m ** 2 * dt
+            growth = self.sigma_position_rate_m**2 * dt
             for i in range(3):
                 self.P[i, i] += growth
 
@@ -205,7 +199,7 @@ class StaticPPPFilterMultiGNSS:
         self.x[i] = 0.0
         self.P[i, :] = 0.0
         self.P[:, i] = 0.0
-        self.P[i, i] = self.sigma_ambig_init_m ** 2
+        self.P[i, i] = self.sigma_ambig_init_m**2
         self._ambig_initialised[sv_index] = False
 
     # ---- measurement update ----
@@ -226,11 +220,18 @@ class StaticPPPFilterMultiGNSS:
             n_sv, sv_ecef, sat_clock_s, pr_if, phase_if, tropo_apriori_m, mw
         )
         if try_epoch_update(
-            self.x, self.P, self._ambig_initialised, sv, pr_corr, ph_corr,
-            self.sigma_code, self.sigma_phase, mw, self._isb_indices,
+            self.x,
+            self.P,
+            self._ambig_initialised,
+            sv,
+            pr_corr,
+            ph_corr,
+            self.sigma_code,
+            self.sigma_phase,
+            mw,
+            self._isb_indices,
         ):
             return
-
 
         for j in range(n_sv):
             if not np.isfinite(pr_corr[j]):
@@ -240,8 +241,7 @@ class StaticPPPFilterMultiGNSS:
             if rho == 0.0 or not isfinite(rho):
                 continue
             u = -diff / rho
-            self._scalar_update(u, code=True, sv_index=j,
-                                obs=pr_corr[j], rho=rho, m_wet=mw[j])
+            self._scalar_update(u, code=True, sv_index=j, obs=pr_corr[j], rho=rho, m_wet=mw[j])
 
         for j in range(n_sv):
             if not np.isfinite(ph_corr[j]):
@@ -254,8 +254,7 @@ class StaticPPPFilterMultiGNSS:
                 continue
             isb_val = self._isb_value_for_sv(j)
             self.x[self._idx_amb_start + j] = (
-                ph_corr[j] - rho - self.x[self._idx_clock]
-                - mw[j] * self.x[self._idx_zwd] - isb_val
+                ph_corr[j] - rho - self.x[self._idx_clock] - mw[j] * self.x[self._idx_zwd] - isb_val
             )
             self._ambig_initialised[j] = True
 
@@ -267,8 +266,7 @@ class StaticPPPFilterMultiGNSS:
             if rho == 0.0 or not isfinite(rho):
                 continue
             u = -diff / rho
-            self._scalar_update(u, code=False, sv_index=j,
-                                obs=ph_corr[j], rho=rho, m_wet=mw[j])
+            self._scalar_update(u, code=False, sv_index=j, obs=ph_corr[j], rho=rho, m_wet=mw[j])
 
     # ---- internals ----
 
@@ -295,14 +293,17 @@ class StaticPPPFilterMultiGNSS:
         isb_idx = self._isb_index_for_sv(sv_index)
         isb_val = self._isb_value_for_sv(sv_index)
         if code:
-            r = self.sigma_code ** 2
+            r = self.sigma_code**2
             pred = rho + self.x[self._idx_clock] + m_wet * self.x[self._idx_zwd] + isb_val
         else:
             amb_idx = self._idx_amb_start + sv_index
-            r = self.sigma_phase ** 2
+            r = self.sigma_phase**2
             pred = (
-                rho + self.x[self._idx_clock] + m_wet * self.x[self._idx_zwd]
-                + isb_val + self.x[amb_idx]
+                rho
+                + self.x[self._idx_clock]
+                + m_wet * self.x[self._idx_zwd]
+                + isb_val
+                + self.x[amb_idx]
             )
         innovation = obs - pred
 
@@ -324,7 +325,12 @@ class StaticPPPFilterMultiGNSS:
             if not (self.P.flags.c_contiguous and self.P.dtype == np.float64):
                 self.P = np.ascontiguousarray(self.P, dtype=np.float64)
             _native.kalman_scalar_update_sparse(
-                self.x, self.P, idx, val, float(innovation), r,
+                self.x,
+                self.P,
+                idx,
+                val,
+                float(innovation),
+                r,
             )
             return
 

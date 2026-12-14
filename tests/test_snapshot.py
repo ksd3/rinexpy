@@ -16,14 +16,16 @@ _PERIOD_LEN_M = _C * 1e-3
 
 def _gen_arrangement():
     truth = np.array(lla_to_ecef(40.0, -3.0, 100.0))
-    sv = np.array([
-        truth + np.array([2.0e7, 1.0e7, 1.5e7]),
-        truth + np.array([-2.0e7, 1.0e7, 1.5e7]),
-        truth + np.array([0, 2.0e7, 2.0e7]),
-        truth + np.array([0, -2.0e7, 1.0e7]),
-        truth + np.array([1.5e7, 0, 1.7e7]),
-        truth + np.array([-1.0e7, -1.5e7, 1.3e7]),
-    ])
+    sv = np.array(
+        [
+            truth + np.array([2.0e7, 1.0e7, 1.5e7]),
+            truth + np.array([-2.0e7, 1.0e7, 1.5e7]),
+            truth + np.array([0, 2.0e7, 2.0e7]),
+            truth + np.array([0, -2.0e7, 1.0e7]),
+            truth + np.array([1.5e7, 0, 1.7e7]),
+            truth + np.array([-1.0e7, -1.5e7, 1.3e7]),
+        ]
+    )
     return truth, sv
 
 
@@ -71,7 +73,5 @@ def test_snapshot_converges_within_iter_limit():
     truth, sv = _gen_arrangement()
     true_pr = np.linalg.norm(sv - truth, axis=1)
     code_chips = (np.mod(true_pr, _PERIOD_LEN_M)) / _CHIP_LEN_M
-    out = snapshot_positioning(
-        code_chips, sv, tuple(truth + np.array([5000.0, 0, 0])), max_iter=20
-    )
+    out = snapshot_positioning(code_chips, sv, tuple(truth + np.array([5000.0, 0, 0])), max_iter=20)
     assert out["n_iter"] <= 20

@@ -91,12 +91,16 @@ def test_load_nav4_parses_ion_klobuchar(tmp_path):
     rec = out["ION"][0]
     assert rec["model"] == "KLOB"
     assert rec["alpha"] == [
-        pytest.approx(1e-8), pytest.approx(2e-8),
-        pytest.approx(3e-8), pytest.approx(4e-8),
+        pytest.approx(1e-8),
+        pytest.approx(2e-8),
+        pytest.approx(3e-8),
+        pytest.approx(4e-8),
     ]
     assert rec["beta"] == [
-        pytest.approx(1e5), pytest.approx(2e5),
-        pytest.approx(3e5), pytest.approx(4e5),
+        pytest.approx(1e5),
+        pytest.approx(2e5),
+        pytest.approx(3e5),
+        pytest.approx(4e5),
     ]
     assert rec["region_code"] == 1
 

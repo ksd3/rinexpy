@@ -36,13 +36,13 @@ def test_smoothing_reduces_code_noise():
     rng = np.random.default_rng(7)
     n = 500
     rho = 2.5e7 + np.arange(n) * 100.0
-    pr = rho + rng.normal(0, 0.5, n)        # 0.5 m code noise
-    phi = rho + rng.normal(0, 0.005, n)     # mm-level carrier noise
+    pr = rho + rng.normal(0, 0.5, n)  # 0.5 m code noise
+    phi = rho + rng.normal(0, 0.005, n)  # mm-level carrier noise
     smoothed = hatch_filter(pr, phi, window=100)
     # Look at the steady-state region (after window ramp-up).
     err_raw = np.std(pr[200:] - rho[200:])
     err_smoothed = np.std(smoothed[200:] - rho[200:])
-    assert err_smoothed < err_raw / 3       # at least 3x noise reduction
+    assert err_smoothed < err_raw / 3  # at least 3x noise reduction
 
 
 def test_slip_mask_resets_filter():

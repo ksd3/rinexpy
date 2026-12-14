@@ -68,16 +68,18 @@ def test_coordinate_grid_broadcasts_and_preserves_array_shapes():
 
 
 def test_mixed_track_handles_invalid_interior_and_polar_xyz_independently():
-    points = np.array([
-        [0.0, 0.0, _B + 100.0],
-        [1e-15, 0.0, -_B - 100.0],
-        [np.nan, 1.0, 4.0],
-        [0.0, 0.0, 0.0],
-        [1.0, 1.0, 1.0],
-        [-_A, -0.0, 0.0],
-        [0.0, 0.0, np.inf],
-        [2e7, -1e7, 3e7],
-    ])
+    points = np.array(
+        [
+            [0.0, 0.0, _B + 100.0],
+            [1e-15, 0.0, -_B - 100.0],
+            [np.nan, 1.0, 4.0],
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            [-_A, -0.0, 0.0],
+            [0.0, 0.0, np.inf],
+            [2e7, -1e7, 3e7],
+        ]
+    )
     original = points.copy()
     with np.errstate(all="raise"):
         angles = ecef_to_lla(*points.T)

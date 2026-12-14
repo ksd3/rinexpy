@@ -27,14 +27,17 @@ def _elev_deg(rx, sv):
     lr, gr = np.deg2rad(lat), np.deg2rad(lon)
     sl, cl = np.sin(lr), np.cos(lr)
     sg, cg = np.sin(gr), np.cos(gr)
-    Rmat = np.array([
-        [-sg, cg, 0.0],
-        [-sl * cg, -sl * sg, cl],
-        [cl * cg, cl * sg, sl],
-    ])
+    Rmat = np.array(
+        [
+            [-sg, cg, 0.0],
+            [-sl * cg, -sl * sg, cl],
+            [cl * cg, cl * sg, sl],
+        ]
+    )
     enu = (sv - rx) @ Rmat.T
     horiz = np.linalg.norm(enu[:, :2], axis=1)
     return np.degrees(np.arctan2(enu[:, 2], horiz))
+
 
 _C = 299_792_458.0
 
@@ -69,11 +72,13 @@ def _synth_session(
     az = geom_rng.uniform(0, 2 * np.pi, size=n_sv)
     el = geom_rng.uniform(np.deg2rad(20), np.deg2rad(75), size=n_sv)
     R = 2.0e7
-    topo = np.column_stack([
-        R * np.cos(el) * np.sin(az),
-        R * np.cos(el) * np.cos(az),
-        R * np.sin(el),
-    ])
+    topo = np.column_stack(
+        [
+            R * np.cos(el) * np.sin(az),
+            R * np.cos(el) * np.cos(az),
+            R * np.sin(el),
+        ]
+    )
     base_sv_ecef = truth + topo
 
     # Real GPS SVs move at ~4 km/s. Without realistic motion the filter
@@ -114,16 +119,17 @@ def _synth_session(
         rho = np.linalg.norm(sv_now - truth, axis=1)
         # Inject the same Saastamoinen tropo the solver will subtract.
         elev = _elev_deg(truth, sv_now)
-        tropo = np.array([saastamoinen(float(e), truth_alt) if e > 0 else 0.0
-                          for e in elev])
+        tropo = np.array([saastamoinen(float(e), truth_alt) if e > 0 else 0.0 for e in elev])
         pr_clean = rho + _C * (rx_clock - sv_clocks) + tropo
         c1[k] = pr_clean + rng.normal(scale=sigma_code_m, size=n_sv)
         c2[k] = pr_clean + rng.normal(scale=sigma_code_m, size=n_sv)
         l1[k] = (pr_clean / LAMBDA_L1 + n1_int) + rng.normal(
-            scale=sigma_phase_m / LAMBDA_L1, size=n_sv,
+            scale=sigma_phase_m / LAMBDA_L1,
+            size=n_sv,
         )
         l2[k] = (pr_clean / LAMBDA_L2 + n2_int) + rng.normal(
-            scale=sigma_phase_m / LAMBDA_L2, size=n_sv,
+            scale=sigma_phase_m / LAMBDA_L2,
+            size=n_sv,
         )
 
     obs = xr.Dataset(
@@ -152,7 +158,9 @@ def test_ppp_solve_recovers_synthetic_station():
     station to centimetre-level on a multi-epoch synthetic session."""
     obs, sp3, clk, truth = _synth_session()
     result = ppp_solve(
-        obs, sp3, clk,
+        obs,
+        sp3,
+        clk,
         initial_position_ecef=tuple(truth + np.array([20.0, -10.0, 5.0])),
         elevation_mask_deg=5.0,
     )
@@ -166,8 +174,14 @@ def test_ppp_solve_returns_documented_shape():
     obs, sp3, clk, truth = _synth_session(n_epochs=20)
     out = ppp_solve(obs, sp3, clk, initial_position_ecef=tuple(truth))
     assert set(out) >= {
-        "position", "lla", "clock_bias_s", "position_sigma_m",
-        "n_epochs", "trace", "obs_codes", "filter",
+        "position",
+        "lla",
+        "clock_bias_s",
+        "position_sigma_m",
+        "n_epochs",
+        "trace",
+        "obs_codes",
+        "filter",
     }
     assert len(out["position"]) == 3
     assert len(out["lla"]) == 3
@@ -208,10 +222,8 @@ def _elevation_dependent_antenna(zen_axis, slope_mm_per_deg=0.5):
         "valid_from": None,
         "valid_until": None,
         "frequencies": {
-            "G01": {"north": 0.0, "east": 0.0, "up": 0.0,
-                    "noazi": noazi, "zenith_deg": zen_axis},
-            "G02": {"north": 0.0, "east": 0.0, "up": 0.0,
-                    "noazi": noazi, "zenith_deg": zen_axis},
+            "G01": {"north": 0.0, "east": 0.0, "up": 0.0, "noazi": noazi, "zenith_deg": zen_axis},
+            "G02": {"north": 0.0, "east": 0.0, "up": 0.0, "noazi": noazi, "zenith_deg": zen_axis},
         },
         "azimuth_deg": np.array([0.0, 360.0]),
         "zenith_deg": zen_axis,
@@ -225,16 +237,21 @@ def test_ppp_solve_antenna_pcv_shifts_position_consistently():
     zen_axis = np.linspace(0.0, 90.0, 19)
     ant = _elevation_dependent_antenna(zen_axis, slope_mm_per_deg=2.0)
     out_off = ppp_solve(
-        obs, sp3, clk, initial_position_ecef=tuple(truth),
+        obs,
+        sp3,
+        clk,
+        initial_position_ecef=tuple(truth),
         elevation_mask_deg=5.0,
     )
     out_on = ppp_solve(
-        obs, sp3, clk, initial_position_ecef=tuple(truth),
-        elevation_mask_deg=5.0, antenna=ant,
+        obs,
+        sp3,
+        clk,
+        initial_position_ecef=tuple(truth),
+        elevation_mask_deg=5.0,
+        antenna=ant,
     )
-    diff = np.linalg.norm(
-        np.array(out_on["position"]) - np.array(out_off["position"])
-    )
+    diff = np.linalg.norm(np.array(out_on["position"]) - np.array(out_off["position"]))
     assert diff > 1e-3, "antenna PCV should shift the solution"
 
 
@@ -252,23 +269,34 @@ def test_ppp_solve_dcb_correction_shifts_pseudoranges():
     for i in range(8):
         sv = f"G{i + 1:02d}"
         for obs_code in ("C1C", "C2W"):
-            dcb_records.append({
-                "prn": sv, "station": "",
-                "obs1": obs_code, "obs2": "",
-                "start": start, "end": end,
-                "value": 1.0, "unit": "ns",
-            })
+            dcb_records.append(
+                {
+                    "prn": sv,
+                    "station": "",
+                    "obs1": obs_code,
+                    "obs2": "",
+                    "start": start,
+                    "end": end,
+                    "value": 1.0,
+                    "unit": "ns",
+                }
+            )
     out_on = ppp_solve(
-        obs, sp3, clk, initial_position_ecef=tuple(truth),
-        elevation_mask_deg=5.0, dcb_records=dcb_records,
+        obs,
+        sp3,
+        clk,
+        initial_position_ecef=tuple(truth),
+        elevation_mask_deg=5.0,
+        dcb_records=dcb_records,
     )
     out_off = ppp_solve(
-        obs, sp3, clk, initial_position_ecef=tuple(truth),
+        obs,
+        sp3,
+        clk,
+        initial_position_ecef=tuple(truth),
         elevation_mask_deg=5.0,
     )
-    pos_diff = np.linalg.norm(
-        np.array(out_on["position"]) - np.array(out_off["position"])
-    )
+    pos_diff = np.linalg.norm(np.array(out_on["position"]) - np.array(out_off["position"]))
     # Receiver clock should differ by ~1 ns of light-time (~0.3 m).
     clk_diff_m = _C * abs(out_on["clock_bias_s"] - out_off["clock_bias_s"])
     assert pos_diff < 0.5
@@ -294,16 +322,16 @@ def _build_gpt2w_grid():
     """
     n_lat, n_lon = 2, 2
     cell = np.zeros(42)
-    cell[0] = 0.0       # undulation
-    cell[1] = 0.0       # reference altitude
-    cell[2] = 1013.0    # P_mean (hPa)
-    cell[7] = 288.0     # T_mean (K)
-    cell[12] = 0.005    # q_mean
-    cell[17] = 6.5e-3   # dT (K/m)
-    cell[22] = 273.0    # Tm
-    cell[27] = 3.0      # lambda
-    cell[32] = 0.0012   # a_h
-    cell[37] = 0.0006   # a_w
+    cell[0] = 0.0  # undulation
+    cell[1] = 0.0  # reference altitude
+    cell[2] = 1013.0  # P_mean (hPa)
+    cell[7] = 288.0  # T_mean (K)
+    cell[12] = 0.005  # q_mean
+    cell[17] = 6.5e-3  # dT (K/m)
+    cell[22] = 273.0  # Tm
+    cell[27] = 3.0  # lambda
+    cell[32] = 0.0012  # a_h
+    cell[37] = 0.0006  # a_w
     data = np.tile(cell, (n_lat, n_lon, 1))
     return {
         "lat": np.array([40.0, 41.0]),
@@ -319,8 +347,12 @@ def test_ppp_solve_vmf1_with_gpt2w_grid_runs():
     obs, sp3, clk, truth = _synth_session(n_epochs=30)
     grid = _build_gpt2w_grid()
     out = ppp_solve(
-        obs, sp3, clk, initial_position_ecef=tuple(truth),
-        elevation_mask_deg=5.0, gpt2w_grid=grid,
+        obs,
+        sp3,
+        clk,
+        initial_position_ecef=tuple(truth),
+        elevation_mask_deg=5.0,
+        gpt2w_grid=grid,
     )
     err = np.linalg.norm(np.array(out["position"]) - truth)
     # The synthetic session injected Saastamoinen tropo; VMF1+GPT2w with
@@ -335,8 +367,12 @@ def test_ppp_solve_wind_up_does_not_break_solution():
     solution on synthetic data (which has no wind-up signal)."""
     obs, sp3, clk, truth = _synth_session(n_epochs=60)
     out = ppp_solve(
-        obs, sp3, clk, initial_position_ecef=tuple(truth),
-        elevation_mask_deg=5.0, apply_wind_up=True,
+        obs,
+        sp3,
+        clk,
+        initial_position_ecef=tuple(truth),
+        elevation_mask_deg=5.0,
+        apply_wind_up=True,
     )
     err = np.linalg.norm(np.array(out["position"]) - truth)
     # Wind-up on synthetic data is sub-cycle/epoch - shouldn't push the
@@ -355,14 +391,16 @@ def test_ppp_solve_24h_static_session_meets_2cm_budget():
     from clock.
     """
     obs, sp3, clk, truth = _synth_session(
-        n_epochs=2880,       # 24 h @ 30 s
+        n_epochs=2880,  # 24 h @ 30 s
         dt_s=30.0,
         n_sv=10,
         sigma_phase_m=0.003,
         sigma_code_m=0.30,
     )
     out = ppp_solve(
-        obs, sp3, clk,
+        obs,
+        sp3,
+        clk,
         initial_position_ecef=tuple(truth + np.array([5.0, 5.0, 5.0])),
         elevation_mask_deg=5.0,
     )

@@ -67,16 +67,20 @@ def test_intree_decoder_rejects_non_crinex():
 def test_intree_decoder_handles_gzip_via_load():
     """rp.load through the gzipped CRINEX file end-to-end."""
     import rinexpy as rp
+
     ds = rp.load(fixture("CEBR00ESP_R_20182000000_01D_30S_MO.crx.gz"))
     assert ds.sizes["time"] > 0 and ds.sizes["sv"] > 0
 
 
-@pytest.mark.parametrize("rnx_name", [
-    "14601736.18o",
-    "default_time_system2.10o",
-    "minimal2.10o",
-    "badtime.10o",
-])
+@pytest.mark.parametrize(
+    "rnx_name",
+    [
+        "14601736.18o",
+        "default_time_system2.10o",
+        "minimal2.10o",
+        "badtime.10o",
+    ],
+)
 def test_intree_decoder_round_trips_rinex2_via_hatanaka(rnx_name):
     """Take a RINEX 2 OBS fixture, compress it with hatanaka.rnx2crx,
     then decompress it through BOTH the in-tree decoder and

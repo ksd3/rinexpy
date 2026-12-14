@@ -18,8 +18,7 @@ _F_L1 = 1575.42e6
 _F_L2 = 1227.60e6
 
 
-def _synthetic_batch(n_epoch=20, n_sv=8, seed=0,
-                     sigma_code=1.0, sigma_phase=0.005):
+def _synthetic_batch(n_epoch=20, n_sv=8, seed=0, sigma_code=1.0, sigma_phase=0.005):
     """Build a synthetic static-PPP batch with known truth.
 
     Returns: pr_if, phase_if, sv_ecef, sat_clock, tropo, truth_rx, true_N.
@@ -51,8 +50,8 @@ def _synthetic_batch(n_epoch=20, n_sv=8, seed=0,
         sl, cl = np.sin(lat), np.cos(lat)
         sg, cg = np.sin(lon), np.cos(lon)
         dx = -sg * e_e - sl * cg * e_n + cl * cg * e_u
-        dy =  cg * e_e - sl * sg * e_n + cl * sg * e_u
-        dz =                  cl * e_n + sl * e_u
+        dy = cg * e_e - sl * sg * e_n + cl * sg * e_u
+        dz = cl * e_n + sl * e_u
         sv_ecef[k, :, 0] = truth_rx[0] + dx
         sv_ecef[k, :, 1] = truth_rx[1] + dy
         sv_ecef[k, :, 2] = truth_rx[2] + dz
@@ -76,7 +75,11 @@ def test_static_batch_recovers_position_below_centimeter():
         n_epoch=20, n_sv=8, sigma_code=0.0, sigma_phase=0.0
     )
     sol = ppp_solve_static_batch(
-        pr, ph, sv, sc, tropo=tr,
+        pr,
+        ph,
+        sv,
+        sc,
+        tropo=tr,
         initial_position=tuple(truth + np.array([5.0, 5.0, 5.0])),
     )
     err = np.linalg.norm(np.array(sol["position"]) - truth)
@@ -93,10 +96,17 @@ def test_static_batch_recovers_position_at_realistic_noise():
     enough to be a stable wiring test.
     """
     pr, ph, sv, sc, tr, truth, _ = _synthetic_batch(
-        n_epoch=100, n_sv=8, sigma_code=1.0, sigma_phase=0.005,
+        n_epoch=100,
+        n_sv=8,
+        sigma_code=1.0,
+        sigma_phase=0.005,
     )
     sol = ppp_solve_static_batch(
-        pr, ph, sv, sc, tropo=tr,
+        pr,
+        ph,
+        sv,
+        sc,
+        tropo=tr,
         initial_position=tuple(truth + np.array([10.0, 10.0, 10.0])),
         max_iter=20,
     )
@@ -108,7 +118,12 @@ def test_static_batch_returns_per_epoch_clock():
     """Clock estimate has length n_epoch."""
     pr, ph, sv, sc, tr, truth, _ = _synthetic_batch(n_epoch=10, n_sv=6)
     sol = ppp_solve_static_batch(
-        pr, ph, sv, sc, tropo=tr, initial_position=tuple(truth),
+        pr,
+        ph,
+        sv,
+        sc,
+        tropo=tr,
+        initial_position=tuple(truth),
     )
     assert sol["clock_per_epoch"].shape == (10,)
     assert sol["ambiguities_m"].shape == (6,)
@@ -118,10 +133,18 @@ def test_static_batch_recovers_ambiguities_qualitatively():
     """Float ambiguities should be within a few meters of the truth even
     when the float solver isn't constrained to integers."""
     pr, ph, sv, sc, tr, truth, true_N = _synthetic_batch(
-        n_epoch=30, n_sv=6, sigma_code=0.5, sigma_phase=0.005,
+        n_epoch=30,
+        n_sv=6,
+        sigma_code=0.5,
+        sigma_phase=0.005,
     )
     sol = ppp_solve_static_batch(
-        pr, ph, sv, sc, tropo=tr, initial_position=tuple(truth),
+        pr,
+        ph,
+        sv,
+        sc,
+        tropo=tr,
+        initial_position=tuple(truth),
     )
     # Float ambiguities should be within ~1 m of truth at this noise level.
     err = np.max(np.abs(sol["ambiguities_m"] - true_N))
@@ -132,7 +155,11 @@ def test_static_batch_rejects_shape_mismatch():
     pr, ph, sv, sc, _, truth, _ = _synthetic_batch(n_epoch=5, n_sv=5)
     with pytest.raises(ValueError):
         ppp_solve_static_batch(
-            pr, ph[:4], sv, sc, initial_position=tuple(truth),
+            pr,
+            ph[:4],
+            sv,
+            sc,
+            initial_position=tuple(truth),
         )
 
 
@@ -153,9 +180,7 @@ def test_iono_free_phase_uses_same_alpha_as_code():
     l2 = np.array([0.5])
     p1 = np.array([1.0])
     p2 = np.array([0.5])
-    assert iono_free_phase(l1, l2)[0] == approx(
-        iono_free_pseudorange(p1, p2)[0], abs=1e-12
-    )
+    assert iono_free_phase(l1, l2)[0] == approx(iono_free_pseudorange(p1, p2)[0], abs=1e-12)
     # And manual check: (alpha*1 - 0.5)/(alpha - 1)
     expected = (alpha * 1.0 - 0.5) / (alpha - 1.0)
     assert iono_free_phase(l1, l2)[0] == approx(expected, abs=1e-12)

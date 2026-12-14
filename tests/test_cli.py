@@ -214,9 +214,7 @@ def test_ppp_on_archive_of_matched_products(tmp_path, capsys, caplog):
     grid = tmp_path / "pole.txt"
     grid.write_text(_pole_file().read())
     suffix = " 0.15 0.39 0.1 0.0001 0.002 0.001 0 0 0 0 0 0"
-    eop.write_text(
-        f"2023 12 31 60309{suffix}\n2024 1 1 60310{suffix}\n2024 1 2 60311{suffix}\n"
-    )
+    eop.write_text(f"2023 12 31 60309{suffix}\n2024 1 1 60310{suffix}\n2024 1 2 60311{suffix}\n")
     assert main([*args, "--ocean-pole-grid", str(grid)]) == 1
     assert "requires --pole-eop" in caplog.text
     assert main([*args, "--pole-eop", str(eop), "--ocean-pole-grid", str(grid)]) == 0
@@ -237,10 +235,14 @@ def test_rtk_reports_float_fixed_and_failure(capsys, caplog):
     xyz = rp.rinexobs(obs).attrs["position"]
     calibrated = [
         *args,
-        "-t", "-1",
-        "--sigma-pr", "0.01",
-        "--sigma-phase", "0.001",
-        "--base-pos", *map(str, xyz),
+        "-t",
+        "-1",
+        "--sigma-pr",
+        "0.01",
+        "--sigma-phase",
+        "0.001",
+        "--base-pos",
+        *map(str, xyz),
     ]
     assert main(calibrated) == 0
     last = capsys.readouterr().out

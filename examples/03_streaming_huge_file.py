@@ -17,7 +17,9 @@ from pathlib import Path
 
 import rinexpy as rp
 
-MAIN_FILE = Path(__file__).resolve().parent.parent / "tests/data/ABMF00GLP_R_20181330000_01D_30S_MO.zip"
+MAIN_FILE = (
+    Path(__file__).resolve().parent.parent / "tests/data/ABMF00GLP_R_20181330000_01D_30S_MO.zip"
+)
 
 
 def main() -> None:
@@ -33,8 +35,7 @@ def main() -> None:
         n_epochs += 1
         n_sv_total += ds.sv.size
         if n_epochs <= 3:
-            print(f"epoch {n_epochs:3d}  {t}  {ds.sv.size:3d} SVs  "
-                  f"vars: {list(ds.data_vars)[:4]}")
+            print(f"epoch {n_epochs:3d}  {t}  {ds.sv.size:3d} SVs  vars: {list(ds.data_vars)[:4]}")
     print(f"Total: {n_epochs} epochs, average {n_sv_total / n_epochs:.1f} SVs/epoch")
 
 

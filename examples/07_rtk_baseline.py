@@ -56,16 +56,25 @@ def main() -> None:
     phase_b = rho_b / LAMBDA_L1 + true_amb
 
     sol = rtk_fix(
-        pr_r, pr_b, phase_r, phase_b, sv, tuple(base),
+        pr_r,
+        pr_b,
+        phase_r,
+        phase_b,
+        sv,
+        tuple(base),
         wavelength=LAMBDA_L1,
         sigma_pr=1.0,
         sigma_phase=0.005,
     )
-    print(f"Truth baseline:    ({truth_baseline[0]:.4f}, "
-          f"{truth_baseline[1]:.4f}, {truth_baseline[2]:.4f}) m")
-    print(f"Float baseline:    ({sol['float']['baseline'][0]:.4f}, "
-          f"{sol['float']['baseline'][1]:.4f}, "
-          f"{sol['float']['baseline'][2]:.4f}) m")
+    print(
+        f"Truth baseline:    ({truth_baseline[0]:.4f}, "
+        f"{truth_baseline[1]:.4f}, {truth_baseline[2]:.4f}) m"
+    )
+    print(
+        f"Float baseline:    ({sol['float']['baseline'][0]:.4f}, "
+        f"{sol['float']['baseline'][1]:.4f}, "
+        f"{sol['float']['baseline'][2]:.4f}) m"
+    )
     if sol["fixed_accepted"]:
         bx, by, bz = sol["fixed"]["baseline"]
         print(f"Fixed baseline:    ({bx:.4f}, {by:.4f}, {bz:.4f}) m")

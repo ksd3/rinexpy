@@ -155,8 +155,7 @@ def have_read_bits() -> bool:
     return _read_bits is not None
 
 
-def read_bits(data: bytes, start_bit: int, n_bits: int,
-              is_signed: bool = False) -> int:
+def read_bits(data: bytes, start_bit: int, n_bits: int, is_signed: bool = False) -> int:
     """MSB-first bit extraction via the C++ kernel."""
     if _read_bits is None:
         raise ImportError(
@@ -276,8 +275,7 @@ def kalman_epoch_update(
     _kalman_epoch_update(x, P, initialized, sv, code, phase, wet, isb, code_var, phase_var)
 
 
-def kalman_scalar_update_sparse(x, P, h_indices, h_values,
-                                innovation: float, r: float) -> None:
+def kalman_scalar_update_sparse(x, P, h_indices, h_values, innovation: float, r: float) -> None:
     """In-place Joseph-form scalar EKF update via the C++ kernel.
 
     Parameters
@@ -301,7 +299,12 @@ def kalman_scalar_update_sparse(x, P, h_indices, h_values,
             "rebuild rinexpy-native >= 0.2.0 via `uv sync --extra native`."
         )
     _kalman_scalar_update_sparse(
-        x, P, h_indices, h_values, float(innovation), float(r),
+        x,
+        P,
+        h_indices,
+        h_values,
+        float(innovation),
+        float(r),
     )
 
 
@@ -332,8 +335,7 @@ def spp_solve(sv_ecef, pseudorange, init_xyz, tol: float, max_iter: int):
             "rinexpy_native.spp_solve is not installed; "
             "rebuild rinexpy-native >= 0.2.0 via `uv sync --extra native`."
         )
-    return _spp_solve_native(sv_ecef, pseudorange, init_xyz,
-                              float(tol), int(max_iter))
+    return _spp_solve_native(sv_ecef, pseudorange, init_xyz, float(tol), int(max_iter))
 
 
 def have_gpt2w_eval() -> bool:
@@ -341,16 +343,14 @@ def have_gpt2w_eval() -> bool:
     return _gpt2w_eval_cell is not None
 
 
-def gpt2w_eval_cell(cells, w_lat: float, w_lon: float, doy: float,
-                    altitude_m: float):
+def gpt2w_eval_cell(cells, w_lat: float, w_lon: float, doy: float, altitude_m: float):
     """GPT2w cell evaluator via the C++ kernel."""
     if _gpt2w_eval_cell is None:
         raise ImportError(
             "rinexpy_native.gpt2w_eval_cell is not installed; "
             "rebuild rinexpy-native >= 0.2.0 via `uv sync --extra native`."
         )
-    return _gpt2w_eval_cell(cells, float(w_lat), float(w_lon),
-                             float(doy), float(altitude_m))
+    return _gpt2w_eval_cell(cells, float(w_lat), float(w_lon), float(doy), float(altitude_m))
 
 
 def have_apply_ssr() -> bool:
@@ -365,18 +365,21 @@ def apply_ssr_orbit_correction(r_in, v_in, rac0, racdot, elapsed_s: float):
             "rinexpy_native.apply_ssr_orbit_correction is not installed; "
             "rebuild rinexpy-native >= 0.2.0 via `uv sync --extra native`."
         )
-    return _apply_ssr_orbit_correction(r_in, v_in, rac0, racdot,
-                                       float(elapsed_s))
+    return _apply_ssr_orbit_correction(r_in, v_in, rac0, racdot, float(elapsed_s))
 
 
-def apply_ssr_clock_correction(broadcast_clock_s: float, c0: float, c1: float,
-                               c2: float, elapsed_s: float) -> float:
+def apply_ssr_clock_correction(
+    broadcast_clock_s: float, c0: float, c1: float, c2: float, elapsed_s: float
+) -> float:
     """Add SSR to a clock bias, including on legacy orbit-only backends."""
     if _apply_ssr_clock_correction is None:
         delta_m = c0 + c1 * elapsed_s + c2 * elapsed_s * elapsed_s
         return broadcast_clock_s + delta_m / 299_792_458.0
     return _apply_ssr_clock_correction(
-        float(broadcast_clock_s), float(c0), float(c1), float(c2),
+        float(broadcast_clock_s),
+        float(c0),
+        float(c1),
+        float(c2),
         float(elapsed_s),
     )
 
@@ -395,8 +398,7 @@ def decode_beidou_d2_page1(words_bytes: bytes):
     return _decode_beidou_d2_page1(words_bytes)
 
 
-def lambda_ils(a_float, Q, n_cands: int, max_nodes: int,
-               max_seconds: float | None):
+def lambda_ils(a_float, Q, n_cands: int, max_nodes: int, max_seconds: float | None):
     """LAMBDA branch-and-bound ILS via the C++ kernel.
 
     Returns ``(candidates, sq_errors, L, nodes_visited, aborted_reason)``
@@ -405,11 +407,10 @@ def lambda_ils(a_float, Q, n_cands: int, max_nodes: int,
     in :mod:`rinexpy.lambda_ar` translates that into ``ILSAborted``.
     """
     if _lambda_ils is None:
-        raise ImportError(
-            "Rebuild rinexpy-native for the reduced LAMBDA search."
-        )
-    return _lambda_ils(a_float, Q, n_cands, max_nodes,
-                       -1.0 if max_seconds is None else float(max_seconds))
+        raise ImportError("Rebuild rinexpy-native for the reduced LAMBDA search.")
+    return _lambda_ils(
+        a_float, Q, n_cands, max_nodes, -1.0 if max_seconds is None else float(max_seconds)
+    )
 
 
 __all__ = [

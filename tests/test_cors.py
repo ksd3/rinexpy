@@ -18,10 +18,7 @@ from rinexpy.cors import fetch_igs_daily, igs_daily_url
 
 def test_url_cddis_for_algo_2018_doy_133():
     url = igs_daily_url("algo", date(2018, 5, 13), "cddis")
-    assert url == (
-        "https://cddis.nasa.gov/archive/gnss/data/daily/"
-        "2018/133/18d/algo1330.18d.gz"
-    )
+    assert url == ("https://cddis.nasa.gov/archive/gnss/data/daily/2018/133/18d/algo1330.18d.gz")
 
 
 def test_url_sopac_for_algo_2018_doy_133():

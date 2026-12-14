@@ -14,16 +14,18 @@ LAMBDA_L1 = C / F_L1
 
 
 def _sky() -> np.ndarray:
-    return np.array([
-        [ 1.5e7,  0.0,    2.0e7],
-        [-1.5e7,  0.5e7,  2.0e7],
-        [ 0.5e7,  1.5e7,  1.8e7],
-        [-0.5e7, -1.5e7,  1.5e7],
-        [ 2.0e7, -0.5e7,  1.0e7],
-        [-2.0e7,  1.0e7,  0.8e7],
-        [ 1.0e7, -1.7e7,  1.2e7],
-        [-1.0e7,  0.0,    2.2e7],
-    ])
+    return np.array(
+        [
+            [1.5e7, 0.0, 2.0e7],
+            [-1.5e7, 0.5e7, 2.0e7],
+            [0.5e7, 1.5e7, 1.8e7],
+            [-0.5e7, -1.5e7, 1.5e7],
+            [2.0e7, -0.5e7, 1.0e7],
+            [-2.0e7, 1.0e7, 0.8e7],
+            [1.0e7, -1.7e7, 1.2e7],
+            [-1.0e7, 0.0, 2.2e7],
+        ]
+    )
 
 
 def _wet_mapping(sv, rx_ecef):
@@ -32,12 +34,11 @@ def _wet_mapping(sv, rx_ecef):
     rho = np.linalg.norm(diff, axis=1)
     cos_zen = -np.dot(diff, rx_ecef / np.linalg.norm(rx_ecef)) / rho
     # Cap so the test doesn't blow up at horizons.
-    return np.clip(1.0 / np.sqrt(np.maximum(1.0 - cos_zen ** 2, 1e-6)), 1.0, 10.0)
+    return np.clip(1.0 / np.sqrt(np.maximum(1.0 - cos_zen**2, 1e-6)), 1.0, 10.0)
 
 
 def test_initial_state():
-    f = StaticPPPFilterZTD(n_sv=8, initial_position=(0.0, 0.0, 0.0),
-                            initial_zwd_m=0.15)
+    f = StaticPPPFilterZTD(n_sv=8, initial_position=(0.0, 0.0, 0.0), initial_zwd_m=0.15)
     assert f.position == (0.0, 0.0, 0.0)
     assert f.zwd_m == pytest.approx(0.15)
     assert f.zwd_sigma_m > 0
@@ -45,14 +46,15 @@ def test_initial_state():
 
 
 def test_predict_grows_zwd_variance():
-    f = StaticPPPFilterZTD(n_sv=4, initial_position=(0.0, 0.0, 0.0),
-                            sigma_zwd_rate_m_per_sqrt_hr=0.01)
+    f = StaticPPPFilterZTD(
+        n_sv=4, initial_position=(0.0, 0.0, 0.0), sigma_zwd_rate_m_per_sqrt_hr=0.01
+    )
     v0 = f.P[4, 4]
     f.predict(dt=3600.0)
     v1 = f.P[4, 4]
     # Variance grows by sigma^2 * dt = 0.01^2 * (1/3600) * 3600 = 1e-4.
     assert v1 > v0
-    assert v1 - v0 == pytest.approx(0.01 ** 2, rel=1e-9)
+    assert v1 - v0 == pytest.approx(0.01**2, rel=1e-9)
 
 
 def test_zwd_recovers_from_observations():
@@ -68,14 +70,15 @@ def test_zwd_recovers_from_observations():
     sv = _sky()
     mw = _wet_mapping(sv, truth_pos)
     rho_truth = np.linalg.norm(sv - truth_pos, axis=1)
-    pr_truth = rho_truth + mw * truth_zwd   # clock = 0, no ambiguity for code
+    pr_truth = rho_truth + mw * truth_zwd  # clock = 0, no ambiguity for code
 
     f = StaticPPPFilterZTD(
-        n_sv=sv.shape[0], initial_position=tuple(truth_pos),
+        n_sv=sv.shape[0],
+        initial_position=tuple(truth_pos),
         initial_zwd_m=0.0,
-        sigma_position_init=1e-3,   # pin position tight (already known)
-        sigma_zwd_init=1.0,         # let ZWD float
-        sigma_clock_init=1e-3,      # pin clock tight (it's zero)
+        sigma_position_init=1e-3,  # pin position tight (already known)
+        sigma_zwd_init=1.0,  # let ZWD float
+        sigma_clock_init=1e-3,  # pin clock tight (it's zero)
         sigma_code=0.1,
     )
     for _ in range(20):
@@ -94,12 +97,13 @@ def test_position_holds_with_phase_and_zwd_updates():
     sv = _sky()
     mw = _wet_mapping(sv, truth_pos)
     rho_truth = np.linalg.norm(sv - truth_pos, axis=1)
-    true_amb = np.array([100., -50., 200., 75., -25., 0., 150., -100.])
+    true_amb = np.array([100.0, -50.0, 200.0, 75.0, -25.0, 0.0, 150.0, -100.0])
     pr = rho_truth + mw * truth_zwd
     ph = rho_truth + mw * truth_zwd + true_amb
 
     f = StaticPPPFilterZTD(
-        n_sv=sv.shape[0], initial_position=tuple(truth_pos),
+        n_sv=sv.shape[0],
+        initial_position=tuple(truth_pos),
         initial_zwd_m=0.0,
         sigma_position_init=0.1,
         sigma_zwd_init=1.0,
@@ -116,8 +120,7 @@ def test_shape_validation_raises():
     f = StaticPPPFilterZTD(n_sv=4, initial_position=(0.0, 0.0, 0.0))
     sv = _sky()[:4]
     with pytest.raises(ValueError, match="shape mismatch"):
-        f.update(sv, np.zeros(4), np.zeros(4), np.zeros(4),
-                 wet_mapping=np.zeros(3))
+        f.update(sv, np.zeros(4), np.zeros(4), np.zeros(4), wet_mapping=np.zeros(3))
 
 
 def test_predict_negative_dt_rejected():

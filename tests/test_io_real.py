@@ -43,9 +43,7 @@ def test_rinex3_obs_multi_system_present():
     """ABMF MO file has GPS, GLONASS, Galileo, SBAS together."""
     ds = rp.load(_RINEX3_OBS)
     systems = {str(sv)[0] for sv in ds.sv.values}
-    assert {"G", "R", "E"}.issubset(systems), (
-        f"expected GPS/GLONASS/Galileo, got {systems}"
-    )
+    assert {"G", "R", "E"}.issubset(systems), f"expected GPS/GLONASS/Galileo, got {systems}"
 
 
 def test_rinex3_obs_writer_round_trips_values():
@@ -58,6 +56,7 @@ def test_rinex3_obs_writer_round_trips_values():
     """
     src = rp.load(_RINEX3_OBS, use="G")
     import tempfile
+
     with tempfile.TemporaryDirectory() as tmp:
         out_path = f"{tmp}/roundtrip.rnx"
         to_rinex_obs(src, out_path, version=3)
@@ -71,8 +70,7 @@ def test_rinex3_obs_writer_round_trips_values():
             if np.isfinite(src["C1C"].isel(time=ti).values).any():
                 src_epochs_with_data.append(src.time.values[ti])
         assert reread.time.size == len(src_epochs_with_data), (
-            f"reread has {reread.time.size}, expected "
-            f"{len(src_epochs_with_data)} non-empty epochs"
+            f"reread has {reread.time.size}, expected {len(src_epochs_with_data)} non-empty epochs"
         )
         # C1C values should round-trip to within mm precision (RINEX OBS
         # stores 3 decimal digits = 1 mm).

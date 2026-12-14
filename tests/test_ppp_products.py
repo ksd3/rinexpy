@@ -740,8 +740,13 @@ def test_ocean_loading_models_station_motion_separately(include_solid, spectrum)
 
     original = obs.copy(deep=True)
     corrected = rp.ppp_solve(
-        obs, sp3, clk, apply_solid_tides=include_solid,
-        ocean_loading=entry, ocean_constituents=spectrum, max_epochs=37,
+        obs,
+        sp3,
+        clk,
+        apply_solid_tides=include_solid,
+        ocean_loading=entry,
+        ocean_constituents=spectrum,
+        max_epochs=37,
     )
     baseline = rp.ppp_solve(original, sp3, clk, apply_solid_tides=include_solid, max_epochs=37)
     expected = clean["trace"][36]["position"]

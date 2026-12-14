@@ -102,8 +102,7 @@ def test_one_chunk_reads_a_prefix_and_keeps_borrowed_stream_open(name):
 
 def test_damaged_tail_is_examined_only_when_requested():
     text = compact3(
-        "> 2019 07 19 00 00 00.0000000  0  1      G01\n\n3&1000 &7\n"
-        "                    1\n\n"
+        "> 2019 07 19 00 00 00.0000000  0  1      G01\n\n3&1000 &7\n                    1\n\n"
     )
     source = BoundedSource(text)
     chunks = rp.iter_obs_chunks(source, chunk_size=1)

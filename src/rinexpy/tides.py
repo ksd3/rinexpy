@@ -116,14 +116,8 @@ def sun_position_ecef(epoch) -> np.ndarray:
     T = (jd - 2451545.0) / 36525.0
     lambda_M = trig.radians(280.460 + 36000.771 * T)
     M = trig.radians(357.5291092 + 35999.05034 * T)
-    lambda_ec = lambda_M + trig.radians(
-        1.914666471 * trig.sin(M) + 0.019994643 * trig.sin(2.0 * M)
-    )
-    r_au = (
-        1.000140612
-        - 0.016708617 * trig.cos(M)
-        - 0.000139589 * trig.cos(2.0 * M)
-    )
+    lambda_ec = lambda_M + trig.radians(1.914666471 * trig.sin(M) + 0.019994643 * trig.sin(2.0 * M))
+    r_au = 1.000140612 - 0.016708617 * trig.cos(M) - 0.000139589 * trig.cos(2.0 * M)
     r_m = r_au * 1.495978707e11
     eps = trig.radians(23.439291 - 0.0130042 * T)
     x = r_m * trig.cos(lambda_ec)
@@ -143,7 +137,8 @@ def moon_position_ecef(epoch) -> np.ndarray:
     trig = np if isinstance(jd, np.ndarray) else math
     T = (jd - 2451545.0) / 36525.0
     lambda_ec = trig.radians(
-        218.32 + 481267.8813 * T
+        218.32
+        + 481267.8813 * T
         + 6.29 * trig.sin(trig.radians(134.9 + 477198.85 * T))
         - 1.27 * trig.sin(trig.radians(259.2 - 413335.38 * T))
         + 0.66 * trig.sin(trig.radians(235.7 + 890534.23 * T))
@@ -168,12 +163,10 @@ def moon_position_ecef(epoch) -> np.ndarray:
     eps = trig.radians(23.439291 - 0.0130042 * T)
     x = r_m * trig.cos(beta) * trig.cos(lambda_ec)
     y = r_m * (
-        trig.cos(eps) * trig.cos(beta) * trig.sin(lambda_ec)
-        - trig.sin(eps) * trig.sin(beta)
+        trig.cos(eps) * trig.cos(beta) * trig.sin(lambda_ec) - trig.sin(eps) * trig.sin(beta)
     )
     z = r_m * (
-        trig.sin(eps) * trig.cos(beta) * trig.sin(lambda_ec)
-        + trig.cos(eps) * trig.sin(beta)
+        trig.sin(eps) * trig.cos(beta) * trig.sin(lambda_ec) + trig.cos(eps) * trig.sin(beta)
     )
     return _eci_to_ecef(np.array([x, y, z]), jd)
 
@@ -248,7 +241,7 @@ def solid_earth_tide_displacement(
         body_norm = float(np.linalg.norm(body_pos))
         body_hat = body_pos / body_norm
         cos_psi = float(np.dot(body_hat, r_hat))
-        factor = gm_body * r_norm ** 4 / (GM_EARTH * body_norm ** 3)
+        factor = gm_body * r_norm**4 / (GM_EARTH * body_norm**3)
         radial = h2 * (1.5 * cos_psi * cos_psi - 0.5) * r_hat
         horizontal = 3.0 * l2 * cos_psi * (body_hat - cos_psi * r_hat)
         dr = dr + factor * (radial + horizontal)
@@ -261,51 +254,57 @@ def solid_earth_tide_displacement(
 #   (n_s, n_h, n_p, n_zns, n_ps, dR_ip, dR_op, dT_ip, dT_op)
 # Phase angle theta_f = TAU + n_s*S + n_h*H + n_p*P + n_zns*ZNS + n_ps*PS,
 # amplitudes in millimeters.
-_STEP2_DIURNAL = np.array([
-    (-3, 0, 2, 0, 0,  -0.01,  0.00,  0.00,  0.00),
-    (-3, 2, 0, 0, 0,  -0.01,  0.00,  0.00,  0.00),
-    (-2, 0, 1,-1, 0,  -0.02,  0.00,  0.00,  0.00),
-    (-2, 0, 1, 0, 0,  -0.08,  0.00, -0.01,  0.01),
-    (-2, 2,-1, 0, 0,  -0.02,  0.00,  0.00,  0.00),
-    (-1, 0, 0,-1, 0,  -0.10,  0.00,  0.00,  0.00),
-    (-1, 0, 0, 0, 0,  -0.51,  0.00, -0.02,  0.03),
-    (-1, 2, 0, 0, 0,   0.01,  0.00,  0.00,  0.00),
-    ( 0,-2, 1, 0, 0,   0.01,  0.00,  0.00,  0.00),
-    ( 0, 0,-1, 0, 0,   0.02,  0.00,  0.00,  0.00),
-    ( 0, 0, 1, 0, 0,   0.06,  0.00,  0.00,  0.00),
-    ( 0, 0, 1, 1, 0,   0.01,  0.00,  0.00,  0.00),
-    ( 0, 2,-1, 0, 0,   0.01,  0.00,  0.00,  0.00),
-    ( 1,-3, 0, 0, 1,  -0.06,  0.00,  0.00,  0.00),
-    ( 1,-2, 0,-1, 0,   0.01,  0.00,  0.00,  0.00),
-    ( 1,-2, 0, 0, 0,  -1.23, -0.07,  0.06,  0.01),
-    ( 1,-1, 0, 0,-1,   0.02,  0.00,  0.00,  0.00),
-    ( 1,-1, 0, 0, 1,   0.04,  0.00,  0.00,  0.00),
-    ( 1, 0, 0,-1, 0,  -0.22,  0.01,  0.01,  0.00),
-    ( 1, 0, 0, 0, 0,  12.00, -0.80, -0.67, -0.03),
-    ( 1, 0, 0, 1, 0,   1.73, -0.12, -0.10,  0.00),
-    ( 1, 0, 0, 2, 0,  -0.04,  0.00,  0.00,  0.00),
-    ( 1, 1, 0, 0,-1,  -0.50, -0.01,  0.03,  0.00),
-    ( 1, 1, 0, 0, 1,   0.01,  0.00,  0.00,  0.00),
-    ( 0, 1, 0, 1,-1,  -0.01,  0.00,  0.00,  0.00),
-    ( 1, 2,-2, 0, 0,  -0.01,  0.00,  0.00,  0.00),
-    ( 1, 2, 0, 0, 0,  -0.11,  0.01,  0.01,  0.00),
-    ( 2,-2, 1, 0, 0,  -0.01,  0.00,  0.00,  0.00),
-    ( 2, 0,-1, 0, 0,  -0.02,  0.00,  0.00,  0.00),
-    ( 3, 0, 0, 0, 0,   0.00,  0.00,  0.00,  0.00),
-    ( 3, 0, 0, 1, 0,   0.00,  0.00,  0.00,  0.00),
-], dtype=float)
+_STEP2_DIURNAL = np.array(
+    [
+        (-3, 0, 2, 0, 0, -0.01, 0.00, 0.00, 0.00),
+        (-3, 2, 0, 0, 0, -0.01, 0.00, 0.00, 0.00),
+        (-2, 0, 1, -1, 0, -0.02, 0.00, 0.00, 0.00),
+        (-2, 0, 1, 0, 0, -0.08, 0.00, -0.01, 0.01),
+        (-2, 2, -1, 0, 0, -0.02, 0.00, 0.00, 0.00),
+        (-1, 0, 0, -1, 0, -0.10, 0.00, 0.00, 0.00),
+        (-1, 0, 0, 0, 0, -0.51, 0.00, -0.02, 0.03),
+        (-1, 2, 0, 0, 0, 0.01, 0.00, 0.00, 0.00),
+        (0, -2, 1, 0, 0, 0.01, 0.00, 0.00, 0.00),
+        (0, 0, -1, 0, 0, 0.02, 0.00, 0.00, 0.00),
+        (0, 0, 1, 0, 0, 0.06, 0.00, 0.00, 0.00),
+        (0, 0, 1, 1, 0, 0.01, 0.00, 0.00, 0.00),
+        (0, 2, -1, 0, 0, 0.01, 0.00, 0.00, 0.00),
+        (1, -3, 0, 0, 1, -0.06, 0.00, 0.00, 0.00),
+        (1, -2, 0, -1, 0, 0.01, 0.00, 0.00, 0.00),
+        (1, -2, 0, 0, 0, -1.23, -0.07, 0.06, 0.01),
+        (1, -1, 0, 0, -1, 0.02, 0.00, 0.00, 0.00),
+        (1, -1, 0, 0, 1, 0.04, 0.00, 0.00, 0.00),
+        (1, 0, 0, -1, 0, -0.22, 0.01, 0.01, 0.00),
+        (1, 0, 0, 0, 0, 12.00, -0.80, -0.67, -0.03),
+        (1, 0, 0, 1, 0, 1.73, -0.12, -0.10, 0.00),
+        (1, 0, 0, 2, 0, -0.04, 0.00, 0.00, 0.00),
+        (1, 1, 0, 0, -1, -0.50, -0.01, 0.03, 0.00),
+        (1, 1, 0, 0, 1, 0.01, 0.00, 0.00, 0.00),
+        (0, 1, 0, 1, -1, -0.01, 0.00, 0.00, 0.00),
+        (1, 2, -2, 0, 0, -0.01, 0.00, 0.00, 0.00),
+        (1, 2, 0, 0, 0, -0.11, 0.01, 0.01, 0.00),
+        (2, -2, 1, 0, 0, -0.01, 0.00, 0.00, 0.00),
+        (2, 0, -1, 0, 0, -0.02, 0.00, 0.00, 0.00),
+        (3, 0, 0, 0, 0, 0.00, 0.00, 0.00, 0.00),
+        (3, 0, 0, 1, 0, 0.00, 0.00, 0.00, 0.00),
+    ],
+    dtype=float,
+)
 
 # IERS 2010 Conventions Table 7.3b (long-period band) coefficients, ported
 # from STEP2LON.F. Note the column order differs from STEP2DIU:
 #   (n_s, n_h, n_p, n_zns, n_ps, dR_ip, dT_ip, dR_op, dT_op)
 # Phase angle theta_f = n_s*S + n_h*H + n_p*P + n_zns*ZNS + n_ps*PS (no TAU).
-_STEP2_LONG_PERIOD = np.array([
-    (0, 0, 0, 1, 0,  0.47,  0.23,  0.16,  0.07),
-    (0, 2, 0, 0, 0, -0.20, -0.12, -0.11, -0.05),
-    (1, 0,-1, 0, 0, -0.11, -0.08, -0.09, -0.04),
-    (2, 0, 0, 0, 0, -0.13, -0.11, -0.15, -0.07),
-    (2, 0, 0, 1, 0, -0.05, -0.05, -0.06, -0.03),
-], dtype=float)
+_STEP2_LONG_PERIOD = np.array(
+    [
+        (0, 0, 0, 1, 0, 0.47, 0.23, 0.16, 0.07),
+        (0, 2, 0, 0, 0, -0.20, -0.12, -0.11, -0.05),
+        (1, 0, -1, 0, 0, -0.11, -0.08, -0.09, -0.04),
+        (2, 0, 0, 0, 0, -0.13, -0.11, -0.15, -0.07),
+        (2, 0, 0, 1, 0, -0.05, -0.05, -0.06, -0.03),
+    ],
+    dtype=float,
+)
 
 
 def _t_centuries_tt(epoch) -> float:
@@ -323,9 +322,7 @@ def _fractional_hours_ut(epoch) -> float:
     if epoch.tzinfo is None:
         epoch = epoch.replace(tzinfo=UTC)
     epoch = epoch.astimezone(UTC)
-    return epoch.hour + epoch.minute / 60.0 + (
-        epoch.second + epoch.microsecond * 1e-6
-    ) / 3600.0
+    return epoch.hour + epoch.minute / 60.0 + (epoch.second + epoch.microsecond * 1e-6) / 3600.0
 
 
 def _step2_fundamental_arguments(t: float | np.ndarray, fhr: float | np.ndarray):
@@ -339,28 +336,26 @@ def _step2_fundamental_arguments(t: float | np.ndarray, fhr: float | np.ndarray)
     """
     S = 218.31664563 + (481267.88194 + (-0.0014663889 + 0.00000185139 * t) * t) * t
     TAU = (
-        fhr * 15.0
-        + 280.4606184
-        + (36000.7700536 + (0.00038793 + (-0.0000000258) * t) * t) * t
-        - S
+        fhr * 15.0 + 280.4606184 + (36000.7700536 + (0.00038793 + (-0.0000000258) * t) * t) * t - S
     )
     PR = (1.396971278 + (0.000308889 + (0.000000021 + 0.000000007 * t) * t) * t) * t
     S = S + PR
-    H = 280.46645 + (
-        36000.7697489 + (0.00030322222 + (0.000000020 + (-0.00000000654) * t) * t) * t
-    ) * t
-    P = 83.35324312 + (
-        4069.01363525
-        + (-0.01032172222 + (-0.0000124991 + 0.00000005263 * t) * t) * t
-    ) * t
-    ZNS = 234.95544499 + (
-        1934.13626197
-        + (-0.00207561111 + (-0.00000213944 + 0.00000001650 * t) * t) * t
-    ) * t
-    PS = 282.93734098 + (
-        1.71945766667
-        + (0.00045688889 + (-0.00000001778 + (-0.00000000334) * t) * t) * t
-    ) * t
+    H = (
+        280.46645
+        + (36000.7697489 + (0.00030322222 + (0.000000020 + (-0.00000000654) * t) * t) * t) * t
+    )
+    P = (
+        83.35324312
+        + (4069.01363525 + (-0.01032172222 + (-0.0000124991 + 0.00000005263 * t) * t) * t) * t
+    )
+    ZNS = (
+        234.95544499
+        + (1934.13626197 + (-0.00207561111 + (-0.00000213944 + 0.00000001650 * t) * t) * t) * t
+    )
+    PS = (
+        282.93734098
+        + (1.71945766667 + (0.00045688889 + (-0.00000001778 + (-0.00000000334) * t) * t) * t) * t
+    )
     return S % 360.0, H % 360.0, P % 360.0, ZNS % 360.0, PS % 360.0, TAU % 360.0
 
 
@@ -461,7 +456,9 @@ def step2_diurnal_displacement(station_ecef: np.ndarray, epoch: datetime | Array
     return _frequency_terms(station_ecef, *_tidal_time_arguments(epoch), long_period=False)
 
 
-def step2_long_period_displacement(station_ecef: np.ndarray, epoch: datetime | ArrayLike) -> np.ndarray:
+def step2_long_period_displacement(
+    station_ecef: np.ndarray, epoch: datetime | ArrayLike
+) -> np.ndarray:
     """Long-period step-2 displacement for one fixed station.
 
     Parameters
@@ -498,9 +495,7 @@ def step2_displacement(station_ecef: np.ndarray, epoch: datetime | ArrayLike) ->
     return _frequency_terms(station_ecef, *_tidal_time_arguments(epoch))
 
 
-def _body_tide(
-    station: np.ndarray, body: np.ndarray, mass_ratio: float
-) -> np.ndarray:
+def _body_tide(station: np.ndarray, body: np.ndarray, mass_ratio: float) -> np.ndarray:
     """IERS Conventions 2010, chapter 7, time-domain terms (5) to (11)."""
     sp, cp, lon = _station_angles(station)
     cl, sl = math.cos(lon), math.sin(lon)

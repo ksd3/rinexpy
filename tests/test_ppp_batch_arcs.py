@@ -122,9 +122,11 @@ def test_one_sample_arcs_cannot_rescue_singular_geometry():
 def test_mask_alignment_and_validation():
     pr, ph, sv, sat, _ = _tracks()
     labels = xr.DataArray(
-        pr, dims=("time", "sv"),
+        pr,
+        dims=("time", "sv"),
         coords={
-            "time": np.arange(pr.shape[0]), "sv": np.arange(pr.shape[1]),
+            "time": np.arange(pr.shape[0]),
+            "sv": np.arange(pr.shape[1]),
             "time_residual_ps": ("time", np.arange(pr.shape[0])),
         },
     )
@@ -132,8 +134,12 @@ def test_mask_alignment_and_validation():
     result = ppp_solve_static_batch(labels, ph, sv, sat, initial_position=_START, slip_mask=mask)
     np.testing.assert_allclose(result["arc_ambiguities_m"], result["ambiguities_m"])
     for invalid in (
-        mask.T, mask.isel(sv=slice(None, None, -1)), mask.isel(time=slice(None, None, -1)),
-        mask.drop_vars("time_residual_ps"), mask.values[:, 0], mask.values.astype(int),
+        mask.T,
+        mask.isel(sv=slice(None, None, -1)),
+        mask.isel(time=slice(None, None, -1)),
+        mask.drop_vars("time_residual_ps"),
+        mask.values[:, 0],
+        mask.values.astype(int),
     ):
         with pytest.raises(ValueError, match="slip_mask"):
             ppp_solve_static_batch(labels, ph, sv, sat, initial_position=_START, slip_mask=invalid)

@@ -39,14 +39,8 @@ _MIRRORS: dict[str, str] = {
         "https://cddis.nasa.gov/archive/gnss/data/daily/"
         "{yyyy}/{ddd}/{yy}d/{station_lc}{ddd}0.{yy}d.gz"
     ),
-    "sopac": (
-        "ftp://garner.ucsd.edu/pub/rinex/{yyyy}/{ddd}/"
-        "{station_lc}{ddd}0.{yy}d.Z"
-    ),
-    "bkg": (
-        "https://igs.bkg.bund.de/root_ftp/IGS/obs/"
-        "{yyyy}/{ddd}/{station_lc}{ddd}0.{yy}d.gz"
-    ),
+    "sopac": ("ftp://garner.ucsd.edu/pub/rinex/{yyyy}/{ddd}/{station_lc}{ddd}0.{yy}d.Z"),
+    "bkg": ("https://igs.bkg.bund.de/root_ftp/IGS/obs/{yyyy}/{ddd}/{station_lc}{ddd}0.{yy}d.gz"),
 }
 
 

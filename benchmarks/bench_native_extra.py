@@ -93,8 +93,10 @@ def bench_rtcm3() -> None:
     t_py = _median_of(lambda: r3.crc24q(data))
     _force_native(True)
     t_cpp = _median_of(lambda: r3.crc24q(data))
-    print(f"  crc24q(buffer)       py {t_py*1e3:7.2f} ms    cpp {t_cpp*1e3:7.2f} ms    "
-          f"{t_py/t_cpp:6.1f}x")
+    print(
+        f"  crc24q(buffer)       py {t_py * 1e3:7.2f} ms    cpp {t_cpp * 1e3:7.2f} ms    "
+        f"{t_py / t_cpp:6.1f}x"
+    )
 
     # 2. iter_messages end-to-end with CRC check on, walking the
     # dispatch stack one layer at a time so the per-kernel
@@ -120,10 +122,10 @@ def bench_rtcm3() -> None:
         t_all = _median_of(run, n=3)
         n_msgs = len(list(r3.iter_messages(BytesIO(data))))
         print(f"  iter_messages (CRC + decode), {n_msgs} msgs")
-        print(f"    pure-Python              {t_py*1e3:7.2f} ms   1.00x")
-        print(f"    + native crc24q          {t_crc*1e3:7.2f} ms   {t_py/t_crc:5.2f}x")
-        print(f"    + native _bits           {t_bits*1e3:7.2f} ms   {t_py/t_bits:5.2f}x")
-        print(f"    + native decode_msm      {t_all*1e3:7.2f} ms   {t_py/t_all:5.2f}x")
+        print(f"    pure-Python              {t_py * 1e3:7.2f} ms   1.00x")
+        print(f"    + native crc24q          {t_crc * 1e3:7.2f} ms   {t_py / t_crc:5.2f}x")
+        print(f"    + native _bits           {t_bits * 1e3:7.2f} ms   {t_py / t_bits:5.2f}x")
+        print(f"    + native decode_msm      {t_all * 1e3:7.2f} ms   {t_py / t_all:5.2f}x")
 
     _force_native(True)
 
@@ -133,8 +135,9 @@ def bench_rtcm3() -> None:
 # ----------------------------------------------------------------------
 
 
-def _lambda_case(n: int, seed: int, scale: float = 0.04, corr: float = 0.01,
-                 noise_cycles: float = 0.06) -> tuple[np.ndarray, np.ndarray]:
+def _lambda_case(
+    n: int, seed: int, scale: float = 0.04, corr: float = 0.01, noise_cycles: float = 0.06
+) -> tuple[np.ndarray, np.ndarray]:
     """Synthesise a (a_float, Q) pair sized for a multi-GNSS DD vector.
 
     n is the number of independent ambiguities. A real dual-frequency
@@ -153,11 +156,11 @@ def _lambda_case(n: int, seed: int, scale: float = 0.04, corr: float = 0.01,
 def bench_lambda() -> None:
     print("\n== LAMBDA ILS (well-conditioned: clean RTK geometry) ==")
     cases = [
-        ("n=5  L1-only GPS",   5),
+        ("n=5  L1-only GPS", 5),
         ("n=10 multi-GNSS L1", 10),
-        ("n=20 dual-freq",     20),
-        ("n=30 multi-GNSS",    30),
-        ("n=40 multi-GNSS",    40),
+        ("n=20 dual-freq", 20),
+        ("n=30 multi-GNSS", 30),
+        ("n=40 multi-GNSS", 40),
     ]
     for label, n in cases:
         a, Q = _lambda_case(n, seed=n)
@@ -171,8 +174,10 @@ def bench_lambda() -> None:
             lambda a=a, Q=Q: la.integer_least_squares(a, Q, n_cands=2),
             n=5,
         )
-        print(f"  {label:22s}  py {t_py*1e3:8.2f} ms    cpp {t_cpp*1e3:8.2f} ms    "
-              f"{t_py/t_cpp:6.1f}x")
+        print(
+            f"  {label:22s}  py {t_py * 1e3:8.2f} ms    cpp {t_cpp * 1e3:8.2f} ms    "
+            f"{t_py / t_cpp:6.1f}x"
+        )
 
     # Ill-conditioned cases: noisier float ambiguities + a more
     # correlated Q. These are what weak-geometry RTK (low elevation
@@ -180,45 +185,47 @@ def bench_lambda() -> None:
     # the branch-and-bound search to actually explore.
     print("\n== LAMBDA ILS (ill-conditioned: weak-geometry RTK) ==")
     hard_cases = [
-        ("n=8  noisy",   8,  0.5),
-        ("n=12 noisy",  12,  0.5),
-        ("n=15 noisy",  15,  0.6),
-        ("n=20 noisy",  20,  0.5),
+        ("n=8  noisy", 8, 0.5),
+        ("n=12 noisy", 12, 0.5),
+        ("n=15 noisy", 15, 0.6),
+        ("n=20 noisy", 20, 0.5),
     ]
     for label, n, noise in hard_cases:
-        a, Q = _lambda_case(n, seed=n + 100, scale=0.2, corr=0.1,
-                            noise_cycles=noise)
+        a, Q = _lambda_case(n, seed=n + 100, scale=0.2, corr=0.1, noise_cycles=noise)
         _force_native(False)
         try:
             t_py = _median_of(
-                lambda a=a, Q=Q: la.integer_least_squares(
-                    a, Q, n_cands=2, max_nodes=10_000_000),
+                lambda a=a, Q=Q: la.integer_least_squares(a, Q, n_cands=2, max_nodes=10_000_000),
                 n=1,
             )
         except la.ILSAborted:
             t_py = float("nan")
         _force_native(True)
         t_cpp = _median_of(
-            lambda a=a, Q=Q: la.integer_least_squares(
-                a, Q, n_cands=2, max_nodes=10_000_000),
+            lambda a=a, Q=Q: la.integer_least_squares(a, Q, n_cands=2, max_nodes=10_000_000),
             n=3,
         )
         if t_py != t_py:  # NaN
-            print(f"  {label:22s}  py        ABORT    cpp {t_cpp*1e3:8.2f} ms")
+            print(f"  {label:22s}  py        ABORT    cpp {t_cpp * 1e3:8.2f} ms")
         else:
-            print(f"  {label:22s}  py {t_py*1e3:8.2f} ms    cpp {t_cpp*1e3:8.2f} ms    "
-                  f"{t_py/t_cpp:6.1f}x")
+            print(
+                f"  {label:22s}  py {t_py * 1e3:8.2f} ms    cpp {t_cpp * 1e3:8.2f} ms    "
+                f"{t_py / t_cpp:6.1f}x"
+            )
 
     # End-to-end rtk_fix: this is what real callers see, because each
     # epoch of an RTK replay calls integer_least_squares once.
     from rinexpy.lambda_ar import lambda_resolve
+
     a, Q = _lambda_case(15, seed=7)
     _force_native(False)
     t_py = _median_of(lambda a=a, Q=Q: lambda_resolve(a, Q, ratio_threshold=3.0))
     _force_native(True)
     t_cpp = _median_of(lambda a=a, Q=Q: lambda_resolve(a, Q, ratio_threshold=3.0))
-    print(f"  lambda_resolve(n=15)    py {t_py*1e3:8.2f} ms    cpp {t_cpp*1e3:8.2f} ms    "
-          f"{t_py/t_cpp:6.1f}x")
+    print(
+        f"  lambda_resolve(n=15)    py {t_py * 1e3:8.2f} ms    cpp {t_cpp * 1e3:8.2f} ms    "
+        f"{t_py / t_cpp:6.1f}x"
+    )
     _force_native(True)
 
 
@@ -246,13 +253,13 @@ def bench_interp_sp3() -> None:
     # Force pure-Python.
     _native.have_interpolate_sp3 = lambda: False
     t_py = _median_of(lambda: interpolate_sp3(sp3, queries), n=3)
-    _native.have_interpolate_sp3 = (
-        lambda: _native._interpolate_sp3_lagrange is not None
-    )
+    _native.have_interpolate_sp3 = lambda: _native._interpolate_sp3_lagrange is not None
     t_cpp = _median_of(lambda: interpolate_sp3(sp3, queries), n=5)
     n_sv = sp3.position.shape[1]
-    print(f"  1000 queries x {n_sv} SVs    py {t_py*1e3:7.2f} ms    "
-          f"cpp {t_cpp*1e3:7.2f} ms    {t_py/t_cpp:6.1f}x")
+    print(
+        f"  1000 queries x {n_sv} SVs    py {t_py * 1e3:7.2f} ms    "
+        f"cpp {t_cpp * 1e3:7.2f} ms    {t_py / t_cpp:6.1f}x"
+    )
 
 
 def bench_nav_subframes() -> None:
@@ -264,26 +271,44 @@ def bench_nav_subframes() -> None:
 
     # LNAV subframe 1.
     prefix = [
-        (ln.PREAMBLE, 8), (0, 14), (0, 2),
-        (0, 17), (0, 1), (0, 1), (1, 3), (0, 2),
+        (ln.PREAMBLE, 8),
+        (0, 14),
+        (0, 2),
+        (0, 17),
+        (0, 1),
+        (0, 1),
+        (1, 3),
+        (0, 2),
     ]
     spec = prefix + [
-        (999, 10), (1, 2), (2, 4), (0, 6), (3, 2),
-        (0, 1), (0, 23),
-        (0, 24), (0, 24),
-        (0, 16), (0, 8), (0, 8), (0, 16),
-        (0, 8), (0, 16), (0, 22), (0, 2),
+        (999, 10),
+        (1, 2),
+        (2, 4),
+        (0, 6),
+        (3, 2),
+        (0, 1),
+        (0, 23),
+        (0, 24),
+        (0, 24),
+        (0, 16),
+        (0, 8),
+        (0, 8),
+        (0, 16),
+        (0, 8),
+        (0, 16),
+        (0, 22),
+        (0, 2),
     ]
     words = ln.encode_lnav_words(spec)
 
     _native.have_decode_lnav_subframe = lambda: False
     t_py = _median_of(lambda: ln.decode_lnav_subframe1(words), n=5)
-    _native.have_decode_lnav_subframe = (
-        lambda: _native._decode_lnav_subframe is not None
-    )
+    _native.have_decode_lnav_subframe = lambda: _native._decode_lnav_subframe is not None
     t_cpp = _median_of(lambda: ln.decode_lnav_subframe1(words), n=5)
-    print(f"  LNAV sf1            py {t_py*1e6:7.2f} us    "
-          f"cpp {t_cpp*1e6:7.2f} us    {t_py/t_cpp:5.1f}x")
+    print(
+        f"  LNAV sf1            py {t_py * 1e6:7.2f} us    "
+        f"cpp {t_cpp * 1e6:7.2f} us    {t_py / t_cpp:5.1f}x"
+    )
 
     # BeiDou D1 subframe 1.
     def _spec_at(offsets):
@@ -295,20 +320,28 @@ def bench_nav_subframes() -> None:
             spec.append((v, n))
             cur = off + n
         return spec
-    bd_spec = _spec_at({
-        0: (bd.PREAMBLE, 11), 23: (1, 3), 38: (0, 1), 39: (5, 5),
-        44: (3, 4), 48: (1234, 13), 61: (1000, 17),
-    })
+
+    bd_spec = _spec_at(
+        {
+            0: (bd.PREAMBLE, 11),
+            23: (1, 3),
+            38: (0, 1),
+            39: (5, 5),
+            44: (3, 4),
+            48: (1234, 13),
+            61: (1000, 17),
+        }
+    )
     bd_words = bd.encode_subframe_words(bd_spec)
 
     _native.have_decode_beidou_d1_sf1 = lambda: False
     t_py = _median_of(lambda: bd.decode_d1_subframe1(bd_words), n=5)
-    _native.have_decode_beidou_d1_sf1 = (
-        lambda: _native._decode_beidou_d1_sf1 is not None
-    )
+    _native.have_decode_beidou_d1_sf1 = lambda: _native._decode_beidou_d1_sf1 is not None
     t_cpp = _median_of(lambda: bd.decode_d1_subframe1(bd_words), n=5)
-    print(f"  BeiDou D1 sf1       py {t_py*1e6:7.2f} us    "
-          f"cpp {t_cpp*1e6:7.2f} us    {t_py/t_cpp:5.1f}x")
+    print(
+        f"  BeiDou D1 sf1       py {t_py * 1e6:7.2f} us    "
+        f"cpp {t_cpp * 1e6:7.2f} us    {t_py / t_cpp:5.1f}x"
+    )
 
 
 def bench_kalman_update() -> None:
@@ -336,24 +369,24 @@ def bench_kalman_update() -> None:
         g = copy.deepcopy(f)
         for i in range(50):
             for j in range(20):
-                g._scalar_update(us[i], code=True, sv_index=j % n_sv,
-                                  obs=obs[i], rho=2e7 + 5.0)
+                g._scalar_update(us[i], code=True, sv_index=j % n_sv, obs=obs[i], rho=2e7 + 5.0)
 
     _native.have_kalman_scalar_update = lambda: False
     t_py = _median_of(run, n=3)
-    _native.have_kalman_scalar_update = (
-        lambda: _native._kalman_scalar_update_sparse is not None
-    )
+    _native.have_kalman_scalar_update = lambda: _native._kalman_scalar_update_sparse is not None
     t_cpp = _median_of(run, n=5)
-    print(f"  1000 scalar updates (n=24)   py {t_py*1e3:7.2f} ms    "
-          f"cpp {t_cpp*1e3:7.2f} ms    {t_py/t_cpp:5.1f}x")
+    print(
+        f"  1000 scalar updates (n=24)   py {t_py * 1e3:7.2f} ms    "
+        f"cpp {t_cpp * 1e3:7.2f} ms    {t_py / t_cpp:5.1f}x"
+    )
 
 
 def bench_ssr_apply() -> None:
     """Time SSR orbit + clock correction application."""
     from datetime import datetime, timezone
     from rinexpy.realtime import (
-        RealtimeOrbitClock, _SSREntry,
+        RealtimeOrbitClock,
+        _SSREntry,
     )
 
     print("\n== SSR correction application ==")
@@ -361,9 +394,13 @@ def bench_ssr_apply() -> None:
     now = datetime.now(timezone.utc)
     for prn in range(1, 33):
         cache.ssr_orbit[prn] = _SSREntry(
-            received=now, iod=0,
-            radial_m=0.1, along_m=-0.2, cross_m=0.3,
-            dot_radial_m_per_s=1e-4, dot_along_m_per_s=2e-4,
+            received=now,
+            iod=0,
+            radial_m=0.1,
+            along_m=-0.2,
+            cross_m=0.3,
+            dot_radial_m_per_s=1e-4,
+            dot_along_m_per_s=2e-4,
             dot_cross_m_per_s=-3e-4,
         )
 
@@ -377,12 +414,12 @@ def bench_ssr_apply() -> None:
 
     _native.have_apply_ssr = lambda: False
     t_py = _median_of(run, n=3)
-    _native.have_apply_ssr = (
-        lambda: _native._apply_ssr_orbit_correction is not None
-    )
+    _native.have_apply_ssr = lambda: _native._apply_ssr_orbit_correction is not None
     t_cpp = _median_of(run, n=5)
-    print(f"  3200 orbit corrections  py {t_py*1e3:7.2f} ms    "
-          f"cpp {t_cpp*1e3:7.2f} ms    {t_py/t_cpp:5.1f}x")
+    print(
+        f"  3200 orbit corrections  py {t_py * 1e3:7.2f} ms    "
+        f"cpp {t_cpp * 1e3:7.2f} ms    {t_py / t_cpp:5.1f}x"
+    )
 
 
 def main() -> None:
@@ -390,12 +427,14 @@ def main() -> None:
         print("rinexpy_native is missing. From the repo root:")
         print("  uv pip install -e ./native")
         return
-    print(f"rinexpy_native available: crc24q={_native.have_crc24q()}, "
-          f"read_bits={_native.have_read_bits()}, "
-          f"lambda_ils={_native.have_lambda_ils()}, "
-          f"decode_msm={_native.have_decode_msm()}, "
-          f"interpolate_sp3={_native.have_interpolate_sp3()}, "
-          f"nav_subframes={_native.have_decode_lnav_subframe()}")
+    print(
+        f"rinexpy_native available: crc24q={_native.have_crc24q()}, "
+        f"read_bits={_native.have_read_bits()}, "
+        f"lambda_ils={_native.have_lambda_ils()}, "
+        f"decode_msm={_native.have_decode_msm()}, "
+        f"interpolate_sp3={_native.have_interpolate_sp3()}, "
+        f"nav_subframes={_native.have_decode_lnav_subframe()}"
+    )
     bench_rtcm3()
     bench_lambda()
     bench_interp_sp3()

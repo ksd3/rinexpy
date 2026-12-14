@@ -17,15 +17,9 @@ pytest.importorskip("rinexpy_native")
 
 def _force(native_on: bool) -> None:
     if native_on:
-        _native.have_decode_lnav_subframe = (
-            lambda: _native._decode_lnav_subframe is not None
-        )
-        _native.have_decode_beidou_d1_sf1 = (
-            lambda: _native._decode_beidou_d1_sf1 is not None
-        )
-        _native.have_decode_beidou_d2_page1 = (
-            lambda: _native._decode_beidou_d2_page1 is not None
-        )
+        _native.have_decode_lnav_subframe = lambda: _native._decode_lnav_subframe is not None
+        _native.have_decode_beidou_d1_sf1 = lambda: _native._decode_beidou_d1_sf1 is not None
+        _native.have_decode_beidou_d2_page1 = lambda: _native._decode_beidou_d2_page1 is not None
     else:
         _native.have_decode_lnav_subframe = lambda: False
         _native.have_decode_beidou_d1_sf1 = lambda: False
@@ -46,20 +40,37 @@ def test_native_beidou_d2_available():
 
 def _build_lnav(spec, sf_id, tow=0):
     prefix = [
-        (ln.PREAMBLE, 8), (0, 14), (0, 2),
-        (tow, 17), (0, 1), (0, 1), (sf_id, 3), (0, 2),
+        (ln.PREAMBLE, 8),
+        (0, 14),
+        (0, 2),
+        (tow, 17),
+        (0, 1),
+        (0, 1),
+        (sf_id, 3),
+        (0, 2),
     ]
     return ln.encode_lnav_words(prefix + spec)
 
 
 def test_lnav_sf1_matches_python():
     spec = [
-        (999, 10), (1, 2), (2, 4), (0, 6), (3, 2),
-        (0, 1), (0, 23), (0, 24), (0, 24),
-        (0, 16), ((-7) & 0xFF, 8),
-        (0xAB, 8), (100, 16),
-        (5 & 0xFF, 8), ((-123) & 0xFFFF, 16),
-        (0x123456 & ((1 << 22) - 1), 22), (0, 2),
+        (999, 10),
+        (1, 2),
+        (2, 4),
+        (0, 6),
+        (3, 2),
+        (0, 1),
+        (0, 23),
+        (0, 24),
+        (0, 24),
+        (0, 16),
+        ((-7) & 0xFF, 8),
+        (0xAB, 8),
+        (100, 16),
+        (5 & 0xFF, 8),
+        ((-123) & 0xFFFF, 16),
+        (0x123456 & ((1 << 22) - 1), 22),
+        (0, 2),
     ]
     words = _build_lnav(spec, 1)
 
@@ -77,14 +88,21 @@ def test_lnav_sf1_matches_python():
 
 def test_lnav_sf2_matches_python():
     spec = [
-        (77, 8), ((-123) & 0xFFFF, 16),
-        (42 & 0xFFFF, 16), (((-100000) >> 24) & 0xFF, 8),
+        (77, 8),
+        ((-123) & 0xFFFF, 16),
+        (42 & 0xFFFF, 16),
+        (((-100000) >> 24) & 0xFF, 8),
         ((-100000) & 0xFFFFFF, 24),
-        (50 & 0xFFFF, 16), (0x10000000 >> 24, 8),
+        (50 & 0xFFFF, 16),
+        (0x10000000 >> 24, 8),
         (0x10000000 & 0xFFFFFF, 24),
-        ((-50) & 0xFFFF, 16), (0x1ABCDEF0 >> 24, 8),
+        ((-50) & 0xFFFF, 16),
+        (0x1ABCDEF0 >> 24, 8),
         (0x1ABCDEF0 & 0xFFFFFF, 24),
-        (200, 16), (1, 1), (5, 5), (0, 2),
+        (200, 16),
+        (1, 1),
+        (5, 5),
+        (0, 2),
     ]
     words = _build_lnav(spec, 2)
     _force(False)
@@ -110,13 +128,21 @@ def _spec_at(offsets):
 
 
 def test_beidou_d1_sf1_matches_python():
-    spec = _spec_at({
-        0: (bd.PREAMBLE, 11),
-        23: (1, 3),
-        38: (0, 1), 39: (5, 5), 44: (3, 4), 48: (1234, 13), 61: (1000, 17),
-        78: (-3 & 0x3FF, 10), 88: (4 & 0x3FF, 10),
-        98: (1 & 0xFF, 8), 173: (12345 & 0xFFFFFF, 24),
-    })
+    spec = _spec_at(
+        {
+            0: (bd.PREAMBLE, 11),
+            23: (1, 3),
+            38: (0, 1),
+            39: (5, 5),
+            44: (3, 4),
+            48: (1234, 13),
+            61: (1000, 17),
+            78: (-3 & 0x3FF, 10),
+            88: (4 & 0x3FF, 10),
+            98: (1 & 0xFF, 8),
+            173: (12345 & 0xFFFFFF, 24),
+        }
+    )
     words = bd.encode_subframe_words(spec)
     _force(False)
     py = bd.decode_d1_subframe1(words)
@@ -133,12 +159,19 @@ def test_beidou_d1_sf1_matches_python():
 
 
 def test_beidou_d2_page1_matches_python():
-    spec = _spec_at({
-        0: (bd.PREAMBLE, 11),
-        23: (1, 3), 38: (1, 4), 42: (1, 1), 43: (7, 5),
-        48: (2, 4), 52: (876, 13), 65: (500, 17),
-        102: (0x123456, 24),
-    })
+    spec = _spec_at(
+        {
+            0: (bd.PREAMBLE, 11),
+            23: (1, 3),
+            38: (1, 4),
+            42: (1, 1),
+            43: (7, 5),
+            48: (2, 4),
+            52: (876, 13),
+            65: (500, 17),
+            102: (0x123456, 24),
+        }
+    )
     words = bd.encode_subframe_words(spec)
     _force(False)
     py = bd.decode_d2_page1(words)

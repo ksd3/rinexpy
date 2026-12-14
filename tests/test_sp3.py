@@ -249,7 +249,9 @@ def test_time_scan_uses_real_epochs_not_declared_count(sample):
     np.testing.assert_array_equal(sp3time(path), expected)
     np.testing.assert_array_equal(gettime(path), expected)
     precise = gettime(path, precise=True)
-    xr.testing.assert_identical(precise, xr.DataArray(expected, dims="time", coords={"time": expected}, name="time"))
+    xr.testing.assert_identical(
+        precise, xr.DataArray(expected, dims="time", coords={"time": expected}, name="time")
+    )
 
 
 @pytest.mark.parametrize("size", [3, 51, 1000])

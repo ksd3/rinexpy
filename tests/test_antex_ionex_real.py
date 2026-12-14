@@ -74,9 +74,7 @@ def test_antex_has_many_antennas(antex_real):
 def test_antex_block_iir_present(antex_real):
     """GPS Block IIR satellites have published PCV; we should find them."""
     types = {e["type"] for e in antex_real}
-    assert any("BLOCK IIR" in t for t in types), (
-        f"no Block IIR in {len(types)} antenna types"
-    )
+    assert any("BLOCK IIR" in t for t in types), f"no Block IIR in {len(types)} antenna types"
 
 
 def test_antex_find_antenna_returns_matching_entry(antex_real):
@@ -111,8 +109,8 @@ def test_ionex_tec_values_in_physical_band(ionex_real):
     tec = ionex_real["tec"].values
     finite = tec[np.isfinite(tec)]
     assert finite.size > 0
-    assert finite.min() >= -10.0     # CODE allows a small negative tail
-    assert finite.max() < 250.0      # daytime equatorial highs are ~70-150
+    assert finite.min() >= -10.0  # CODE allows a small negative tail
+    assert finite.max() < 250.0  # daytime equatorial highs are ~70-150
 
 
 def test_ionex_interp_at_geographic_point(ionex_real):
@@ -128,9 +126,7 @@ def test_ionex_interp_at_geographic_point(ionex_real):
 def test_ionex_slant_tec_increases_at_low_elevation(ionex_real):
     """slant_tec applies the thin-shell mapping; lower elevation -> more TEC."""
     first_time = ionex_real.time.values[0]
-    vtec = interp_tec(
-        ionex_real, lat_deg=40.0, lon_deg=-90.0, epoch=first_time
-    )
+    vtec = interp_tec(ionex_real, lat_deg=40.0, lon_deg=-90.0, epoch=first_time)
     s_high = slant_tec(vtec, el_deg=80.0)
     s_low = slant_tec(vtec, el_deg=10.0)
     assert np.isfinite(s_high) and np.isfinite(s_low)

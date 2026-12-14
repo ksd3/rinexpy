@@ -45,7 +45,7 @@ def test_lambda_resolve_swallows_abort_into_dict():
     n = 8
     base = np.eye(n)
     Q = base * 1e-6
-    Q[0, 1] = Q[1, 0] = 0.999e-6   # near-singular block
+    Q[0, 1] = Q[1, 0] = 0.999e-6  # near-singular block
     a_float = np.random.default_rng(0).standard_normal(n) * 0.5
     assert not lambda_resolve(a_float, Q, max_nodes=200)["aborted"]
     # A budget below the number of dimensions cannot even reach a leaf.
@@ -64,7 +64,8 @@ def test_lambda_resolve_succeeds_with_generous_budget():
     assert res["accepted"]
     assert res["aborted"] is False
     np.testing.assert_array_equal(
-        np.sort(res["a_int"]), np.sort([3, -2, 4, 0]),
+        np.sort(res["a_int"]),
+        np.sort([3, -2, 4, 0]),
     )
 
 
@@ -85,7 +86,10 @@ def test_max_seconds_aborts_long_search():
     t0 = time.monotonic()
     try:
         integer_least_squares(
-            a_float, Q, max_seconds=0.3, max_nodes=10_000_000,
+            a_float,
+            Q,
+            max_seconds=0.3,
+            max_nodes=10_000_000,
         )
     except ILSAborted:
         pass

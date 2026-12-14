@@ -198,8 +198,6 @@ def test_unaligned_angles_and_time_varying_pressure():
         saastamoinen(angles, 500), saastamoinen(angles.copy(), 500), rtol=2e-14, atol=1e-12
     )
     pressure = np.linspace(950, 962, len(angles))
-    expected = [
-        saastamoinen(e, 500, pressure_hpa=p) for e, p in zip(angles, pressure, strict=True)
-    ]
+    expected = [saastamoinen(e, 500, pressure_hpa=p) for e, p in zip(angles, pressure, strict=True)]
     actual = saastamoinen(angles.copy(), 500, pressure_hpa=pressure)
     np.testing.assert_allclose(actual, expected, rtol=2e-14, atol=1e-12)

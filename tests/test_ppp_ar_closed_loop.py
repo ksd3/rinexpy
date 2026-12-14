@@ -17,9 +17,13 @@ _C = 299_792_458.0
 
 
 def _make_static_session(
-    n_epoch=80, n_sv=8, seed=0,
-    sigma_code_m=0.5, sigma_phase_m=0.005,
-    N1_base=1000, N2_base=999,
+    n_epoch=80,
+    n_sv=8,
+    seed=0,
+    sigma_code_m=0.5,
+    sigma_phase_m=0.005,
+    N1_base=1000,
+    N2_base=999,
 ):
     """Synthetic dual-frequency static session with known integer ambiguities.
 
@@ -88,10 +92,14 @@ def _make_static_session(
         "sv_ecef": sv_ecef,
         "sat_clock": sat_clock,
         "tropo": tropo,
-        "p1": p1, "p2": p2,
-        "phi1": phi1, "phi2": phi2,
-        "pr_if": pr_if, "phase_if": phase_if,
-        "N1": N1, "N2": N2,
+        "p1": p1,
+        "p2": p2,
+        "phi1": phi1,
+        "phi2": phi2,
+        "pr_if": pr_if,
+        "phase_if": phase_if,
+        "N1": N1,
+        "N2": N2,
     }
 
 
@@ -99,12 +107,20 @@ def test_ar_closed_loop_fixes_all_svs_in_noiseless_limit():
     """Noiseless synthetic: every SV's float ambiguity should land on the
     integer grid and AR should recover N1 / N2 exactly."""
     s = _make_static_session(
-        n_epoch=80, n_sv=8, sigma_code_m=0.0, sigma_phase_m=0.0,
+        n_epoch=80,
+        n_sv=8,
+        sigma_code_m=0.0,
+        sigma_phase_m=0.0,
     )
     out = ppp_solve_static_batch_with_ar(
-        s["pr_if"], s["phase_if"], s["sv_ecef"], s["sat_clock"],
-        p1_m=s["p1"], p2_m=s["p2"],
-        phi1_cycles=s["phi1"], phi2_cycles=s["phi2"],
+        s["pr_if"],
+        s["phase_if"],
+        s["sv_ecef"],
+        s["sat_clock"],
+        p1_m=s["p1"],
+        p2_m=s["p2"],
+        phi1_cycles=s["phi1"],
+        phi2_cycles=s["phi2"],
         tropo=s["tropo"],
         initial_position=tuple(s["truth_rx"] + np.array([1.0, 1.0, 1.0])),
     )
@@ -112,12 +128,8 @@ def test_ar_closed_loop_fixes_all_svs_in_noiseless_limit():
     # All 8 SVs should fix without noise.
     assert out["fixed_ambig_mask"].sum() == 8
     # The recovered integer N1 / N2 should match truth exactly.
-    np.testing.assert_array_equal(
-        out["n1_per_sv"].astype(int), s["N1"]
-    )
-    np.testing.assert_array_equal(
-        out["n2_per_sv"].astype(int), s["N2"]
-    )
+    np.testing.assert_array_equal(out["n1_per_sv"].astype(int), s["N1"])
+    np.testing.assert_array_equal(out["n2_per_sv"].astype(int), s["N2"])
     # Position should be recovered to sub-mm.
     err = np.linalg.norm(np.array(out["fixed"]["position"]) - s["truth_rx"])
     assert err < 1e-3, f"AR position err {err:.6f} m"
@@ -126,12 +138,16 @@ def test_ar_closed_loop_fixes_all_svs_in_noiseless_limit():
 def test_ar_falls_back_to_float_when_nothing_fixes():
     """With huge code noise no SV gets fixed; AR-aware solver returns
     the float solution unchanged."""
-    s = _make_static_session(n_epoch=20, n_sv=6, sigma_code_m=20.0,
-                              sigma_phase_m=0.005)
+    s = _make_static_session(n_epoch=20, n_sv=6, sigma_code_m=20.0, sigma_phase_m=0.005)
     out = ppp_solve_static_batch_with_ar(
-        s["pr_if"], s["phase_if"], s["sv_ecef"], s["sat_clock"],
-        p1_m=s["p1"], p2_m=s["p2"],
-        phi1_cycles=s["phi1"], phi2_cycles=s["phi2"],
+        s["pr_if"],
+        s["phase_if"],
+        s["sv_ecef"],
+        s["sat_clock"],
+        p1_m=s["p1"],
+        p2_m=s["p2"],
+        phi1_cycles=s["phi1"],
+        phi2_cycles=s["phi2"],
         tropo=s["tropo"],
         initial_position=tuple(s["truth_rx"]),
     )
@@ -148,10 +164,16 @@ def test_ar_skips_unobserved_phase_slots_and_reports_postfit_residuals():
     s["phase_if"][:, 2] = np.nan
     clock_m = np.linspace(-250.0, 350.0, len(s["pr_if"]))[:, None]
     out = ppp_solve_static_batch_with_ar(
-        s["pr_if"] + clock_m, s["phase_if"] + clock_m, s["sv_ecef"], s["sat_clock"],
-        p1_m=s["p1"], p2_m=s["p2"],
-        phi1_cycles=s["phi1"], phi2_cycles=s["phi2"],
-        tropo=s["tropo"], initial_position=tuple(s["truth_rx"]),
+        s["pr_if"] + clock_m,
+        s["phase_if"] + clock_m,
+        s["sv_ecef"],
+        s["sat_clock"],
+        p1_m=s["p1"],
+        p2_m=s["p2"],
+        phi1_cycles=s["phi1"],
+        phi2_cycles=s["phi2"],
+        tropo=s["tropo"],
+        initial_position=tuple(s["truth_rx"]),
     )
     expected = np.ones(8, dtype=bool)
     expected[2] = False
@@ -167,9 +189,14 @@ def test_ar_rejects_misaligned_raw_signals():
     s = _make_static_session()
     with pytest.raises(ValueError, match="raw code and phase"):
         ppp_solve_static_batch_with_ar(
-            s["pr_if"], s["phase_if"], s["sv_ecef"], s["sat_clock"],
-            p1_m=s["p1"][:-1], p2_m=s["p2"],
-            phi1_cycles=s["phi1"], phi2_cycles=s["phi2"],
+            s["pr_if"],
+            s["phase_if"],
+            s["sv_ecef"],
+            s["sat_clock"],
+            p1_m=s["p1"][:-1],
+            p2_m=s["p2"],
+            phi1_cycles=s["phi1"],
+            phi2_cycles=s["phi2"],
             initial_position=tuple(s["truth_rx"]),
         )
 
@@ -189,10 +216,17 @@ def test_ar_resolves_different_integers_on_either_side_of_slips():
     phase[:, 3] = np.nan
     phase[35:41, 4] = np.nan  # The flag in this column occurs in a data gap.
     out = ppp_solve_static_batch_with_ar(
-        s["pr_if"], phase, s["sv_ecef"], s["sat_clock"],
-        p1_m=s["p1"], p2_m=s["p2"],
-        phi1_cycles=s["phi1"], phi2_cycles=s["phi2"],
-        tropo=s["tropo"], initial_position=tuple(s["truth_rx"]), slip_mask=slips,
+        s["pr_if"],
+        phase,
+        s["sv_ecef"],
+        s["sat_clock"],
+        p1_m=s["p1"],
+        p2_m=s["p2"],
+        phi1_cycles=s["phi1"],
+        phi2_cycles=s["phi2"],
+        tropo=s["tropo"],
+        initial_position=tuple(s["truth_rx"]),
+        slip_mask=slips,
     )
     assert out["ar_applied"]
     k = out["float"]["arc_start_index"]
@@ -213,10 +247,17 @@ def test_ar_reports_an_unfixed_last_arc_without_losing_earlier_fix():
     s["phase_if"][39, 0] = np.nan
     s["p1"][40:, 0] = np.nan
     out = ppp_solve_static_batch_with_ar(
-        s["pr_if"], s["phase_if"], s["sv_ecef"], s["sat_clock"],
-        p1_m=s["p1"], p2_m=s["p2"],
-        phi1_cycles=s["phi1"], phi2_cycles=s["phi2"],
-        tropo=s["tropo"], initial_position=tuple(s["truth_rx"]), split_on_gaps=True,
+        s["pr_if"],
+        s["phase_if"],
+        s["sv_ecef"],
+        s["sat_clock"],
+        p1_m=s["p1"],
+        p2_m=s["p2"],
+        phi1_cycles=s["phi1"],
+        phi2_cycles=s["phi2"],
+        tropo=s["tropo"],
+        initial_position=tuple(s["truth_rx"]),
+        split_on_gaps=True,
     )
     assert out["ar_applied"]
     np.testing.assert_array_equal(out["fixed_arc_mask"][:2], [True, False])
@@ -230,9 +271,14 @@ def test_ar_returns_per_sv_integer_arrays_with_nan_for_unfixed():
     """The n1_per_sv / n2_per_sv arrays have NaN at unfixed SVs."""
     s = _make_static_session(n_epoch=60, n_sv=6)
     out = ppp_solve_static_batch_with_ar(
-        s["pr_if"], s["phase_if"], s["sv_ecef"], s["sat_clock"],
-        p1_m=s["p1"], p2_m=s["p2"],
-        phi1_cycles=s["phi1"], phi2_cycles=s["phi2"],
+        s["pr_if"],
+        s["phase_if"],
+        s["sv_ecef"],
+        s["sat_clock"],
+        p1_m=s["p1"],
+        p2_m=s["p2"],
+        phi1_cycles=s["phi1"],
+        phi2_cycles=s["phi2"],
         tropo=s["tropo"],
         initial_position=tuple(s["truth_rx"]),
     )
@@ -247,21 +293,21 @@ def test_ar_returns_per_sv_integer_arrays_with_nan_for_unfixed():
 
 def test_ar_fixed_position_not_worse_than_float_in_clean_data():
     """With low noise, AR shouldn't make the position worse than the float solve."""
-    s = _make_static_session(n_epoch=100, n_sv=8, sigma_code_m=0.3,
-                              sigma_phase_m=0.003)
+    s = _make_static_session(n_epoch=100, n_sv=8, sigma_code_m=0.3, sigma_phase_m=0.003)
     out = ppp_solve_static_batch_with_ar(
-        s["pr_if"], s["phase_if"], s["sv_ecef"], s["sat_clock"],
-        p1_m=s["p1"], p2_m=s["p2"],
-        phi1_cycles=s["phi1"], phi2_cycles=s["phi2"],
+        s["pr_if"],
+        s["phase_if"],
+        s["sv_ecef"],
+        s["sat_clock"],
+        p1_m=s["p1"],
+        p2_m=s["p2"],
+        phi1_cycles=s["phi1"],
+        phi2_cycles=s["phi2"],
         tropo=s["tropo"],
         initial_position=tuple(s["truth_rx"] + np.array([5.0, 5.0, 5.0])),
     )
-    err_float = np.linalg.norm(
-        np.array(out["float"]["position"]) - s["truth_rx"]
-    )
-    err_fixed = np.linalg.norm(
-        np.array(out["fixed"]["position"]) - s["truth_rx"]
-    )
+    err_float = np.linalg.norm(np.array(out["float"]["position"]) - s["truth_rx"])
+    err_fixed = np.linalg.norm(np.array(out["fixed"]["position"]) - s["truth_rx"])
     # Allow a small slack (5 cm) to absorb the float ambiguities that
     # AR may have re-aligned to integers.
     assert err_fixed < err_float + 0.05

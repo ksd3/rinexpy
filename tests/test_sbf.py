@@ -49,12 +49,12 @@ def test_crc_rejects_corrupt_block():
 def test_decode_pvt_geodetic_round_trip():
     """Build a PVTGeodetic payload and verify decoded geodetic fields."""
     payload = bytearray(80)
-    payload[0] = 4              # fix_mode (RTK fixed)
-    payload[1] = 0              # error_code (OK)
-    struct.pack_into("<d", payload, 2, math.radians(40.0))   # lat
+    payload[0] = 4  # fix_mode (RTK fixed)
+    payload[1] = 0  # error_code (OK)
+    struct.pack_into("<d", payload, 2, math.radians(40.0))  # lat
     struct.pack_into("<d", payload, 10, math.radians(-3.0))  # lon
-    struct.pack_into("<d", payload, 18, 100.0)               # height
-    payload[60] = 9             # n_sv
+    struct.pack_into("<d", payload, 18, 100.0)  # height
+    payload[60] = 9  # n_sv
     body = struct.pack("<IH", 100_000, 1982) + bytes(payload)
     frame = _build_block(4007, body)
     msg = next(iter(iter_blocks(io.BytesIO(frame))))

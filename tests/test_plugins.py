@@ -65,9 +65,7 @@ def test_load_with_plugins_tries_plugins_in_order(tmp_path):
         second_called.append(path)
         return xr.Dataset({"who": ("x", ["second"])})
 
-    ds = load_with_plugins(
-        bogus, plugin_readers={"first": first, "second": second}
-    )
+    ds = load_with_plugins(bogus, plugin_readers={"first": first, "second": second})
     assert ds["who"].values.tolist() == ["first"]
     assert second_called == []
 
@@ -83,7 +81,5 @@ def test_load_with_plugins_skips_a_plugin_that_raises(tmp_path):
     def good(path):
         return xr.Dataset({"who": ("x", ["good"])})
 
-    ds = load_with_plugins(
-        bogus, plugin_readers={"broken": broken, "good": good}
-    )
+    ds = load_with_plugins(bogus, plugin_readers={"broken": broken, "good": good})
     assert ds["who"].values.tolist() == ["good"]

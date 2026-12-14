@@ -128,8 +128,14 @@ def main() -> None:
 
     def segmented():
         return ppp_solve_static_batch(
-            code, jumped, sv, satellite, tropo=tropo, initial_position=initial,
-            slip_mask=flags, split_on_gaps=True,
+            code,
+            jumped,
+            sv,
+            satellite,
+            tropo=tropo,
+            initial_position=initial,
+            slip_mask=flags,
+            split_on_gaps=True,
         )
 
     fitted, ms, mib = _measure(segmented, args.repeat)

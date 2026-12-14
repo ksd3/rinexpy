@@ -33,18 +33,22 @@ def _replay(path: Path):
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--offline", action="store_true",
-                        help="replay a captured stream instead of touching the net")
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="replay a captured stream instead of touching the net",
+    )
     parser.add_argument("--host", default="rtk2go.com")
     parser.add_argument("--port", type=int, default=2101)
     parser.add_argument("--mount", default="MOUNT01")
     parser.add_argument("--user", default="")
     parser.add_argument("--password", default="")
-    parser.add_argument("--limit", type=int, default=20,
-                        help="stop after N decoded messages")
-    parser.add_argument("--capture", default=str(
-        Path(__file__).resolve().parent / "_rtcm3_sample.bin"
-    ), help="path of the captured byte stream for --offline mode")
+    parser.add_argument("--limit", type=int, default=20, help="stop after N decoded messages")
+    parser.add_argument(
+        "--capture",
+        default=str(Path(__file__).resolve().parent / "_rtcm3_sample.bin"),
+        help="path of the captured byte stream for --offline mode",
+    )
     ns = parser.parse_args()
 
     if ns.offline:
@@ -53,6 +57,7 @@ def main() -> None:
             # Synthesize a minimal valid frame on the fly so the example
             # runs without any external file.
             from rinexpy.rtcm3 import PREAMBLE, crc24q
+
             body = bytes([0x3E, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])  # msg 1000-ish
             head = bytes([PREAMBLE, 0, len(body)])
             crc = crc24q(head + body)
@@ -62,9 +67,12 @@ def main() -> None:
         chunks = _replay(cap)
     else:
         from rinexpy.ntrip import stream
+
         chunks = stream(
-            ns.host, ns.mount,
-            user=ns.user, password=ns.password,
+            ns.host,
+            ns.mount,
+            user=ns.user,
+            password=ns.password,
             port=ns.port,
         )
 
@@ -78,8 +86,10 @@ def main() -> None:
     for i, msg in enumerate(iter_messages(buf), start=1):
         msg_id = msg["msg_id"]
         counts[msg_id] = counts.get(msg_id, 0) + 1
-        print(f"#{i:3d}  msg {msg_id:4d}  "
-              f"{', '.join(f'{k}={v!r}' for k, v in msg.items() if k != 'payload_bytes' and not isinstance(v, list))[:80]}")
+        print(
+            f"#{i:3d}  msg {msg_id:4d}  "
+            f"{', '.join(f'{k}={v!r}' for k, v in msg.items() if k != 'payload_bytes' and not isinstance(v, list))[:80]}"
+        )
         if i >= ns.limit:
             break
 

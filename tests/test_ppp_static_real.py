@@ -47,9 +47,7 @@ def test_static_batch_runs_on_real_abmf():
     iono-free code/phase observables per (epoch, SV), and let
     ppp_solve_static_batch return a finite position."""
     if not _SP3.exists() or not _CLK.exists():
-        pytest.skip(
-            "Need cached IGS SP3+CLK; run test_ppp_realdata first to download"
-        )
+        pytest.skip("Need cached IGS SP3+CLK; run test_ppp_realdata first to download")
     sp3 = rp.load_sp3(str(_SP3))
     clk = rp.load_clk(str(_CLK))
     obs = rp.load(_ABMF, use="G")
@@ -89,9 +87,7 @@ def test_static_batch_runs_on_real_abmf():
     for ki, t in enumerate(obs.time.values):
         epoch_ns = np.datetime64(t, "ns")
         for ji, sv in enumerate(kept):
-            sv_ecef[ki, ji] = apply_light_time_and_earth_rotation(
-                sp3, epoch_ns, truth_rx, sv
-            )
+            sv_ecef[ki, ji] = apply_light_time_and_earth_rotation(sp3, epoch_ns, truth_rx, sv)
             sat_clock[ki, ji] = float(
                 rp.interpolate_clk(clk, sv, t.astype("datetime64[us]").tolist())
             )
@@ -105,7 +101,10 @@ def test_static_batch_runs_on_real_abmf():
         tropo[ki] = np.array([saastamoinen(float(e), alt) for e in el])
 
     sol = ppp_solve_static_batch(
-        pr_if, phase_if, sv_ecef, sat_clock,
+        pr_if,
+        phase_if,
+        sv_ecef,
+        sat_clock,
         tropo=tropo,
         initial_position=tuple(truth_rx),
         sigma_code=1.0,

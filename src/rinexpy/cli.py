@@ -197,7 +197,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="known base ECEF coordinates in metres",
     )
     p_rtk.add_argument(
-        "-t", "--epoch", type=int, default=0,
+        "-t",
+        "--epoch",
+        type=int,
+        default=0,
         help="Rover index after processing earlier pairs for lock (-1 for last, default 0)",
     )
     p_rtk.add_argument("--antex", help="Receiver antenna and radome calibrations for both sites")
@@ -256,11 +259,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     screen = p_ppp.add_mutually_exclusive_group()
     screen.add_argument(
-        "--max-code-residual-m", type=float, default=1000.0,
+        "--max-code-residual-m",
+        type=float,
+        default=1000.0,
         help="Reject gross range outliers beyond this distance from the median (m)",
     )
     screen.add_argument(
-        "--no-code-screen", dest="max_code_residual_m", action="store_const", const=None,
+        "--no-code-screen",
+        dest="max_code_residual_m",
+        action="store_const",
+        const=None,
         help="Disable gross range rejection",
     )
     p_ppp.add_argument("--no-prior", action="store_true", help="Initialize from measured code")
@@ -269,11 +277,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_ppp.add_argument("--solid-tides", action="store_true", help="Model solid-Earth displacements")
     p_ppp.add_argument(
-        "--blq", nargs=2, metavar=("FILE", "SITE"),
+        "--blq",
+        nargs=2,
+        metavar=("FILE", "SITE"),
         help="Apply ocean loading for an explicit BLQ site, e.g. --blq stations.blq ALIC",
     )
     p_ppp.add_argument(
-        "--ocean-constituents", type=int, choices=(11, 342),
+        "--ocean-constituents",
+        type=int,
+        choices=(11, 342),
         help="Use 11 direct tides (default) or 342 with the ocean extra",
     )
     p_ppp.add_argument("--pole-eop", help="Apply solid pole tide from an IERS C04 file")
@@ -752,7 +764,9 @@ def _cmd_ppp(ns: argparse.Namespace) -> int:
             ocean_loading=ocean,
             ocean_constituents=ns.ocean_constituents or 11,
             pole_eop=load_eop(ns.pole_eop) if ns.pole_eop else None,
-            ocean_pole_grid=load_ocean_pole_grid(ns.ocean_pole_grid) if ns.ocean_pole_grid else None,
+            ocean_pole_grid=load_ocean_pole_grid(ns.ocean_pole_grid)
+            if ns.ocean_pole_grid
+            else None,
             pole_convention=ns.pole_convention,
             satellite_antennas=calibrations if ns.satellite_antenna else None,
             slip_masks=masks,

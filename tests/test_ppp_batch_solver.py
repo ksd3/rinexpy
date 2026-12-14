@@ -37,8 +37,15 @@ def test_postfit_clock_and_residuals_keep_distinct_masks_at_equal_weights():
     xyz[3, 3, 1] = np.nan
     original = pr.copy()
     sol = ppp_solve_static_batch(
-        pr, ph, xyz, sat, tropo=delay, initial_position=_RX,
-        sigma_code=1.0, sigma_phase=1.0, max_iter=1,
+        pr,
+        ph,
+        xyz,
+        sat,
+        tropo=delay,
+        initial_position=_RX,
+        sigma_code=1.0,
+        sigma_phase=1.0,
+        max_iter=1,
     )
     clk[4] = np.nan
     amb[2] = np.nan
@@ -60,8 +67,14 @@ def test_noisy_sparse_fit_matches_dense_lstsq():
     ph[::2, ::3] = np.nan
     start = _RX + [17.0, -25.0, 6.0]
     sol = ppp_solve_static_batch(
-        pr, ph, xyz, sat, tropo=delay, initial_position=start,
-        sigma_code=sigma_code, sigma_phase=sigma_phase,
+        pr,
+        ph,
+        xyz,
+        sat,
+        tropo=delay,
+        initial_position=start,
+        sigma_code=sigma_code,
+        sigma_phase=sigma_phase,
     )
 
     # Solve the original rectangular system, including all clock columns.
@@ -81,14 +94,12 @@ def test_noisy_sparse_fit_matches_dense_lstsq():
         diff = rx - xyz[k, j]
         rho = np.linalg.norm(diff, axis=1)
         design[:, :3] = diff / rho[:, None]
-        fit = np.linalg.lstsq(
-            design / sigma[:, None], (corrected - rho) / sigma, rcond=None
-        )[0]
+        fit = np.linalg.lstsq(design / sigma[:, None], (corrected - rho) / sigma, rcond=None)[0]
         rx += fit[:3]
     residuals = corrected - rho - design @ fit
     np.testing.assert_allclose(sol["position"], rx, rtol=0, atol=1e-5)
-    np.testing.assert_allclose(sol["clock_per_epoch"] * _C, fit[3:3 + t], rtol=0, atol=1e-5)
-    np.testing.assert_allclose(sol["ambiguities_m"], fit[3 + t:], rtol=0, atol=1e-5)
+    np.testing.assert_allclose(sol["clock_per_epoch"] * _C, fit[3 : 3 + t], rtol=0, atol=1e-5)
+    np.testing.assert_allclose(sol["ambiguities_m"], fit[3 + t :], rtol=0, atol=1e-5)
     np.testing.assert_allclose(sol["code_residuals"], residuals[~phase], atol=1e-5)
     np.testing.assert_allclose(sol["phase_residuals"], residuals[phase], atol=1e-5)
 

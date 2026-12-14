@@ -12,7 +12,11 @@ from rinexpy.multifreq import F1, F2, LAMBDA_L1, LAMBDA_L2
 
 
 def _synthetic_l1_l2_session(
-    n_epoch=80, n_sv=6, sigma_code_m=0.05, sigma_phase_m=0.001, seed=0,
+    n_epoch=80,
+    n_sv=6,
+    sigma_code_m=0.05,
+    sigma_phase_m=0.001,
+    seed=0,
 ):
     """Synthetic dual-frequency session with NO iono / tropo / clock.
 
@@ -27,8 +31,10 @@ def _synthetic_l1_l2_session(
     base_el = rng_geom.uniform(np.deg2rad(20), np.deg2rad(80), n_sv)
     az_rate = rng_geom.uniform(1e-3, 4e-3, n_sv)
     sat_alt = 2.0e7
-    lat = np.deg2rad(40.0); lon = np.deg2rad(-3.0)
-    sl, cl = np.sin(lat), np.cos(lat); sg, cg = np.sin(lon), np.cos(lon)
+    lat = np.deg2rad(40.0)
+    lon = np.deg2rad(-3.0)
+    sl, cl = np.sin(lat), np.cos(lat)
+    sg, cg = np.sin(lon), np.cos(lon)
     sv_ecef = np.empty((n_epoch, n_sv, 3))
     for k in range(n_epoch):
         az = base_az + az_rate * k
@@ -62,9 +68,14 @@ def _synthetic_l1_l2_session(
         "truth_rx": truth_rx,
         "sv_ecef": sv_ecef,
         "sat_clock": np.zeros((n_epoch, n_sv)),
-        "p1": p1, "p2": p2, "phi1": phi1, "phi2": phi2,
-        "N1": N1, "N2": N2,
-        "n_epoch": n_epoch, "n_sv": n_sv,
+        "p1": p1,
+        "p2": p2,
+        "phi1": phi1,
+        "phi2": phi2,
+        "N1": N1,
+        "N2": N2,
+        "n_epoch": n_epoch,
+        "n_sv": n_sv,
     }
 
 
@@ -72,14 +83,20 @@ def test_no_slip_no_reset():
     """Clean data without any injected slip: no SV gets flagged as slipped."""
     s = _synthetic_l1_l2_session(n_epoch=40, n_sv=6)
     flt = StaticPPPFilter(
-        n_sv=6, initial_position=tuple(s["truth_rx"]),
-        sigma_code=0.05, sigma_phase=0.001,
+        n_sv=6,
+        initial_position=tuple(s["truth_rx"]),
+        sigma_code=0.05,
+        sigma_phase=0.001,
     )
     for k in range(s["n_epoch"]):
         flt.predict(dt=1.0)
         slips = flt.update_with_slip_check(
-            s["sv_ecef"][k], s["sat_clock"][k],
-            s["p1"][k], s["p2"][k], s["phi1"][k], s["phi2"][k],
+            s["sv_ecef"][k],
+            s["sat_clock"][k],
+            s["p1"][k],
+            s["p2"][k],
+            s["phi1"][k],
+            s["phi2"][k],
             slip_threshold_cycles=2.0,
         )
         if k > 0:
@@ -93,15 +110,21 @@ def test_injected_cycle_slip_is_detected_and_reset():
     s["phi1"][20:, 2] += 5.0  # 5-cycle slip on L1, SV index 2
 
     flt = StaticPPPFilter(
-        n_sv=6, initial_position=tuple(s["truth_rx"]),
-        sigma_code=0.05, sigma_phase=0.001,
+        n_sv=6,
+        initial_position=tuple(s["truth_rx"]),
+        sigma_code=0.05,
+        sigma_phase=0.001,
     )
     slip_epochs = []
     for k in range(s["n_epoch"]):
         flt.predict(dt=1.0)
         slips = flt.update_with_slip_check(
-            s["sv_ecef"][k], s["sat_clock"][k],
-            s["p1"][k], s["p2"][k], s["phi1"][k], s["phi2"][k],
+            s["sv_ecef"][k],
+            s["sat_clock"][k],
+            s["p1"][k],
+            s["p2"][k],
+            s["phi1"][k],
+            s["phi2"][k],
             slip_threshold_cycles=2.0,
         )
         if slips.any():
@@ -120,14 +143,20 @@ def test_filter_recovers_after_injected_slip():
     s["phi2"][120:, 5] -= 3.0  # second slip on a different SV
 
     flt = StaticPPPFilter(
-        n_sv=8, initial_position=tuple(s["truth_rx"] + np.array([5.0, 5.0, 5.0])),
-        sigma_code=0.05, sigma_phase=0.001,
+        n_sv=8,
+        initial_position=tuple(s["truth_rx"] + np.array([5.0, 5.0, 5.0])),
+        sigma_code=0.05,
+        sigma_phase=0.001,
     )
     for k in range(s["n_epoch"]):
         flt.predict(dt=1.0)
         flt.update_with_slip_check(
-            s["sv_ecef"][k], s["sat_clock"][k],
-            s["p1"][k], s["p2"][k], s["phi1"][k], s["phi2"][k],
+            s["sv_ecef"][k],
+            s["sat_clock"][k],
+            s["p1"][k],
+            s["p2"][k],
+            s["phi1"][k],
+            s["phi2"][k],
             slip_threshold_cycles=2.0,
         )
     err = np.linalg.norm(np.array(flt.position) - s["truth_rx"])
@@ -138,7 +167,7 @@ def test_slip_check_handles_nan_observations():
     """NaN in L1 / L2 for an SV at one epoch shouldn't crash or wrongly
     trigger a slip on the next valid epoch."""
     s = _synthetic_l1_l2_session(n_epoch=30, n_sv=4)
-    s["phi1"][10, 1] = np.nan   # gap on SV 1 at epoch 10
+    s["phi1"][10, 1] = np.nan  # gap on SV 1 at epoch 10
     s["phi2"][10, 1] = np.nan
     s["p1"][10, 1] = np.nan
     s["p2"][10, 1] = np.nan
@@ -146,8 +175,12 @@ def test_slip_check_handles_nan_observations():
     for k in range(s["n_epoch"]):
         flt.predict(dt=1.0)
         slips = flt.update_with_slip_check(
-            s["sv_ecef"][k], s["sat_clock"][k],
-            s["p1"][k], s["p2"][k], s["phi1"][k], s["phi2"][k],
+            s["sv_ecef"][k],
+            s["sat_clock"][k],
+            s["p1"][k],
+            s["p2"][k],
+            s["phi1"][k],
+            s["phi2"][k],
         )
         # Gap doesn't trigger a slip on its own.
         if k == 10:
@@ -158,8 +191,12 @@ def test_slip_check_rejects_shape_mismatch():
     flt = StaticPPPFilter(n_sv=4, initial_position=(0.0, 0.0, 0.0))
     with pytest.raises(ValueError, match="shape"):
         flt.update_with_slip_check(
-            np.zeros((4, 3)), np.zeros(4),
-            np.zeros(3), np.zeros(4), np.zeros(4), np.zeros(4),
+            np.zeros((4, 3)),
+            np.zeros(4),
+            np.zeros(3),
+            np.zeros(4),
+            np.zeros(4),
+            np.zeros(4),
         )
 
 
@@ -171,8 +208,12 @@ def test_reset_ambiguity_also_clears_mw_history():
     for k in range(5):
         flt.predict(dt=1.0)
         flt.update_with_slip_check(
-            s["sv_ecef"][k], s["sat_clock"][k],
-            s["p1"][k], s["p2"][k], s["phi1"][k], s["phi2"][k],
+            s["sv_ecef"][k],
+            s["sat_clock"][k],
+            s["p1"][k],
+            s["p2"][k],
+            s["phi1"][k],
+            s["phi2"][k],
         )
     flt.reset_ambiguity(2)
     assert np.isnan(flt._prev_mw_wl_cycles[2])

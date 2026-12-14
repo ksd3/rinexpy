@@ -21,9 +21,7 @@ from .conftest import fixture  # noqa: E402
 
 def _force(native_on: bool) -> None:
     if native_on:
-        _native.have_interpolate_sp3 = (
-            lambda: _native._interpolate_sp3_lagrange is not None
-        )
+        _native.have_interpolate_sp3 = lambda: _native._interpolate_sp3_lagrange is not None
     else:
         _native.have_interpolate_sp3 = lambda: False
 

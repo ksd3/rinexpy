@@ -18,9 +18,7 @@ pytest.importorskip("rinexpy_native")
 
 def _force(on: bool) -> None:
     if on:
-        _native.have_apply_ssr = (
-            lambda: _native._apply_ssr_orbit_correction is not None
-        )
+        _native.have_apply_ssr = lambda: _native._apply_ssr_orbit_correction is not None
     else:
         _native.have_apply_ssr = lambda: False
 
@@ -33,13 +31,20 @@ def _build_cache():
     cache = RealtimeOrbitClock()
     now = datetime.now(timezone.utc)
     cache.ssr_orbit[5] = _SSREntry(
-        received=now, iod=0,
-        radial_m=0.123, along_m=-0.456, cross_m=0.789,
-        dot_radial_m_per_s=1e-4, dot_along_m_per_s=2e-4,
+        received=now,
+        iod=0,
+        radial_m=0.123,
+        along_m=-0.456,
+        cross_m=0.789,
+        dot_radial_m_per_s=1e-4,
+        dot_along_m_per_s=2e-4,
         dot_cross_m_per_s=-3e-4,
     )
     cache.ssr_clock[5] = _SSRClockEntry(
-        received=now, c0_m=1.5, c1_m_per_s=0.001, c2_m_per_s2=0.0,
+        received=now,
+        c0_m=1.5,
+        c1_m_per_s=0.001,
+        c2_m_per_s2=0.0,
     )
     return cache
 

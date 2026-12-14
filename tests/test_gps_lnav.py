@@ -22,24 +22,24 @@ def _build(field_specs, subframe_id, tow_count=12345):
     # Word 2 (HOW): tow(17) + alert(1) + A-S(1) + sf_id(3) + 2 parity-helper bits = 24
     prefix = [
         (PREAMBLE, 8),
-        (0, 14),    # TLM message
-        (0, 2),     # reserved
+        (0, 14),  # TLM message
+        (0, 2),  # reserved
         (tow_count, 17),
-        (0, 1),     # alert flag
-        (0, 1),     # A-S flag
+        (0, 1),  # alert flag
+        (0, 1),  # A-S flag
         (subframe_id, 3),
-        (0, 2),     # solve-for-parity bits
+        (0, 2),  # solve-for-parity bits
     ]
     return encode_lnav_words(prefix + field_specs)
 
 
 def test_subframe1_round_trips_known_values():
     """Pack synthetic clock fields, decode, expect them back."""
-    week = 999             # 10-bit field, must be < 1024
+    week = 999  # 10-bit field, must be < 1024
     ca_p_l2 = 1
     ura = 2
     health = 0
-    iodc_msb = 3            # top 2 bits
+    iodc_msb = 3  # top 2 bits
     l2_p_data_flag = 0
     word4_reserved = 0
     word56_reserved_lo = 0
@@ -48,7 +48,7 @@ def test_subframe1_round_trips_known_values():
     # T_GD: pick a known signed integer that we'll multiply by 2^-31 below.
     tgd_raw = -7
     iodc_lsb = 0xAB
-    toc_raw = 100           # toc = 100 * 16 = 1600 s
+    toc_raw = 100  # toc = 100 * 16 = 1600 s
     af2_raw = 5
     af1_raw = -123
     af0_raw = 0x123456 & ((1 << 22) - 1)  # arbitrary 22-bit
@@ -100,14 +100,14 @@ def test_subframe1_round_trips_known_values():
 def test_subframe2_round_trips():
     """Pack ephemeris part 1 fields, decode, recover them."""
     iode = 77
-    crs_raw = -123          # signed, scale 2^-5 m
-    delta_n_raw = 42        # signed, scale 2^-43 semicircles/s
-    m0_raw = -100000        # signed 32-bit, scale 2^-31 semicircles
-    cuc_raw = 50            # signed, scale 2^-29 rad
-    e_raw = 0x10000000      # unsigned 32-bit, scale 2^-33
-    cus_raw = -50           # signed, scale 2^-29 rad
+    crs_raw = -123  # signed, scale 2^-5 m
+    delta_n_raw = 42  # signed, scale 2^-43 semicircles/s
+    m0_raw = -100000  # signed 32-bit, scale 2^-31 semicircles
+    cuc_raw = 50  # signed, scale 2^-29 rad
+    e_raw = 0x10000000  # unsigned 32-bit, scale 2^-33
+    cus_raw = -50  # signed, scale 2^-29 rad
     sqrt_a_raw = 0x1ABCDEF0  # unsigned 32-bit, scale 2^-19 sqrt(m)
-    toe_raw = 1000          # unsigned, scale 16 s
+    toe_raw = 1000  # unsigned, scale 16 s
     fit_flag = 0
     aodo = 27
 
@@ -158,12 +158,12 @@ def test_subframe3_round_trips():
     cic_raw = 11
     omega0_raw = -123456789  # signed 32-bit
     cis_raw = -22
-    i0_raw = 50000000        # signed 32-bit
-    crc_raw = 333            # signed
-    omega_raw = -22222222    # signed 32-bit
-    omega_dot_raw = -77      # signed 24-bit
+    i0_raw = 50000000  # signed 32-bit
+    crc_raw = 333  # signed
+    omega_raw = -22222222  # signed 32-bit
+    omega_dot_raw = -77  # signed 24-bit
     iode = 88
-    idot_raw = -55           # signed 14-bit
+    idot_raw = -55  # signed 14-bit
 
     spec = [
         # word 3: C_ic(16) + Omega_0_msb(8)
@@ -208,13 +208,13 @@ def test_bad_preamble_rejected():
     # Build a subframe 1 with a wrong preamble (0x00).
     words = encode_lnav_words(
         [
-            (0x00, 8),     # bad preamble
+            (0x00, 8),  # bad preamble
             (0, 14),
             (0, 2),
             (12345, 17),
             (0, 1),
             (0, 1),
-            (1, 3),        # subframe id
+            (1, 3),  # subframe id
             (0, 2),
         ]
     )

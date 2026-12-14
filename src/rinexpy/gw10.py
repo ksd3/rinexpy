@@ -29,18 +29,18 @@ SYNC = 0x8B
 
 #: Total frame length per message ID, from the GW-10 III manual / RTKLIB.
 _MSG_LENGTHS = {
-    0x02: 48,    # GPS subframe message
-    0x03: 40,    # SBAS L1 message
-    0x06: 21,    # DGPS
-    0x07: 22,    # DGPS reference info
-    0x08: 379,   # raw observations
-    0x20: 227,   # solution
-    0x22: 17,    # satellite health
-    0x23: 67,    # satellite orbit
-    0x24: 68,    # ephemeris
-    0x25: 39,    # almanac
-    0x26: 32,    # iono / UTC correction
-    0x27: 98,    # raw ephemeris
+    0x02: 48,  # GPS subframe message
+    0x03: 40,  # SBAS L1 message
+    0x06: 21,  # DGPS
+    0x07: 22,  # DGPS reference info
+    0x08: 379,  # raw observations
+    0x20: 227,  # solution
+    0x22: 17,  # satellite health
+    0x23: 67,  # satellite orbit
+    0x24: 68,  # ephemeris
+    0x25: 39,  # almanac
+    0x26: 32,  # iono / UTC correction
+    0x27: 98,  # raw ephemeris
 }
 
 
@@ -51,9 +51,7 @@ def _read_exact(stream: BinaryIO, n: int) -> bytes:
     return out
 
 
-def iter_frames(
-    stream: BinaryIO, *, check_checksum: bool = True
-) -> Iterator[dict[str, Any]]:
+def iter_frames(stream: BinaryIO, *, check_checksum: bool = True) -> Iterator[dict[str, Any]]:
     """Yield one ``dict`` per recognised GW-10 frame in the stream.
 
     The state machine resynchronises after a bad byte or a frame whose

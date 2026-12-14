@@ -37,7 +37,7 @@ import numpy as np
 from .geodesy import ecef_to_lla
 
 _C_M_PER_S = 299_792_458.0
-_CODE_PERIOD_S = 1.0e-3            # GPS L1 C/A is 1 ms long
+_CODE_PERIOD_S = 1.0e-3  # GPS L1 C/A is 1 ms long
 _CODE_CHIPS = 1023
 _CHIP_LEN_M = _C_M_PER_S / 1.023e6  # one C/A chip = ~293 m
 _PERIOD_LEN_M = _C_M_PER_S * _CODE_PERIOD_S  # one ms = ~299.8 km

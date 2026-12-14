@@ -20,16 +20,16 @@ def pack_bits(*fields: tuple[int, int]) -> bytes:
         s += f"{v & ((1 << n) - 1):0{n}b}"
     if len(s) % 8:
         s += "0" * (8 - len(s) % 8)
-    return bytes(int(s[i:i + 8], 2) for i in range(0, len(s), 8))
+    return bytes(int(s[i : i + 8], 2) for i in range(0, len(s), 8))
 
 
 SSR_HEADER_FIELDS = [
     (123456, 20),  # epoch_time_s
-    (3, 4),         # update_interval_index
-    (0, 1),         # multiple_message
-    (5, 4),         # iod_ssr
-    (42, 16),       # provider_id
-    (1, 4),         # solution_id
+    (3, 4),  # update_interval_index
+    (0, 1),  # multiple_message
+    (5, 4),  # iod_ssr
+    (42, 16),  # provider_id
+    (1, 4),  # solution_id
 ]
 
 
@@ -50,12 +50,16 @@ def test_ssr_orbit_per_system(msg_id, system, prn_bits, iode_bits):
     body = pack_bits(
         (msg_id, 12),
         *SSR_HEADER_FIELDS,
-        (0, 1),         # ref_datum
-        (1, 6),         # n_sats
+        (0, 1),  # ref_datum
+        (1, 6),  # n_sats
         (3, prn_bits),  # PRN 3
         (77, iode_bits),
-        (100, 22), (200, 20), (300, 20),
-        (50, 21), (60, 19), (70, 19),
+        (100, 22),
+        (200, 20),
+        (300, 20),
+        (50, 21),
+        (60, 19),
+        (70, 19),
     )
     out = decode_message(msg_id, body)
     assert out["msg_id"] == msg_id
@@ -84,9 +88,11 @@ def test_ssr_clock_per_system(msg_id, system, prn_bits):
     body = pack_bits(
         (msg_id, 12),
         *SSR_HEADER_FIELDS,
-        (1, 6),         # n_sats
+        (1, 6),  # n_sats
         (5, prn_bits),
-        (500, 22), (10, 21), (5, 27),
+        (500, 22),
+        (10, 21),
+        (5, 27),
     )
     out = decode_message(msg_id, body)
     assert out["system"] == system
@@ -112,11 +118,13 @@ def test_ssr_code_bias_per_system(msg_id, system, prn_bits):
     body = pack_bits(
         (msg_id, 12),
         *SSR_HEADER_FIELDS,
-        (1, 6),         # n_sats
+        (1, 6),  # n_sats
         (2, prn_bits),  # PRN 2
-        (2, 5),         # 2 signals
-        (4, 5), (1500, 14),
-        (8, 5), (-500, 14),
+        (2, 5),  # 2 signals
+        (4, 5),
+        (1500, 14),
+        (8, 5),
+        (-500, 14),
     )
     out = decode_message(msg_id, body)
     assert out["system"] == system
@@ -140,9 +148,11 @@ URA_SYSTEMS = [
 @pytest.mark.parametrize("msg_id, system, prn_bits", URA_SYSTEMS)
 def test_ssr_ura_per_system(msg_id, system, prn_bits):
     body = pack_bits(
-        (msg_id, 12), *SSR_HEADER_FIELDS,
+        (msg_id, 12),
+        *SSR_HEADER_FIELDS,
         (1, 6),
-        (1, prn_bits), (12, 6),
+        (1, prn_bits),
+        (12, 6),
     )
     out = decode_message(msg_id, body)
     assert out["system"] == system
@@ -162,9 +172,11 @@ HR_CLOCK_SYSTEMS = [
 @pytest.mark.parametrize("msg_id, system, prn_bits", HR_CLOCK_SYSTEMS)
 def test_ssr_hr_clock_per_system(msg_id, system, prn_bits):
     body = pack_bits(
-        (msg_id, 12), *SSR_HEADER_FIELDS,
+        (msg_id, 12),
+        *SSR_HEADER_FIELDS,
         (1, 6),
-        (1, prn_bits), (1234, 22),
+        (1, prn_bits),
+        (1234, 22),
     )
     out = decode_message(msg_id, body)
     assert out["system"] == system
@@ -184,13 +196,21 @@ COMBINED_SYSTEMS = [
 @pytest.mark.parametrize("msg_id, system, prn_bits, iode_bits", COMBINED_SYSTEMS)
 def test_ssr_combined_per_system(msg_id, system, prn_bits, iode_bits):
     body = pack_bits(
-        (msg_id, 12), *SSR_HEADER_FIELDS,
-        (0, 1),         # ref_datum
-        (1, 6),         # n_sats
-        (1, prn_bits), (7, iode_bits),
-        (100, 22), (200, 20), (300, 20),
-        (50, 21), (60, 19), (70, 19),
-        (500, 22), (10, 21), (5, 27),
+        (msg_id, 12),
+        *SSR_HEADER_FIELDS,
+        (0, 1),  # ref_datum
+        (1, 6),  # n_sats
+        (1, prn_bits),
+        (7, iode_bits),
+        (100, 22),
+        (200, 20),
+        (300, 20),
+        (50, 21),
+        (60, 19),
+        (70, 19),
+        (500, 22),
+        (10, 21),
+        (5, 27),
     )
     out = decode_message(msg_id, body)
     assert out["system"] == system

@@ -56,8 +56,10 @@ def main() -> None:
     # Bump max_iter to be safe.
     sol = rp.spp_solve(sv, pr, max_iter=20)
     print(f"Truth ECEF:    ({truth_rx[0]:.3f}, {truth_rx[1]:.3f}, {truth_rx[2]:.3f}) m")
-    print(f"Solved ECEF:   ({sol['position'][0]:.3f}, "
-          f"{sol['position'][1]:.3f}, {sol['position'][2]:.3f}) m")
+    print(
+        f"Solved ECEF:   ({sol['position'][0]:.3f}, "
+        f"{sol['position'][1]:.3f}, {sol['position'][2]:.3f}) m"
+    )
     print(f"Truth bias:    {bias_s * 1e6:.3f} us")
     print(f"Solved bias:   {sol['clock_bias'] * 1e6:.3f} us")
     print(f"Iterations:    {sol['n_iter']}")

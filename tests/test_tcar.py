@@ -95,13 +95,9 @@ def test_tcar_full_cascade_noise_free():
     out = tcar_resolve(phi1, phi2, phi5, p1, p2, p5, min_likelihood_ratio=1)
 
     # Stage 1: EWL = N2 - N5
-    np.testing.assert_array_equal(
-        out["N_EWL"], (truth_n2 - truth_n5).astype(int)
-    )
+    np.testing.assert_array_equal(out["N_EWL"], (truth_n2 - truth_n5).astype(int))
     # Stage 2: WL = N1 - N2
-    np.testing.assert_array_equal(
-        out["N_WL"], (truth_n1 - truth_n2).astype(int)
-    )
+    np.testing.assert_array_equal(out["N_WL"], (truth_n1 - truth_n2).astype(int))
     assert out["fraction_fixed"] == 1.0
     np.testing.assert_array_equal(out["N_L1"], truth_n1)
     np.testing.assert_array_equal(out["N_L2"], truth_n2)
@@ -125,6 +121,7 @@ def test_tcar_with_phase_noise():
     out = tcar_resolve(phi1, phi2, phi5, p1, p2, p5)
     # EWL has a 5.86 m wavelength -> code noise contributes < 0.06 cycles -> all fix.
     assert out["fixed_mask_ewl"].all()
+
 
 _C = 299_792_458.0
 
@@ -150,7 +147,12 @@ def _three_carrier_arc(freqs, n_epochs, integers=(35, -27, -108)):
 def test_absolute_integers_despite_geometry_and_ionosphere(freqs):
     phase, code = _three_carrier_arc(freqs, 17)
     out = tcar_resolve(
-        *phase.T, *code.T, f1=freqs[0], f2=freqs[1], f5=freqs[2], min_likelihood_ratio=1,
+        *phase.T,
+        *code.T,
+        f1=freqs[0],
+        f2=freqs[1],
+        f5=freqs[2],
+        min_likelihood_ratio=1,
     )
     assert out["fixed_mask"].all()
     np.testing.assert_array_equal(out["N_L1"], 35)
@@ -173,8 +175,10 @@ def test_correct_lane_differences_can_hide_uncertain_common_integer():
     assert not gated["N_L1"].any()
     np.testing.assert_allclose(gated["sigma_N_L1"], 2.670915817, atol=1e-8)
     np.testing.assert_allclose(
-        gated["log_likelihood_ratio"], np.array([0.5, 0.18, 0.5]) / 2.670915817**2,
-        rtol=0, atol=1e-6,
+        gated["log_likelihood_ratio"],
+        np.array([0.5, 0.18, 0.5]) / 2.670915817**2,
+        rtol=0,
+        atol=1e-6,
     )
 
 
@@ -218,10 +222,12 @@ def test_fit_matches_direct_weighted_solve():
     # Independently solve the constrained model for range, ionosphere
     # and N1. Keep the phase equations in cycles.
     q, lam = (F1 / freqs) ** 2, _C / freqs
-    design = np.vstack((
-        np.column_stack((np.ones(3), q, np.zeros(3))),
-        np.column_stack((1 / lam, -q / lam, np.ones(3))),
-    ))
+    design = np.vstack(
+        (
+            np.column_stack((np.ones(3), q, np.zeros(3))),
+            np.column_stack((1 / lam, -q / lam, np.ones(3))),
+        )
+    )
     obs = np.r_[code[0], phase[0] + [0, 62, 143]]
     sigma = np.r_[np.full(3, 0.2), 0.001 / lam]
     x, *_ = np.linalg.lstsq(design / sigma[:, None], obs / sigma, rcond=None)
@@ -246,8 +252,13 @@ def test_incomplete_epoch_preserves_available_lane():
 @pytest.mark.parametrize(
     "options",
     [
-        {"f5": F1}, {"f1": np.nan}, {"sigma_code_m": 0.0}, {"sigma_phase_m": -0.1},
-        {"threshold_wl": -0.2}, {"min_likelihood_ratio": 0.1}, {"axis": 2},
+        {"f5": F1},
+        {"f1": np.nan},
+        {"sigma_code_m": 0.0},
+        {"sigma_phase_m": -0.1},
+        {"threshold_wl": -0.2},
+        {"min_likelihood_ratio": 0.1},
+        {"axis": 2},
     ],
 )
 def test_bad_model_rejected(options):

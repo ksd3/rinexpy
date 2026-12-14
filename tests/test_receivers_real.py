@@ -22,10 +22,7 @@ from rinexpy.rtcm2 import iter_messages as rtcm2_iter
 from rinexpy.ubx import iter_messages as ubx_iter
 
 _CACHE = Path("/tmp/igs_real_cache")
-_BASE = (
-    "https://raw.githubusercontent.com/tomojitakasu/RTKLIB/"
-    "rtklib_2.4.3/test/data/rcvraw"
-)
+_BASE = "https://raw.githubusercontent.com/tomojitakasu/RTKLIB/rtklib_2.4.3/test/data/rcvraw"
 _FIXTURES = {
     "ubx": ("ubx_20080526.ubx", f"{_BASE}/ubx_20080526.ubx"),
     "novatel": ("oemv_200911218.gps", f"{_BASE}/oemv_200911218.gps"),

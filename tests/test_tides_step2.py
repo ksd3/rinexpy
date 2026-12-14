@@ -40,22 +40,26 @@ IERS_TEST_T = 0.1059411362080767
 def test_step2_diurnal_matches_iers_reference():
     """STEP2DIU.F published test case."""
     xc = _step2_diurnal_core(IERS_TEST_STATION, IERS_TEST_T, 0.0)
-    expected = np.array([
-        0.4193085327321284701e-2,
-        0.1456681241014607395e-2,
-        0.5123366597450316508e-2,
-    ])
+    expected = np.array(
+        [
+            0.4193085327321284701e-2,
+            0.1456681241014607395e-2,
+            0.5123366597450316508e-2,
+        ]
+    )
     np.testing.assert_allclose(xc, expected, atol=1e-12)
 
 
 def test_step2_long_period_matches_iers_reference():
     """STEP2LON.F published test case."""
     xc = _step2_long_period_core(IERS_TEST_STATION, IERS_TEST_T)
-    expected = np.array([
-        -0.9780962849562107762e-04,
-        -0.2236349699932734273e-04,
-        0.3561945821351565926e-03,
-    ])
+    expected = np.array(
+        [
+            -0.9780962849562107762e-04,
+            -0.2236349699932734273e-04,
+            0.3561945821351565926e-03,
+        ]
+    )
     np.testing.assert_allclose(xc, expected, atol=1e-12)
 
 
@@ -99,12 +103,15 @@ def test_total_step2_matches_sum_of_bands():
 
 def _toy_eop(year=2024) -> xr.Dataset:
     """Build a tiny synthetic EOP dataset with constant polar motion."""
-    times = np.array([
-        f"{year}-06-19T00:00:00",
-        f"{year}-06-20T00:00:00",
-        f"{year}-06-21T00:00:00",
-        f"{year}-06-22T00:00:00",
-    ], dtype="datetime64[ns]")
+    times = np.array(
+        [
+            f"{year}-06-19T00:00:00",
+            f"{year}-06-20T00:00:00",
+            f"{year}-06-21T00:00:00",
+            f"{year}-06-22T00:00:00",
+        ],
+        dtype="datetime64[ns]",
+    )
     n = len(times)
     return xr.Dataset(
         {

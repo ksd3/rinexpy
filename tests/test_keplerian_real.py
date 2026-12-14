@@ -60,10 +60,7 @@ def nav():
 @pytest.fixture(scope="module")
 def sp3():
     if not _SP3_PATH.exists():
-        pytest.skip(
-            f"Expected SP3 at {_SP3_PATH}; run test_ppp_realdata first to "
-            "download it"
-        )
+        pytest.skip(f"Expected SP3 at {_SP3_PATH}; run test_ppp_realdata first to download it")
     return rp.load_sp3(str(_SP3_PATH))
 
 
@@ -89,17 +86,12 @@ def test_broadcast_eph_agrees_with_igs_final_sp3(nav, sp3):
                 continue
             try:
                 interp = rp.interpolate_sp3(sp3, np.array([t]))
-                sp3_pos = (
-                    interp.position.sel(sv=sv_label).isel(time=0).values
-                    * 1000.0
-                )
+                sp3_pos = interp.position.sel(sv=sv_label).isel(time=0).values * 1000.0
             except (KeyError, ValueError):
                 continue
             if not np.all(np.isfinite(sp3_pos)):
                 continue
-            brdc_pos = np.array(
-                [float(X[i]), float(Y[i]), float(Z[i])]
-            )
+            brdc_pos = np.array([float(X[i]), float(Y[i]), float(Z[i])])
             if not np.all(np.isfinite(brdc_pos)):
                 continue
             err = float(np.linalg.norm(brdc_pos - sp3_pos))

@@ -27,8 +27,11 @@ _C = 299_792_458.0
 
 
 def _synthetic_arc(
-    n1: int, n2: int, n_epoch: int = 50,
-    sigma_code_m: float = 0.5, sigma_phase_m: float = 0.005,
+    n1: int,
+    n2: int,
+    n_epoch: int = 50,
+    sigma_code_m: float = 0.5,
+    sigma_phase_m: float = 0.005,
     seed: int = 0,
 ):
     """Build noiseless / noisy code+phase observations for known N1, N2.
@@ -41,12 +44,8 @@ def _synthetic_arc(
     # No iono / tropo / clock for the test; just range + ambiguity + noise.
     p1 = rho + rng.normal(0, sigma_code_m, n_epoch)
     p2 = rho + rng.normal(0, sigma_code_m, n_epoch)
-    phi1 = (rho + n1 * LAMBDA_L1) / LAMBDA_L1 + rng.normal(
-        0, sigma_phase_m / LAMBDA_L1, n_epoch
-    )
-    phi2 = (rho + n2 * LAMBDA_L2) / LAMBDA_L2 + rng.normal(
-        0, sigma_phase_m / LAMBDA_L2, n_epoch
-    )
+    phi1 = (rho + n1 * LAMBDA_L1) / LAMBDA_L1 + rng.normal(0, sigma_phase_m / LAMBDA_L1, n_epoch)
+    phi2 = (rho + n2 * LAMBDA_L2) / LAMBDA_L2 + rng.normal(0, sigma_phase_m / LAMBDA_L2, n_epoch)
     # True iono-free ambiguity in meters.
     true_b_if = 0.5 * LAMBDA_WL * (n1 - n2) + 0.5 * LAMBDA_NL * (n1 + n2)
     return p1, p2, phi1, phi2, true_b_if
@@ -71,7 +70,12 @@ def test_fix_survives_realistic_code_noise():
     """0.5 m code RMS over 50 epochs averages down enough to fix WL."""
     n1, n2 = 5000, 4995
     p1, p2, phi1, phi2, true_b_if = _synthetic_arc(
-        n1, n2, n_epoch=50, sigma_code_m=0.5, sigma_phase_m=0.005, seed=42,
+        n1,
+        n2,
+        n_epoch=50,
+        sigma_code_m=0.5,
+        sigma_phase_m=0.005,
+        seed=42,
     )
     out = fix_iono_free_ambiguity(p1, p2, phi1, phi2, true_b_if)
     assert out["wl_fixed"]
@@ -90,7 +94,11 @@ def test_rejects_when_float_b_if_far_from_integer_grid():
     )
     # Perturb B_IF off the integer grid by half a narrow-lane wavelength.
     out = fix_iono_free_ambiguity(
-        p1, p2, phi1, phi2, true_b_if + 0.5 * LAMBDA_NL / 2,
+        p1,
+        p2,
+        phi1,
+        phi2,
+        true_b_if + 0.5 * LAMBDA_NL / 2,
         sigma_nl_cycles=0.1,
     )
     assert out["wl_fixed"]
@@ -101,14 +109,18 @@ def test_rejects_when_float_b_if_far_from_integer_grid():
 def test_rejects_on_parity_mismatch():
     """When the float B_IF lands on an N_NL of the wrong parity, the fix
     is rejected even if N_NL itself rounds cleanly."""
-    n1, n2 = 1000, 999    # N_WL = 1 (odd), N_NL = 1999 (odd) -- same parity
+    n1, n2 = 1000, 999  # N_WL = 1 (odd), N_NL = 1999 (odd) -- same parity
     p1, p2, phi1, phi2, true_b_if = _synthetic_arc(
         n1, n2, n_epoch=20, sigma_code_m=0, sigma_phase_m=0
     )
     # Bump B_IF by one half-wavelength so N_NL rounds to 2000 (even),
     # mismatching the WL parity.
     out = fix_iono_free_ambiguity(
-        p1, p2, phi1, phi2, true_b_if + LAMBDA_NL / 2,
+        p1,
+        p2,
+        phi1,
+        phi2,
+        true_b_if + LAMBDA_NL / 2,
         sigma_nl_cycles=0.6,
     )
     assert out["wl_fixed"]

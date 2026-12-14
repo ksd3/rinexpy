@@ -32,9 +32,7 @@ def sourcetable():
 
 def test_sourcetable_returns_list(sourcetable):
     assert isinstance(sourcetable, list)
-    assert len(sourcetable) > 100, (
-        f"expected many entries, got {len(sourcetable)}"
-    )
+    assert len(sourcetable) > 100, f"expected many entries, got {len(sourcetable)}"
 
 
 def test_sourcetable_has_mountpoints(sourcetable):
@@ -60,8 +58,7 @@ def test_sourcetable_str_entries_have_expected_fields(sourcetable):
 def test_sourcetable_contains_known_rtcm3_mountpoint(sourcetable):
     """Most rtk2go mountpoints are RTCM 3.x; at least one should be."""
     strs = [e for e in sourcetable if e.get("type") == "STR"]
-    rtcm3 = [e for e in strs if "RTCM 3" in e.get("format", "")
-             or "RTCM3" in e.get("format", "")]
+    rtcm3 = [e for e in strs if "RTCM 3" in e.get("format", "") or "RTCM3" in e.get("format", "")]
     assert len(rtcm3) > 10, (
         f"only {len(rtcm3)} RTCM3 mountpoints; got first 3 formats "
         f"{[s.get('format') for s in strs[:3]]}"

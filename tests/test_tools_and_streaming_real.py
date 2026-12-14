@@ -61,9 +61,7 @@ def test_diff_datasets_flags_perturbation():
     result = diff_datasets(src, other)
     assert result.get("equal") is False
     diffs = result.get("differences", [])
-    assert any("C1C" in str(d) for d in diffs), (
-        f"diff_datasets didn't flag C1C in {result}"
-    )
+    assert any("C1C" in str(d) for d in diffs), f"diff_datasets didn't flag C1C in {result}"
 
 
 def test_iter_obs3_epochs_honors_use_filter():

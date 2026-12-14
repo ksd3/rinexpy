@@ -70,8 +70,15 @@ def test_raw_mw_check_requires_matching_lane(covariance):
     l1, l5 = (rho - i1) * F1 / _C + n1, (rho - i5) * F5 / _C + n5
     l1[1] += 1  # unmatched cycle slip
     out = lambda_dual_freq(
-        n1, n5, covariance, phi1_cycles=l1, phi2_cycles=l5,
-        p1_m=p1, p2_m=p5, f1=F1, f2=F5,
+        n1,
+        n5,
+        covariance,
+        phi1_cycles=l1,
+        phi2_cycles=l5,
+        p1_m=p1,
+        p2_m=p5,
+        f1=F1,
+        f2=F5,
     )
     np.testing.assert_array_equal(out["fixed_mask"], [True, False])
     np.testing.assert_array_equal(out["N_L2"], [-27, 0])

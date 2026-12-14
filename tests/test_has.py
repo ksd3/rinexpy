@@ -14,7 +14,9 @@ from rinexpy.has import (
 )
 
 
-def _set_bits(buf: bytearray, start_bit: int, n_bits: int, value: int, *, signed: bool = False) -> None:
+def _set_bits(
+    buf: bytearray, start_bit: int, n_bits: int, value: int, *, signed: bool = False
+) -> None:
     if signed and value < 0:
         value = (1 << n_bits) + value
     for i in range(n_bits):
@@ -25,26 +27,41 @@ def _set_bits(buf: bytearray, start_bit: int, n_bits: int, value: int, *, signed
         buf[byte_idx] |= bit_val << (7 - bit_idx)
 
 
-def _build_header(buf: bytearray, *, mt: int, mid: int = 0, page_count: int = 1,
-                  page_id: int = 0, mask_id: int = 7, iod_set: int = 3,
-                  status: int = 1) -> int:
+def _build_header(
+    buf: bytearray,
+    *,
+    mt: int,
+    mid: int = 0,
+    page_count: int = 1,
+    page_id: int = 0,
+    mask_id: int = 7,
+    iod_set: int = 3,
+    status: int = 1,
+) -> int:
     """Write the 32-bit HAS header. Returns the bit cursor afterward."""
     bit = 0
-    _set_bits(buf, bit, 2, status); bit += 2
-    _set_bits(buf, bit, 2, 0); bit += 2          # reserved
-    _set_bits(buf, bit, 4, mt); bit += 4
-    _set_bits(buf, bit, 5, mid); bit += 5
-    _set_bits(buf, bit, 5, page_count); bit += 5
-    _set_bits(buf, bit, 5, page_id); bit += 5
-    _set_bits(buf, bit, 5, mask_id); bit += 5
-    _set_bits(buf, bit, 4, iod_set); bit += 4
+    _set_bits(buf, bit, 2, status)
+    bit += 2
+    _set_bits(buf, bit, 2, 0)
+    bit += 2  # reserved
+    _set_bits(buf, bit, 4, mt)
+    bit += 4
+    _set_bits(buf, bit, 5, mid)
+    bit += 5
+    _set_bits(buf, bit, 5, page_count)
+    bit += 5
+    _set_bits(buf, bit, 5, page_id)
+    bit += 5
+    _set_bits(buf, bit, 5, mask_id)
+    bit += 5
+    _set_bits(buf, bit, 4, iod_set)
+    bit += 4
     return bit
 
 
 def test_header_round_trip():
     body = bytearray()
-    _build_header(body, mt=1, mid=12, page_count=4, page_id=2, mask_id=21,
-                  iod_set=5, status=1)
+    _build_header(body, mt=1, mid=12, page_count=4, page_id=2, mask_id=21, iod_set=5, status=1)
     h, bit = decode_has_header(bytes(body))
     assert h == {
         "status": 1,
@@ -58,29 +75,36 @@ def test_header_round_trip():
     assert bit == 32
 
 
-def _build_mask_message(*, gnss_id: int, prns: list[int], signals: list[int],
-                        validity_idx: int = 4) -> bytes:
+def _build_mask_message(
+    *, gnss_id: int, prns: list[int], signals: list[int], validity_idx: int = 4
+) -> bytes:
     """Build an MT-1 HAS Mask body for a single GNSS, no cell mask."""
     body = bytearray()
     bit = _build_header(body, mt=1)
-    _set_bits(body, bit, 4, validity_idx); bit += 4
+    _set_bits(body, bit, 4, validity_idx)
+    bit += 4
     # GNSSMask: one bit per system, MSB first (bits 3..0 = systems 0..3).
     gnss_mask = 1 << (3 - gnss_id)
-    _set_bits(body, bit, 4, gnss_mask); bit += 4
+    _set_bits(body, bit, 4, gnss_mask)
+    bit += 4
     # SatelliteMask (40 bits, MSB = PRN 1).
     sat_mask = 0
     for prn in prns:
         sat_mask |= 1 << (40 - prn)
-    _set_bits(body, bit, 40, sat_mask); bit += 40
+    _set_bits(body, bit, 40, sat_mask)
+    bit += 40
     # SignalMask (16 bits).
     sig_mask = 0
     for s in signals:
         sig_mask |= 1 << (15 - s)
-    _set_bits(body, bit, 16, sig_mask); bit += 16
+    _set_bits(body, bit, 16, sig_mask)
+    bit += 16
     # CellMaskFlag = 0 (no per-cell mask).
-    _set_bits(body, bit, 1, 0); bit += 1
+    _set_bits(body, bit, 1, 0)
+    bit += 1
     # NavMessage = 0 (default broadcast nav).
-    _set_bits(body, bit, 3, 0); bit += 3
+    _set_bits(body, bit, 3, 0)
+    bit += 3
     return bytes(body)
 
 
@@ -108,17 +132,26 @@ def test_decode_has_orbit_against_known_mask():
     # Now build an MT-2 message for the same two SVs.
     body = bytearray()
     bit = _build_header(body, mt=2, mask_id=7, iod_set=3)
-    _set_bits(body, bit, 4, 5); bit += 4   # validity index
+    _set_bits(body, bit, 4, 5)
+    bit += 4  # validity index
     # SV 5: IOD 17, deltas
-    _set_bits(body, bit, 8, 17); bit += 8
-    _set_bits(body, bit, 13, 400, signed=True); bit += 13     # radial   0.0025 m -> 1.0 m
-    _set_bits(body, bit, 12, -100, signed=True); bit += 12    # in-track 0.0080 m -> -0.8 m
-    _set_bits(body, bit, 12, 50, signed=True); bit += 12      # cross    0.0080 m -> 0.4 m
+    _set_bits(body, bit, 8, 17)
+    bit += 8
+    _set_bits(body, bit, 13, 400, signed=True)
+    bit += 13  # radial   0.0025 m -> 1.0 m
+    _set_bits(body, bit, 12, -100, signed=True)
+    bit += 12  # in-track 0.0080 m -> -0.8 m
+    _set_bits(body, bit, 12, 50, signed=True)
+    bit += 12  # cross    0.0080 m -> 0.4 m
     # SV 12: IOD 99
-    _set_bits(body, bit, 8, 99); bit += 8
-    _set_bits(body, bit, 13, -200, signed=True); bit += 13
-    _set_bits(body, bit, 12, 250, signed=True); bit += 12
-    _set_bits(body, bit, 12, -125, signed=True); bit += 12
+    _set_bits(body, bit, 8, 99)
+    bit += 8
+    _set_bits(body, bit, 13, -200, signed=True)
+    bit += 13
+    _set_bits(body, bit, 12, 250, signed=True)
+    bit += 12
+    _set_bits(body, bit, 12, -125, signed=True)
+    bit += 12
 
     msg = decode_has_message(bytes(body), mask=mask)
     assert msg["header"]["message_type"] == 2
@@ -141,13 +174,17 @@ def test_decode_has_clock_with_multiplier():
 
     body = bytearray()
     bit = _build_header(body, mt=3, mask_id=7)
-    _set_bits(body, bit, 4, 3); bit += 4   # validity index
+    _set_bits(body, bit, 4, 3)
+    bit += 4  # validity index
     # Multiplier index 1 -> multiplier value 2.
-    _set_bits(body, bit, 2, 1); bit += 2
+    _set_bits(body, bit, 2, 1)
+    bit += 2
     # SV 5: c0 = 100 raw LSB -> 100 * 0.0025 * 2 = 0.5 m
-    _set_bits(body, bit, 13, 100, signed=True); bit += 13
+    _set_bits(body, bit, 13, 100, signed=True)
+    bit += 13
     # SV 12: c0 = -50 raw -> -50 * 0.0025 * 2 = -0.25 m
-    _set_bits(body, bit, 13, -50, signed=True); bit += 13
+    _set_bits(body, bit, 13, -50, signed=True)
+    bit += 13
 
     msg = decode_has_message(bytes(body), mask=mask)
     assert msg["header"]["message_type"] == 3
@@ -180,18 +217,25 @@ def test_mask_with_cell_mask_flag():
     """Set CellMaskFlag=1 and provide the per-cell bits."""
     body = bytearray()
     bit = _build_header(body, mt=1)
-    _set_bits(body, bit, 4, 5); bit += 4   # validity index 5 -> 60 s
-    _set_bits(body, bit, 4, 0b0010); bit += 4   # only GNSS 2 (Galileo)
+    _set_bits(body, bit, 4, 5)
+    bit += 4  # validity index 5 -> 60 s
+    _set_bits(body, bit, 4, 0b0010)
+    bit += 4  # only GNSS 2 (Galileo)
     sat_mask = (1 << (40 - 5)) | (1 << (40 - 12))
-    _set_bits(body, bit, 40, sat_mask); bit += 40
-    sig_mask = (1 << 15) | (1 << 13)   # signals 0 and 2
-    _set_bits(body, bit, 16, sig_mask); bit += 16
-    _set_bits(body, bit, 1, 1); bit += 1   # CellMaskFlag = 1
+    _set_bits(body, bit, 40, sat_mask)
+    bit += 40
+    sig_mask = (1 << 15) | (1 << 13)  # signals 0 and 2
+    _set_bits(body, bit, 16, sig_mask)
+    bit += 16
+    _set_bits(body, bit, 1, 1)
+    bit += 1  # CellMaskFlag = 1
     # 2 sats * 2 signals = 4 bits: enable (sat0,sig0), (sat0,sig1),
     # disable (sat1,sig0), enable (sat1,sig1).
     for v in (1, 1, 0, 1):
-        _set_bits(body, bit, 1, v); bit += 1
-    _set_bits(body, bit, 3, 0); bit += 3   # nav message
+        _set_bits(body, bit, 1, v)
+        bit += 1
+    _set_bits(body, bit, 3, 0)
+    bit += 3  # nav message
 
     msg = decode_has_message(bytes(body))
     e = msg["payload"]["gnss_entries"][0]

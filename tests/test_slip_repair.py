@@ -26,7 +26,7 @@ def test_repair_single_integer_jump():
     n = 40
     truth = 1_000_000.0 + np.arange(n) * 0.1  # constant slope of 0.1 cyc/epoch
     phi = truth.copy()
-    phi[20:] += 7   # 7-cycle slip at epoch 20
+    phi[20:] += 7  # 7-cycle slip at epoch 20
     slips = np.zeros(n, dtype=bool)
     slips[20] = True
     repaired = repair_slips(phi, slips, fit_window=5)
@@ -72,7 +72,7 @@ def test_repair_dual_resolves_n1_n2_jump():
     # Linear-in-time geometry to make MW perfectly stationary in truth.
     geom = 22_000_000.0 + np.arange(n) * 10.0
     N1 = 12_345
-    N2 =  8_765
+    N2 = 8_765
     phi1 = geom / lam1 + N1
     phi2 = geom / lam2 + N2
     p1 = geom + 0.0

@@ -22,9 +22,11 @@ def main() -> None:
     ns = parser.parse_args()
 
     obs = rp.load(ns.file)
-    print(f"Loaded {obs.attrs.get('filename', ns.file)}: "
-          f"{obs.time.size} epochs, {obs.sv.size} SVs, "
-          f"{len(obs.data_vars)} measurement types")
+    print(
+        f"Loaded {obs.attrs.get('filename', ns.file)}: "
+        f"{obs.time.size} epochs, {obs.sv.size} SVs, "
+        f"{len(obs.data_vars)} measurement types"
+    )
     print("First 3 SVs:", obs.sv.values[:3].tolist())
 
     # Lazy-import plots so the bare install (no matplotlib) still parses this file.

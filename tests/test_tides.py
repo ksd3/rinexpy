@@ -29,7 +29,7 @@ def test_sun_distance_close_to_one_au():
     pos = sun_position_ecef(epoch)
     r = np.linalg.norm(pos)
     # Earth-Sun distance varies between 0.983 AU (perihelion) and 1.017 AU.
-    assert 0.97 * _AU < r < 1.04 * _AU, f"sun distance {r/_AU:.3f} AU"
+    assert 0.97 * _AU < r < 1.04 * _AU, f"sun distance {r / _AU:.3f} AU"
 
 
 def test_moon_distance_in_expected_band():
@@ -37,7 +37,7 @@ def test_moon_distance_in_expected_band():
     epoch = datetime(2024, 6, 21, 12, 0, 0, tzinfo=timezone.utc)
     pos = moon_position_ecef(epoch)
     r = np.linalg.norm(pos)
-    assert 3.4e8 < r < 4.2e8, f"moon distance {r/1e3:.0f} km"
+    assert 3.4e8 < r < 4.2e8, f"moon distance {r / 1e3:.0f} km"
 
 
 def test_solid_tide_peak_radial_displacement_under_60cm():
@@ -47,9 +47,7 @@ def test_solid_tide_peak_radial_displacement_under_60cm():
     station = np.array([R_EARTH, 0.0, 0.0])
     sun_far = np.array([1e30, 0.0, 0.0])  # so far the sun contribution is ~0
     moon_overhead = np.array([3.84e8, 0.0, 0.0])
-    dr = solid_earth_tide_displacement(
-        station, sun_ecef=sun_far, moon_ecef=moon_overhead
-    )
+    dr = solid_earth_tide_displacement(station, sun_ecef=sun_far, moon_ecef=moon_overhead)
     # Most of the displacement is radial (h2 * full Legendre).
     radial = float(np.dot(dr, station) / np.linalg.norm(station))
     assert 0.1 < radial < 0.5, f"moon-overhead radial tide {radial:.3f} m"
@@ -85,9 +83,7 @@ def test_solid_tide_rejects_missing_inputs():
     with pytest.raises(ValueError, match="Either"):
         solid_earth_tide_displacement(station)
     with pytest.raises(ValueError, match="Either"):
-        solid_earth_tide_displacement(
-            station, sun_ecef=np.array([1e11, 0, 0])
-        )
+        solid_earth_tide_displacement(station, sun_ecef=np.array([1e11, 0, 0]))
 
 
 def test_solid_tide_scales_with_mass_ratio():
@@ -100,13 +96,9 @@ def test_solid_tide_scales_with_mass_ratio():
     # distance only (factor depends on 1/R^3). Pulling the moon closer by
     # 2^(1/3) doubles the factor.
     sun_far = np.array([1e30, 0.0, 0.0])
-    dr1 = solid_earth_tide_displacement(
-        station, sun_ecef=sun_far, moon_ecef=moon_overhead
-    )
+    dr1 = solid_earth_tide_displacement(station, sun_ecef=sun_far, moon_ecef=moon_overhead)
     moon_closer = moon_overhead / 2.0 ** (1.0 / 3.0)
-    dr2 = solid_earth_tide_displacement(
-        station, sun_ecef=sun_far, moon_ecef=moon_closer
-    )
+    dr2 = solid_earth_tide_displacement(station, sun_ecef=sun_far, moon_ecef=moon_closer)
     # Allow 5% tolerance because the position vector also changes the
     # geometry slightly when we scale the moon distance.
     radial1 = float(np.dot(dr1, station) / np.linalg.norm(station))

@@ -54,8 +54,7 @@ def test_enu_round_trip_is_identity():
 def test_batch_input_returns_batch_output():
     """A (n, 3) input should give a (n, 3) ENU array."""
     ref = np.array(lla_to_ecef(40.0, -3.0, 100.0))
-    pts = ref + np.array([[1, 0, 0], [0, 1, 0], [0, 0, 1], [10, 20, 30]],
-                          dtype=float)
+    pts = ref + np.array([[1, 0, 0], [0, 1, 0], [0, 0, 1], [10, 20, 30]], dtype=float)
     enu = ecef_to_enu(pts, ref)
     assert enu.shape == (4, 3)
     # Round-trip per row.

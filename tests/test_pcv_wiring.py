@@ -21,7 +21,7 @@ def _make_entry_noazi() -> dict:
     # 19 zenith points 0..90 deg every 5 deg, all values in mm. Linear
     # ramp so PCV at zenith=0 is 0 mm and at zenith=90 is 9.0 mm.
     zen = np.linspace(0.0, 90.0, 19)
-    noazi = zen * 0.1   # mm; 0 at zenith, 9 mm at horizon
+    noazi = zen * 0.1  # mm; 0 at zenith, 9 mm at horizon
     return {
         "type": "GENERIC",
         "frequencies": {
@@ -35,14 +35,16 @@ def _make_entry_noazi() -> dict:
 
 def test_pcv_shape_matches_input():
     entry = _make_entry_noazi()
-    station = np.array([0.0, 0.0, 6_378_137.0])   # North pole
+    station = np.array([0.0, 0.0, 6_378_137.0])  # North pole
     # 3 satellites at high / mid / low elevation. Place them above the
     # pole so we know their elevations exactly.
-    sv = np.array([
-        [0.0, 0.0, 6_378_137.0 + 20_200_000.0],     # zenith (el=90, zen=0)
-        [20_200_000.0, 0.0, 6_378_137.0 + 5_000_000.0],   # low elevation
-        [0.0, 0.0, 6_378_137.0 - 20_200_000.0],     # below the station
-    ])
+    sv = np.array(
+        [
+            [0.0, 0.0, 6_378_137.0 + 20_200_000.0],  # zenith (el=90, zen=0)
+            [20_200_000.0, 0.0, 6_378_137.0 + 5_000_000.0],  # low elevation
+            [0.0, 0.0, 6_378_137.0 - 20_200_000.0],  # below the station
+        ]
+    )
     pcv = pcv_corrections_for_observations(entry, "G01", sv, station)
     assert pcv.shape == (3,)
 
@@ -85,16 +87,19 @@ def test_pcv_applies_to_spp_pseudoranges():
     confirms the API matches what a PPP caller would do.
     """
     from rinexpy.positioning import spp_solve
+
     entry = _make_entry_noazi()
     # Place receiver near surface, 4 satellites at varying elevations.
     rng = np.random.default_rng(42)
     station_true = np.array([6_378_137.0, 0.0, 0.0])
-    sv = np.array([
-        [26_578_000.0,   1_000_000.0,    500_000.0],
-        [25_000_000.0,  -2_000_000.0,  10_000_000.0],
-        [20_000_000.0,  10_000_000.0, -10_000_000.0],
-        [22_000_000.0,   5_000_000.0,  -5_000_000.0],
-    ])
+    sv = np.array(
+        [
+            [26_578_000.0, 1_000_000.0, 500_000.0],
+            [25_000_000.0, -2_000_000.0, 10_000_000.0],
+            [20_000_000.0, 10_000_000.0, -10_000_000.0],
+            [22_000_000.0, 5_000_000.0, -5_000_000.0],
+        ]
+    )
     rho = np.linalg.norm(sv - station_true, axis=1)
     # Add the PCV signal as if it were embedded in the raw obs.
     pcv = pcv_corrections_for_observations(entry, "G01", sv, station_true)

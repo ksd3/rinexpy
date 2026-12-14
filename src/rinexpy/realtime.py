@@ -50,6 +50,7 @@ _C = 299_792_458.0
 @dataclass
 class _SSREntry:
     """One SSR correction record with its received timestamp."""
+
     received: datetime
     iod: int
     radial_m: float
@@ -197,12 +198,15 @@ class RealtimeOrbitClock:
                 dtype=float,
             )
             racdot = np.array(
-                [entry.dot_radial_m_per_s, entry.dot_along_m_per_s,
-                 entry.dot_cross_m_per_s],
+                [entry.dot_radial_m_per_s, entry.dot_along_m_per_s, entry.dot_cross_m_per_s],
                 dtype=float,
             )
             return _native.apply_ssr_orbit_correction(
-                r, v, rac0, racdot, elapsed_s,
+                r,
+                v,
+                rac0,
+                racdot,
+                elapsed_s,
             )
 
         # Radial / Along / Cross unit vectors.
@@ -231,13 +235,14 @@ class RealtimeOrbitClock:
             return broadcast_clock_s
         if _native.have_apply_ssr():
             return _native.apply_ssr_clock_correction(
-                broadcast_clock_s, entry.c0_m, entry.c1_m_per_s,
-                entry.c2_m_per_s2, elapsed_s,
+                broadcast_clock_s,
+                entry.c0_m,
+                entry.c1_m_per_s,
+                entry.c2_m_per_s2,
+                elapsed_s,
             )
         delta_m = (
-            entry.c0_m
-            + entry.c1_m_per_s * elapsed_s
-            + entry.c2_m_per_s2 * elapsed_s * elapsed_s
+            entry.c0_m + entry.c1_m_per_s * elapsed_s + entry.c2_m_per_s2 * elapsed_s * elapsed_s
         )
         # IGS SSR §4.2 subtracts the correction from the time tag, so
         # the satellite clock bias (subtracted from the tag) increases.
@@ -273,9 +278,7 @@ def ntrip_message_loop(
     from .ntrip import stream
 
     log.info("ntrip: connecting to %s:%s/%s", caster, port, mountpoint)
-    chunks = stream(
-        caster, mountpoint, port=port, user=user, password=password, timeout=timeout
-    )
+    chunks = stream(caster, mountpoint, port=port, user=user, password=password, timeout=timeout)
     with closing(chunks):
         yield from iter_messages(chunks, check_crc=check_crc)
 
@@ -290,21 +293,27 @@ def _cli() -> None:
     parser.add_argument("--mount", required=True, help="mountpoint name")
     parser.add_argument("--user", default="anonymous@example.com")
     parser.add_argument("--password", default="anonymous")
-    parser.add_argument("--max-messages", type=int, default=200,
-                        help="stop after this many messages (default 200)")
+    parser.add_argument(
+        "--max-messages", type=int, default=200, help="stop after this many messages (default 200)"
+    )
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     cache = RealtimeOrbitClock()
     count = 0
     for msg in ntrip_message_loop(
-        args.caster, args.port, args.mount,
-        user=args.user, password=args.password,
+        args.caster,
+        args.port,
+        args.mount,
+        user=args.user,
+        password=args.password,
     ):
         cache.ingest(msg)
         mid = msg.get("msg_id")
-        print(f"  msg {mid}: SSR-orbit cached {len(cache.ssr_orbit)},"
-              f" SSR-clock cached {len(cache.ssr_clock)},"
-              f" broadcast cached {len(cache.broadcast)}")
+        print(
+            f"  msg {mid}: SSR-orbit cached {len(cache.ssr_orbit)},"
+            f" SSR-clock cached {len(cache.ssr_clock)},"
+            f" broadcast cached {len(cache.broadcast)}"
+        )
         count += 1
         if count >= args.max_messages:
             break

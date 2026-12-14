@@ -99,9 +99,7 @@ class UBXDecoder:
         """Flush the last complete messages and discard any unfinished tail."""
         return [decode_message(*frame) for frame in self._scan(b"", final=True)]
 
-    def _scan(
-        self, data: bytes | memoryview | bytearray, *, final: bool
-    ) -> Iterator[_Frame]:
+    def _scan(self, data: bytes | memoryview | bytearray, *, final: bool) -> Iterator[_Frame]:
         if not isinstance(data, (bytes, memoryview, bytearray)):
             raise TypeError("UBX chunks must be bytes-like")
         buf = self._pending + bytes(data)
@@ -266,9 +264,7 @@ def _decode_nav_sat(p: bytes) -> dict[str, Any]:
     for _ in range(n_sat):
         if bit + 12 > len(p):
             break
-        gnss_id, sv_id, cno, elev, azim, pr_res, flags = struct.unpack_from(
-            "<BBBbhhI", p, bit
-        )
+        gnss_id, sv_id, cno, elev, azim, pr_res, flags = struct.unpack_from("<BBBbhhI", p, bit)
         sats.append(
             {
                 "gnss_id": gnss_id,
@@ -301,8 +297,20 @@ def _decode_rxm_rawx(p: bytes) -> dict[str, Any]:
         if bit + 32 > len(p):
             break
         (
-            pr_m, cp_cycles, doppler, gnss_id, sv_id, sig_id, freq_id,
-            lock_ms, cno, pr_stdev, cp_stdev, do_stdev, trk_stat, _res,
+            pr_m,
+            cp_cycles,
+            doppler,
+            gnss_id,
+            sv_id,
+            sig_id,
+            freq_id,
+            lock_ms,
+            cno,
+            pr_stdev,
+            cp_stdev,
+            do_stdev,
+            trk_stat,
+            _res,
         ) = struct.unpack_from("<ddfBBBBHBBBBBB", p, bit)
         meas.append(
             {
@@ -400,8 +408,8 @@ def _decode_nav_timeutc(p: bytes) -> dict[str, Any]:
     """
     if len(p) < 20:
         return {"truncated": True}
-    itow, tAcc, nano, year, month, day, hour, minute, second, valid = (
-        struct.unpack_from("<I I i H B B B B B B", p)
+    itow, tAcc, nano, year, month, day, hour, minute, second, valid = struct.unpack_from(
+        "<I I i H B B B B B B", p
     )
     return {
         "itow": itow,
@@ -449,9 +457,7 @@ def _decode_nav_dop(p: bytes) -> dict[str, Any]:
     """
     if len(p) < 18:
         return {"truncated": True}
-    itow, gdop, pdop, tdop, vdop, hdop, ndop, edop = struct.unpack_from(
-        "<I H H H H H H H", p
-    )
+    itow, gdop, pdop, tdop, vdop, hdop, ndop, edop = struct.unpack_from("<I H H H H H H H", p)
     return {
         "itow": itow,
         "GDOP": gdop * 0.01,

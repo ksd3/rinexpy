@@ -104,7 +104,11 @@ def _ecef_to_lla_arrays(x, y, z) -> _ArrayCoordinates:
         alt = np.where(p == 0, np.abs(z) - _WGS84_B, alt)
     if finite.all():
         return np.asarray(lat), np.asarray(lon), np.asarray(alt)
-    return np.where(finite, lat, np.nan), np.where(finite, lon, np.nan), np.where(finite, alt, np.nan)
+    return (
+        np.where(finite, lat, np.nan),
+        np.where(finite, lon, np.nan),
+        np.where(finite, alt, np.nan),
+    )
 
 
 @overload
@@ -1173,26 +1177,21 @@ def _julian_date_utc(epoch) -> float:
     epoch = epoch.astimezone(UTC)
     y = epoch.year
     m = epoch.month
-    d = (
-        epoch.day
-        + (epoch.hour + (epoch.minute + epoch.second / 60.0) / 60.0) / 24.0
-    )
+    d = epoch.day + (epoch.hour + (epoch.minute + epoch.second / 60.0) / 60.0) / 24.0
     if m <= 2:
         y -= 1
         m += 12
     A = y // 100
     B = 2 - A + A // 4
     import math
-    return (
-        math.floor(365.25 * (y + 4716))
-        + math.floor(30.6001 * (m + 1))
-        + d + B - 1524.5
-    )
+
+    return math.floor(365.25 * (y + 4716)) + math.floor(30.6001 * (m + 1)) + d + B - 1524.5
 
 
 def _gmst_rad(jd_ut1: float) -> float:
     """Greenwich Mean Sidereal Time (radians) at the given UT1 Julian date."""
     import math
+
     T = (jd_ut1 - 2451545.0) / 36525.0
     gmst_sec = (
         67310.54841
@@ -1237,10 +1236,12 @@ def ecef_to_eci(pos_ecef, epoch, *, eop=None) -> np.ndarray:
         ECI position, same shape as input.
     """
     import math
+
     pos = np.asarray(pos_ecef, dtype=float)
     jd_utc = _julian_date_utc(epoch)
     if eop is not None:
         from .eop import interp_eop
+
         e = interp_eop(eop, epoch)
         jd_ut1 = jd_utc + e["ut1_utc"] / 86400.0
         x_p = math.radians(e["x"] / 3600.0)
@@ -1252,11 +1253,13 @@ def ecef_to_eci(pos_ecef, epoch, *, eop=None) -> np.ndarray:
     gmst = _gmst_rad(jd_ut1)
     c, s = math.cos(gmst), math.sin(gmst)
     # Inverse of R_z(GMST) is R_z(-GMST) i.e. [[c, -s, 0], [s, c, 0]]
-    R_eci_from_tirs = np.array([
-        [c, -s, 0.0],
-        [s, c, 0.0],
-        [0.0, 0.0, 1.0],
-    ])
+    R_eci_from_tirs = np.array(
+        [
+            [c, -s, 0.0],
+            [s, c, 0.0],
+            [0.0, 0.0, 1.0],
+        ]
+    )
     if x_p == 0.0 and y_p == 0.0:
         W_T = np.eye(3)
     else:
@@ -1282,10 +1285,12 @@ def eci_to_ecef(pos_eci, epoch, *, eop=None) -> np.ndarray:
     Same precision caveats apply.
     """
     import math
+
     pos = np.asarray(pos_eci, dtype=float)
     jd_utc = _julian_date_utc(epoch)
     if eop is not None:
         from .eop import interp_eop
+
         e = interp_eop(eop, epoch)
         jd_ut1 = jd_utc + e["ut1_utc"] / 86400.0
         x_p = math.radians(e["x"] / 3600.0)
@@ -1296,11 +1301,13 @@ def eci_to_ecef(pos_eci, epoch, *, eop=None) -> np.ndarray:
         y_p = 0.0
     gmst = _gmst_rad(jd_ut1)
     c, s = math.cos(gmst), math.sin(gmst)
-    R_tirs_from_eci = np.array([
-        [c, s, 0.0],
-        [-s, c, 0.0],
-        [0.0, 0.0, 1.0],
-    ])
+    R_tirs_from_eci = np.array(
+        [
+            [c, s, 0.0],
+            [-s, c, 0.0],
+            [0.0, 0.0, 1.0],
+        ]
+    )
     if x_p == 0.0 and y_p == 0.0:
         W = np.eye(3)
     else:
@@ -1365,8 +1372,9 @@ def phase_wind_up_correction(
     correction. At a polarization null a co-oriented test antenna uses
     its projected x axis as the reference.
     """
-    vectors = [np.asarray(v, dtype=float) for v in
-               (sat_xhat, sat_yhat, rx_xhat, rx_yhat, los_rx_to_sat)]
+    vectors = [
+        np.asarray(v, dtype=float) for v in (sat_xhat, sat_yhat, rx_xhat, rx_yhat, los_rx_to_sat)
+    ]
     if any(v.shape[-1:] != (3,) for v in vectors):
         raise ValueError("antenna axes and line of sight need three ECEF components")
     xs, ys, xr, yr, los = vectors

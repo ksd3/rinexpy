@@ -32,9 +32,7 @@ def _make_baseline(
     # the DD, so we don't need to add them here.
     rover_pr = rho_r + rng.normal(0.0, pr_noise, n)
     base_pr = rho_b + rng.normal(0.0, pr_noise, n)
-    rover_phase = (
-        rho_r / LAMBDA_L1 + ambs + rng.normal(0.0, phase_noise_cycles, n)
-    )
+    rover_phase = rho_r / LAMBDA_L1 + ambs + rng.normal(0.0, phase_noise_cycles, n)
     base_phase = rho_b / LAMBDA_L1 + rng.normal(0.0, phase_noise_cycles, n)
     return {
         "base_position": base_pos,
@@ -48,14 +46,16 @@ def _make_baseline(
 
 def _make_sky() -> np.ndarray:
     """A 6-satellite sky distribution used across the test cases."""
-    return np.array([
-        [ 1.5e7,  0.0,    2.0e7],
-        [-1.5e7,  0.5e7,  2.0e7],
-        [ 0.5e7,  1.5e7,  1.8e7],
-        [-0.5e7, -1.5e7,  1.5e7],
-        [ 2.0e7, -0.5e7,  1.0e7],
-        [-2.0e7,  1.0e7,  0.8e7],
-    ])
+    return np.array(
+        [
+            [1.5e7, 0.0, 2.0e7],
+            [-1.5e7, 0.5e7, 2.0e7],
+            [0.5e7, 1.5e7, 1.8e7],
+            [-0.5e7, -1.5e7, 1.5e7],
+            [2.0e7, -0.5e7, 1.0e7],
+            [-2.0e7, 1.0e7, 0.8e7],
+        ]
+    )
 
 
 def test_single_baseline_matches_truth_noise_free():
@@ -73,16 +73,14 @@ def test_two_baselines_share_rover_position():
     """Two bases. Rover position must come out the same; each baseline
     has its own ambiguity set."""
     rover = np.array([6_378_137.0, 0.0, 0.0])
-    base_a = rover + np.array([150.0, 100.0,   0.0])
-    base_b = rover + np.array([-80.0,  60.0,  40.0])
+    base_a = rover + np.array([150.0, 100.0, 0.0])
+    base_b = rover + np.array([-80.0, 60.0, 40.0])
     sv = _make_sky()
     ambs_a = np.array([12, -7, 25, 9, -1, 2], dtype=float)
-    ambs_b = np.array([ 3, 18, -2, 11, 4, -6], dtype=float)
+    ambs_b = np.array([3, 18, -2, 11, 4, -6], dtype=float)
     bl_a = _make_baseline(base_a, rover, sv, ambs_a, seed=1)
     bl_b = _make_baseline(base_b, rover, sv, ambs_b, seed=2)
-    sol = network_dd_solve(
-        [bl_a, bl_b], wavelength=LAMBDA_L1, initial_rover=tuple(base_a)
-    )
+    sol = network_dd_solve([bl_a, bl_b], wavelength=LAMBDA_L1, initial_rover=tuple(base_a))
     np.testing.assert_allclose(sol["rover_position"], rover, atol=1e-6)
     assert len(sol["ambiguities"]) == 2
 
@@ -91,9 +89,9 @@ def test_three_baselines_with_phase_noise():
     """Three bases plus mm-level phase noise. Position should still be
     mm-level."""
     rover = np.array([6_378_137.0, 0.0, 0.0])
-    base_a = rover + np.array([200.0, 100.0,  20.0])
-    base_b = rover + np.array([-120.0, 70.0,  30.0])
-    base_c = rover + np.array([  60.0,-180.0,-10.0])
+    base_a = rover + np.array([200.0, 100.0, 20.0])
+    base_b = rover + np.array([-120.0, 70.0, 30.0])
+    base_c = rover + np.array([60.0, -180.0, -10.0])
     sv = _make_sky()
     rng = np.random.default_rng(42)
     ambs_a = rng.integers(-50, 50, 6).astype(float)
@@ -102,9 +100,7 @@ def test_three_baselines_with_phase_noise():
     bl_a = _make_baseline(base_a, rover, sv, ambs_a, phase_noise_cycles=0.005, seed=10)
     bl_b = _make_baseline(base_b, rover, sv, ambs_b, phase_noise_cycles=0.005, seed=20)
     bl_c = _make_baseline(base_c, rover, sv, ambs_c, phase_noise_cycles=0.005, seed=30)
-    sol = network_dd_solve(
-        [bl_a, bl_b, bl_c], wavelength=LAMBDA_L1, initial_rover=tuple(base_a)
-    )
+    sol = network_dd_solve([bl_a, bl_b, bl_c], wavelength=LAMBDA_L1, initial_rover=tuple(base_a))
     err = np.linalg.norm(np.array(sol["rover_position"]) - rover)
     # Three baselines and 0.5-cm carrier noise: ~mm position error.
     assert err < 0.01
@@ -118,7 +114,7 @@ def test_rejects_zero_baselines():
 def test_rejects_too_few_satellites():
     rover = np.array([6_378_137.0, 0.0, 0.0])
     base = rover + np.array([100.0, 0.0, 0.0])
-    sv = _make_sky()[:4]   # only 4 SVs
+    sv = _make_sky()[:4]  # only 4 SVs
     bl = _make_baseline(base, rover, sv, np.zeros(4))
     with pytest.raises(ValueError, match=">= 5"):
         network_dd_solve([bl], wavelength=LAMBDA_L1)

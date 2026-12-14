@@ -148,7 +148,13 @@ def _interpolate_positions(
             out = np.full((queries.size, *values.shape[1:]), np.nan)
             starts = (idx[pending] - span // 2).clip(0, source.size - span)
             _interpolate_blocks(
-                ticks, values, starts, target[pending], span, out, np.flatnonzero(pending),
+                ticks,
+                values,
+                starts,
+                target[pending],
+                span,
+                out,
+                np.flatnonzero(pending),
                 wide=width >= 2**63,
             )
     out[exact] = values[idx[exact]]

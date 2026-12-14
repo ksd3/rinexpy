@@ -22,11 +22,13 @@ def test_round_trip_no_eop():
 
 def test_round_trip_batched():
     """Batch (n, 3) input round-trips equally."""
-    pts = np.array([
-        [4.0e6, 1.0e6, 3.0e6],
-        [1.0e6, 2.0e6, -5.0e6],
-        [-3.0e6, 4.0e6, 0.0],
-    ])
+    pts = np.array(
+        [
+            [4.0e6, 1.0e6, 3.0e6],
+            [1.0e6, 2.0e6, -5.0e6],
+            [-3.0e6, 4.0e6, 0.0],
+        ]
+    )
     epoch = datetime(2024, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
     eci = ecef_to_eci(pts, epoch)
     assert eci.shape == (3, 3)
@@ -53,6 +55,7 @@ def test_rotation_at_unique_epoch():
     to ECI lands close to longitude 280 degrees, NOT along the ECI +X.
     """
     import math
+
     x_hat = np.array([1.0, 0.0, 0.0])
     epoch = datetime(2000, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
     eci = ecef_to_eci(x_hat, epoch)
@@ -68,6 +71,7 @@ def test_polar_motion_correction_is_small():
     import math
     import xarray as xr
     from rinexpy.eop import load_eop
+
     # Build a tiny in-memory EOP-like dataset.
     times = np.array(
         ["2024-06-20T00:00:00", "2024-06-21T00:00:00", "2024-06-22T00:00:00"],
@@ -75,7 +79,7 @@ def test_polar_motion_correction_is_small():
     )
     eop = xr.Dataset(
         {
-            "x": (("time",), [0.1, 0.1, 0.1]),    # arcseconds
+            "x": (("time",), [0.1, 0.1, 0.1]),  # arcseconds
             "y": (("time",), [0.2, 0.2, 0.2]),
             "ut1_utc": (("time",), [-0.05, -0.05, -0.05]),
             "lod": (("time",), [0.0, 0.0, 0.0]),

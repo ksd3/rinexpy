@@ -90,8 +90,7 @@ def _build_filename(date: datetime, product: str) -> str:
     prefix = _PRODUCT_PREFIXES.get(product.upper())
     if prefix is None:
         raise ValueError(
-            f"unknown DCB product {product!r}; expected one of "
-            f"{sorted(_PRODUCT_PREFIXES)}"
+            f"unknown DCB product {product!r}; expected one of {sorted(_PRODUCT_PREFIXES)}"
         )
     doy = date.timetuple().tm_yday
     return f"{prefix}_{date.year:04d}{doy:03d}0000_01D_01D_DCB.BSX.gz"
@@ -183,8 +182,7 @@ def _legacy_filename(date: datetime, product: str) -> str:
     prefix = product.upper()
     if prefix not in _LEGACY_PRODUCTS:
         raise ValueError(
-            f"unknown legacy CODE product {product!r}; expected one of "
-            f"{list(_LEGACY_PRODUCTS)}"
+            f"unknown legacy CODE product {product!r}; expected one of {list(_LEGACY_PRODUCTS)}"
         )
     yy = date.year % 100
     suffix = "_RINEX" if prefix in ("P1C1_RINEX", "P2C2") else ""
@@ -261,8 +259,12 @@ def _decompress_lzw(payload: bytes) -> bytes:
         return bytes(_unlzw(payload))
     # Fallback: gzip CLI on most Unix systems handles .Z files.
     import subprocess
+
     proc = subprocess.run(
-        ["gzip", "-dc"], input=payload, capture_output=True, check=False,
+        ["gzip", "-dc"],
+        input=payload,
+        capture_output=True,
+        check=False,
     )
     if proc.returncode == 0 and proc.stdout:
         return proc.stdout
@@ -287,8 +289,11 @@ def load_daily_dcb(
     ``spp_solve(..., dcb_records=load_daily_dcb(date), ...)``.
     """
     path = download_dcb(
-        date, product=product, cache_dir=cache_dir,
-        source=source, timeout=timeout,
+        date,
+        product=product,
+        cache_dir=cache_dir,
+        source=source,
+        timeout=timeout,
     )
     return read_bsx(path)
 
@@ -306,7 +311,10 @@ def load_monthly_code_dcb(
     observation codes with :func:`rinexpy.dcb.get_bias`.
     """
     path = download_legacy_code_dcb(
-        date, product=product, cache_dir=cache_dir, timeout=timeout,
+        date,
+        product=product,
+        cache_dir=cache_dir,
+        timeout=timeout,
     )
     return read_code_dcb(path, year=date.year, month=date.month)
 
@@ -323,10 +331,17 @@ def auto_load_dcb(
     :func:`get_bias`-friendly schema regardless of source."""
     if date.year < MGEX_FIRST_YEAR:
         return load_monthly_code_dcb(
-            date, product="P1P2", cache_dir=cache_dir, timeout=timeout,
+            date,
+            product="P1P2",
+            cache_dir=cache_dir,
+            timeout=timeout,
         )
     return load_daily_dcb(
-        date, product="CAS", cache_dir=cache_dir, timeout=timeout, source=source,
+        date,
+        product="CAS",
+        cache_dir=cache_dir,
+        timeout=timeout,
+        source=source,
     )
 
 

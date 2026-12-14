@@ -83,9 +83,7 @@ def test_vmf1_zenith_unity():
     """At el=90 both VMF1 mapping factors are 1.0."""
     from rinexpy.geodesy import vmf1
 
-    m_h, m_w = vmf1(
-        a_h=1.25e-3, a_w=6e-4, el_deg=90.0, lat_deg=40.0, altitude_m=0.0, doy=80
-    )
+    m_h, m_w = vmf1(a_h=1.25e-3, a_w=6e-4, el_deg=90.0, lat_deg=40.0, altitude_m=0.0, doy=80)
     assert m_h == approx(1.0, abs=1e-6)
     assert m_w == approx(1.0, abs=1e-6)
 

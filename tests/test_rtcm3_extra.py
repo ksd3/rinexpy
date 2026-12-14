@@ -22,14 +22,14 @@ def test_decode_1230_with_all_four_signals():
     """All four signal-mask bits set: every bias appears in the output."""
     body = _pack(
         [
-            (42, 12),       # station ID
-            (1, 1),         # bias indicator: aligned
-            (0, 3),         # reserved
-            (0b1111, 4),    # mask: every signal active
-            (50, 16),       # L1 C/A bias = 50 * 0.02 = 1.0 m
-            (-25, 16),      # L1 P bias = -0.5 m
-            (75, 16),       # L2 C/A bias = 1.5 m
-            (0, 16),        # L2 P bias = 0
+            (42, 12),  # station ID
+            (1, 1),  # bias indicator: aligned
+            (0, 3),  # reserved
+            (0b1111, 4),  # mask: every signal active
+            (50, 16),  # L1 C/A bias = 50 * 0.02 = 1.0 m
+            (-25, 16),  # L1 P bias = -0.5 m
+            (75, 16),  # L2 C/A bias = 1.5 m
+            (0, 16),  # L2 P bias = 0
         ],
         1230,
     )
@@ -53,9 +53,9 @@ def test_decode_1230_partial_mask():
             (7, 12),
             (0, 1),
             (0, 3),
-            (0b1001, 4),    # L1 C/A + L2 P
-            (-100, 16),     # L1 C/A = -2.0 m
-            (50, 16),       # L2 P = 1.0 m
+            (0b1001, 4),  # L1 C/A + L2 P
+            (-100, 16),  # L1 C/A = -2.0 m
+            (50, 16),  # L2 P = 1.0 m
         ],
         1230,
     )
@@ -86,7 +86,7 @@ def test_decode_1029_ascii_text():
     text = "hello"
     body = _pack(
         [
-            (123, 12),    # station ID
+            (123, 12),  # station ID
             (60000, 16),  # MJD
             (12345, 17),  # SoD
             (len(text), 7),

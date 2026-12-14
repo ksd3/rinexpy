@@ -40,6 +40,7 @@ def test_crc24q_matches_python_path_on_random_inputs():
     across a few random sizes including byte counts that span the table
     boundary at 256 entries."""
     import rinexpy.rtcm3 as r3
+
     rng = random.Random(123)
     for size in (1, 2, 3, 5, 16, 31, 257, 1024, 65537):
         data = bytes(rng.randint(0, 255) for _ in range(size))
@@ -91,9 +92,7 @@ def test_msm_decoder_matches_python_on_real_capture():
 
     cap = Path("/tmp/igs_real_cache/GMSD7_20121014.rtcm3")
     if not cap.exists():
-        pytest.skip(
-            "RTKLIB GMSD7 capture not cached; run test_rtcm3_real to fetch it"
-        )
+        pytest.skip("RTKLIB GMSD7 capture not cached; run test_rtcm3_real to fetch it")
 
     msm7_ids = {1077, 1087, 1097, 1107, 1117, 1127, 1137}
     msm4_ids = {1074, 1084, 1094, 1104, 1114, 1124, 1134}
@@ -132,9 +131,18 @@ def test_msm_decoder_matches_python_on_real_capture():
         cpp = _decode_msm_header(msg_id, body, msm_kind=kind)
 
         assert py["msg_id"] == cpp["msg_id"]
-        for k in ("station_id", "tow_ms", "sync", "iod",
-                  "sv_mask", "signal_mask", "n_sv", "n_sig",
-                  "sv_indices", "signal_indices"):
+        for k in (
+            "station_id",
+            "tow_ms",
+            "sync",
+            "iod",
+            "sv_mask",
+            "signal_mask",
+            "n_sv",
+            "n_sig",
+            "sv_indices",
+            "signal_indices",
+        ):
             assert py[k] == cpp[k], (msg_id, k)
         py_obs = py["observations"]
         cpp_obs = cpp["observations"]
@@ -143,8 +151,7 @@ def test_msm_decoder_matches_python_on_real_capture():
             c = cpp_obs[i]
             assert o["sv"] == c["sv"]
             assert o["signal_index"] == c["signal_index"]
-            assert math.isclose(o["pseudorange_m"], c["pseudorange_m"],
-                                abs_tol=1e-9)
+            assert math.isclose(o["pseudorange_m"], c["pseudorange_m"], abs_tol=1e-9)
             assert math.isclose(o["phase_m"], c["phase_m"], abs_tol=1e-9)
             assert o["lock_time"] == c["lock_time"]
             assert o["cnr_dbhz"] == c["cnr_dbhz"]
@@ -152,8 +159,7 @@ def test_msm_decoder_matches_python_on_real_capture():
             if math.isnan(o["doppler_mps"]):
                 assert math.isnan(c["doppler_mps"])
             else:
-                assert math.isclose(o["doppler_mps"], c["doppler_mps"],
-                                    abs_tol=1e-9)
+                assert math.isclose(o["doppler_mps"], c["doppler_mps"], abs_tol=1e-9)
         checked += 1
     assert checked > 100, f"expected >100 MSM frames, saw {checked}"
 
@@ -192,8 +198,16 @@ def test_native_msm_records_and_column_api_agree():
 
     body = pack_bits(
         *_msm_header_fields(1097, 8, 14),
-        (64, 8), (0, 4), (20, 10), (-218, 14),
-        (-47, 20), (410, 24), (352, 10), (0, 1), (816, 10), (-2097, 15),
+        (64, 8),
+        (0, 4),
+        (20, 10),
+        (-218, 14),
+        (-47, 20),
+        (410, 24),
+        (352, 10),
+        (0, 1),
+        (816, 10),
+        (-2097, 15),
     )
     columns = _native.decode_msm(body, 7)
     result = _native.decode_msm_message(body, 1097)

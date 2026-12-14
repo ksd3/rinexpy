@@ -210,9 +210,7 @@ def split_wl_into_l1_l2(n_wl: np.ndarray, n_nl: np.ndarray) -> tuple[np.ndarray,
     n_nl = np.asarray(n_nl, dtype=int)
     s = n_wl + n_nl
     if np.any(s % 2 != 0):
-        raise ValueError(
-            "N_WL + N_NL must be even (otherwise the decomposition is inconsistent)"
-        )
+        raise ValueError("N_WL + N_NL must be even (otherwise the decomposition is inconsistent)")
     n1 = s // 2
     n2 = n1 - n_wl
     return n1, n2
@@ -295,10 +293,16 @@ def fix_iono_free_ambiguity(
     float_wl = float(np.median(mw[finite]) / lam_wl) if finite.any() else math.nan
     if not abs(float_wl) < 2**52:
         return {
-            "n_wl": None, "n_nl": None, "n1": None, "n2": None,
-            "wl_fixed": False, "nl_fixed": False, "parity_ok": False,
+            "n_wl": None,
+            "n_nl": None,
+            "n1": None,
+            "n2": None,
+            "wl_fixed": False,
+            "nl_fixed": False,
+            "parity_ok": False,
             "fixed_iono_free_ambig_m": None,
-            "float_n_wl": float("nan"), "float_n_nl": float("nan"),
+            "float_n_wl": float("nan"),
+            "float_n_nl": float("nan"),
         }
     n_wl_int = round(float_wl)
     wl_resid = abs(float_wl - n_wl_int)
@@ -396,8 +400,13 @@ def lambda_dual_freq(
         if phi1_cycles is None or phi2_cycles is None or p1_m is None or p2_m is None:
             raise ValueError("Melbourne-Wuebbena requires both raw phases and both pseudoranges")
         check = resolve_wide_lane(
-            phi1_cycles, phi2_cycles, p1_m, p2_m,
-            f1=f1, f2=f2, sigma_threshold=sigma_threshold,
+            phi1_cycles,
+            phi2_cycles,
+            p1_m,
+            p2_m,
+            f1=f1,
+            f2=f2,
+            sigma_threshold=sigma_threshold,
         )
     elif p1_m is not None or p2_m is not None:
         if p1_m is None or p2_m is None:
@@ -413,8 +422,10 @@ def lambda_dual_freq(
     indices = None
     if cov_block is None:
         if (
-            ratio_threshold != 3.0 or min_likelihood_ratio != 1.0
-            or max_nodes != 100_000 or max_seconds is not None
+            ratio_threshold != 3.0
+            or min_likelihood_ratio != 1.0
+            or max_nodes != 100_000
+            or max_seconds is not None
         ):
             raise ValueError("joint search options require cov_block")
         with np.errstate(invalid="ignore", over="ignore"):
@@ -464,9 +475,7 @@ def lambda_dual_freq(
     }
 
 
-def extra_wide_lane_phase(
-    phi2_cycles: np.ndarray, phi5_cycles: np.ndarray
-) -> np.ndarray:
+def extra_wide_lane_phase(phi2_cycles: np.ndarray, phi5_cycles: np.ndarray) -> np.ndarray:
     """Extra-wide-lane phase difference in cycles, including range and ionosphere."""
     return np.asarray(phi2_cycles) - np.asarray(phi5_cycles)
 
@@ -507,7 +516,11 @@ def resolve_extra_wide_lane(
 
 @lru_cache(maxsize=64)
 def _tcar_weights(
-    f1: float, f2: float, f5: float, sigma_code: float, sigma_phase: float,
+    f1: float,
+    f2: float,
+    f5: float,
+    sigma_code: float,
+    sigma_phase: float,
 ) -> tuple[np.ndarray, float]:
     """Coefficients and formal uncertainty of N1 given the two lane integers."""
     if not all(0 < x < math.inf for x in (sigma_code, sigma_phase)):
@@ -623,7 +636,9 @@ def tcar_resolve(
     formal_sigma = sigma / np.sqrt(np.where(count > 0, count, np.nan))
     separation = (0.5 - l1_distance) / formal_sigma**2
     fixed = (
-        fixed_ewl & fixed_wl & (l1_distance <= threshold_l1)
+        fixed_ewl
+        & fixed_wl
+        & (l1_distance <= threshold_l1)
         & (separation >= math.log(min_likelihood_ratio))
     )
     return {

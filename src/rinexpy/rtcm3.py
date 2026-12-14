@@ -164,7 +164,7 @@ class RTCM3Decoder:
             if self.message_types is not None and msg_id not in self.message_types:
                 pos = end
                 continue
-            payload = buf[pos + 3:end - 3]
+            payload = buf[pos + 3 : end - 3]
             pos = end
             yield msg_id, payload
         if not final:
@@ -441,35 +441,62 @@ def _decode_1042(body: bytes) -> dict[str, Any]:
     M_0, e, sqrt(A), C_rs / C_uc / C_us / etc.) plus the TGD pair.
     """
     bit = 12
-    sat = _bits(body, bit, 6); bit += 6
-    week = _bits(body, bit, 13); bit += 13
-    urai = _bits(body, bit, 4); bit += 4
+    sat = _bits(body, bit, 6)
+    bit += 6
+    week = _bits(body, bit, 13)
+    bit += 13
+    urai = _bits(body, bit, 4)
+    bit += 4
     idot = _bits(body, bit, 14, signed=True) * 2**-43 * _PI
     bit += 14
-    aode = _bits(body, bit, 5); bit += 5
-    toc = _bits(body, bit, 17) * 8; bit += 17
-    a2 = _bits(body, bit, 11, signed=True) * 2**-66; bit += 11
-    a1 = _bits(body, bit, 22, signed=True) * 2**-50; bit += 22
-    a0 = _bits(body, bit, 24, signed=True) * 2**-33; bit += 24
-    aodc = _bits(body, bit, 5); bit += 5
-    crs = _bits(body, bit, 18, signed=True) * 2**-6; bit += 18
-    delta_n = _bits(body, bit, 16, signed=True) * 2**-43 * _PI; bit += 16
-    m0 = _bits(body, bit, 32, signed=True) * 2**-31 * _PI; bit += 32
-    cuc = _bits(body, bit, 18, signed=True) * 2**-31; bit += 18
-    e = _bits(body, bit, 32) * 2**-33; bit += 32
-    cus = _bits(body, bit, 18, signed=True) * 2**-31; bit += 18
-    sqrt_a = _bits(body, bit, 32) * 2**-19; bit += 32
-    toe = _bits(body, bit, 17) * 8; bit += 17
-    cic = _bits(body, bit, 18, signed=True) * 2**-31; bit += 18
-    omega0 = _bits(body, bit, 32, signed=True) * 2**-31 * _PI; bit += 32
-    cis = _bits(body, bit, 18, signed=True) * 2**-31; bit += 18
-    i0 = _bits(body, bit, 32, signed=True) * 2**-31 * _PI; bit += 32
-    crc = _bits(body, bit, 18, signed=True) * 2**-6; bit += 18
-    omega = _bits(body, bit, 32, signed=True) * 2**-31 * _PI; bit += 32
-    omega_dot = _bits(body, bit, 24, signed=True) * 2**-43 * _PI; bit += 24
-    tgd1 = _bits(body, bit, 10, signed=True) * 0.1e-9; bit += 10
-    tgd2 = _bits(body, bit, 10, signed=True) * 0.1e-9; bit += 10
-    sv_health = _bits(body, bit, 1); bit += 1
+    aode = _bits(body, bit, 5)
+    bit += 5
+    toc = _bits(body, bit, 17) * 8
+    bit += 17
+    a2 = _bits(body, bit, 11, signed=True) * 2**-66
+    bit += 11
+    a1 = _bits(body, bit, 22, signed=True) * 2**-50
+    bit += 22
+    a0 = _bits(body, bit, 24, signed=True) * 2**-33
+    bit += 24
+    aodc = _bits(body, bit, 5)
+    bit += 5
+    crs = _bits(body, bit, 18, signed=True) * 2**-6
+    bit += 18
+    delta_n = _bits(body, bit, 16, signed=True) * 2**-43 * _PI
+    bit += 16
+    m0 = _bits(body, bit, 32, signed=True) * 2**-31 * _PI
+    bit += 32
+    cuc = _bits(body, bit, 18, signed=True) * 2**-31
+    bit += 18
+    e = _bits(body, bit, 32) * 2**-33
+    bit += 32
+    cus = _bits(body, bit, 18, signed=True) * 2**-31
+    bit += 18
+    sqrt_a = _bits(body, bit, 32) * 2**-19
+    bit += 32
+    toe = _bits(body, bit, 17) * 8
+    bit += 17
+    cic = _bits(body, bit, 18, signed=True) * 2**-31
+    bit += 18
+    omega0 = _bits(body, bit, 32, signed=True) * 2**-31 * _PI
+    bit += 32
+    cis = _bits(body, bit, 18, signed=True) * 2**-31
+    bit += 18
+    i0 = _bits(body, bit, 32, signed=True) * 2**-31 * _PI
+    bit += 32
+    crc = _bits(body, bit, 18, signed=True) * 2**-6
+    bit += 18
+    omega = _bits(body, bit, 32, signed=True) * 2**-31 * _PI
+    bit += 32
+    omega_dot = _bits(body, bit, 24, signed=True) * 2**-43 * _PI
+    bit += 24
+    tgd1 = _bits(body, bit, 10, signed=True) * 0.1e-9
+    bit += 10
+    tgd2 = _bits(body, bit, 10, signed=True) * 0.1e-9
+    bit += 10
+    sv_health = _bits(body, bit, 1)
+    bit += 1
 
     return {
         "msg_id": 1042,
@@ -513,31 +540,56 @@ def _decode_galileo_eph_common(body: bytes, msg_id: int, sv_letter: str) -> dict
     health bits.
     """
     bit = 12
-    sat = _bits(body, bit, 6); bit += 6
-    week = _bits(body, bit, 12); bit += 12
-    iodnav = _bits(body, bit, 10); bit += 10
-    sisa = _bits(body, bit, 8); bit += 8
-    idot = _bits(body, bit, 14, signed=True) * 2**-43 * _PI; bit += 14
-    toc = _bits(body, bit, 14) * 60; bit += 14
-    af2 = _bits(body, bit, 6, signed=True) * 2**-59; bit += 6
-    af1 = _bits(body, bit, 21, signed=True) * 2**-46; bit += 21
-    af0 = _bits(body, bit, 31, signed=True) * 2**-34; bit += 31
-    crs = _bits(body, bit, 16, signed=True) * 2**-5; bit += 16
-    delta_n = _bits(body, bit, 16, signed=True) * 2**-43 * _PI; bit += 16
-    m0 = _bits(body, bit, 32, signed=True) * 2**-31 * _PI; bit += 32
-    cuc = _bits(body, bit, 16, signed=True) * 2**-29; bit += 16
-    e = _bits(body, bit, 32) * 2**-33; bit += 32
-    cus = _bits(body, bit, 16, signed=True) * 2**-29; bit += 16
-    sqrt_a = _bits(body, bit, 32) * 2**-19; bit += 32
-    toe = _bits(body, bit, 14) * 60; bit += 14
-    cic = _bits(body, bit, 16, signed=True) * 2**-29; bit += 16
-    omega0 = _bits(body, bit, 32, signed=True) * 2**-31 * _PI; bit += 32
-    cis = _bits(body, bit, 16, signed=True) * 2**-29; bit += 16
-    i0 = _bits(body, bit, 32, signed=True) * 2**-31 * _PI; bit += 32
-    crc = _bits(body, bit, 16, signed=True) * 2**-5; bit += 16
-    omega = _bits(body, bit, 32, signed=True) * 2**-31 * _PI; bit += 32
-    omega_dot = _bits(body, bit, 24, signed=True) * 2**-43 * _PI; bit += 24
-    bgd_e1e5a = _bits(body, bit, 10, signed=True) * 2**-32; bit += 10
+    sat = _bits(body, bit, 6)
+    bit += 6
+    week = _bits(body, bit, 12)
+    bit += 12
+    iodnav = _bits(body, bit, 10)
+    bit += 10
+    sisa = _bits(body, bit, 8)
+    bit += 8
+    idot = _bits(body, bit, 14, signed=True) * 2**-43 * _PI
+    bit += 14
+    toc = _bits(body, bit, 14) * 60
+    bit += 14
+    af2 = _bits(body, bit, 6, signed=True) * 2**-59
+    bit += 6
+    af1 = _bits(body, bit, 21, signed=True) * 2**-46
+    bit += 21
+    af0 = _bits(body, bit, 31, signed=True) * 2**-34
+    bit += 31
+    crs = _bits(body, bit, 16, signed=True) * 2**-5
+    bit += 16
+    delta_n = _bits(body, bit, 16, signed=True) * 2**-43 * _PI
+    bit += 16
+    m0 = _bits(body, bit, 32, signed=True) * 2**-31 * _PI
+    bit += 32
+    cuc = _bits(body, bit, 16, signed=True) * 2**-29
+    bit += 16
+    e = _bits(body, bit, 32) * 2**-33
+    bit += 32
+    cus = _bits(body, bit, 16, signed=True) * 2**-29
+    bit += 16
+    sqrt_a = _bits(body, bit, 32) * 2**-19
+    bit += 32
+    toe = _bits(body, bit, 14) * 60
+    bit += 14
+    cic = _bits(body, bit, 16, signed=True) * 2**-29
+    bit += 16
+    omega0 = _bits(body, bit, 32, signed=True) * 2**-31 * _PI
+    bit += 32
+    cis = _bits(body, bit, 16, signed=True) * 2**-29
+    bit += 16
+    i0 = _bits(body, bit, 32, signed=True) * 2**-31 * _PI
+    bit += 32
+    crc = _bits(body, bit, 16, signed=True) * 2**-5
+    bit += 16
+    omega = _bits(body, bit, 32, signed=True) * 2**-31 * _PI
+    bit += 32
+    omega_dot = _bits(body, bit, 24, signed=True) * 2**-43 * _PI
+    bit += 24
+    bgd_e1e5a = _bits(body, bit, 10, signed=True) * 2**-32
+    bit += 10
 
     out: dict[str, Any] = {
         "msg_id": msg_id,
@@ -569,15 +621,22 @@ def _decode_galileo_eph_common(body: bytes, msg_id: int, sv_letter: str) -> dict
     }
     if msg_id == 1046:
         # I/NAV adds a second BGD plus the E5b/E1B health flags.
-        bgd_e1e5b = _bits(body, bit, 10, signed=True) * 2**-32; bit += 10
+        bgd_e1e5b = _bits(body, bit, 10, signed=True) * 2**-32
+        bit += 10
         out["BGD_E1E5b_s"] = bgd_e1e5b
-        out["E5b_DVS"] = _bits(body, bit, 1); bit += 1
-        out["E5b_HS"] = _bits(body, bit, 2); bit += 2
-        out["E1B_DVS"] = _bits(body, bit, 1); bit += 1
-        out["E1B_HS"] = _bits(body, bit, 2); bit += 2
+        out["E5b_DVS"] = _bits(body, bit, 1)
+        bit += 1
+        out["E5b_HS"] = _bits(body, bit, 2)
+        bit += 2
+        out["E1B_DVS"] = _bits(body, bit, 1)
+        bit += 1
+        out["E1B_HS"] = _bits(body, bit, 2)
+        bit += 2
     else:
-        out["OSHS"] = _bits(body, bit, 2); bit += 2
-        out["OSDVS"] = _bits(body, bit, 1); bit += 1
+        out["OSHS"] = _bits(body, bit, 2)
+        bit += 2
+        out["OSDVS"] = _bits(body, bit, 1)
+        bit += 1
     return out
 
 
@@ -785,10 +844,7 @@ def _decode_msm_header(msg_id: int, body: bytes, *, msm_kind: int = 7) -> dict[s
     rates = column(14, n_sv, True) if has_rate else [0] * n_sv
     labels = _msm_labels(_MSM_SYSTEM_LETTER[msg_id])
     nan = float("nan")
-    rough = [
-        nan if integer[i] == 255 else integer[i] + fraction[i] / 1024.0
-        for i in range(n_sv)
-    ]
+    rough = [nan if integer[i] == 255 else integer[i] + fraction[i] / 1024.0 for i in range(n_sv)]
     out["satellites"] = [
         {
             "sv": labels[index],
@@ -820,17 +876,23 @@ def _decode_msm_header(msg_id: int, body: bytes, *, msm_kind: int = 7) -> dict[s
             continue
         i, k = divmod(index, n_sig)
         fine = rate[j] * 1e-4 if rate[j] != -16384 else nan
-        observations.append({
-            "sv": labels[sv_indices[i]],
-            "signal_index": sig_indices[k],
-            "pseudorange_m": (rough[i] + code[j] * code_unit) * _MSM_C if code[j] != no_code else nan,
-            "phase_m": (rough[i] + phase[j] * phase_unit) * _MSM_C if phase[j] != no_phase else nan,
-            "lock_time": lock[j],
-            "half_cycle_ambiguity": half[j],
-            "cnr_dbhz": cnr[j] * cnr_unit if full_range else nan,
-            "doppler_mps": fine,
-            "phase_range_rate_mps": rates[i] + fine if rates[i] != -8192 else nan,
-        })
+        observations.append(
+            {
+                "sv": labels[sv_indices[i]],
+                "signal_index": sig_indices[k],
+                "pseudorange_m": (rough[i] + code[j] * code_unit) * _MSM_C
+                if code[j] != no_code
+                else nan,
+                "phase_m": (rough[i] + phase[j] * phase_unit) * _MSM_C
+                if phase[j] != no_phase
+                else nan,
+                "lock_time": lock[j],
+                "half_cycle_ambiguity": half[j],
+                "cnr_dbhz": cnr[j] * cnr_unit if full_range else nan,
+                "doppler_mps": fine,
+                "phase_range_rate_mps": rates[i] + fine if rates[i] != -8192 else nan,
+            }
+        )
         j += 1
     out["observations"] = observations
     return out
@@ -854,8 +916,14 @@ _MSM_SYSTEM_LETTER: dict[int, str] = {
 # RTCM 10403.3 §3.5.21-22 (Table 3.5-83..96): GPS, Galileo, SBAS, BeiDou
 # all use 6 bits; GLONASS uses 5; QZSS uses 4.
 _SSR_PRN_BITS: dict[str, int] = {
-    "G": 6, "R": 5, "E": 6, "J": 4, "S": 6, "C": 6,
+    "G": 6,
+    "R": 5,
+    "E": 6,
+    "J": 4,
+    "S": 6,
+    "C": 6,
 }
+
 
 # Maps the SSR PRN-int back to the standard RINEX PRN string.
 def _ssr_prn_label(system: str, prn_int: int) -> str:
@@ -867,7 +935,12 @@ def _ssr_prn_label(system: str, prn_int: int) -> str:
 
 # IODE bit-width per system (DF071 = 8 bits for GPS; varies for others).
 _SSR_IODE_BITS: dict[str, int] = {
-    "G": 8, "R": 8, "E": 10, "J": 8, "S": 9, "C": 10,
+    "G": 8,
+    "R": 8,
+    "E": 10,
+    "J": 8,
+    "S": 9,
+    "C": 10,
 }
 
 
@@ -884,17 +957,25 @@ def _decode_ssr_header(body: bytes, *, has_datum: bool) -> tuple[dict[str, Any],
     (6 bits).
     """
     bit = 12
-    epoch_time = _bits(body, bit, 20); bit += 20
-    update_interval = _bits(body, bit, 4); bit += 4
-    multiple_msg = _bits(body, bit, 1); bit += 1
-    iod_ssr = _bits(body, bit, 4); bit += 4
-    provider_id = _bits(body, bit, 16); bit += 16
-    solution_id = _bits(body, bit, 4); bit += 4
+    epoch_time = _bits(body, bit, 20)
+    bit += 20
+    update_interval = _bits(body, bit, 4)
+    bit += 4
+    multiple_msg = _bits(body, bit, 1)
+    bit += 1
+    iod_ssr = _bits(body, bit, 4)
+    bit += 4
+    provider_id = _bits(body, bit, 16)
+    bit += 16
+    solution_id = _bits(body, bit, 4)
+    bit += 4
     if has_datum:
-        ref_datum = _bits(body, bit, 1); bit += 1
+        ref_datum = _bits(body, bit, 1)
+        bit += 1
     else:
         ref_datum = None
-    n_sats = _bits(body, bit, 6); bit += 6
+    n_sats = _bits(body, bit, 6)
+    bit += 6
     header = {
         "epoch_time_s": epoch_time,
         "update_interval_index": update_interval,
@@ -927,24 +1008,34 @@ def _decode_1057(body: bytes) -> dict[str, Any]:
     header, bit, n_sats = _decode_ssr_header(body, has_datum=True)
     sats: list[dict[str, Any]] = []
     for _ in range(n_sats):
-        prn = _bits(body, bit, 6); bit += 6
-        iode = _bits(body, bit, 8); bit += 8
-        d_radial = _bits(body, bit, 22, signed=True); bit += 22
-        d_along = _bits(body, bit, 20, signed=True); bit += 20
-        d_cross = _bits(body, bit, 20, signed=True); bit += 20
-        dot_radial = _bits(body, bit, 21, signed=True); bit += 21
-        dot_along = _bits(body, bit, 19, signed=True); bit += 19
-        dot_cross = _bits(body, bit, 19, signed=True); bit += 19
-        sats.append({
-            "prn": prn,
-            "iode": iode,
-            "delta_radial_m": d_radial * 1e-4,
-            "delta_along_track_m": d_along * 4e-4,
-            "delta_cross_track_m": d_cross * 4e-4,
-            "dot_delta_radial_m_per_s": dot_radial * 1e-6,
-            "dot_delta_along_track_m_per_s": dot_along * 4e-6,
-            "dot_delta_cross_track_m_per_s": dot_cross * 4e-6,
-        })
+        prn = _bits(body, bit, 6)
+        bit += 6
+        iode = _bits(body, bit, 8)
+        bit += 8
+        d_radial = _bits(body, bit, 22, signed=True)
+        bit += 22
+        d_along = _bits(body, bit, 20, signed=True)
+        bit += 20
+        d_cross = _bits(body, bit, 20, signed=True)
+        bit += 20
+        dot_radial = _bits(body, bit, 21, signed=True)
+        bit += 21
+        dot_along = _bits(body, bit, 19, signed=True)
+        bit += 19
+        dot_cross = _bits(body, bit, 19, signed=True)
+        bit += 19
+        sats.append(
+            {
+                "prn": prn,
+                "iode": iode,
+                "delta_radial_m": d_radial * 1e-4,
+                "delta_along_track_m": d_along * 4e-4,
+                "delta_cross_track_m": d_cross * 4e-4,
+                "dot_delta_radial_m_per_s": dot_radial * 1e-6,
+                "dot_delta_along_track_m_per_s": dot_along * 4e-6,
+                "dot_delta_cross_track_m_per_s": dot_cross * 4e-6,
+            }
+        )
     return {"msg_id": 1057, "header": header, "satellites": sats}
 
 
@@ -966,16 +1057,22 @@ def _decode_1058(body: bytes) -> dict[str, Any]:
     header, bit, n_sats = _decode_ssr_header(body, has_datum=False)
     sats: list[dict[str, Any]] = []
     for _ in range(n_sats):
-        prn = _bits(body, bit, 6); bit += 6
-        c0 = _bits(body, bit, 22, signed=True); bit += 22
-        c1 = _bits(body, bit, 21, signed=True); bit += 21
-        c2 = _bits(body, bit, 27, signed=True); bit += 27
-        sats.append({
-            "prn": prn,
-            "c0_m": c0 * 1e-4,
-            "c1_m_per_s": c1 * 1e-6,
-            "c2_m_per_s2": c2 * 2e-8,
-        })
+        prn = _bits(body, bit, 6)
+        bit += 6
+        c0 = _bits(body, bit, 22, signed=True)
+        bit += 22
+        c1 = _bits(body, bit, 21, signed=True)
+        bit += 21
+        c2 = _bits(body, bit, 27, signed=True)
+        bit += 27
+        sats.append(
+            {
+                "prn": prn,
+                "c0_m": c0 * 1e-4,
+                "c1_m_per_s": c1 * 1e-6,
+                "c2_m_per_s2": c2 * 2e-8,
+            }
+        )
     return {"msg_id": 1058, "header": header, "satellites": sats}
 
 
@@ -997,25 +1094,35 @@ def _decode_ssr_orbit(body: bytes, system: str, msg_id: int) -> dict[str, Any]:
     iode_bits = _SSR_IODE_BITS[system]
     sats: list[dict[str, Any]] = []
     for _ in range(n_sats):
-        prn = _bits(body, bit, prn_bits); bit += prn_bits
-        iode = _bits(body, bit, iode_bits); bit += iode_bits
-        d_radial = _bits(body, bit, 22, signed=True); bit += 22
-        d_along = _bits(body, bit, 20, signed=True); bit += 20
-        d_cross = _bits(body, bit, 20, signed=True); bit += 20
-        dot_radial = _bits(body, bit, 21, signed=True); bit += 21
-        dot_along = _bits(body, bit, 19, signed=True); bit += 19
-        dot_cross = _bits(body, bit, 19, signed=True); bit += 19
-        sats.append({
-            "sv": _ssr_prn_label(system, prn),
-            "prn": prn,
-            "iode": iode,
-            "delta_radial_m": d_radial * 1e-4,
-            "delta_along_track_m": d_along * 4e-4,
-            "delta_cross_track_m": d_cross * 4e-4,
-            "dot_delta_radial_m_per_s": dot_radial * 1e-6,
-            "dot_delta_along_track_m_per_s": dot_along * 4e-6,
-            "dot_delta_cross_track_m_per_s": dot_cross * 4e-6,
-        })
+        prn = _bits(body, bit, prn_bits)
+        bit += prn_bits
+        iode = _bits(body, bit, iode_bits)
+        bit += iode_bits
+        d_radial = _bits(body, bit, 22, signed=True)
+        bit += 22
+        d_along = _bits(body, bit, 20, signed=True)
+        bit += 20
+        d_cross = _bits(body, bit, 20, signed=True)
+        bit += 20
+        dot_radial = _bits(body, bit, 21, signed=True)
+        bit += 21
+        dot_along = _bits(body, bit, 19, signed=True)
+        bit += 19
+        dot_cross = _bits(body, bit, 19, signed=True)
+        bit += 19
+        sats.append(
+            {
+                "sv": _ssr_prn_label(system, prn),
+                "prn": prn,
+                "iode": iode,
+                "delta_radial_m": d_radial * 1e-4,
+                "delta_along_track_m": d_along * 4e-4,
+                "delta_cross_track_m": d_cross * 4e-4,
+                "dot_delta_radial_m_per_s": dot_radial * 1e-6,
+                "dot_delta_along_track_m_per_s": dot_along * 4e-6,
+                "dot_delta_cross_track_m_per_s": dot_cross * 4e-6,
+            }
+        )
     return {"msg_id": msg_id, "system": system, "header": header, "satellites": sats}
 
 
@@ -1025,17 +1132,23 @@ def _decode_ssr_clock(body: bytes, system: str, msg_id: int) -> dict[str, Any]:
     prn_bits = _SSR_PRN_BITS[system]
     sats: list[dict[str, Any]] = []
     for _ in range(n_sats):
-        prn = _bits(body, bit, prn_bits); bit += prn_bits
-        c0 = _bits(body, bit, 22, signed=True); bit += 22
-        c1 = _bits(body, bit, 21, signed=True); bit += 21
-        c2 = _bits(body, bit, 27, signed=True); bit += 27
-        sats.append({
-            "sv": _ssr_prn_label(system, prn),
-            "prn": prn,
-            "c0_m": c0 * 1e-4,
-            "c1_m_per_s": c1 * 1e-6,
-            "c2_m_per_s2": c2 * 2e-8,
-        })
+        prn = _bits(body, bit, prn_bits)
+        bit += prn_bits
+        c0 = _bits(body, bit, 22, signed=True)
+        bit += 22
+        c1 = _bits(body, bit, 21, signed=True)
+        bit += 21
+        c2 = _bits(body, bit, 27, signed=True)
+        bit += 27
+        sats.append(
+            {
+                "sv": _ssr_prn_label(system, prn),
+                "prn": prn,
+                "c0_m": c0 * 1e-4,
+                "c1_m_per_s": c1 * 1e-6,
+                "c2_m_per_s2": c2 * 2e-8,
+            }
+        )
     return {"msg_id": msg_id, "system": system, "header": header, "satellites": sats}
 
 
@@ -1047,31 +1160,44 @@ def _decode_ssr_combined(body: bytes, system: str, msg_id: int) -> dict[str, Any
     iode_bits = _SSR_IODE_BITS[system]
     sats: list[dict[str, Any]] = []
     for _ in range(n_sats):
-        prn = _bits(body, bit, prn_bits); bit += prn_bits
-        iode = _bits(body, bit, iode_bits); bit += iode_bits
-        d_radial = _bits(body, bit, 22, signed=True); bit += 22
-        d_along = _bits(body, bit, 20, signed=True); bit += 20
-        d_cross = _bits(body, bit, 20, signed=True); bit += 20
-        dot_radial = _bits(body, bit, 21, signed=True); bit += 21
-        dot_along = _bits(body, bit, 19, signed=True); bit += 19
-        dot_cross = _bits(body, bit, 19, signed=True); bit += 19
-        c0 = _bits(body, bit, 22, signed=True); bit += 22
-        c1 = _bits(body, bit, 21, signed=True); bit += 21
-        c2 = _bits(body, bit, 27, signed=True); bit += 27
-        sats.append({
-            "sv": _ssr_prn_label(system, prn),
-            "prn": prn,
-            "iode": iode,
-            "delta_radial_m": d_radial * 1e-4,
-            "delta_along_track_m": d_along * 4e-4,
-            "delta_cross_track_m": d_cross * 4e-4,
-            "dot_delta_radial_m_per_s": dot_radial * 1e-6,
-            "dot_delta_along_track_m_per_s": dot_along * 4e-6,
-            "dot_delta_cross_track_m_per_s": dot_cross * 4e-6,
-            "c0_m": c0 * 1e-4,
-            "c1_m_per_s": c1 * 1e-6,
-            "c2_m_per_s2": c2 * 2e-8,
-        })
+        prn = _bits(body, bit, prn_bits)
+        bit += prn_bits
+        iode = _bits(body, bit, iode_bits)
+        bit += iode_bits
+        d_radial = _bits(body, bit, 22, signed=True)
+        bit += 22
+        d_along = _bits(body, bit, 20, signed=True)
+        bit += 20
+        d_cross = _bits(body, bit, 20, signed=True)
+        bit += 20
+        dot_radial = _bits(body, bit, 21, signed=True)
+        bit += 21
+        dot_along = _bits(body, bit, 19, signed=True)
+        bit += 19
+        dot_cross = _bits(body, bit, 19, signed=True)
+        bit += 19
+        c0 = _bits(body, bit, 22, signed=True)
+        bit += 22
+        c1 = _bits(body, bit, 21, signed=True)
+        bit += 21
+        c2 = _bits(body, bit, 27, signed=True)
+        bit += 27
+        sats.append(
+            {
+                "sv": _ssr_prn_label(system, prn),
+                "prn": prn,
+                "iode": iode,
+                "delta_radial_m": d_radial * 1e-4,
+                "delta_along_track_m": d_along * 4e-4,
+                "delta_cross_track_m": d_cross * 4e-4,
+                "dot_delta_radial_m_per_s": dot_radial * 1e-6,
+                "dot_delta_along_track_m_per_s": dot_along * 4e-6,
+                "dot_delta_cross_track_m_per_s": dot_cross * 4e-6,
+                "c0_m": c0 * 1e-4,
+                "c1_m_per_s": c1 * 1e-6,
+                "c2_m_per_s2": c2 * 2e-8,
+            }
+        )
     return {"msg_id": msg_id, "system": system, "header": header, "satellites": sats}
 
 
@@ -1082,13 +1208,17 @@ def _decode_ssr_ura(body: bytes, system: str, msg_id: int) -> dict[str, Any]:
     prn_bits = _SSR_PRN_BITS[system]
     sats: list[dict[str, Any]] = []
     for _ in range(n_sats):
-        prn = _bits(body, bit, prn_bits); bit += prn_bits
-        ura_index = _bits(body, bit, 6); bit += 6
-        sats.append({
-            "sv": _ssr_prn_label(system, prn),
-            "prn": prn,
-            "ura_index": ura_index,
-        })
+        prn = _bits(body, bit, prn_bits)
+        bit += prn_bits
+        ura_index = _bits(body, bit, 6)
+        bit += 6
+        sats.append(
+            {
+                "sv": _ssr_prn_label(system, prn),
+                "prn": prn,
+                "ura_index": ura_index,
+            }
+        )
     return {"msg_id": msg_id, "system": system, "header": header, "satellites": sats}
 
 
@@ -1099,13 +1229,17 @@ def _decode_ssr_hr_clock(body: bytes, system: str, msg_id: int) -> dict[str, Any
     prn_bits = _SSR_PRN_BITS[system]
     sats: list[dict[str, Any]] = []
     for _ in range(n_sats):
-        prn = _bits(body, bit, prn_bits); bit += prn_bits
-        hr_clock = _bits(body, bit, 22, signed=True); bit += 22
-        sats.append({
-            "sv": _ssr_prn_label(system, prn),
-            "prn": prn,
-            "hr_clock_m": hr_clock * 1e-4,
-        })
+        prn = _bits(body, bit, prn_bits)
+        bit += prn_bits
+        hr_clock = _bits(body, bit, 22, signed=True)
+        bit += 22
+        sats.append(
+            {
+                "sv": _ssr_prn_label(system, prn),
+                "prn": prn,
+                "hr_clock_m": hr_clock * 1e-4,
+            }
+        )
     return {"msg_id": msg_id, "system": system, "header": header, "satellites": sats}
 
 
@@ -1121,22 +1255,30 @@ def _decode_ssr_code_bias(body: bytes, system: str, msg_id: int) -> dict[str, An
     prn_bits = _SSR_PRN_BITS[system]
     sats: list[dict[str, Any]] = []
     for _ in range(n_sats):
-        prn = _bits(body, bit, prn_bits); bit += prn_bits
-        n_sig = _bits(body, bit, 5); bit += 5
+        prn = _bits(body, bit, prn_bits)
+        bit += prn_bits
+        n_sig = _bits(body, bit, 5)
+        bit += 5
         signals: list[dict[str, Any]] = []
         for _ in range(n_sig):
-            sig_id = _bits(body, bit, 5); bit += 5
-            bias = _bits(body, bit, 14, signed=True); bit += 14
-            signals.append({
-                "signal_id": sig_id,
-                "bias_m": bias * 1e-2,
-            })
-        sats.append({
-            "sv": _ssr_prn_label(system, prn),
-            "prn": prn,
-            "n_signals": n_sig,
-            "signals": signals,
-        })
+            sig_id = _bits(body, bit, 5)
+            bit += 5
+            bias = _bits(body, bit, 14, signed=True)
+            bit += 14
+            signals.append(
+                {
+                    "signal_id": sig_id,
+                    "bias_m": bias * 1e-2,
+                }
+            )
+        sats.append(
+            {
+                "sv": _ssr_prn_label(system, prn),
+                "prn": prn,
+                "n_signals": n_sig,
+                "signals": signals,
+            }
+        )
     return {"msg_id": msg_id, "system": system, "header": header, "satellites": sats}
 
 
@@ -1165,19 +1307,27 @@ def _decode_igs_ssr_4076(body: bytes) -> dict[str, Any]:
     follows the IGS spec.
     """
     bit = 12
-    version = _bits(body, bit, 3); bit += 3
-    subtype = _bits(body, bit, 8); bit += 8
+    version = _bits(body, bit, 3)
+    bit += 3
+    subtype = _bits(body, bit, 8)
+    bit += 8
     out: dict[str, Any] = {
         "msg_id": 4076,
         "igs_ssr_version": version,
         "igs_ssr_subtype": subtype,
-        "payload_bytes": bytes(body[(bit + 7) // 8:]),
+        "payload_bytes": bytes(body[(bit + 7) // 8 :]),
     }
     # Map subtype -> (system, kind) per IGS-SSR v1.0 §3.
     _IGS_SSR_SUBTYPE: dict[int, tuple[str, str]] = {}
-    for sys_letter, base in [("G", 21), ("R", 41), ("E", 61),
-                             ("J", 81), ("S", 101), ("C", 121),
-                             ("I", 141)]:
+    for sys_letter, base in [
+        ("G", 21),
+        ("R", 41),
+        ("E", 61),
+        ("J", 81),
+        ("S", 101),
+        ("C", 121),
+        ("I", 141),
+    ]:
         _IGS_SSR_SUBTYPE[base + 0] = (sys_letter, "orbit")
         _IGS_SSR_SUBTYPE[base + 1] = (sys_letter, "clock")
         _IGS_SSR_SUBTYPE[base + 2] = (sys_letter, "combined")
@@ -1194,23 +1344,47 @@ def _decode_igs_ssr_4076(body: bytes) -> dict[str, Any]:
 # Used by decode_message() to dispatch generically.
 _SSR_DISPATCH: dict[int, tuple[str, str]] = {
     # GPS
-    1057: ("G", "orbit"), 1058: ("G", "clock"), 1059: ("G", "code_bias"),
-    1060: ("G", "combined"), 1061: ("G", "ura"), 1062: ("G", "hr_clock"),
+    1057: ("G", "orbit"),
+    1058: ("G", "clock"),
+    1059: ("G", "code_bias"),
+    1060: ("G", "combined"),
+    1061: ("G", "ura"),
+    1062: ("G", "hr_clock"),
     # GLONASS
-    1063: ("R", "orbit"), 1064: ("R", "clock"), 1065: ("R", "code_bias"),
-    1066: ("R", "combined"), 1067: ("R", "ura"), 1068: ("R", "hr_clock"),
+    1063: ("R", "orbit"),
+    1064: ("R", "clock"),
+    1065: ("R", "code_bias"),
+    1066: ("R", "combined"),
+    1067: ("R", "ura"),
+    1068: ("R", "hr_clock"),
     # Galileo
-    1240: ("E", "orbit"), 1241: ("E", "clock"), 1242: ("E", "code_bias"),
-    1243: ("E", "combined"), 1244: ("E", "ura"), 1245: ("E", "hr_clock"),
+    1240: ("E", "orbit"),
+    1241: ("E", "clock"),
+    1242: ("E", "code_bias"),
+    1243: ("E", "combined"),
+    1244: ("E", "ura"),
+    1245: ("E", "hr_clock"),
     # QZSS
-    1246: ("J", "orbit"), 1247: ("J", "clock"), 1248: ("J", "code_bias"),
-    1249: ("J", "combined"), 1250: ("J", "ura"), 1251: ("J", "hr_clock"),
+    1246: ("J", "orbit"),
+    1247: ("J", "clock"),
+    1248: ("J", "code_bias"),
+    1249: ("J", "combined"),
+    1250: ("J", "ura"),
+    1251: ("J", "hr_clock"),
     # SBAS
-    1252: ("S", "orbit"), 1253: ("S", "clock"), 1254: ("S", "code_bias"),
-    1255: ("S", "combined"), 1256: ("S", "ura"), 1257: ("S", "hr_clock"),
+    1252: ("S", "orbit"),
+    1253: ("S", "clock"),
+    1254: ("S", "code_bias"),
+    1255: ("S", "combined"),
+    1256: ("S", "ura"),
+    1257: ("S", "hr_clock"),
     # BeiDou
-    1258: ("C", "orbit"), 1259: ("C", "clock"), 1260: ("C", "code_bias"),
-    1261: ("C", "combined"), 1262: ("C", "ura"), 1263: ("C", "hr_clock"),
+    1258: ("C", "orbit"),
+    1259: ("C", "clock"),
+    1260: ("C", "code_bias"),
+    1261: ("C", "combined"),
+    1262: ("C", "ura"),
+    1263: ("C", "hr_clock"),
 }
 
 

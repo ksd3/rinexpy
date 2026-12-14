@@ -115,25 +115,21 @@ def test_tgd_from_nav_missing_field_returns_empty():
     """If the NAV dataset has no TGD variable at all, return {}."""
     ds = xr.Dataset(
         {"OTHER": (("time", "sv"), np.zeros((1, 1)))},
-        coords={"time": np.array(["2024-03-14T00:00:00"], dtype="datetime64[ns]"),
-                "sv": ["G01"]},
+        coords={"time": np.array(["2024-03-14T00:00:00"], dtype="datetime64[ns]"), "sv": ["G01"]},
     )
     assert tgd_from_nav(ds, datetime(2024, 3, 14, 5, 0)) == {}
 
 
 def test_tgd_from_nav_galileo_bgd_field():
     """The same machinery works for Galileo BGD fields by passing field=."""
-    nav = _make_nav(
-        {"E01": {"2024-03-14T00:00:00": 2e-9}}, field="BGDe5a"
-    )
+    nav = _make_nav({"E01": {"2024-03-14T00:00:00": 2e-9}}, field="BGDe5a")
     tgd = tgd_from_nav(nav, datetime(2024, 3, 14, 5, 0), field="BGDe5a")
     assert tgd == {"E01": approx(2e-9)}
 
 
 def test_apply_tgd_with_nav_extracted_values_roundtrip():
     """End-to-end: pull TGD from a NAV, apply to pseudoranges."""
-    nav = _make_nav({"G01": {"2024-03-14T00:00:00": 1e-8},
-                     "G02": {"2024-03-14T00:00:00": 5e-9}})
+    nav = _make_nav({"G01": {"2024-03-14T00:00:00": 1e-8}, "G02": {"2024-03-14T00:00:00": 5e-9}})
     epoch = datetime(2024, 3, 14, 5, 0)
     pr = np.array([2.5e7, 2.6e7])
     sv = ["G01", "G02"]

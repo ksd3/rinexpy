@@ -188,9 +188,7 @@ def _nav_channels(nav: xr.Dataset, needed: set[str]) -> dict[str, int]:
     return channels
 
 
-def _slot_assignments(
-    obs: xr.Dataset, svs: list[str], nav: xr.Dataset | None
-) -> dict[str, int]:
+def _slot_assignments(obs: xr.Dataset, svs: list[str], nav: xr.Dataset | None) -> dict[str, int]:
     """Resolve known slots. Callers decide whether to allow missing channels."""
     slots: dict[str, int] = {}
     if "glonass_slot_freq" in obs.attrs:
@@ -290,9 +288,7 @@ def frequencies_array(channels: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         or not np.all((k >= CHANNEL_MIN) & (k <= CHANNEL_MAX))
         or (k.dtype.kind == "f" and np.any(k != np.trunc(k)))
     ):
-        raise ValueError(
-            f"channel numbers must be integers in [{CHANNEL_MIN}, {CHANNEL_MAX}]"
-        )
+        raise ValueError(f"channel numbers must be integers in [{CHANNEL_MIN}, {CHANNEL_MAX}]")
     k = k.astype(np.float64, copy=False)
     return (
         F_L1OF_BASE_HZ + k * F_L1OF_STEP_HZ,
@@ -503,13 +499,13 @@ def decode_glonass_string1(payload: bytes) -> dict[str, Any]:
     t_k_s = t_k_h * 3600 + t_k_m * 60 + t_k_30s * 30
     # ICD bits 64-41 = X_dot (24 bits, sign-magnitude, 2^-20 km/s)
     xdot_raw = _bits(payload, _icd_bit_offset(64), 24)
-    xdot_km_s = _sign_magnitude(xdot_raw, 24) * 2 ** -20
+    xdot_km_s = _sign_magnitude(xdot_raw, 24) * 2**-20
     # ICD bits 40-36 = X_dot_dot (5 bits, sign-magnitude, 2^-30 km/s^2)
     xddot_raw = _bits(payload, _icd_bit_offset(40), 5)
-    xddot_km_s2 = _sign_magnitude(xddot_raw, 5) * 2 ** -30
+    xddot_km_s2 = _sign_magnitude(xddot_raw, 5) * 2**-30
     # ICD bits 35-9 = X (27 bits, sign-magnitude, 2^-11 km)
     x_raw = _bits(payload, _icd_bit_offset(35), 27)
-    x_km = _sign_magnitude(x_raw, 27) * 2 ** -11
+    x_km = _sign_magnitude(x_raw, 27) * 2**-11
     return {
         "string": 1,
         "P1": p1,
@@ -534,13 +530,13 @@ def decode_glonass_string2(payload: bytes) -> dict[str, Any]:
     t_b = _bits(payload, _icd_bit_offset(76), 7)
     # ICD bits 64-41 = Y_dot (sign-magnitude, 2^-20 km/s)
     ydot_raw = _bits(payload, _icd_bit_offset(64), 24)
-    ydot_km_s = _sign_magnitude(ydot_raw, 24) * 2 ** -20
+    ydot_km_s = _sign_magnitude(ydot_raw, 24) * 2**-20
     # ICD bits 40-36 = Y_dot_dot
     yddot_raw = _bits(payload, _icd_bit_offset(40), 5)
-    yddot_km_s2 = _sign_magnitude(yddot_raw, 5) * 2 ** -30
+    yddot_km_s2 = _sign_magnitude(yddot_raw, 5) * 2**-30
     # ICD bits 35-9 = Y
     y_raw = _bits(payload, _icd_bit_offset(35), 27)
-    y_km = _sign_magnitude(y_raw, 27) * 2 ** -11
+    y_km = _sign_magnitude(y_raw, 27) * 2**-11
     return {
         "string": 2,
         "B_n": b_n,
@@ -562,20 +558,20 @@ def decode_glonass_string3(payload: bytes) -> dict[str, Any]:
     p3 = _bits(payload, _icd_bit_offset(80), 1)
     # ICD bits 79-69 = gamma_n (11 bits, sign-magnitude, 2^-40)
     gamma_raw = _bits(payload, _icd_bit_offset(79), 11)
-    gamma_n = _sign_magnitude(gamma_raw, 11) * 2 ** -40
+    gamma_n = _sign_magnitude(gamma_raw, 11) * 2**-40
     # ICD bits 67-66 = P (mode flag, 2 bits)
     p_mode = _bits(payload, _icd_bit_offset(67), 2)
     # ICD bit 65 = l_n (SV health for string-3-only check)
     l_n = _bits(payload, _icd_bit_offset(65), 1)
     # ICD bits 64-41 = Z_dot
     zdot_raw = _bits(payload, _icd_bit_offset(64), 24)
-    zdot_km_s = _sign_magnitude(zdot_raw, 24) * 2 ** -20
+    zdot_km_s = _sign_magnitude(zdot_raw, 24) * 2**-20
     # ICD bits 40-36 = Z_dot_dot
     zddot_raw = _bits(payload, _icd_bit_offset(40), 5)
-    zddot_km_s2 = _sign_magnitude(zddot_raw, 5) * 2 ** -30
+    zddot_km_s2 = _sign_magnitude(zddot_raw, 5) * 2**-30
     # ICD bits 35-9 = Z
     z_raw = _bits(payload, _icd_bit_offset(35), 27)
-    z_km = _sign_magnitude(z_raw, 27) * 2 ** -11
+    z_km = _sign_magnitude(z_raw, 27) * 2**-11
     return {
         "string": 3,
         "P3": p3,

@@ -49,8 +49,7 @@ def main() -> None:
         az, el = azimuth_elevation(rx, sv_ecef)
         sv_az_el[sv_label] = (az, el)
 
-    print(f"Plotted {len(sv_az_el)} satellite trajectories from "
-          f"({ns.lat}, {ns.lon})")
+    print(f"Plotted {len(sv_az_el)} satellite trajectories from ({ns.lat}, {ns.lon})")
 
     import matplotlib
 

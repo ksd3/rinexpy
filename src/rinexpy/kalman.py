@@ -115,9 +115,9 @@ class StaticPPPFilter:
         self.x = np.zeros(self._n_state)
         self.x[:3] = np.asarray(initial_position, dtype=float)
         var = np.empty(self._n_state)
-        var[:3] = sigma_position_init ** 2
-        var[3] = sigma_clock_init ** 2
-        var[4:] = sigma_ambig_init_m ** 2
+        var[:3] = sigma_position_init**2
+        var[3] = sigma_clock_init**2
+        var[4:] = sigma_ambig_init_m**2
         self.P = np.diag(var)
         self.sigma_code = sigma_code
         self.sigma_phase = sigma_phase
@@ -170,9 +170,9 @@ class StaticPPPFilter:
         Ambiguities are constant.
         """
         check_step(dt)
-        self.P[3, 3] += self.sigma_clock_rate_m ** 2 * dt
+        self.P[3, 3] += self.sigma_clock_rate_m**2 * dt
         if self.sigma_position_rate_m > 0.0:
-            growth = self.sigma_position_rate_m ** 2 * dt
+            growth = self.sigma_position_rate_m**2 * dt
             for i in range(3):
                 self.P[i, i] += growth
 
@@ -188,7 +188,7 @@ class StaticPPPFilter:
         self.x[i] = 0.0
         self.P[i, :] = 0.0
         self.P[:, i] = 0.0
-        self.P[i, i] = self.sigma_ambig_init_m ** 2
+        self.P[i, i] = self.sigma_ambig_init_m**2
         self._ambig_initialised[sv_index] = False
         # Force the MW history to re-baseline on the next slip-aware call.
         self._prev_mw_wl_cycles[sv_index] = np.nan
@@ -237,16 +237,19 @@ class StaticPPPFilter:
             *corrected_observations(self.n_sv, sv_ecef, sat_clock_s, pr_if, phase_if, tropo_m)
         )
 
-    def _update_corrected(
-        self, sv: np.ndarray, pr_corr: np.ndarray, ph_corr: np.ndarray
-    ) -> None:
+    def _update_corrected(self, sv: np.ndarray, pr_corr: np.ndarray, ph_corr: np.ndarray) -> None:
         n_sv = self.n_sv
         if try_epoch_update(
-            self.x, self.P, self._ambig_initialised, sv, pr_corr, ph_corr,
-            self.sigma_code, self.sigma_phase,
+            self.x,
+            self.P,
+            self._ambig_initialised,
+            sv,
+            pr_corr,
+            ph_corr,
+            self.sigma_code,
+            self.sigma_phase,
         ):
             return
-
 
         # Two passes per epoch: process all code observations first to
         # nail down position and clock, then process all phase
@@ -264,8 +267,7 @@ class StaticPPPFilter:
             if rho == 0.0 or not isfinite(rho):
                 continue
             u = -diff / rho
-            self._scalar_update(u, code=True, sv_index=j,
-                                obs=pr_corr[j], rho=rho)
+            self._scalar_update(u, code=True, sv_index=j, obs=pr_corr[j], rho=rho)
 
         # After all code updates: initialise any new-SV ambiguities
         # against the now-better-known position and clock.
@@ -289,8 +291,7 @@ class StaticPPPFilter:
             if rho == 0.0 or not isfinite(rho):
                 continue
             u = -diff / rho
-            self._scalar_update(u, code=False, sv_index=j,
-                                obs=ph_corr[j], rho=rho)
+            self._scalar_update(u, code=False, sv_index=j, obs=ph_corr[j], rho=rho)
 
     def update_with_slip_check(
         self,
@@ -352,12 +353,12 @@ class StaticPPPFilter:
         phi1 = np.asarray(phi1_cycles, dtype=float)
         phi2 = np.asarray(phi2_cycles, dtype=float)
         if (
-            p1.shape != (self.n_sv,) or p2.shape != (self.n_sv,)
-            or phi1.shape != (self.n_sv,) or phi2.shape != (self.n_sv,)
+            p1.shape != (self.n_sv,)
+            or p2.shape != (self.n_sv,)
+            or phi1.shape != (self.n_sv,)
+            or phi2.shape != (self.n_sv,)
         ):
-            raise ValueError(
-                f"L1/L2 observation arrays must have shape ({self.n_sv},)"
-            )
+            raise ValueError(f"L1/L2 observation arrays must have shape ({self.n_sv},)")
 
         if not (isfinite(f1) and isfinite(f2) and f1 > 0 and f2 > 0 and f1 != f2):
             raise ValueError("carrier frequencies must be distinct, finite and positive")
@@ -368,9 +369,7 @@ class StaticPPPFilter:
         #   MW_cycles = (phi1 - phi2) - (f1 - f2)/(f1 + f2) * (p1/lam1 + p2/lam2)
         lam1 = _C / f1
         lam2 = _C / f2
-        mw_cycles = (phi1 - phi2) - (
-            (f1 - f2) / (f1 + f2) * (p1 / lam1 + p2 / lam2)
-        )
+        mw_cycles = (phi1 - phi2) - ((f1 - f2) / (f1 + f2) * (p1 / lam1 + p2 / lam2))
 
         # Validate the entire epoch before a slip can mutate the filter.
         pr_if = iono_free_pseudorange(p1, p2, f1=f1, f2=f2)
@@ -402,7 +401,7 @@ class StaticPPPFilter:
         exploitation, ~10-30x faster) when ``rinexpy_native`` is
         importable; falls back to the dense numpy version below.
         """
-        r = self.sigma_code ** 2 if code else self.sigma_phase ** 2
+        r = self.sigma_code**2 if code else self.sigma_phase**2
         if _native.have_kalman_scalar_update():
             # Mutate pre-allocated sparse-H buffers instead of allocating
             # new ndarrays per call.
@@ -427,7 +426,12 @@ class StaticPPPFilter:
             if not (self.P.flags.c_contiguous and self.P.dtype == np.float64):
                 self.P = np.ascontiguousarray(self.P, dtype=np.float64)
             _native.kalman_scalar_update_sparse(
-                self.x, self.P, idx, val, innovation, r,
+                self.x,
+                self.P,
+                idx,
+                val,
+                innovation,
+                r,
             )
             return
 

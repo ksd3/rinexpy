@@ -38,19 +38,8 @@ def _build_frame(
     Each data word: 24 data bits + 6 parity-pad bits.
     """
     n_words = len(data_words)
-    word1 = (
-        f"{PREAMBLE:08b}"
-        + f"{msg_type:06b}"
-        + f"{station_id:010b}"
-        + "0" * 6
-    )
-    word2 = (
-        f"{z_count:013b}"
-        + f"{sequence:03b}"
-        + f"{n_words:05b}"
-        + f"{health:03b}"
-        + "0" * 6
-    )
+    word1 = f"{PREAMBLE:08b}" + f"{msg_type:06b}" + f"{station_id:010b}" + "0" * 6
+    word2 = f"{z_count:013b}" + f"{sequence:03b}" + f"{n_words:05b}" + f"{health:03b}" + "0" * 6
     bits = word1 + word2
     for w in data_words:
         bits += f"{w:024b}" + "0" * 6
