@@ -642,14 +642,14 @@ Use `benchmarks/bench_readers.py --reader georinex --repeat 3 --files …` (CPyt
 
 ### A larger comparison with the Rust reader
 
-For 98 mixed-station days in 2018 plus 32 station-days in May 2024, I ran `benchmarks/bench_readers.py --reader pygnss-tec --systems CEGIJR --repeat 5 --files ...` on revision `a9ad21c` and repeated it with `--expanded`. CPU 4, one thread, warm files, Python 3.13.5, NumPy 2.4.4, xarray 2026.4.0, PyGNSS-TEC 0.5.0 and Polars 2.2.0. Both readers had to materialize their outputs, a dense xarray dataset for rinexpy with the native extension and ISA-L, and a sparse Polars table for PyGNSS-TEC. SBAS was excluded from both. Each row reports medians across matching files only, with the ratio computed per file.
+For 98 mixed-station days in 2018 plus 32 station-days in May 2024, I ran `benchmarks/bench_readers.py --reader pygnss-tec --systems CEGIJR --repeat 5 --files ...` on revision `c7712cb` and repeated it with `--expanded`. CPU 4, one thread, warm files, Python 3.13.5, NumPy 2.4.4, xarray 2026.4.0, PyGNSS-TEC 0.5.0 and Polars 2.2.0. Both readers had to materialize their outputs, a dense xarray dataset for rinexpy with the native extension and ISA-L, and a sparse Polars table for PyGNSS-TEC. SBAS was excluded from both. Each row reports medians across matching files only, with the ratio computed per file.
 
 | Input | Matched / attempted | rinexpy | PyGNSS-TEC | Median speedup | Range |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Compact archive | 111 / 130 | 71.74 ms | 838.24 ms | 11.77× | 9.91–13.53× |
-| Pre-expanded text | 120 / 130 | 26.36 ms | 142.54 ms | 5.38× | 4.30–6.52× |
+| Compact archive | 111 / 130 | 72.82 ms | 837.23 ms | 11.56× | 9.79–13.64× |
+| Pre-expanded text | 120 / 130 | 27.46 ms | 143.57 ms | 5.18× | 3.96–6.32× |
 
-Nine tables omitted only empty signal columns. TSK2 left its first-epoch time system blank and the two readers differed by 19 seconds on all 68,443 rows. Applying that shift for diagnosis aligned the populated values. rinexpy preserves the recorded timestamps. Nine Swiss compact archives contained Unix compress bytes under a gzip suffix. PyGNSS-TEC reported input errors on those archives and read their expanded text. All these exceptions are excluded from the affected ratios.
+An earlier run at `4a4df64` produced 12.08× for compact data and 5.36× for plain text with the same match counts. Nine tables omitted only empty signal columns. TSK2 left its first-epoch time system blank and the two readers differed by 19 seconds on all 68,443 rows. Applying that shift for diagnosis aligned the populated values. rinexpy preserves the recorded timestamps. Nine Swiss compact archives contained Unix compress bytes under a gzip suffix. PyGNSS-TEC reported input errors on those archives and read their expanded text. All these exceptions are excluded from the affected ratios.
 
 ### Compact archive integrity
 
@@ -753,3 +753,17 @@ With `RINEXPY_USE_NATIVE=1`, the median of paired speedups on the 14 matching ca
 | AB43 ZIP, nine epochs | 48.13 ms | 1.33 ms | 36.33× | 46.99 ms | 1.37 ms |
 
 Use the revised `benchmarks/bench_observations.py --repeat 7` in each environment via `uv run --no-sync python`, with `PYTHONPATH` set to that checkout’s `src`. Repeat with `--input tests/data/CEBR00ESP_R_20182000000_01D_30S_MO.crx.gz --input tests/data/york0440.15d`. The script prints the imported module path and a SHA-256 prefix over the signal and coordinate arrays. The table and aggregate exclude all three cases with different fingerprints. For the two indicator reads every shared variable matched exactly, including missing values. CEBR gained five indicator arrays with 77,438 entries and YORK four with 108,238 entries. The third case was the 15-minute CEDA correction described above.
+
+### Precise clocks and orbit files
+
+Using the [gnssanalysis 0.0.60](https://pypi.org/project/gnssanalysis/0.0.60/) reader as a reference, I timed `load_clock_products` with both satellite and receiver clocks. All eight inputs agreed on the values and uncertainty fields to within 1.29 × 10⁻²⁶ seconds. The following medians come from five alternating runs after warming the files on CPU 18 with Python 3.13.5, NumPy 2.4.4, pandas 2.3.3 and xarray 2026.4.0. This comparison includes one read of the source for each library.
+
+| Clock product | rinexpy with native extension and ISA-L | gnssanalysis | Ratio |
+|---|---:|---:|---:|
+| CODE final, 5 s gzip | 278.92 ms | 1,596.76 ms | 5.72× |
+| CODE final, 5 s plain | 238.32 ms | 1,161.80 ms | 4.87× |
+| IGS final, 30 s gzip | 60.96 ms | 166.44 ms | 2.73× |
+
+Across all eight cases the paired speedups were 2.38–5.72× with acceleration and 1.49–2.77× on the portable path. [The clock comparison](benchmarks/compare_clk_gnssanalysis.py) documents the dependencies and also accepts `--separate` to measure two independent reads. It covers whole-second epochs with up to two fields per record.
+
+[The SP3 comparison](benchmarks/compare_sp3_gnssanalysis.py) checked six products in both plain and gzip form. All 12 comparisons matched on position, clock, precision and flag fields, including 6,144 prediction markers. Paired speedups ranged from 35.63 to 73.85× with native acceleration and 26.05 to 51.11× without. CODE MGEX gzip took 19.2 ms versus 1,057 ms. Python-tracked peak allocations were 9.77 MiB versus 35.07 MiB. These figures omit allocations outside the Python memory tracker.
