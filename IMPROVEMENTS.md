@@ -738,21 +738,36 @@ The remaining B peak of 4.76 m occurred on G17 on 3 April at 18:00. A healthy mo
 
 ### Direct comparison with the original library
 
-I rebuilt `46b6fe5` and `c570946` in separate environments with `uv sync --all-extras --frozen --python 3.13`. Each used its own extension, CPython 3.13.5, NumPy 2.4.4, xarray 2026.4.0, pandas 3.0.3 and Hatanaka 2.8.1. The new gzip extra enabled ISA-L 1.9.1 for the revised build. Each read ran on logical CPU 10 with one OpenBLAS thread. The benchmark warmed each file once before seven timed iterations. Other checks ran on different cores, so small timing differences can vary.
+I compared `46b6fe5` with `d252566` in three configurations. The comparison uses CPython 3.13.5, NumPy 2.4.4, xarray 2026.4.0, pandas 3.0.3 and Hatanaka 2.8.1. The accelerated builds used separate `uv sync --all-extras --frozen --python 3.13` environments with each revision’s own native extension. The revised build includes the optional ISA-L 1.9.1 gzip reader. I used logical CPU 10 for those builds and CPU 4 for the isolated environment without either accelerator. All used one OpenBLAS thread and disabled JIT.
 
-With `RINEXPY_USE_NATIVE=1`, the median of paired speedups on the 14 matching cases was **5.24×** (2.26–36.33×). With `RINEXPY_USE_NATIVE=0` and JIT off it was **7.21×** (2.93–34.32×). The latter switches the ordinary fixed-width decoder to NumPy. Compact and other independent kernels can still use an installed extension. The following subset includes both small and large inputs. The times include building the xarray results.
+I ran **three batches of seven reads** per revision and configuration, each with an untimed warm-up. For each case I took the median of its three batch medians for each revision, then divided the original time by the revised time. Every one of the 14 matching cases improved in each batch. The following ranges describe differences between workloads. The batch column shows variation between complete runs of the same suite.
 
-| Input or query | Original native | Revised native | Ratio | Original NumPy | Revised NumPy |
-|---|---:|---:|---:|---:|---:|
-| CEBR compact gzip | 331.42 ms | 88.45 ms | 3.75× | 676.28 ms | 82.36 ms |
-| CEBR plain, all signals | 191.23 ms | 41.84 ms | 4.57× | 536.97 ms | 70.62 ms |
-| CEBR plain, GPS only | 123.07 ms | 14.02 ms | 8.78× | 190.47 ms | 27.92 ms |
-| CEBR plain, C1C and L1C | 256.39 ms | 13.22 ms | 19.40× | 611.74 ms | 27.86 ms |
-| CEBR plain, every hour | 17.65 ms | 7.80 ms | 2.26× | 20.63 ms | 7.04 ms |
-| CEDA gzip, all signals | 37.69 ms | 12.05 ms | 3.13× | 77.42 ms | 17.05 ms |
-| YORK compact | 249.28 ms | 18.14 ms | 13.74× | 251.03 ms | 18.14 ms |
-| YORK plain, all signals | 121.66 ms | 21.72 ms | 5.60× | 120.20 ms | 25.40 ms |
-| AB43 ZIP, nine epochs | 48.13 ms | 1.33 ms | 36.33× | 46.99 ms | 1.37 ms |
+| Configuration | Median paired speedup | Range across cases | Three batch medians |
+|---|---:|---:|---:|
+| Native fixed-width decoder, optional acceleration | **5.50×** | 2.46–38.97× | 5.50 / 5.41 / 5.53× |
+| NumPy fixed-width decoder, other acceleration installed | **7.32×** | 3.03–37.72× | 7.30 / 7.34 / 7.23× |
+| NumPy with no rinexpy native extension, ISA-L or Numba | **5.13×** | 2.60–39.66× | 5.24 / 5.06 / 5.11× |
+
+The first two rows use `RINEXPY_USE_NATIVE=1` and `0` respectively. The latter switches ordinary fixed-width parsing to NumPy. Compact and other independent kernels can still use an installed extension. For the third row I ran each checkout with `uv run --no-project --isolated --python 3.13 --with numpy==2.4.4 --with pandas==3.0.3 --with xarray==2026.4.0 --with hatanaka==2.8.1`. The table below reports the first and third configurations. Times include building the xarray results. Other checks ran on separate cores. An earlier single batch at `c570946` gave 5.24× for the first configuration and 7.21× for the second.
+
+| Input or query | Original native | Revised native | Ratio | Original without extension | Revised without extension | Ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| CEBR plain, all signals | 184.637 ms | 33.678 ms | 5.48× | 530.515 ms | 66.554 ms | 7.97× |
+| CEBR plain, GPS only | 119.134 ms | 12.272 ms | 9.71× | 174.587 ms | 26.755 ms | 6.53× |
+| CEBR plain, C1C and L1C | 250.888 ms | 11.663 ms | 21.51× | 611.186 ms | 25.844 ms | 23.65× |
+| CEBR plain, GPS C1C and L1C | 143.271 ms | 9.412 ms | 15.22× | 203.503 ms | 16.767 ms | 12.14× |
+| CEBR plain, every minute | 96.683 ms | 22.008 ms | 4.39× | 276.140 ms | 44.966 ms | 6.14× |
+| CEBR plain, every 15 minutes | 20.890 ms | 8.168 ms | 2.56× | 32.952 ms | 8.160 ms | 4.04× |
+| CEBR plain, every hour | 17.111 ms | 6.945 ms | 2.46× | 20.408 ms | 6.187 ms | 3.30× |
+| CEDA gzip, all signals | 36.403 ms | 10.131 ms | 3.59× | 76.662 ms | 21.035 ms | 3.64× |
+| CEDA gzip, Galileo C1C | 46.003 ms | 8.342 ms | 5.51× | 82.957 ms | 15.698 ms | 5.28× |
+| YORK plain, all signals | 111.018 ms | 19.605 ms | 5.66× | 114.117 ms | 24.878 ms | 4.59× |
+| YORK plain, C1 | 74.037 ms | 13.964 ms | 5.30× | 74.064 ms | 14.899 ms | 4.97× |
+| AB43 ZIP, nine epochs | 44.467 ms | 1.141 ms | 38.97× | 45.570 ms | 1.149 ms | 39.66× |
+| CEBR compact gzip | 321.096 ms | 80.299 ms | 4.00× | 717.766 ms | 276.536 ms | 2.60× |
+| YORK compact | 247.368 ms | 16.905 ms | 14.63× | 191.254 ms | 69.172 ms | 2.76× |
+
+The older dependency check exposed a separate compatibility problem. On CPython 3.12.3, NumPy 1.26.4, pandas 2.2.3 and xarray 2024.1.0, the original reader raised `OutOfBoundsDatetime` while building YORK. The revised reader loaded 2,880 epochs and 30 satellites with the same array fingerprint as on Python 3.13. I assigned no speedup to the failure.
 
 Use the revised `benchmarks/bench_observations.py --repeat 7` in each environment via `uv run --no-sync python`, with `PYTHONPATH` set to that checkout’s `src`. Repeat with `--input tests/data/CEBR00ESP_R_20182000000_01D_30S_MO.crx.gz --input tests/data/york0440.15d`. The script prints the imported module path and a SHA-256 prefix over the signal and coordinate arrays. The table and aggregate exclude all three cases with different fingerprints. For the two indicator reads every shared variable matched exactly, including missing values. CEBR gained five indicator arrays with 77,438 entries and YORK four with 108,238 entries. The third case was the 15-minute CEDA correction described above.
 
