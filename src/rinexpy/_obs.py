@@ -23,6 +23,8 @@ _BATCH_BYTES = 1 << 20
 _GROUP_MIN_BYTES = 4 << 20
 _GROUP_MAX_BYTES = 12 << 20
 _GROUP_MAX_SIGNALS = 5
+# Optional xarray shortcut. Never assume its private signature is stable.
+_DIRECT_DATASET = getattr(xr.Dataset, "_construct_direct", None)
 
 _STATION_FIELDS = {
     "MARKER NAME": "marker_name",
@@ -410,8 +412,22 @@ def assemble_observations(
     variables = _signal_arrays(names, (len(times), len(svs)))
     for group in groups:
         group.write(indices, variables)
-    data_vars = {}
+    # Every field was allocated against exactly the same two axes. Avoid
+    # xarray's general merge and alignment for each tiny streaming block.
+    # Let xarray create the coordinate indexes and calculate dimensions.
+    data_vars: dict[Hashable, xr.Variable] = {}
     for name, array in variables.items():
-        attrs = {"systems": systems[name]} if systems is not None else {}
-        data_vars[name] = (("time", "sv"), array, attrs)
+        attrs = {"systems": systems[name]} if systems is not None else None
+        data_vars[name] = xr.Variable(("time", "sv"), array, attrs)
+    if _DIRECT_DATASET is not None and not data_vars.keys() & coords.keys():
+        axis = xr.Coordinates(coords)
+        try:
+            return _DIRECT_DATASET(
+                variables={**data_vars, **axis.variables},
+                coord_names=set(coords),
+                indexes=dict(axis.xindexes),
+            )
+        except TypeError:
+            # Unknown xarray calling convention. Keep the public path.
+            pass
     return xr.Dataset(data_vars, coords=coords)

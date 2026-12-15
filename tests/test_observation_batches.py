@@ -153,3 +153,36 @@ def test_grouped_dask_read_preserves_selected_columns(monkeypatch):
         xr.testing.assert_identical(actual[name], reference[name])
     actual.L1C.values.fill(0)
     xr.testing.assert_identical(actual.S1C, reference.S1C)
+
+
+@pytest.mark.parametrize(
+    "file",
+    [
+        "minimal2.10o",
+        "ab430140.18o.zip",
+        "obs3.01gage.10o",
+        "P43300USA_R_20190012056_17M_15S_MO.crx",
+    ],
+)
+@pytest.mark.parametrize("indicators", [False, True])
+def test_dense_observation_grid_matches_public_constructor(file, indicators, monkeypatch):
+    path = fixture(file)
+    actual = rp.load(path, useindicators=indicators)
+    with monkeypatch.context() as patch:
+        patch.setattr(_obs, "_DIRECT_DATASET", None)
+        expected = rp.load(path, useindicators=indicators)
+    xr.testing.assert_identical(actual, expected)
+    assert list(actual.variables) == list(expected.variables)
+    assert list(actual.sizes) == list(expected.sizes)
+    assert list(actual.indexes) == list(expected.indexes)
+    for key, index in expected.indexes.items():
+        assert actual.indexes[key].equals(index)
+    first = {"time": actual.time.values[0], "sv": actual.sv.values[0]}
+    xr.testing.assert_identical(actual.sel(**first), expected.sel(**first))
+
+
+def test_unknown_xarray_direct_constructor_falls_back(monkeypatch):
+    path = fixture("obs3.01gage.10o")
+    expected = rp.load(path)
+    monkeypatch.setattr(_obs, "_DIRECT_DATASET", lambda required_argument: None)
+    xr.testing.assert_identical(rp.load(path), expected)
