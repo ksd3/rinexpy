@@ -208,6 +208,17 @@ def _iter_obs2_chunks(
                             + records[start + 1][:80].ljust(80)
                             + records[start + 2]
                         )
+                    elif needed == 4:
+                        # Mixed L1/L2/L5 and other bands often occupy four
+                        # lines. The decoder already clamps the final line.
+                        raw = "".join(
+                            (
+                                records[start][:80].ljust(80),
+                                records[start + 1][:80].ljust(80),
+                                records[start + 2][:80].ljust(80),
+                                records[start + 3],
+                            )
+                        )
                     else:
                         raw = "".join(row[:80].ljust(80) for row in records[start : start + needed])
                     group.append(epoch, sv, raw)

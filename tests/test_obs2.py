@@ -412,3 +412,50 @@ def test_obs2_chunks_validate_size(chunk_size):
 
     with pytest.raises(ValueError, match="chunk_size"):
         next(_iter_obs2_chunks(fixture("demo.10o"), chunk_size=chunk_size))
+
+
+@pytest.mark.parametrize("n", [16, 20, 21])
+def test_wide_legacy_records_keep_each_signal_in_its_own_slot(n):
+    from io import StringIO
+
+    fields = [
+        "L1",
+        "L2",
+        "C1",
+        "P2",
+        "P1",
+        "S1",
+        "S2",
+        "C2",
+        "L5",
+        "C5",
+        "S5",
+        "L6",
+        "C6",
+        "S6",
+        "L7",
+        "C7",
+        "S7",
+        "L8",
+        "C8",
+        "S8",
+        "D1",
+    ][:n]
+    source = _obs2_stream("").getvalue().splitlines(keepends=True)
+    header = []
+    for first in range(0, n, 9):
+        prefix = f"{n:6d}" if first == 0 else " " * 6
+        row = prefix + "".join(f"{name:>6s}" for name in fields[first : first + 9])
+        header.append(f"{row:60}# / TYPES OF OBSERV\n")
+    rows = [" 19  7 19  0  0  0.0000000  0  2G01G02\n"]
+    for bias in (0, 100):
+        for start in range(0, n, 5):
+            # Omitted trailing cells on early lines must not shift later ones.
+            end = start + 1 if start < 10 else min(n, start + 5)
+            rows.append("".join(f"{i + bias:14.3f} 7" for i in range(start, end)) + "\n")
+    text = "".join([source[0], *header, *source[2:], *rows])
+    obs = rp.load(StringIO(text), useindicators=True)
+    for column in [0, 5, 10, 15, n - 1]:
+        assert obs[fields[column]].values.tolist() == [[column, column + 100]]
+        assert obs[fields[column] + "ssi"].values.tolist() == [[7, 7]]
+    assert obs.L2.isnull().all()
