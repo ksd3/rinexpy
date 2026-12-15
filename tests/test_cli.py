@@ -344,3 +344,42 @@ def test_cli_health_policy(command, capsys):
     assert capsys.readouterr().out == ""
     assert main([*args, "--selection", "available"]) == 0
     assert "GPS health updates applied" in capsys.readouterr().err
+
+
+def test_program_version_is_separate_from_rinex_version(capsys):
+    import rinexpy as rp
+
+    with pytest.raises(SystemExit) as exit_info:
+        main(["--version"])
+    assert exit_info.value.code == 0
+    assert capsys.readouterr().out.strip() == f"rinexpy {rp.__version__}"
+    args = build_parser().parse_args(["ubx", "file.ubx", "-o", "obs.rnx", "--version", "4"])
+    assert args.version == 4
+
+
+@pytest.mark.parametrize(
+    ("native", "jit", "expected"),
+    [(False, False, "numpy"), (True, True, "native"), (False, True, "numba")],
+)
+def test_backends_reports_compatible_kernels(capsys, monkeypatch, native, jit, expected):
+    import json
+
+    import numpy as np
+
+    import rinexpy as rp
+    from rinexpy import _jit, _native
+
+    monkeypatch.setattr(_native, "_HAVE_NATIVE", native)
+    monkeypatch.setattr(_native, "rotate_enu", None)
+    monkeypatch.setattr(_native, "decode_sp3_fields", object())
+    monkeypatch.setenv("RINEXPY_USE_NATIVE", "yes")
+    monkeypatch.setattr(_jit, "is_enabled", lambda: jit)
+    assert main(["backends"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["rinexpy"] == rp.__version__
+    assert result["packages"]["numpy"] == np.__version__
+    assert result["gzip_reader"].endswith("File")
+    assert result["fixed_width_observations"] == expected
+    assert result["native_kernels"]["observations"] == native
+    assert not result["native_kernels"]["enu"]
+    assert result["native_kernels"]["sp3_read"]

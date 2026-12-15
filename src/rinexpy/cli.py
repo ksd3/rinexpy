@@ -2,6 +2,7 @@
 
 Subcommands:
 
+- ``backends`` — show active readers and installed accelerators as JSON.
 - ``read``    — read a single file and print/save the dataset.
 - ``ubx``     — convert receiver observations to RINEX or NetCDF.
 - ``rtcm3``   — convert a station recording to RINEX or NetCDF.
@@ -27,6 +28,8 @@ import logging
 import math
 import sys
 from pathlib import Path
+
+from . import __version__
 
 log = logging.getLogger(__name__)
 
@@ -63,9 +66,17 @@ def build_parser() -> argparse.ArgumentParser:
         ``tests/test_cli.py``.
     """
     parser = argparse.ArgumentParser(prog="rinexpy", description=__doc__.splitlines()[0])
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--verbose", "-v", action="store_true")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
+    sub.add_parser(
+        "backends",
+        help="show default readers, package versions and available native kernels as JSON",
+        description="Print a reproducible environment summary. The fixed-width reader is the "
+        "default for plain observations. Compact RINEX and other products can use separate "
+        "native kernels automatically. Per-call overrides and input formats can change the path.",
+    )
     p_read = sub.add_parser("read", help="read a file and print the dataset")
     p_read.add_argument("file")
     p_read.add_argument("-o", "--out", help="write NetCDF to PATH (dir or .nc)")
@@ -335,6 +346,8 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO if ns.verbose else logging.WARNING)
 
     try:
+        if ns.cmd == "backends":
+            return _cmd_backends()
         if ns.cmd == "read":
             return _cmd_read(ns)
         if ns.cmd in ("ubx", "rtcm3"):
@@ -362,6 +375,65 @@ def main(argv: list[str] | None = None) -> int:
     except (ValueError, LookupError, OSError, ImportError) as e:
         log.error("%s", e)
         return 1
+    return 0
+
+
+def _cmd_backends() -> int:
+    """Show reader choices without timing imports or disclosing local file paths."""
+    import json
+    import platform
+    from importlib.metadata import PackageNotFoundError, version
+
+    from . import _jit, _native
+    from ._io import _gzip_backend
+    from .crinex import _has_native_decoder
+
+    versions: dict[str, str | None] = {}
+    for name in (
+        "numpy",
+        "xarray",
+        "pandas",
+        "rinexpy-native",
+        "numba",
+        "isal",
+        "hatanaka",
+        "ncompress",
+        "dask",
+        "zarr",
+        "netCDF4",
+        "h5netcdf",
+    ):
+        try:
+            versions[name] = version(name)
+        except PackageNotFoundError:
+            versions[name] = None
+    decoder = "numpy"
+    if _native.is_enabled():
+        decoder = "native"
+    elif _jit.is_enabled():
+        decoder = "numba"
+    gzip_reader, _ = _gzip_backend()
+    report = {
+        "rinexpy": __version__,
+        "python": platform.python_version(),
+        "architecture": platform.machine(),
+        "packages": versions,
+        "fixed_width_observations": decoder,
+        "gzip_reader": f"{gzip_reader.__module__}.{gzip_reader.__name__}",
+        "native_kernels": {
+            "observations": _native.is_available(),
+            "crinex": _has_native_decoder(),
+            "sp3_read": _native.decode_sp3_fields is not None,
+            "sp3_interpolation": _native.have_interpolate_sp3(),
+            "clk_read": _native.decode_clk_fields is not None,
+            "rtcm_msm": _native.have_decode_msm(),
+            "spp": _native.have_spp_solve(),
+            "kalman_epoch": _native.have_kalman_epoch_update(),
+            "enu": _native.rotate_enu is not None,
+            "lambda": _native.have_lambda_ils(),
+        },
+    }
+    print(json.dumps(report, indent=2, sort_keys=True))
     return 0
 
 
