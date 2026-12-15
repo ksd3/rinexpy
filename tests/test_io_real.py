@@ -11,6 +11,9 @@ required for this module.
 
 from __future__ import annotations
 
+from contextlib import closing
+from itertools import islice
+
 import numpy as np
 import pytest
 import xarray as xr
@@ -83,28 +86,21 @@ def test_rinex3_obs_writer_round_trips_values():
                 assert err.max() < 1.0e-2, f"round-trip {err.max():.4f} m"
 
 
-def test_streaming_matches_bulk_reader_on_first_epoch():
-    """The first epoch from iter_obs3_epochs should match the first epoch
-    of the bulk load() on the same file."""
-    bulk = rp.load(_CEDA, use="E")
-    first_bulk_time = bulk.time.values[0]
-    first_bulk = bulk.isel(time=0)
-
-    stream = iter_obs3_epochs(_CEDA, use="E")
-    stream_t, stream_ds = next(stream)
-    # Convert both to ns precision for comparison.
-    assert np.datetime64(stream_t, "ns") == np.datetime64(first_bulk_time, "ns")
-    # Spot-check a measurement variable that exists in both: L1C.
-    bulk_l1 = first_bulk["L1C"].values
-    stream_l1 = stream_ds["L1C"].isel(time=0).values
-    # Same SVs in same order, same values where finite.
-    common = list(set(bulk.sv.values) & set(stream_ds.sv.values))
-    assert common, "no common SVs between bulk and streaming first epoch"
-    for sv in common[:3]:
-        b = float(first_bulk["L1C"].sel(sv=sv).values)
-        s = float(stream_ds["L1C"].sel(sv=sv).isel(time=0).values)
-        if np.isfinite(b) and np.isfinite(s):
-            assert b == s, f"{sv}: bulk={b} stream={s}"
+def test_streaming_matches_bulk_across_real_epochs():
+    """Compare every Galileo signal, flag and missing value in a 15-minute window."""
+    bulk = rp.load(_CEDA, use="E", useindicators=True)
+    with closing(iter_obs3_epochs(_CEDA, use="E", useindicators=True)) as stream:
+        epochs = list(islice(stream, 60))
+    assert len(epochs) == 60
+    for i, (stamp, data) in enumerate(epochs):
+        assert np.datetime64(stamp, "ns") == bulk.time.values[i]
+        assert set(data.sv.values) <= set(bulk.sv.values)
+        assert set(data.data_vars) == set(bulk.data_vars)
+        aligned = data.reindex(sv=bulk.sv)
+        for name in bulk.data_vars:
+            np.testing.assert_array_equal(
+                aligned[name].values[0], bulk[name].values[i], err_msg=f"{i=} {name=}"
+            )
 
 
 def test_batch_convert_processes_multi_files(tmp_path, caplog):
