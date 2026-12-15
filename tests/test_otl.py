@@ -185,7 +185,7 @@ def test_individual_constituents_match_iers_arg2():
 @pytest.mark.parametrize("date", ["1973-12-31T23:59:59", "NaT"])
 def test_invalid_ocean_epoch(blq_file, date):
     with pytest.raises(ValueError, match="UTC"):
-        ocean_tide_loading_displacement(read_blq(blq_file)["OSLO"], np.datetime64(date))
+        ocean_tide_loading_displacement(read_blq(blq_file)["OSLO"], np.datetime64(date, "s"))
 
 
 @pytest.mark.parametrize("datum", [np.ones(10), np.full(11, np.inf), None])

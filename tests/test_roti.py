@@ -85,7 +85,7 @@ def test_roti_irregular_time_against_scalar_oracle(ddof):
     times = np.r_[0, rng.choice([1, 2, 3, 4], 1000).cumsum()]
     rates = rng.normal(0, 0.8, size=1000)
     obs = _gps(rates, times)
-    obs["time"] = np.datetime64("2024-05-10T23:01") + times.astype("timedelta64[s]")
+    obs["time"] = np.datetime64("2024-05-10T23:01", "ns") + times.astype("timedelta64[s]")
     obs.L1C.values[::117, 0] = np.nan
     result = rp.roti(obs, window_s=121, min_samples=5, max_gap_s=5, ddof=ddof)
     track = []
@@ -141,7 +141,7 @@ def test_roti_frequency_channels_and_missing_pairs():
 
 def test_subnanosecond_time_residual_kept_and_used_for_window_membership():
     ds = _gps(np.arange(5))
-    ds["time"] = np.datetime64("2025-01-01") + np.arange(6) * np.timedelta64(30, "s")
+    ds["time"] = np.datetime64("2025-01-01", "ns") + np.arange(6) * np.timedelta64(30, "s")
     ds.coords["time_residual_ps"] = ("time", [0, 1, 0, 0, 1, 0])
     result = rp.roti(ds, window_s=60)
     assert result.n_samples.values[:, 0].tolist() == [0, 1, 2, 3, 2, 2]

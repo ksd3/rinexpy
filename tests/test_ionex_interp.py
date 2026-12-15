@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from datetime import datetime, timedelta, timezone
 
 import numpy as np
@@ -71,7 +72,15 @@ def test_mixed_datetime_units_do_not_wrap_to_another_century():
     seconds = np.array([far, T0], dtype="datetime64[s]")
     np.testing.assert_equal(interp_tec(ds, 0, 0, seconds), [np.nan, 6])
     try:
-        future = ds.assign_coords(time=np.array([far, far + np.timedelta64(1, "h")]))
+        # This intentional out-of-range fixture must stay in seconds.
+        # Older xarray warns before it rejects its own conversion to ns.
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                message="Converting non-nanosecond precision datetime values to nanosecond precision",
+                category=UserWarning,
+            )
+            future = ds.assign_coords(time=np.array([far, far + np.timedelta64(1, "h")]))
     except (ValueError, OverflowError):
         # Older xarray enforces the nanosecond time range on construction.
         return

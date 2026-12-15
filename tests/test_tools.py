@@ -152,7 +152,7 @@ def test_validate_uses_file_cadence_and_detects_nonadjacent_duplicate_epochs(tmp
 
     pytest.importorskip("netCDF4")
     path = tmp_path / "obs.nc"
-    times = np.datetime64("2025-01-01") + np.array([0, 0, 120, 0], dtype="timedelta64[s]")
+    times = np.datetime64("2025-01-01", "ns") + np.array([0, 0, 120, 0], dtype="timedelta64[s]")
     xr.Dataset(
         {"C1C": ("time", [0.0, 1.0, 2.0, 3.0])},
         coords={"time": times, "time_residual_ps": ("time", [1, 2, 1, 2])},

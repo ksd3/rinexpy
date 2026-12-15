@@ -242,7 +242,8 @@ def test_sparse_batches_keep_satellite_order_and_each_indicator(tmp_path):
     svs = [system + f"{i:02d}" for i in range(16, 0, -1) for system in ("R", "G")]
     obs = xr.Dataset(
         coords={
-            "time": np.datetime64("2017-05-17") + np.arange(shape[0]) * np.timedelta64(1, "s"),
+            "time": np.datetime64("2017-05-17", "ns")
+            + np.arange(shape[0]) * np.timedelta64(1, "s"),
             "sv": svs,
         }
     )

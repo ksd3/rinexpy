@@ -180,7 +180,7 @@ def test_receiver_matches_model_radome_and_valid_serial_at_start():
     bounded = {"type": model, "serial": "42", "valid_from": start, "valid_until": end}
     expired = {"type": model, "serial": "42", "valid_until": datetime(2016, 1, 1)}
     rows = [other, expired, generic, bounded]
-    obs = xr.Dataset(coords={"time": [np.datetime64("2018-07-19")]})
+    obs = xr.Dataset(coords={"time": [np.datetime64("2018-07-19", "ns")]})
     assert receiver_antenna(rows, obs) is None
     obs.attrs["antenna"] = f"{'42':20s}{model}"
     assert receiver_antenna(rows, obs) is bounded
@@ -312,6 +312,6 @@ def test_receiver_selects_calibration_at_exact_antex_endpoints():
         assert receiver_antenna(rows, session) is chosen
         assert receiver_antenna(rows, session, epoch=ref + np.timedelta64(200, "ns")) is dated
     with pytest.raises(ValueError, match="NaT"):
-        find_antenna(rows, model, epoch=np.datetime64("NaT"))
+        find_antenna(rows, model, epoch=np.datetime64("NaT", "ns"))
     with pytest.raises(ValueError, match="time_residual_ps"):
         find_antenna(rows, model, epoch=ref, time_residual_ps=1000)

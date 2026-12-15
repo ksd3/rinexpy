@@ -314,7 +314,7 @@ def test_bias_prn_priority_exact_pairs_and_no_missing_component_substitution():
 
 def test_unrepresentable_utc_leap_second_breaks_tracking():
     obs = _dated([4, 5, 7, 3, 8, 12, 15])
-    obs["time"] = np.datetime64("2017-01-01T00:00:14") + np.arange(7).astype("m8[s]")
+    obs["time"] = np.datetime64("2017-01-01T00:00:14", "ns") + np.arange(7).astype("m8[s]")
     rows = [_record(0, time_system="UTC"), _record(0, station="TEST", prn="G")]
     result = code_leveled_tec(obs, biases=rows, station="TEST")
     np.testing.assert_allclose(result.stec[:, 0], [4, 5, 7, np.nan, 8, 12, 15], atol=1e-7)

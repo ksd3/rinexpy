@@ -27,7 +27,7 @@ def _entry(sv, *, up=1000, x=100, y=200, pattern=(1, 6, 11)):
 
 
 def _orbit(n=1, svs=("G01",), pos=(24000.0, 0, 0)):
-    times = np.datetime64("2018-07-19") + np.arange(n) * np.timedelta64(1, "h")
+    times = np.datetime64("2018-07-19", "ns") + np.arange(n) * np.timedelta64(1, "h")
     xyz = np.tile(pos, (n, len(svs), 1)).astype(float)
     return xr.Dataset(
         {"position": (("time", "sv", "ECEF"), xyz, {"units": "km"})},
