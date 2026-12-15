@@ -794,3 +794,23 @@ I ran all seven configurations through `uv` with warnings treated as errors. The
 I built the Python wheel and two Linux x86-64 native wheels, one for CPython 3.11 and one using the stable ABI from 3.12. Installed distributions in isolated environments on 3.11.13, 3.12.3, 3.13.5, 3.14.8 and 3.15.0rc3 each passed 4,403 tests with 132 skips. The package paths were verified against installed distribution metadata. A separate installation from both source archives read the two-epoch demo, loaded CEBR with 2,880 epochs and 101 satellites and solved the bundled five-satellite fix. This is Linux coverage. The prerelease interpreter check is exploratory.
 
 `uv lock --check` and `uv pip check` passed. Ruff lint and format checks passed for `src tests examples benchmarks`. Mypy checked 120 source files under Python 3.11 and with `--python-version 3.13` under Python 3.13. Using the default 3.11 syntax target against an installed Python 3.13 Zarr 3.2.1 dependency fails inside that dependency’s Python 3.12 type syntax. The 3.11 lockfile environment used Zarr 3.1.6.
+
+### GeoRinex on the bundled files
+
+The [short benchmark log](benchmarks/last_run.txt) tracks startup and per-file costs on 16 small observation, navigation and precise orbit fixtures. All completed with `OPENBLAS_NUM_THREADS=1 RINEXPY_USE_NATIVE=1 taskset -c 10 uv run --no-sync python benchmarks/bench_obs3.py` on Python 3.13.5 without ISA-L. This script times up to three calls per reader and does no data comparison.
+
+To check both speed and data, I also ran `benchmarks/bench_readers.py --reader georinex --repeat 3` at `c7712cb` on CPU 6 with native parsing and ISA-L. After one warm-up the medians included construction of each xarray dataset. Eight cases agreed on satellite and time labels, variable names, blank locations and values within 10⁻⁷ absolute tolerance. The ninth case retained 80 additional empty timestamps in rinexpy after selecting Galileo C1C. Its shared data matched.
+
+| Input | rinexpy | GeoRinex 1.16.2 | Paired ratio |
+|---|---:|---:|---:|
+| CEBR compact gzip | 87.38 ms | 190,497.82 ms | 2,180.08× |
+| CEDA gzip | 11.64 ms | 41,000.57 ms | 3,523.86× |
+| YORK compact | 17.64 ms | 183.33 ms | 10.39× |
+| P433 compact | 2.46 ms | 991.39 ms | 403.51× |
+| AB43 ZIP | 1.52 ms | 50.99 ms | 33.65× |
+| CEBR GPS | 51.37 ms | 9,450.93 ms | 183.97× |
+| CEBR C1C and L1C | 62.07 ms | 34,396.19 ms | 554.12× |
+| CEDA Galileo C1C | 8.91 ms | 5,164.05 ms | Excluded |
+| VILL mixed navigation | 18.47 ms | 2,566.26 ms | 138.96× |
+
+The long RINEX 3 observation files account for the very large ratios. For example, the same comparison on the legacy YORK file gave 10.39×. Calculate ratios before rounding times.
