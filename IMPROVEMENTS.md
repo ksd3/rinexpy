@@ -665,6 +665,21 @@ For the final check I ran [the archive verifier](benchmarks/check_crinex.py) wit
 
 ### Checking station motion and short baselines
 
+I repeated the two GPS checks on `d252566` with the native extension on CPU 12. Both use [checksum-verified public files](benchmarks/igs_2018.sha256). The first command measures individual fixes. The second estimates one static position per day and compares two treatments of bad ranges. Omit `--download` for an offline run after populating the cache. Use `--folder PATH` to choose a different cache.
+
+```sh
+RINEXPY_USE_NATIVE=1 uv run --all-extras python benchmarks/check_spp_network.py --download --network all --raim
+RINEXPY_USE_NATIVE=1 uv run --all-extras python benchmarks/check_ppp_network.py --download --week --compare-screen
+```
+
+| Quantity checked | Sample | Median | 95th percentile | Worst |
+|---|---:|---:|---:|---:|
+| GPS L1 single-point position, distance to SINEX marker | 74,880 fixes from 26 stations | 1.469 m | 3.372 m | 18.193 m |
+| Static precise point position, distance to daily SINEX solution | 84 station-days at 12 stations | 10.364 mm | 18.499 mm | 22.884 mm |
+| Absolute zenith delay difference from CODE | 921 overlapping epochs | 6.037 mm | 26.714 mm | 85.527 mm |
+
+All requested single-point epochs produced a fix. Eleven differed by over 10 m. The calculation used nearest broadcast orbits, a 7° cutoff and the antenna position, so its distance includes the offset from the surveyed marker. The static solver started from ranges alone. At Yellowknife on 22 July 2018 it rejected 17 faulty ranges and reduced the final discrepancy from **12.37 m to 14.64 mm**. Replay just that day by replacing `--week` with `--site YELL --day 203`. The static and reference solutions share IGS products, so this measures agreement under those processing choices. The corresponding median solver times were 111 ms per station for the single-point run and 150 ms per station-day for the static run, excluding file reads.
+
 With `benchmarks/check_ppp_network.py --week --repeat 3`, 84 station-days gave 240,297 updates, 18 rejected code links and 99 phase restarts in each run. The median, 95th percentile and worst 3D distances to the station reference were 10.36 / 18.50 / 22.88 mm without pole corrections, 10.80 / 19.26 / 24.09 mm with the 2018 solid pole correction and 10.87 / 19.32 / 23.90 mm with the ocean term too. Both terms under the 2010 convention gave 10.15 / 17.75 / 23.99 mm. The median solver time ranged from 269 to 273 ms. The preferred convention depends on the processing of the reference products. Pole corrections remain opt-in.
 
 With the same 2018 cache, `benchmarks/check_rtk_baselines.py --folder CACHE --antex --repeat 3` compared fixed solutions with station reference vectors. Each pair has 2,880 epochs. The error columns exclude epochs without a fix, which matters when judging availability.
