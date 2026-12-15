@@ -20,6 +20,19 @@
 
 The [feature list](#new-features), [optimizations](#speedups-and-optimizations) and [correctness fixes](#correctness-and-interoperability) describe each change and its motivation. The [measurements](#measurements-and-verification) include the input files, methods, comparison limits and cases where another reader did better. Earlier measurements record intermediate revisions.
 
+### Results at a glance
+
+| Question | Result on this Linux x86-64 machine |
+|---|---|
+| How much faster is the reader? | Against [the starting revision](#direct-comparison-with-the-original-library), the median speedup across 14 matching workloads was **5.50×** with native parsing and **5.13×** without the rinexpy native extension, ISA-L or Numba. Three cases changed output and were excluded. |
+| Does it keep the measurements? | On [136 compact archives](#compact-archive-integrity), three environments each matched all **2,614,967,082 bytes** from GSI CRX2RNX. The numerical checks cover missing values and both indicator digits. |
+| How does it compare with other readers? | Median paired speedups were [5.48× against PyRINEX](#the-same-136-files-including-indicators) on 136 expanded files and [11.56× against PyGNSS-TEC](#a-larger-comparison-with-the-rust-reader) on 111 of 130 compact files. The output formats differ. PyRINEX edged ahead on a nine-epoch file. [GeoRinex results](#georinex-on-the-bundled-files) vary widely by dataset. |
+| Can I work with a week of data on a laptop? | For [one day and two signals](#a-single-day-query-over-a-week-of-observations), deferred reads cut median peak memory from 1,670 MiB to 232 MiB across 12 sites. |
+| Which results can I reproduce? | [Replay the Yellowknife tracking fault](#checking-station-motion-and-short-baselines), examine the May 2024 storm or [recompute a month of GPS orbit and clock errors](#a-month-of-gps-orbit-and-clock-errors) with explicit data selection rules. |
+| What passed? | The [locked source suite](#installation-and-test-matrix) passed 4,593 tests. The installed wheels passed those tests and two packaging checks. Both runs had zero skips. |
+
+### Find the right workflow
+
 | If you need to… | Start here | What to check |
 |---|---|---|
 | Read a day from a small machine | `rp.iter_obs_chunks(path, chunk_size=256, use="G", meas=["C1C", "L1C"])` | A signal or satellite can be absent in a block. Retain the time and satellite labels. |
