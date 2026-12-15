@@ -655,6 +655,14 @@ An earlier run at `4a4df64` produced 12.08× for compact data and 5.36× for pla
 
 I used the Japanese Geospatial Information Authority’s [RNXCMP](https://terras.gsi.go.jp/ja/crx2rnx.html) CRX2RNX 4.2.0 as an independent decoder on those 130 mixed files and six older RINEX 2 archives. The native run at `9b82094` with ISA-L matched 2,614,967,082 expanded bytes exactly. The files contained 390,057 epochs, 95 events with 95 attached records, 12,671,534 satellite records and 178,411,948 observation slots. Checks covered numeric fields, blank masks, the two trailing indicator positions and timestamps. The public reader retained all 148,763,759 measurements, 27,066,356 first digits and 69,107,392 signal-strength digits. Reading the reference text as plain files, gzip or in-memory text produced the same data. Early testing found 418,254 digits after non-phase measurements that the old public schema discarded. These now survive an indicator read without being interpreted as phase slips.
 
+For the final check I ran [the archive verifier](benchmarks/check_crinex.py) with `--decoder /path/to/CRX2RNX` on all 136 archives for each environment below. Every run agreed on the per-file counts, expanded text and observation fields above. The Python 3.11 run exercises the in-tree implementation on machines without a native wheel. The 3.12 run also checks the public reader when the optional external decoder is present.
+
+| Revision | Environment | Passed | Expanded bytes checked |
+|---|---|---:|---:|
+| `d252566` | Python 3.13.5, native | 136 / 136 | 2,614,967,082 |
+| `d252566` | Python 3.11.13, NumPy 1.26.4, no native extension or Hatanaka package | 136 / 136 | 2,614,967,082 |
+| `c7712cb` | Python 3.12.3, NumPy 1.26.4, Hatanaka 2.8.1, no native extension | 136 / 136 | 2,614,967,082 |
+
 ### Checking station motion and short baselines
 
 With `benchmarks/check_ppp_network.py --week --repeat 3`, 84 station-days gave 240,297 updates, 18 rejected code links and 99 phase restarts in each run. The median, 95th percentile and worst 3D distances to the station reference were 10.36 / 18.50 / 22.88 mm without pole corrections, 10.80 / 19.26 / 24.09 mm with the 2018 solid pole correction and 10.87 / 19.32 / 23.90 mm with the ocean term too. Both terms under the 2010 convention gave 10.15 / 17.75 / 23.99 mm. The median solver time ranged from 269 to 273 ms. The preferred convention depends on the processing of the reference products. Pole corrections remain opt-in.
