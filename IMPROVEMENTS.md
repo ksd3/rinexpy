@@ -16,6 +16,42 @@
 14. Two receivers at Zimmerwald reported the same coordinates but measured different clocks and different initial carrier cycles. Simulating a receiver at the primary station itself changed its ranges by about 35 km and adjacent satellite phase differences by up to 98 cycles.
 15. An April 2024 navigation archive assigned the same orbit to two different satellites. Trusting the wrong label made one satellite appear more than 50,000 km from its expected position. In a separate incident the last healthy message remained usable for a time after the receiver had already been warned about a satellite.
 
+## Where to start
+
+The [feature list](#new-features), [optimizations](#speedups-and-optimizations) and [correctness fixes](#correctness-and-interoperability) describe each change and its motivation. The [measurements](#measurements-and-verification) include the input files, methods, comparison limits and cases where another reader did better. Earlier measurements record intermediate revisions.
+
+| If you need to… | Start here | What to check |
+|---|---|---|
+| Read a day from a small machine | `rp.iter_obs_chunks(path, chunk_size=256, use="G", meas=["C1C", "L1C"])` | A signal or satellite can be absent in a block. Retain the time and satellite labels. |
+| Query a week across workers | `rp.load_lazy(paths, strict=True)` with the `lazy` extra | [Week-long query](#a-single-day-query-over-a-week-of-observations). Chunk size trades memory for scheduling overhead. |
+| Convert a field recording | `rp.load_ubx`, `rp.load_rtcm3`, or `rinexpy ubx` and `rinexpy rtcm3` | Supply the right reference date for truncated clocks. [Receiver comparisons](#from-receiver-bytes-to-a-usable-observation-file) detail lock and phase conventions. |
+| Locate a receiver or estimate motion | `rp.spp_from_rinex`, `rp.tdcp_from_rinex`, `rp.rtk_from_rinex` | Read `status` before using a result. RTK needs a second station. [Field checks](#checking-station-motion-and-short-baselines) include baselines and vehicle data. |
+| Estimate a static GPS position and atmospheric delay | `rp.ppp_solve` and [the static-position example](examples/09_static_position.py) | Check the antenna model, monument offset, reference frame, clock coverage and [published station solutions](benchmarks/check_ppp_network.py). |
+| Study a storm or a reflection | `rp.roti`, `rp.code_leveled_tec`, `rp.reflector_heights` | [Storm](examples/11_roti.py), [slant TEC](examples/12_slant_tec.py) and [reflector height](benchmarks/check_gnssr_mchl.py) examples preserve the selection criteria. |
+| Compare clock or orbit products | `rp.load_clock_products`, `rp.clock_stability`, `rp.compare_orbits`, `rp.sisre` | Read the [April study](#a-month-of-gps-orbit-and-clock-errors) for conflicts, satellite health, bias choices and sample losses. |
+
+### Try a fix on the bundled data
+
+From the checkout, run `uv run rinexpy spp tests/data/14601736.18o tests/data/14601736.18n --selection available --respect-health-updates`. The same data give an `ok` solution using five satellites in Python.
+
+```python
+import rinexpy as rp
+
+obs = "tests/data/14601736.18o"
+nav = rp.rinexnav("tests/data/14601736.18n", records=True)
+index = rp.BroadcastEphemeris(nav, respect_health_updates=True)
+fix = rp.spp_from_rinex(obs, index, epoch=0, selection="available")
+print(fix.status.item(), fix.n_used.item(), fix.position.values[0])
+```
+
+Reuse the index for multiple stations. Set `exclude_lnav_conflicts=True` **when building the index** for offline comparisons. That option examines the full input, including future records. Leave it off for a causal replay. The phase velocity command `uv run rinexpy tdcp tests/data/14601736.18o tests/data/14601736.18n` writes CSV. Its first row has no previous observation to difference.
+
+### Choose and verify an installation
+
+- `uv run rinexpy backends` reports the selected plain observation decoder, gzip implementation, installed versions and individual native capabilities. Use `uv run --no-sync rinexpy backends` to inspect a previously prepared environment without changing it.
+- For the accelerated configuration in this checkout, run `RINEXPY_USE_NATIVE=1 uv run --extra native --extra gzip rinexpy backends` in a POSIX shell. Building the optional extension requires a C++17 compiler. Keep the environment variable on subsequent commands to opt into native fixed-width observation parsing. Some other kernels, including Compact RINEX, select a compatible installed extension automatically.
+- For a direct comparison with the starting revision see [same-input timings](#direct-comparison-with-the-original-library). The large comparisons against other packages include different output representations. A speed ratio is specific to those files, options and versions.
+
 ## New features
 
 1. **Read RINEX 4 observations through `load` and `rinexobs`.** [RINEX 4.02, Table A3](https://files.igs.org/pub/data/format/rinex_4.02.pdf#page=69) adds optional digits finer than a nanosecond. Read `time` together with the 0–999 picosecond remainder `time_residual_ps` when present. Clock offsets are time coordinates in 4.x, so they stay aligned when slicing or saving to NetCDF.
@@ -565,7 +601,7 @@ The baseline is commit `46b6fe5`. Runs use `uv`, CPython 3.13.5, NumPy 2.4.4, xa
 
 For orbit timings, `uv run python benchmarks/bench_broadcast.py --repeat 15` checks dense and compact layouts, reversed queries and cached calls against the direct calculation. On BRDC, a 12-satellite query took 206 µs including a fresh dense index or 61 µs using the cached compact index. Queries using the latest available transmission rather than an offline nearest orbit took 45.0 ms for 92,160 requests.
 
-**Comparing readers.** `benchmarks/bench_readers.py` checks the timestamp and satellite axes, signal names, missing values and measurements before reporting a GeoRinex ratio. The PyRINEX comparison uses pre-expanded files for both readers. [PyRINEX 4.0.0](https://github.com/geumjin99/PyRINEX/tree/55aaa5b3e288cb4c2a5a06103e17e4535b5e9db3) returns dictionaries of strings and uses the same string for blank and zero. rinexpy produces numeric arrays with indicators enabled. YORK had 2,162 fields missing from 23 PyRINEX records at hourly header events. The first five-run comparison favoured PyRINEX on nine-epoch AB43, 1.09 ms versus 1.89 ms. All 2,642 numeric entries there agreed.
+**Comparing readers.** `benchmarks/bench_readers.py` checks the timestamp and satellite axes, signal names, missing values and measurements before reporting a GeoRinex ratio. The PyRINEX comparison uses pre-expanded files for both readers. [PyRINEX 4.0.0](https://github.com/geumjin99/PyRINEX/tree/55aaa5b3e288cb4c2a5a06103e17e4535b5e9db3) returns dictionaries of strings and uses the same string for blank and zero. rinexpy produces numeric arrays with indicators enabled. The first YORK comparison found 2,162 missing fields in 23 PyRINEX records at hourly header events. The later check includes another 866 raw indicator digits after non-phase measurements, bringing that total to 3,028. The first five-run comparison favoured PyRINEX on nine-epoch AB43, 1.09 ms versus 1.89 ms. All 2,642 numeric entries there agreed.
 
 **Reproduce phase-processing timings.** `uv run python benchmarks/bench_qc.py` uses 86,400 samples and 864 events. In a five-run comparison with the earlier QC code from `c2b4848` using identical parsers, median single-carrier repair fell from 41.35 to 0.30 ms and dual-carrier repair from 58.20 to 0.39 ms. Multipath RMS took 0.24 versus 5.80 ms and Python Hatch smoothing 8.83 versus 116.38 ms. The native smoother stayed near 0.38 ms. Candidate detection on CEBR went from 23.4 to 15.5 ms with more satellites checked. Detection counts depend on signal choice and thresholds.
 
