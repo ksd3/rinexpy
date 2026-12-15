@@ -21,7 +21,7 @@ def test_dispatch_with_no_wheel(monkeypatch):
     backend = _dispatch()
     assert not backend.is_available()
     assert not backend.have_decode_msm() and backend.MsmTracks is None
-    with pytest.raises(ImportError):
+    with pytest.raises(ImportError, match=r"is not installed.*uv pip install"):
         backend.decode_obs_batch(b"", 1, 1)
 
 
@@ -37,6 +37,10 @@ def test_old_wheel_provides_only_compatible_symbols(monkeypatch):
     assert backend.CrinexChannel is None
     assert not backend.have_lambda_ils() and not backend.have_decode_msm()
     assert not backend.have_spp_solve()
+    with pytest.raises(ImportError, match="lacks the required decode_msm_standard kernel"):
+        backend.decode_msm(b"", 7)
+    with pytest.raises(ImportError, match="lambda_ils_reduced"):
+        backend.lambda_ils([], [], 1, 10, None)
 
 
 def test_default_observation_read_does_not_import_numba(monkeypatch):

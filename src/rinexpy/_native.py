@@ -112,13 +112,19 @@ def is_enabled() -> bool:
     return os.environ.get("RINEXPY_USE_NATIVE", "").lower() in {"1", "true", "yes"}
 
 
+def _missing(name: str) -> ImportError:
+    """Identify a missing symbol even if two builds share the same version."""
+    detail = "is not installed" if _backend is None else f"lacks the required {name} kernel"
+    return ImportError(
+        f"rinexpy-native {detail}. From the rinexpy checkout, run "
+        "`uv pip install --reinstall --no-deps --editable ./native`."
+    )
+
+
 def decode_obs_batch(flat, n_lines: int, n_obs: int):
     """Wrapper that raises a friendly ImportError when the extension is absent."""
     if _decode_obs_batch is None:
-        raise ImportError(
-            "rinexpy_native is not installed; "
-            "from the rinexpy checkout run `uv sync --extra native`."
-        )
+        raise _missing("decode_obs_batch")
     return _decode_obs_batch(flat, n_lines, n_obs)
 
 
@@ -143,10 +149,7 @@ def have_crc24q() -> bool:
 def crc24q(data: bytes) -> int:
     """RTCM3 CRC-24Q via the C++ kernel; raises if the extension is missing."""
     if _crc24q is None:
-        raise ImportError(
-            "rinexpy_native.crc24q is not installed; "
-            "rebuild rinexpy-native >= 0.2.0 via `uv sync --extra native`."
-        )
+        raise _missing("crc24q")
     return _crc24q(data)
 
 
@@ -158,10 +161,7 @@ def have_read_bits() -> bool:
 def read_bits(data: bytes, start_bit: int, n_bits: int, is_signed: bool = False) -> int:
     """MSB-first bit extraction via the C++ kernel."""
     if _read_bits is None:
-        raise ImportError(
-            "rinexpy_native.read_bits is not installed; "
-            "rebuild rinexpy-native >= 0.2.0 via `uv sync --extra native`."
-        )
+        raise _missing("read_bits")
     return _read_bits(data, start_bit, n_bits, is_signed)
 
 
@@ -178,10 +178,7 @@ def have_decode_msm() -> bool:
 def decode_msm(body: bytes, msm_kind: int):
     """Full MSM4 / MSM7 frame decoder via the C++ kernel."""
     if _decode_msm is None:
-        raise ImportError(
-            "rinexpy_native.decode_msm is not installed; "
-            "rebuild rinexpy-native >= 0.2.0 via `uv sync --extra native`."
-        )
+        raise _missing("decode_msm_standard")
     return _decode_msm(body, msm_kind)
 
 
@@ -193,10 +190,7 @@ def have_interpolate_sp3() -> bool:
 def interpolate_sp3_lagrange(src_t, pos, query, span: int):
     """Batched Lagrange SP3 interpolation via the C++ kernel."""
     if _interpolate_sp3_lagrange is None:
-        raise ImportError(
-            "rinexpy_native.interpolate_sp3_lagrange is not installed; "
-            "rebuild rinexpy-native >= 0.2.0 via `uv sync --extra native`."
-        )
+        raise _missing("interpolate_sp3_lagrange")
     return _interpolate_sp3_lagrange(src_t, pos, query, int(span))
 
 
@@ -208,7 +202,7 @@ def have_interpolate_ionex() -> bool:
 def interpolate_ionex(times, lat, lon, grid, t, y, x, limit: float, seam: bool, rotate: bool):
     """Interpolate one bounded block on a time by latitude by longitude grid."""
     if _interpolate_ionex is None:
-        raise ImportError("this rinexpy-native wheel lacks IONEX interpolation")
+        raise _missing("interpolate_ionex")
     return _interpolate_ionex(times, lat, lon, grid, t, y, x, limit, bool(seam), bool(rotate))
 
 
@@ -225,10 +219,7 @@ def decode_lnav_subframe(words_bytes: bytes, expected_id: int):
     ``struct.pack('<10I', *words)``.
     """
     if _decode_lnav_subframe is None:
-        raise ImportError(
-            "rinexpy_native.decode_lnav_subframe is not installed; "
-            "rebuild rinexpy-native >= 0.2.0 via `uv sync --extra native`."
-        )
+        raise _missing("decode_lnav_subframe")
     return _decode_lnav_subframe(words_bytes, int(expected_id))
 
 
@@ -244,10 +235,7 @@ def decode_beidou_d1_sf1(words_bytes: bytes):
     uint32 (40 bytes).
     """
     if _decode_beidou_d1_sf1 is None:
-        raise ImportError(
-            "rinexpy_native.decode_beidou_d1_sf1 is not installed; "
-            "rebuild rinexpy-native >= 0.2.0 via `uv sync --extra native`."
-        )
+        raise _missing("decode_beidou_d1_sf1")
     return _decode_beidou_d1_sf1(words_bytes)
 
 
@@ -271,7 +259,7 @@ def kalman_epoch_update(
 ) -> None:
     """Update an entire epoch in place using the native Joseph kernel."""
     if _kalman_epoch_update is None:
-        raise ImportError("this rinexpy-native wheel lacks the epoch filter")
+        raise _missing("kalman_epoch_update")
     _kalman_epoch_update(x, P, initialized, sv, code, phase, wet, isb, code_var, phase_var)
 
 
@@ -294,10 +282,7 @@ def kalman_scalar_update_sparse(x, P, h_indices, h_values, innovation: float, r:
         Measurement variance (``sigma^2``).
     """
     if _kalman_scalar_update_sparse is None:
-        raise ImportError(
-            "rinexpy_native.kalman_scalar_update_sparse is not installed; "
-            "rebuild rinexpy-native >= 0.2.0 via `uv sync --extra native`."
-        )
+        raise _missing("kalman_scalar_update_sparse")
     _kalman_scalar_update_sparse(
         x,
         P,
@@ -316,10 +301,7 @@ def have_hatch_filter() -> bool:
 def hatch_filter(pr, phi, slips, window: int):
     """Hatch filter via the C++ kernel."""
     if _hatch_filter_native is None:
-        raise ImportError(
-            "rinexpy_native.hatch_filter is not installed; "
-            "rebuild rinexpy-native >= 0.2.0 via `uv sync --extra native`."
-        )
+        raise _missing("hatch_filter")
     return _hatch_filter_native(pr, phi, slips, int(window))
 
 
@@ -331,10 +313,7 @@ def have_spp_solve() -> bool:
 def spp_solve(sv_ecef, pseudorange, init_xyz, tol: float, max_iter: int):
     """Iterative SPP via the C++ kernel."""
     if _spp_solve_native is None:
-        raise ImportError(
-            "rinexpy_native.spp_solve is not installed; "
-            "rebuild rinexpy-native >= 0.2.0 via `uv sync --extra native`."
-        )
+        raise _missing("spp_solve_postfit")
     return _spp_solve_native(sv_ecef, pseudorange, init_xyz, float(tol), int(max_iter))
 
 
@@ -346,10 +325,7 @@ def have_gpt2w_eval() -> bool:
 def gpt2w_eval_cell(cells, w_lat: float, w_lon: float, doy: float, altitude_m: float):
     """GPT2w cell evaluator via the C++ kernel."""
     if _gpt2w_eval_cell is None:
-        raise ImportError(
-            "rinexpy_native.gpt2w_eval_cell is not installed; "
-            "rebuild rinexpy-native >= 0.2.0 via `uv sync --extra native`."
-        )
+        raise _missing("gpt2w_eval_cell")
     return _gpt2w_eval_cell(cells, float(w_lat), float(w_lon), float(doy), float(altitude_m))
 
 
@@ -361,10 +337,7 @@ def have_apply_ssr() -> bool:
 def apply_ssr_orbit_correction(r_in, v_in, rac0, racdot, elapsed_s: float):
     """In-place SSR orbit correction via the C++ kernel."""
     if _apply_ssr_orbit_correction is None:
-        raise ImportError(
-            "rinexpy_native.apply_ssr_orbit_correction is not installed; "
-            "rebuild rinexpy-native >= 0.2.0 via `uv sync --extra native`."
-        )
+        raise _missing("apply_ssr_orbit_correction")
     return _apply_ssr_orbit_correction(r_in, v_in, rac0, racdot, float(elapsed_s))
 
 
@@ -391,10 +364,7 @@ def decode_beidou_d2_page1(words_bytes: bytes):
     uint32 (40 bytes).
     """
     if _decode_beidou_d2_page1 is None:
-        raise ImportError(
-            "rinexpy_native.decode_beidou_d2_page1 is not installed; "
-            "rebuild rinexpy-native >= 0.2.0 via `uv sync --extra native`."
-        )
+        raise _missing("decode_beidou_d2_page1")
     return _decode_beidou_d2_page1(words_bytes)
 
 
@@ -407,7 +377,7 @@ def lambda_ils(a_float, Q, n_cands: int, max_nodes: int, max_seconds: float | No
     in :mod:`rinexpy.lambda_ar` translates that into ``ILSAborted``.
     """
     if _lambda_ils is None:
-        raise ImportError("Rebuild rinexpy-native for the reduced LAMBDA search.")
+        raise _missing("lambda_ils_reduced")
     return _lambda_ils(
         a_float, Q, n_cands, max_nodes, -1.0 if max_seconds is None else float(max_seconds)
     )
