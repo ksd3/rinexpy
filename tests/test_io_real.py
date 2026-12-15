@@ -160,3 +160,28 @@ def test_h5netcdf_only_catalog_reads_groups_once(tmp_path, monkeypatch):
     info = netcdf_info(path)
     assert info["rinextype"] == ["obs", "nav"]
     assert float(info["version"]) == nav.attrs["version"]
+
+
+def test_ceda_irregular_cadence_respects_minimum_spacing():
+    """Reading 15-minute samples must restart the wait at the last retained record."""
+    import gzip
+    from decimal import Decimal
+
+    expected = []
+    with gzip.open(_CEDA, "rt", encoding="ascii") as source:
+        for line in source:
+            if not line.startswith(">"):
+                continue
+            year, month, day, hour, minute, second, flag = line[1:].split()[:7]
+            if int(flag) > 1:
+                continue
+            base = np.datetime64(
+                f"{year}-{month.zfill(2)}-{day.zfill(2)}T{hour.zfill(2)}:{minute.zfill(2)}", "ns"
+            )
+            epoch = base + np.timedelta64(int(Decimal(second) * 1_000_000_000), "ns")
+            if not expected or epoch - expected[-1] >= np.timedelta64(15, "m"):
+                expected.append(epoch)
+    assert len(expected) == 95
+    np.testing.assert_array_equal(rp.load(_CEDA, interval=900).time.values, expected)
+    chunks = rp.iter_obs_chunks(_CEDA, interval=900, chunk_size=7)
+    np.testing.assert_array_equal(np.concatenate([chunk.time.values for chunk in chunks]), expected)

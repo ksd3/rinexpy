@@ -549,6 +549,7 @@
 186. **Check every streamed signal in a real observation window.** The original CEDA streaming test compared just one carrier and could silently pass if a value was missing on one side. It now compares every Galileo measurement, indicator and missing cell across 60 successive epochs, allowing the stream to omit satellites absent from a particular epoch. The generator closes immediately after the slice.
 187. **Exercise the same timestamps across xarray and NumPy releases.** Specify fixture units so older xarray avoids implicit conversion and recent NumPy avoids deprecated generic time units. The intentional year-2500 IONEX test still uses seconds. Its construction allows the exact warning emitted by old xarray before it refuses that date. With all other warnings treated as errors the affected tests passed on both dependency generations.
 188. **Identify an outdated native build precisely.** A wheel can have the same package version as this checkout and still lack a required kernel. Native-only calls now identify the missing symbol and give the tested local rebuild command. They previously requested version 0.2.0 even though this checkout builds 0.1.0. The automatic fallbacks are unchanged.
+189. **Check irregular CEDA sampling against the raw file.** The original 15-minute query returned 96 samples. Fifteen successive intervals were too short, including one of just 15 seconds. A separate decimal-time scan of the compressed epoch records gives 95 samples. Both the bulk reader and seven-epoch chunks reproduce every timestamp with native observation parsing on and off.
 
 ## Measurements and verification
 
@@ -694,3 +695,23 @@ To investigate [Montenbruck and Steigenberger (2025), Figure 5](https://elib.dlr
 The original LNAV selection left 6,594 satellite samples without an eligible broadcast and four without a usable clock. Of the 266,426 remaining, the archive check replaced 203 selections and lost four. It used only the broadcasts. On 2 April at 14:00 GPST, G07 and G26 shared a model in [the DLR archive](https://igs.bkg.bund.de/root_ftp/IGS/BRDC/2024/093/BRD400DLR_S_20240930000_01D_MN.rnx.gz). The [independent IGS archive](https://igs.bkg.bund.de/root_ftp/IGS/BRDC/2024/093/BRDC00IGS_R_20240930000_01D_MN.rnx.gz) supported G26. The original G07 peak of 50,332,473.58 m in B dominates that archive’s unscreened paired RMS of 390,836.31 m. This is an archive fault and would badly misrepresent ordinary GPS errors.
 
 The remaining B peak of 4.76 m occurred on G17 on 3 April at 18:00. A healthy model timed at 16:00 was still within its two-hour age limit, although unhealthy transmissions had begun at 15:12:36. Respecting health updates reduced the monthly peak to 3.09 m with 31 fewer usable LNAV samples. The rule also removed 22 CNAV samples. The 30-day CSVs for both policies reproduced byte for byte on a separate Python 3.11 stack without the extension. This one-month comparison makes the product choices and selection policies explicit. It cannot establish exact agreement with the authors’ complete time series.
+
+### Direct comparison with the original library
+
+I rebuilt `46b6fe5` and `c570946` in separate environments with `uv sync --all-extras --frozen --python 3.13`. Each used its own extension, CPython 3.13.5, NumPy 2.4.4, xarray 2026.4.0, pandas 3.0.3 and Hatanaka 2.8.1. The new gzip extra enabled ISA-L 1.9.1 for the revised build. Each read ran on logical CPU 10 with one OpenBLAS thread. The benchmark warmed each file once before seven timed iterations. Other checks ran on different cores, so small timing differences can vary.
+
+With `RINEXPY_USE_NATIVE=1`, the median of paired speedups on the 14 matching cases was **5.24×** (2.26–36.33×). With `RINEXPY_USE_NATIVE=0` and JIT off it was **7.21×** (2.93–34.32×). The latter switches the ordinary fixed-width decoder to NumPy. Compact and other independent kernels can still use an installed extension. The following subset includes both small and large inputs. The times include building the xarray results.
+
+| Input or query | Original native | Revised native | Ratio | Original NumPy | Revised NumPy |
+|---|---:|---:|---:|---:|---:|
+| CEBR compact gzip | 331.42 ms | 88.45 ms | 3.75× | 676.28 ms | 82.36 ms |
+| CEBR plain, all signals | 191.23 ms | 41.84 ms | 4.57× | 536.97 ms | 70.62 ms |
+| CEBR plain, GPS only | 123.07 ms | 14.02 ms | 8.78× | 190.47 ms | 27.92 ms |
+| CEBR plain, C1C and L1C | 256.39 ms | 13.22 ms | 19.40× | 611.74 ms | 27.86 ms |
+| CEBR plain, every hour | 17.65 ms | 7.80 ms | 2.26× | 20.63 ms | 7.04 ms |
+| CEDA gzip, all signals | 37.69 ms | 12.05 ms | 3.13× | 77.42 ms | 17.05 ms |
+| YORK compact | 249.28 ms | 18.14 ms | 13.74× | 251.03 ms | 18.14 ms |
+| YORK plain, all signals | 121.66 ms | 21.72 ms | 5.60× | 120.20 ms | 25.40 ms |
+| AB43 ZIP, nine epochs | 48.13 ms | 1.33 ms | 36.33× | 46.99 ms | 1.37 ms |
+
+Use the revised `benchmarks/bench_observations.py --repeat 7` in each environment via `uv run --no-sync python`, with `PYTHONPATH` set to that checkout’s `src`. Repeat with `--input tests/data/CEBR00ESP_R_20182000000_01D_30S_MO.crx.gz --input tests/data/york0440.15d`. The script prints the imported module path and a SHA-256 prefix over the signal and coordinate arrays. The table and aggregate exclude all three cases with different fingerprints. For the two indicator reads every shared variable matched exactly, including missing values. CEBR gained five indicator arrays with 77,438 entries and YORK four with 108,238 entries. The third case was the 15-minute CEDA correction described above.
