@@ -767,3 +767,30 @@ Using the [gnssanalysis 0.0.60](https://pypi.org/project/gnssanalysis/0.0.60/) r
 Across all eight cases the paired speedups were 2.38–5.72× with acceleration and 1.49–2.77× on the portable path. [The clock comparison](benchmarks/compare_clk_gnssanalysis.py) documents the dependencies and also accepts `--separate` to measure two independent reads. It covers whole-second epochs with up to two fields per record.
 
 [The SP3 comparison](benchmarks/compare_sp3_gnssanalysis.py) checked six products in both plain and gzip form. All 12 comparisons matched on position, clock, precision and flag fields, including 6,144 prediction markers. Paired speedups ranged from 35.63 to 73.85× with native acceleration and 26.05 to 51.11× without. CODE MGEX gzip took 19.2 ms versus 1,057 ms. Python-tracked peak allocations were 9.77 MiB versus 35.07 MiB. These figures omit allocations outside the Python memory tracker.
+
+### Installation and test matrix
+
+At `d252566` the full source suite passed **4,593 tests with no skips**. This is the exact check I repeated from a fresh locked environment. The optional packages after `--with` supply the comparison reader and the alternative NetCDF engine.
+
+```sh
+OPENBLAS_NUM_THREADS=1 RINEXPY_USE_NATIVE=1 RINEXPY_USE_JIT=1 \
+  uv run --frozen --all-extras --python 3.13 \
+  --with georinex==1.16.2 --with h5netcdf==1.9.0 --with h5py==3.16.0 \
+  python -m pytest -q -W error --tb=short
+```
+
+I ran all seven configurations through `uv` with warnings treated as errors. The counts vary with installed packages and parameterized tests. Some tests require a live data source or a locally cached copy. A missing optional dependency can prevent an entire group from being collected.
+
+| Python and configuration | Passed | Skipped |
+|---|---:|---:|
+| 3.13.5 · all extras plus both NetCDF engines and GeoRinex | 4,593 | 0 |
+| 3.12.3 · native observation path | 4,465 | 128 |
+| 3.11.13 · Numba observation path, other native kernels available | 4,465 | 128 |
+| 3.12.3 · NumPy 1.26.4, xarray 2024.1.0, Hatanaka and netCDF4, no native wheel | 4,009 | 490 |
+| 3.11.13 · NumPy 1.26.4, xarray and Dask 2024.1.0, no native wheel | 3,860 | 558 |
+| 3.11.13 · h5netcdf as the only NetCDF engine, no native wheel | 3,781 | 632 |
+| 3.13.5 · NumPy 2.5.5, xarray 2026.12.0, pyrtcm, no native wheel | 3,757 | 656 |
+
+I built the Python wheel and two Linux x86-64 native wheels, one for CPython 3.11 and one using the stable ABI from 3.12. Installed distributions in isolated environments on 3.11.13, 3.12.3, 3.13.5, 3.14.8 and 3.15.0rc3 each passed 4,403 tests with 132 skips. The package paths were verified against installed distribution metadata. A separate installation from both source archives read the two-epoch demo, loaded CEBR with 2,880 epochs and 101 satellites and solved the bundled five-satellite fix. This is Linux coverage. The prerelease interpreter check is exploratory.
+
+`uv lock --check` and `uv pip check` passed. Ruff lint and format checks passed for `src tests examples benchmarks`. Mypy checked 120 source files under Python 3.11 and with `--python-version 3.13` under Python 3.13. Using the default 3.11 syntax target against an installed Python 3.13 Zarr 3.2.1 dependency fails inside that dependency’s Python 3.12 type syntax. The 3.11 lockfile environment used Zarr 3.1.6.
