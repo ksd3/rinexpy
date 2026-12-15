@@ -703,15 +703,17 @@ All 22,135 timestamps and satellite labels matched. I checked each 257-epoch bat
 
 I repeated the entire [GSI CRX2RNX](https://terras.gsi.go.jp/ja/crx2rnx.html) verification on the portable stack at `9cf853f` on Python 3.11.13 with NumPy 1.26.4 and xarray 2024.1.0, excluding the native module and hatanaka. All 2,614,967,082 expanded bytes matched. Each file also matched the dataset produced from its expanded plain text file, gzip file and open text stream, including all 148,763,759 measurements, 27,066,356 lock indicators and 69,107,392 signal strength indicators.
 
-For [PyRINEX 4.0.0](https://github.com/geumjin99/PyRINEX/tree/55aaa5b3e288cb4c2a5a06103e17e4535b5e9db3), I used `benchmarks/bench_readers.py --reader pyrinex --repeat 3 --files …` on `77b43e9`, Python 3.13.5, native enabled, pinned to CPU 8. All 136 comparisons completed and checked 244,937,507 populated fields. After one warmup I took three timings per reader per file. Both readers used the same expanded plain input, excluding decompression and subsequent verification from the timed region.
+For [PyRINEX 4.0.0](https://github.com/geumjin99/PyRINEX/tree/55aaa5b3e288cb4c2a5a06103e17e4535b5e9db3), I used `benchmarks/bench_readers.py --reader pyrinex --repeat 3 --files …` on `d252566`, Python 3.13.5, native enabled, pinned to CPU 8. All 136 comparisons completed and checked 244,937,507 populated fields. After one warm-up I took three timings per reader per file. Both readers used the same expanded plain input, excluding decompression and subsequent verification from the timed region. I calculated each file’s ratio from its two median times before taking the median across files.
 
 | Input | Files | rinexpy median | PyRINEX median | Median paired ratio |
 |---|---:|---:|---:|---:|
-| RINEX 3 | 130 | 63.41 ms | 274.81 ms | 4.26× |
-| RINEX 2 | 6 | 43.92 ms | 189.67 ms | 3.89× |
-| Combined | 136 | 63.22 ms | 274.25 ms | 4.26× |
+| RINEX 3 | 130 | 51.533 ms | 280.327 ms | 5.52× |
+| RINEX 2 | 6 | 41.475 ms | 191.772 ms | 4.37× |
+| Combined | 136 | 51.112 ms | 279.279 ms | 5.48× |
 
-The individual ratios ranged from 3.11× to 7.62×. PyRINEX returns nested dictionaries of strings. rinexpy returns numeric xarray grids and indicators. The comparison cannot distinguish a blank field replaced by the string for zero in PyRINEX. The independent reference check above covers the blank masks. Small files can show different results, including the faster PyRINEX time on AB43.
+Ratios ranged from 4.00× to 8.06×. The earlier run at `77b43e9` gave a combined median of 4.26×. PyRINEX returns nested dictionaries of strings. rinexpy returns numeric xarray grids and indicators. The comparison cannot distinguish a blank field replaced by the string for zero in PyRINEX. The independent reference check above covers the blank masks.
+
+I ran the five bundled fixtures separately with seven timings. On nine-epoch AB43, PyRINEX finished slightly faster at 1.045 ms versus 1.072 ms for rinexpy. On YORK it lost 3,028 fields at the 23 header events. I excluded YORK from speed comparisons.
 
 At `a3a7f90` the drive had 1,591 common observations, 1,485 with a fixed reference position. The default solve returned 1,291 positions on those epochs with median / 95th percentile / maximum 3D discrepancies of 1.314 / 2.819 / 6.338 m. Even the 115 labeled fixed differed by 1.356 / 2.410 / 4.186 m. Among 28 combinations of signal and elevation filters, a 37 dB-Hz cutoff at 10° improved the median to 1.24 m but worsened the 95th percentile to 2.92 m and reduced the fixed count to 52. This is why there is no hard-coded signal threshold. A fixed ambiguity test alone cannot establish position accuracy.
 
