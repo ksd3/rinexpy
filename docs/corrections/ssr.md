@@ -120,24 +120,17 @@ update is the binding latency.
 
 ## Use in PPP
 
-The PPP driver accepts an SSR object directly via `ppp_solve(ssr=...)`.
+SSR orbit and clock messages describe changes relative to an underlying
+broadcast. The reference orbit, clock, issue of data and time of validity
+must match the stream. Check that the provider uses the reference point
+you expect. A snapshot has a limited lifetime.
 
-```python
-from rinexpy.ppp import ppp_solve
-
-out = ppp_solve(obs, sp3, clk=None, ssr=ssr,
-                initial_position_ecef=tuple(approx_xyz))
-```
-
-When `clk=None` and `ssr` is supplied, the driver substitutes the SSR
-clock correction for the (missing) CLK lookup per satellite. The orbit
-correction is applied as a delta to the SP3-interpolated position. Code
-biases override the DCB lookups when both are supplied.
-
-You can also pass `clk=` and `ssr=` together; the SSR clock takes
-precedence when both have an entry for the same `(sv, epoch)`. This is
-the recommended path for PPP applications that want a real-time clock on
-top of a published orbit (post-processed SP3 with live clock corrections).
+For a matching broadcast grid in the position and clock layouts expected
+by `ppp_solve`, pass `rp.ppp_solve(obs, broadcast_grid, broadcast_clk,
+ssr=corrections)`. If the broadcast grid itself contains `clock`, `clk=None`
+is possible. A decoded NAV file contains orbit parameters and needs
+propagation before it can serve as this grid. Do not add broadcast SSR
+corrections to final precise SP3 or CLK products.
 
 ## Live ingest
 

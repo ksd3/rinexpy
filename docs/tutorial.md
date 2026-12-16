@@ -479,23 +479,10 @@ out = ppp_solve(
 )
 ```
 
-For real-time PPP, swap `clk` for an SSR feed.
-
-```python
-from rinexpy.ssr import SSRCorrections
-from rinexpy.rtcm3 import iter_messages
-
-with open("ssr-stream.rtcm", "rb") as fp:
-    ssr = SSRCorrections(iter_messages(fp))
-
-out = ppp_solve(obs, sp3, clk=None, ssr=ssr)
-```
-
-`SSRCorrections` takes in orbit (1057, 1063, 1240, ...), clock (1058, 1064,
-1241, ...), and code-bias (1059, 1065, 1242, ...) messages per system. It
-rotates the RTCM radial / along-track / cross-track delta into ECEF using
-each SV's instantaneous frame and extrapolates the clock polynomial off the
-SSR epoch.
+For real-time work, an SSR correction requires the corresponding
+broadcast orbit and clock. Keep precise SP3 and CLK processing separate.
+See [SSR inputs for PPP](corrections/ssr.md#use-in-ppp) before feeding
+an RTCM stream into the filter.
 
 The full PPP page covers ZTD estimation, the multi-constellation filter,
 PPP-RTK fusion, and the slip-aware EKF update. See

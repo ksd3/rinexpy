@@ -496,20 +496,12 @@ out = ppp_solve(
 )
 ```
 
-### PPP with SSR replacing CLK
+### PPP with SSR and matched broadcasts
 
-```python
-from rinexpy.ssr import SSRCorrections
-from rinexpy.rtcm3 import iter_messages
-
-with open("ssr-stream.rtcm", "rb") as fp:
-    ssr = SSRCorrections(iter_messages(fp))
-
-out = ppp_solve(obs, sp3, clk=None, ssr=ssr)
-```
-
-`SSRCorrections` takes in orbit + clock + code-bias messages from RTCM3.
-The driver substitutes the SSR clock for the (missing) CLK lookup per SV.
+Check each correction against its broadcast issue, reference point and
+time of validity. Supply broadcast position and clock grids to the solver.
+A correction alone cannot replace the satellite clock. See the
+[SSR example](corrections/ssr.md#use-in-ppp) for the grid requirements.
 
 ## Specialised positioning
 
