@@ -49,7 +49,7 @@ public surface scales while the core stays at a few hundred lines.
 
 | Module | Role |
 | --- | --- |
-| `_io` | `opener(path)` context manager: gzip / bz2 / zip / Z / Hatanaka / mmap |
+| `_io` | `opener(path)` context manager: gzip / bz2 / zip / Z / Hatanaka |
 | `_time` | epoch parsers (positional `datetime` plus int-ns variants) and the `normalize_*` helpers |
 | `_common` | Fortran float, time-system detection, RAM check, globbing |
 | `_jit` | optional numba kernel (opt-in via `RINEXPY_USE_JIT=1` or `use_jit=True`) |
@@ -78,7 +78,7 @@ depends only on the layers below.
 
 | Module | Role |
 | --- | --- |
-| `obs2`, `obs3` | RINEX 2 / 3 OBS readers |
+| `obs2`, `obs3` | RINEX 2 / 3 / 4 OBS readers |
 | `nav2`, `nav3`, `nav4` | RINEX 2 / 3 / 4 NAV readers |
 | `sp3` | SP3-a / SP3-c / SP3-d ephemeris reader and writer |
 | `clk` | RINEX clock product reader plus linear interpolation |
@@ -126,9 +126,11 @@ depends only on the layers below.
 | `keplerian` | Keplerian to ECEF conversion |
 | `geodesy` | ECEF / LLA, az / el, DOP, Klobuchar, Saastamoinen, Niell, VMF1, ECI rotation, phase wind-up |
 | `gpstime` | GPS week, leap seconds, 10-bit rollover |
+| `spp`, `tdcp`, `rtk_rinex` | File-based GPS fixes, phase velocity and short baselines |
+| `broadcast`, `orbit_comparison` | Broadcast indexing and orbit comparisons |
 | `positioning` | SPP solver with RAIM, code-only PPP, static-batch PPP with AR |
 | `rtk` | float RTK, `rtk_fix` with LAMBDA, `SequentialRTK` |
-| `ppp` | static-or-kinematic PPP driver |
+| `ppp` | static GPS PPP driver |
 | `ppp_rtk` | PPP + RTK fusion |
 | `kalman`, `kalman_ztd`, `kalman_multignss` | PPP EKFs |
 | `multifreq` | wide-lane / narrow-lane / Melbourne-Wuebbena / TCAR |
@@ -173,72 +175,30 @@ depends only on the layers below.
 
 ## End-to-end dataflow
 
-A `rinexpy.load("foo.rnx.gz")` call walks the layers like this:
-
-```
-api.load                                # 1. user-facing entry
- └── headers.rinexinfo                  # 2. peek at first non-blank line
-      └── _io.opener(header=True)       # 3. open just the header
-           └── _version.rinex_version
- └── (dispatch on rinextype + version)
- └── obs3.rinexobs3                     # 4. format-specific reader
-      ├── _io.opener(header=False)      # 5. open the full data section
-      ├── headers.obsheader3            # 6. parse the header
-      ├── obs3._walk_epochs             # 7. SINGLE PASS over data lines
-      └── obs3._assemble_obs3           # 8. ONE xarray.Dataset built here
-```
-
-Steps 7 and 8 are the main performance change against upstream:
-walk and assemble are split, the assemble is linear in epoch count, and
-`xarray.merge` is not called per epoch. See
-[Optimizations](optimizations.md).
-
-The streaming path (`iter_obs3_epochs`) replaces step 8 with a
-yield-per-epoch loop that builds a single-time Dataset sized to the SVs
-present in that epoch.
-
-The parallel batch path (`batch_convert(workers=N)`) shards by file
-across a `multiprocessing.Pool`. Each worker does the full layer 1-3
-walk on its own.
+1. `api.load` handles NetCDF products separately. For text it opens a
+   source through `probe_source`, identifies the product and dispatches
+   to an observation, navigation, meteorological, clock or orbit reader.
+2. Observation readers use the header to select signals. Compact input
+   restores differential state per satellite. The ordinary readers
+   convert batches of fixed-width measurements.
+3. A bulk read builds a labelled xarray dataset. `iter_obs_chunks` builds
+   one dataset per block. `load_lazy` indexes observation paths and
+   schedules the selected files through Dask when available.
+4. `batch_convert` distributes independent outputs over processes.
+   A shared NetCDF target is written serially to protect existing groups.
 
 ## Optional dependencies
 
-| Extra | Pulls in | Enables |
-| --- | --- | --- |
-| `native` | `rinexpy-native>=0.1` | C++ kernel: faster OBS3 reader + in-tree CRINEX 1 / 3 decoder |
-| `hatanaka` | `hatanaka>=2.7` | legacy pure-Python CRINEX decoder |
-| `lzw` | `ncompress>=1.0.1` | `.Z` reads |
-| `netcdf` | `netCDF4>=1.6` | NetCDF read / write |
-| `geo` | `pymap3d>=3.1` | optional ECEF helpers |
-| `plot` | `matplotlib>=3.8` | `rinexpy.plots` |
-| `zarr` | `zarr>=2.18` | `rinexpy.zarr_io.to_zarr` |
-| `jit` | `numba>=0.60` | numba-JITed OBS3 inner loop |
-| `all` | the four above (`lzw`, `netcdf`, `geo`, `plot`) | everything users typically want |
-
-A bare `uv sync` (no extras) is enough for plain RINEX 2 / 3 NAV / OBS
-and SP3 reads. Opening a `.crx` or `.Z` file without the matching extra
-raises `ImportError` with an actionable message.
+See [installation](../installation.md#choose-extras) for the extra names
+and [optimizations](optimizations.md) for which paths use them. Plain
+RINEX and Compact RINEX decoding work without the C++ package.
 
 ## Testing
 
-The `tests/` directory has 110+ pytest modules and roughly 1000 test
-cases. Unit tests cover every source module on its own; integration
-tests cover the dispatch (`test_api.py`), the CLI (`test_cli.py`),
-parity against an installed `georinex 1.16` (`test_parity.py`),
-corrections application, RTK and ambiguity resolution, PPP, the SSR
-composer, and the streaming layer.
-
-The full suite finishes in a few seconds on a modern laptop.
-
-```sh
-uv run pytest tests/ -q                  # full suite
-uv run pytest tests/test_obs3.py -v      # one module
-uv run pytest tests/ -k "rtk and not real"  # by keyword
-```
-
-A handful of tests are marked `@pytest.mark.parity` and compare `rinexpy`
-output against an installed `georinex` package. They are skipped when
-georinex is not installed.
+The [contributing guide](../project/contributing.md) covers the source
+suite and parity checks. The [benchmarks](benchmarks.md) include separate
+data comparisons for complete files. A successful parse alone cannot
+establish that signal labels, times and missing values agree.
 
 ## Project layout
 
@@ -248,8 +208,8 @@ rinexpy/
 ├── README.md
 ├── docs/
 │   └── ... (this docs site)
-├── examples/                — 8 runnable scripts
-├── benchmarks/              — bench_obs3.py + last_run.txt
+├── examples/                — 12 examples
+├── benchmarks/              — reader comparisons and field studies
 ├── native/                  — local C++ extension package
 ├── src/rinexpy/             — 80+ source modules
 └── tests/                   — 110+ test modules + tests/data/ fixtures

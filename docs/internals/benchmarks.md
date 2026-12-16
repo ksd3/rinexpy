@@ -1,133 +1,93 @@
 # Benchmarks
 
-The benchmarks below are from a local run on Intel x86_64 Linux 6.17,
-CPython 3.13.5, numpy 2.4.4, xarray 2026.4. Each entry is the median
-wall-clock of five runs of `rinexpy.load(file)` against
-`georinex.load(file)`. The corpus is the same set of files georinex
-is released in its test suite, copied into `tests/data/`.
+The first comparison measures how the same operation changed in rinexpy.
+The second compares readers with different output formats. The
+[full measurement log](https://github.com/ksd3/rinexpy/blob/main/IMPROVEMENTS.md#measurements-and-verification)
+lists inputs, library versions and disagreements.
 
-To reproduce:
+## What changed for the same input?
 
-```sh
-uv pip install georinex
-uv run python benchmarks/bench_obs3.py
-```
+On an Intel Core i7-14700KF running Linux x86-64, the median speedup
+over `46b6fe5` was **5.50×** with native parsing and **5.13×** without
+the rinexpy native extension, ISA-L or Numba. Each figure compares the
+same configuration category on both revisions. The revised accelerated
+environment included ISA-L. These are medians of 14 paired ratios.
 
-Numbers vary across machines and depend on which optional extras are
-installed (CRINEX decompression is CPU-bound and sometimes dominates
-total time on small files). Ratios are stable to within about 10%.
+| Operation | Earlier native | Revised native | Ratio |
+|---|---:|---:|---:|
+| CEBR compact gzip, all signals | 321.10 ms | 80.30 ms | 4.00× |
+| CEBR expanded, all signals | 184.64 ms | 33.68 ms | 5.48× |
+| CEBR expanded, C1C and L1C | 250.89 ms | 11.66 ms | 21.51× |
+| CEBR expanded, hourly | 17.11 ms | 6.95 ms | 2.46× |
+| YORK compact | 247.37 ms | 16.91 ms | 14.63× |
+| AB43 ZIP, nine epochs | 44.47 ms | 1.14 ms | 38.97× |
 
-## main numbers
+Each case used three batches of seven reads, with a warm-up before each
+batch. The table uses the median of the three batch medians. Timings
+include building the xarray result. SHA-256 prefixes over the coordinate
+and variable arrays agreed in 14 of 17 cases. Two indicator reads retained
+previously discarded data. A 15-minute query on irregular CEDA observations
+returned 95 valid timestamps instead of 96. All three were excluded.
 
-```
-# rinexpy 0.1.0 vs georinex 1.16.2
+## How much memory does a selective query need?
 
-== RINEX 2 OBS ==
-  minimal2.10o          1 KB   georinex   18.3 ms   rinexpy  16.5 ms    1.11x
-  demo.10o              7 KB   georinex   20.1 ms   rinexpy  18.8 ms    1.07x
-  rinex2onesat.10o      2 KB   georinex   17.9 ms   rinexpy  16.6 ms    1.08x
-  ab430140.18o.zip     12 KB   georinex   50.2 ms   rinexpy  46.5 ms    1.08x
-  ac660270.18o.Z       18 KB   georinex   25.5 ms   rinexpy  24.4 ms    1.04x
+For each of 12 stations, the test opened seven compact daily files,
+selected C1C and L1C on one day and checked both arrays against the direct
+read. Median peak resident memory fell from 1,670 MiB to 232 MiB. Median
+time through the first selection fell from 830 ms to 357 ms. The test used
+the synchronous Dask scheduler on one CPU, with separate processes for
+the two readers. Reading the entire week incurs an extra indexing pass.
 
-== RINEX 3 OBS ==
-  obs3.01gage.10o            7 KB   georinex    7.6 ms   rinexpy   0.6 ms   13.05x
-  ABMF...30S_MO.zip          3 KB   georinex   19.2 ms   rinexpy   1.1 ms   17.65x
+## Compare other readers
 
-== RINEX 2 NAV ==
-  demo.10n              2 KB   georinex   3.8 ms   rinexpy   0.5 ms    8.29x
-  ab422100.18n        122 KB   georinex   5.2 ms   rinexpy   1.9 ms    2.72x
-  ceda2100.18e         16 KB   georinex   3.6 ms   rinexpy   0.7 ms    5.44x
-  brdc2800.15n        263 KB   georinex   6.7 ms   rinexpy   3.2 ms    2.07x
+| Reader | Workload | Included | Median paired ratio |
+|---|---|---:|---:|
+| PyRINEX 4.0.0 | Expanded RINEX 2 and 3, including indicators | 136 / 136 | 5.48× |
+| PyGNSS-TEC 0.5.0 | Compact files, six constellations | 111 / 130 | 11.56× |
+| PyGNSS-TEC 0.5.0 | Same files expanded | 120 / 130 | 5.18× |
 
-== RINEX 3 NAV ==
-  demo_nav3.17n                3 KB   georinex     18.2 ms   rinexpy   0.5 ms   33.49x
-  ELKO...MN.rnx.gz           188 KB   georinex   1003.5 ms   rinexpy  30.8 ms   32.58x
+PyRINEX returns nested strings and uses the same representation for
+zero and a blank. The comparison checked 244,937,507 populated fields.
+On a separate nine-epoch AB43 sample, PyRINEX was slightly faster at
+1.045 ms versus 1.072 ms. PyGNSS-TEC returns a sparse Polars table.
+Differences in empty columns, time labels and compressed file detection
+accounted for the omitted cases. See the [comparison details](https://github.com/ksd3/rinexpy/blob/main/IMPROVEMENTS.md#a-larger-comparison-with-the-rust-reader).
 
-== SP3 ==
-  example1.sp3a         3 KB   georinex   1.2 ms   rinexpy   0.7 ms    1.64x
-  igs19362.sp3c       225 KB   georinex   3.0 ms   rinexpy   2.5 ms    1.20x
-  minimal.sp3d         11 KB   georinex   1.2 ms   rinexpy   0.8 ms    1.56x
-```
+For GeoRinex 1.16.2, eight of nine bundled comparisons agreed on labels,
+variables, missingness and measurements within 10⁻⁷ absolute tolerance.
+The YORK compact case measured 17.64 ms versus 183.33 ms. CEBR compact
+gzip measured 87.38 ms versus 190.50 seconds. These two cases illustrate
+the effect of format and density. A filtered CEDA query retained 80 extra
+empty timestamps in rinexpy and was excluded.
 
-## Summary
+## Reproduce a measurement
 
-| Format | Typical speedup | Why |
-| --- | --- | --- |
-| RINEX 2 OBS | 1.04 to 1.11x | Already fast in georinex (preallocated NumPy buffer). |
-| RINEX 3 OBS | 13 to 18x | Drops O(N²) `xarray.merge`-per-epoch. |
-| RINEX 2 NAV | 2 to 8x | No per-SV `xarray.merge`, plus positional datetime calls. |
-| RINEX 3 NAV | 30 to 33x | Drops per-SV `xarray.merge` (the worst pattern). |
-| SP3 | 1.2 to 1.6x | Pre-allocated buffer with NaN fill; near I/O-bound. |
-
-The biggest win is on RINEX 3 NAV. `ELKO00USA_R...MN.rnx.gz` goes from
-1.0 second in georinex to 31 ms in `rinexpy` (32.6x). RINEX 3 OBS sees
-13-18x. RINEX 2 OBS sees a small win because georinex's v2 reader was
-already preallocating a NumPy buffer correctly.
-
-## Methodology
-
-- Cold-start cost (importing xarray, NumPy, hatanaka) is not counted.
- Only the `load(...)` call is timed, after the modules are imported.
-- File I/O is counted: gzip / bz2 / zip / Z decompression all happen
- inside `load`, so the times reflect end-to-end real-world cost.
-- `time.perf_counter` (monotonic, ns resolution), median of 5 runs to
- take in one-off page faults.
-- xarray and NumPy are not deterministic about thread pools at this
- scale, so single-threaded comparisons are the only fair baseline.
-
-## How file size affects the win
-
-CRINEX (Hatanaka) decode and gzip decompression dominate on small
-files; cost scales with CPU clock. The OBS3 `xarray.merge` cost
-dominates on large files; that scales as O(N²) in epoch count. So:
-
-- Small files (about 10 epochs): `rinexpy` is 1.0 to 1.5x faster.
-- Medium files (about 100 to 1000 epochs): 2 to 5x faster.
-- Large files (about 10000+ epochs): 10x or more.
-
-The pattern is consistent with the algorithmic difference (linear
-vs quadratic assembly): constant-factor wins matter less at small N,
-and the asymptotic win dominates at large N.
-
-## Memory
-
-Peak RSS is also lower in `rinexpy` because the intermediate
-`xarray.Dataset` objects get skipped before decoding. For a 24-hour 1 Hz
-multi-system RINEX 3 OBS file, peak RSS dropped from about 1.8 GB
-(georinex) to about 700 MB (rinexpy) in local profiling. This is
-highly file-dependent, so the general number is not claimed.
-
-## With the C++ extension
-
-When `[native]` is installed, the RINEX 3 OBS decoder uses the C++
-kernel. The end-to-end numbers on the 23-hour 15-second test file:
-
-| Path | Time | Speedup vs georinex |
-| --- | --- | --- |
-| `georinex` baseline | ~1100 ms | 1.0x |
-| `rinexpy` pure Python | 75 ms | 15x |
-| `rinexpy` + numba JIT | 38 ms | 29x |
-| `rinexpy` + C++ extension | 39 ms | 28x |
-
-The JIT and the C++ extension converge end-to-end. The native extension
-is preferred because it has no JIT compile cost on the first call and
-does not depend on `numba` and `llvmlite`.
-
-## Reproducing
-
-The bench script is `benchmarks/bench_obs3.py`.
+From the checkout, collect the environment summary and start with the
+same-input tests. The default cases expand CEBR and YORK before timing.
+The `--input` example includes decompression.
 
 ```sh
-uv pip install georinex
-uv run python benchmarks/bench_obs3.py
+uv sync --frozen --extra native --extra gzip
+export RINEXPY_USE_NATIVE=1
+uv run --no-sync rinexpy backends
+uv run --no-sync python benchmarks/bench_observations.py --repeat 7
+uv run --no-sync python benchmarks/bench_observations.py --repeat 7 --input tests/data/CEBR00ESP_R_20182000000_01D_30S_MO.crx.gz
 ```
 
-Output is the verbatim table above with whatever numbers your machine
-produces. The script is short; if you want to compare against a
-different upstream baseline or against a different corpus, edit the
-top of the file.
+For a baseline comparison, use the same benchmark script against both
+checkouts, each with its own dependencies and local extension. Verify
+the printed import path and fingerprint for each pair. The
+[complete comparison](https://github.com/ksd3/rinexpy/blob/main/IMPROVEMENTS.md#direct-comparison-with-the-original-library)
+includes the environment settings and all matching cases.
 
-## Related pages
+```sh
+uv run --with georinex==1.16.2 python benchmarks/bench_obs3.py
+uv run --extra native --extra gzip --with georinex==1.16.2 python benchmarks/bench_readers.py --reader georinex --repeat 3
+```
 
-- [Optimizations](optimizations.md): the per-change rationale.
-- [Architecture](architecture.md): the layering that makes the optimisations possible.
+The short script records times only. The second checks results and can
+take many minutes on full days. Pass `--files` followed by paths for
+your own corpus. Use `benchmarks/check_crinex.py --decoder /path/to/CRX2RNX`
+with local archive paths to verify text expansion, numeric values and
+indicator digits independently. In three environments, 136 archives
+matched all 2,614,967,082 bytes produced by GSI CRX2RNX 4.2.0.

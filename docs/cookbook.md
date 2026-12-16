@@ -470,7 +470,7 @@ out = ppp_solve(obs, sp3, clk,
 print(out["position"], "+/-", out["position_sigma_m"])
 ```
 
-`ppp_solve` walks each epoch through the static-or-kinematic EKF. The
+`ppp_solve` processes each epoch with a static GPS filter. The
 return dict carries `position` (final mean), `position_sigma_m` (1-sigma
 per axis), `clock_bias_s`, `n_epochs`, `trace` (per-epoch position list),
 and the `filter` object itself.
