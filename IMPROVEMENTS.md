@@ -616,7 +616,7 @@ For orbit timings, `uv run python benchmarks/bench_broadcast.py --repeat 15` che
 
 **Comparing readers.** `benchmarks/bench_readers.py` checks the timestamp and satellite axes, signal names, missing values and measurements before reporting a GeoRinex ratio. The PyRINEX comparison uses pre-expanded files for both readers. [PyRINEX 4.0.0](https://github.com/geumjin99/PyRINEX/tree/55aaa5b3e288cb4c2a5a06103e17e4535b5e9db3) returns dictionaries of strings and uses the same string for blank and zero. rinexpy produces numeric arrays with indicators enabled. The first YORK comparison found 2,162 missing fields in 23 PyRINEX records at hourly header events. The later check includes another 866 raw indicator digits after non-phase measurements, bringing that total to 3,028. The first five-run comparison favoured PyRINEX on nine-epoch AB43, 1.09 ms versus 1.89 ms. All 2,642 numeric entries there agreed.
 
-**Reproduce phase-processing timings.** `uv run python benchmarks/bench_qc.py` uses 86,400 samples and 864 events. In a five-run comparison with the earlier QC code from `c2b4848` using identical parsers, median single-carrier repair fell from 41.35 to 0.30 ms and dual-carrier repair from 58.20 to 0.39 ms. Multipath RMS took 0.24 versus 5.80 ms and Python Hatch smoothing 8.83 versus 116.38 ms. The native smoother stayed near 0.38 ms. Candidate detection on CEBR went from 23.4 to 15.5 ms with more satellites checked. Detection counts depend on signal choice and thresholds.
+**Reproduce phase-processing timings.** `uv run python benchmarks/bench_qc.py` uses 86,400 samples and 864 events. In a five-run comparison with the earlier QC code from `60f83ffd08` using identical parsers, median single-carrier repair fell from 41.35 to 0.30 ms and dual-carrier repair from 58.20 to 0.39 ms. Multipath RMS took 0.24 versus 5.80 ms and Python Hatch smoothing 8.83 versus 116.38 ms. The native smoother stayed near 0.38 ms. Candidate detection on CEBR went from 23.4 to 15.5 ms with more satellites checked. Detection counts depend on signal choice and thresholds.
 
 **Check any local observation archive.** `uv run --with georinex==1.16.2 python benchmarks/bench_readers.py --reader georinex --files /data/*_MO.crx.gz` reports each comparison separately and returns a failing status for any disagreement beyond the documented empty-epoch difference. This lets a new receiver or day exercise the same correctness checks before timing results are interpreted.
 
@@ -647,38 +647,38 @@ For orbit timings, `uv run python benchmarks/bench_broadcast.py --repeat 15` che
 | [PyGNSS-TEC 0.5.0](https://pypi.org/project/pygnss-tec/0.5.0/), daily compact RINEX 3 | 18/20 | 97.10 ms | 856.04 ms | 8.77× (8.07–9.38×) |
 | PyGNSS-TEC, daily plain RINEX 3 | 19/20 | 26.40 ms | 158.05 ms | 5.55× (4.32–6.17×) |
 
-Use `benchmarks/bench_readers.py --reader georinex --repeat 3 --files …` (CPython 3.12.3, `a494065`) or `--reader pygnss-tec --systems CEGIJR --repeat 5 --files …` (CPython 3.13.5, `2dc7f79`). Add `--expanded` for the plain files (`65a64aa`). Each reader gets one warm-up. The run includes building the result, excludes the subsequent comparison and uses the native rinexpy module. GeoRinex and rinexpy return dense xarray datasets. PyGNSS-TEC returns a sparse table collected in Polars. Both readers in that comparison had the same six-constellation filter because PyGNSS-TEC skipped SBAS. Polars, Rayon and OpenBLAS each used one thread. The results measure these versions, formats and data shapes.
+Use `benchmarks/bench_readers.py --reader georinex --repeat 3 --files …` (CPython 3.12.3, `5f8dcf7248`) or `--reader pygnss-tec --systems CEGIJR --repeat 5 --files …` (CPython 3.13.5, `7b8d3d1897`). Add `--expanded` for the plain files (`6ba811678b`). Each reader gets one warm-up. The run includes building the result, excludes the subsequent comparison and uses the native rinexpy module. GeoRinex and rinexpy return dense xarray datasets. PyGNSS-TEC returns a sparse table collected in Polars. Both readers in that comparison had the same six-constellation filter because PyGNSS-TEC skipped SBAS. Polars, Rayon and OpenBLAS each used one thread. The results measure these versions, formats and data shapes.
 
 **Excluded cases.** ABMF declares eight unused BeiDou signals. Both other readers omit those empty columns. The 754,510 shared measurements matched GeoRinex. ZIMM’s file has a gzip suffix but contains Unix compress data, which both other readers rejected. GeoRinex also raised an indexing error on the RINEX 2 ABMF file. No ratios were calculated for those cases.
 
-**Effect of phase screening.** I repeated the weekly check on `6504d65` with three timed solves per station-day and the updated native filters. Run `uv run python benchmarks/check_ppp_network.py --download --week --repeat 3 --compare-screen` and then use `--no-phase-screen` in place of `--compare-screen`. Both runs rejected 18 bad code observations. With the phase check, 99 carrier arcs also restarted. The 84 daily 3D differences had a median of **10.35 mm**, a 95th percentile of **18.50 mm** and a maximum of **22.88 mm**. Absolute zenith delay differences were **6.04, 26.71 and 85.53 mm** on 921 comparisons. Without the phase check, the respective values were 10.54, 20.01 and 22.89 mm for position and 6.20, 27.23 and 125.43 mm for delay. Median solver time was 304 ms with the phase check and 299 ms without it.
+**Effect of phase screening.** I repeated the weekly check on `0bb1523a59` with three timed solves per station-day and the updated native filters. Run `uv run python benchmarks/check_ppp_network.py --download --week --repeat 3 --compare-screen` and then use `--no-phase-screen` in place of `--compare-screen`. Both runs rejected 18 bad code observations. With the phase check, 99 carrier arcs also restarted. The 84 daily 3D differences had a median of **10.35 mm**, a 95th percentile of **18.50 mm** and a maximum of **22.88 mm**. Absolute zenith delay differences were **6.04, 26.71 and 85.53 mm** on 921 comparisons. Without the phase check, the respective values were 10.54, 20.01 and 22.89 mm for position and 6.20, 27.23 and 125.43 mm for delay. Median solver time was 304 ms with the phase check and 299 ms without it.
 
 ### A larger comparison with the Rust reader
 
-For 98 mixed-station days in 2018 plus 32 station-days in May 2024, I ran `benchmarks/bench_readers.py --reader pygnss-tec --systems CEGIJR --repeat 5 --files ...` on revision `c7712cb` and repeated it with `--expanded`. CPU 4, one thread, warm files, Python 3.13.5, NumPy 2.4.4, xarray 2026.4.0, PyGNSS-TEC 0.5.0 and Polars 2.2.0. Both readers had to materialize their outputs, a dense xarray dataset for rinexpy with the native extension and ISA-L, and a sparse Polars table for PyGNSS-TEC. SBAS was excluded from both. Each row reports medians across matching files only, with the ratio computed per file.
+For 98 mixed-station days in 2018 plus 32 station-days in May 2024, I ran `benchmarks/bench_readers.py --reader pygnss-tec --systems CEGIJR --repeat 5 --files ...` on revision `c81ce12d7e` and repeated it with `--expanded`. CPU 4, one thread, warm files, Python 3.13.5, NumPy 2.4.4, xarray 2026.4.0, PyGNSS-TEC 0.5.0 and Polars 2.2.0. Both readers had to materialize their outputs, a dense xarray dataset for rinexpy with the native extension and ISA-L, and a sparse Polars table for PyGNSS-TEC. SBAS was excluded from both. Each row reports medians across matching files only, with the ratio computed per file.
 
 | Input | Matched / attempted | rinexpy | PyGNSS-TEC | Median speedup | Range |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Compact archive | 111 / 130 | 72.82 ms | 837.23 ms | 11.56× | 9.79–13.64× |
 | Pre-expanded text | 120 / 130 | 27.46 ms | 143.57 ms | 5.18× | 3.96–6.32× |
 
-An earlier run at `4a4df64` produced 12.08× for compact data and 5.36× for plain text with the same match counts. Nine tables omitted only empty signal columns. TSK2 left its first-epoch time system blank and the two readers differed by 19 seconds on all 68,443 rows. Applying that shift for diagnosis aligned the populated values. rinexpy preserves the recorded timestamps. Nine Swiss compact archives contained Unix compress bytes under a gzip suffix. PyGNSS-TEC reported input errors on those archives and read their expanded text. All these exceptions are excluded from the affected ratios.
+An earlier run at `d7085bd081` produced 12.08× for compact data and 5.36× for plain text with the same match counts. Nine tables omitted only empty signal columns. TSK2 left its first-epoch time system blank and the two readers differed by 19 seconds on all 68,443 rows. Applying that shift for diagnosis aligned the populated values. rinexpy preserves the recorded timestamps. Nine Swiss compact archives contained Unix compress bytes under a gzip suffix. PyGNSS-TEC reported input errors on those archives and read their expanded text. All these exceptions are excluded from the affected ratios.
 
 ### Compact archive integrity
 
-I used the Japanese Geospatial Information Authority’s [RNXCMP](https://terras.gsi.go.jp/ja/crx2rnx.html) CRX2RNX 4.2.0 as an independent decoder on those 130 mixed files and six older RINEX 2 archives. The native run at `9b82094` with ISA-L matched 2,614,967,082 expanded bytes exactly. The files contained 390,057 epochs, 95 events with 95 attached records, 12,671,534 satellite records and 178,411,948 observation slots. Checks covered numeric fields, blank masks, the two trailing indicator positions and timestamps. The public reader retained all 148,763,759 measurements, 27,066,356 first digits and 69,107,392 signal-strength digits. Reading the reference text as plain files, gzip or in-memory text produced the same data. Early testing found 418,254 digits after non-phase measurements that the old public schema discarded. These now survive an indicator read without being interpreted as phase slips.
+I used the Japanese Geospatial Information Authority’s [RNXCMP](https://terras.gsi.go.jp/ja/crx2rnx.html) CRX2RNX 4.2.0 as an independent decoder on those 130 mixed files and six older RINEX 2 archives. The native run at `3741ba244e` with ISA-L matched 2,614,967,082 expanded bytes exactly. The files contained 390,057 epochs, 95 events with 95 attached records, 12,671,534 satellite records and 178,411,948 observation slots. Checks covered numeric fields, blank masks, the two trailing indicator positions and timestamps. The public reader retained all 148,763,759 measurements, 27,066,356 first digits and 69,107,392 signal-strength digits. Reading the reference text as plain files, gzip or in-memory text produced the same data. Early testing found 418,254 digits after non-phase measurements that the old public schema discarded. These now survive an indicator read without being interpreted as phase slips.
 
 For the final check I ran [the archive verifier](benchmarks/check_crinex.py) with `--decoder /path/to/CRX2RNX` on all 136 archives for each environment below. Every run agreed on the per-file counts, expanded text and observation fields above. The Python 3.11 run exercises the in-tree implementation on machines without a native wheel. The 3.12 run also checks the public reader when the optional external decoder is present.
 
 | Revision | Environment | Passed | Expanded bytes checked |
 |---|---|---:|---:|
-| `d252566` | Python 3.13.5, native | 136 / 136 | 2,614,967,082 |
-| `d252566` | Python 3.11.13, NumPy 1.26.4, no native extension or Hatanaka package | 136 / 136 | 2,614,967,082 |
-| `c7712cb` | Python 3.12.3, NumPy 1.26.4, Hatanaka 2.8.1, no native extension | 136 / 136 | 2,614,967,082 |
+| `f35c77ad9e` | Python 3.13.5, native | 136 / 136 | 2,614,967,082 |
+| `f35c77ad9e` | Python 3.11.13, NumPy 1.26.4, no native extension or Hatanaka package | 136 / 136 | 2,614,967,082 |
+| `c81ce12d7e` | Python 3.12.3, NumPy 1.26.4, Hatanaka 2.8.1, no native extension | 136 / 136 | 2,614,967,082 |
 
 ### Checking station motion and short baselines
 
-I repeated the two GPS checks on `d252566` with the native extension on CPU 12. Both use [checksum-verified public files](benchmarks/igs_2018.sha256). The first command measures individual fixes. The second estimates one static position per day and compares two treatments of bad ranges. Omit `--download` for an offline run after populating the cache. Use `--folder PATH` to choose a different cache.
+I repeated the two GPS checks on `f35c77ad9e` with the native extension on CPU 12. Both use [checksum-verified public files](benchmarks/igs_2018.sha256). The first command measures individual fixes. The second estimates one static position per day and compares two treatments of bad ranges. Omit `--download` for an offline run after populating the cache. Use `--folder PATH` to choose a different cache.
 
 ```sh
 RINEXPY_USE_NATIVE=1 uv run --all-extras python benchmarks/check_spp_network.py --download --network all --raim
@@ -717,7 +717,7 @@ The median per-site speedup was 2.42× with a range of 1.13–2.75×. The median
 
 ### Storm-day check against GeoRinex
 
-The eight mixed files for May 10, 2024 came from ALGO, AUCK, BRUX, FAIR, KOUR, SUTH, TRO1 and YELL. I ran `uv run python benchmarks/bench_readers.py --reader georinex --repeat 3 --files ...` at `15a4615` with native decoding and GeoRinex 1.16.2, pinned to CPU 10 with Python 3.11.13, NumPy 2.4.4 and xarray 2026.4.0. Both readers opened the original compact gzip data. After one warm-up each, all eight passed the same field, satellite, time, missing-value and numeric checks (zero relative tolerance, 10⁻⁷ absolute). The median of the station timings was 143.47 ms for rinexpy and 220.70 s for GeoRinex. Median per-file speedup was 1,538×, range 1,344–1,928×. These particularly dense full-day reads took just over two hours to benchmark. Short files, other product types and installed extensions can give very different ratios.
+The eight mixed files for May 10, 2024 came from ALGO, AUCK, BRUX, FAIR, KOUR, SUTH, TRO1 and YELL. I ran `uv run python benchmarks/bench_readers.py --reader georinex --repeat 3 --files ...` at `30f9d7bd67` with native decoding and GeoRinex 1.16.2, pinned to CPU 10 with Python 3.11.13, NumPy 2.4.4 and xarray 2026.4.0. Both readers opened the original compact gzip data. After one warm-up each, all eight passed the same field, satellite, time, missing-value and numeric checks (zero relative tolerance, 10⁻⁷ absolute). The median of the station timings was 143.47 ms for rinexpy and 220.70 s for GeoRinex. Median per-file speedup was 1,538×, range 1,344–1,928×. These particularly dense full-day reads took just over two hours to benchmark. Short files, other product types and installed extensions can give very different ratios.
 
 ### From receiver bytes to a usable observation file
 
@@ -737,9 +737,9 @@ All 22,135 timestamps and satellite labels matched. I checked each 257-epoch bat
 
 ### The same 136 files, including indicators
 
-I repeated the entire [GSI CRX2RNX](https://terras.gsi.go.jp/ja/crx2rnx.html) verification on the portable stack at `9cf853f` on Python 3.11.13 with NumPy 1.26.4 and xarray 2024.1.0, excluding the native module and hatanaka. All 2,614,967,082 expanded bytes matched. Each file also matched the dataset produced from its expanded plain text file, gzip file and open text stream, including all 148,763,759 measurements, 27,066,356 lock indicators and 69,107,392 signal strength indicators.
+I repeated the entire [GSI CRX2RNX](https://terras.gsi.go.jp/ja/crx2rnx.html) verification on the portable stack at `3cd0be6658` on Python 3.11.13 with NumPy 1.26.4 and xarray 2024.1.0, excluding the native module and hatanaka. All 2,614,967,082 expanded bytes matched. Each file also matched the dataset produced from its expanded plain text file, gzip file and open text stream, including all 148,763,759 measurements, 27,066,356 lock indicators and 69,107,392 signal strength indicators.
 
-For [PyRINEX 4.0.0](https://github.com/geumjin99/PyRINEX/tree/55aaa5b3e288cb4c2a5a06103e17e4535b5e9db3), I used `benchmarks/bench_readers.py --reader pyrinex --repeat 3 --files …` on `d252566`, Python 3.13.5, native enabled, pinned to CPU 8. All 136 comparisons completed and checked 244,937,507 populated fields. After one warm-up I took three timings per reader per file. Both readers used the same expanded plain input, excluding decompression and subsequent verification from the timed region. I calculated each file’s ratio from its two median times before taking the median across files.
+For [PyRINEX 4.0.0](https://github.com/geumjin99/PyRINEX/tree/55aaa5b3e288cb4c2a5a06103e17e4535b5e9db3), I used `benchmarks/bench_readers.py --reader pyrinex --repeat 3 --files …` on `f35c77ad9e`, Python 3.13.5, native enabled, pinned to CPU 8. All 136 comparisons completed and checked 244,937,507 populated fields. After one warm-up I took three timings per reader per file. Both readers used the same expanded plain input, excluding decompression and subsequent verification from the timed region. I calculated each file’s ratio from its two median times before taking the median across files.
 
 | Input | Files | rinexpy median | PyRINEX median | Median paired ratio |
 |---|---:|---:|---:|---:|
@@ -747,11 +747,11 @@ For [PyRINEX 4.0.0](https://github.com/geumjin99/PyRINEX/tree/55aaa5b3e288cb4c2a
 | RINEX 2 | 6 | 41.475 ms | 191.772 ms | 4.37× |
 | Combined | 136 | 51.112 ms | 279.279 ms | 5.48× |
 
-Ratios ranged from 4.00× to 8.06×. The earlier run at `77b43e9` gave a combined median of 4.26×. PyRINEX returns nested dictionaries of strings. rinexpy returns numeric xarray grids and indicators. The comparison cannot distinguish a blank field replaced by the string for zero in PyRINEX. The independent reference check above covers the blank masks.
+Ratios ranged from 4.00× to 8.06×. The earlier run at `7531996019` gave a combined median of 4.26×. PyRINEX returns nested dictionaries of strings. rinexpy returns numeric xarray grids and indicators. The comparison cannot distinguish a blank field replaced by the string for zero in PyRINEX. The independent reference check above covers the blank masks.
 
 I ran the five bundled fixtures separately with seven timings. On nine-epoch AB43, PyRINEX finished slightly faster at 1.045 ms versus 1.072 ms for rinexpy. On YORK it lost 3,028 fields at the 23 header events. I excluded YORK from speed comparisons.
 
-At `a3a7f90` the drive had 1,591 common observations, 1,485 with a fixed reference position. The default solve returned 1,291 positions on those epochs with median / 95th percentile / maximum 3D discrepancies of 1.314 / 2.819 / 6.338 m. Even the 115 labeled fixed differed by 1.356 / 2.410 / 4.186 m. Among 28 combinations of signal and elevation filters, a 37 dB-Hz cutoff at 10° improved the median to 1.24 m but worsened the 95th percentile to 2.92 m and reduced the fixed count to 52. This is why there is no hard-coded signal threshold. A fixed ambiguity test alone cannot establish position accuracy.
+At `ccbf52437e` the drive had 1,591 common observations, 1,485 with a fixed reference position. The default solve returned 1,291 positions on those epochs with median / 95th percentile / maximum 3D discrepancies of 1.314 / 2.819 / 6.338 m. Even the 115 labeled fixed differed by 1.356 / 2.410 / 4.186 m. Among 28 combinations of signal and elevation filters, a 37 dB-Hz cutoff at 10° improved the median to 1.24 m but worsened the 95th percentile to 2.92 m and reduced the fixed count to 52. This is why there is no hard-coded signal threshold. A fixed ambiguity test alone cannot establish position accuracy.
 
 For an independent stress test I used `benchmarks/check_tdcp.py --nav BRDM… --files … --code` on the eight 2024 storm stations. On May 8, 9, 10 and 11 respectively, GPS phase velocity returned 22,928 / 22,925 / 20,490 / 19,544 of 23,032 possible intervals each day. Apparent speed at the 95th percentile rose from 3.98 to 8.44 mm/s and the worst reached 168 mm/s. These results include variations in equipment, signal conditions and satellite coverage. They do not isolate a physical cause.
 
@@ -774,7 +774,7 @@ The remaining B peak of 4.76 m occurred on G17 on 3 April at 18:00. A healthy mo
 
 ### Direct comparison with the original library
 
-I compared `46b6fe5` with `d252566` in three configurations. The comparison uses CPython 3.13.5, NumPy 2.4.4, xarray 2026.4.0, pandas 3.0.3 and Hatanaka 2.8.1. The accelerated builds used separate `uv sync --all-extras --frozen --python 3.13` environments with each revision’s own native extension. The revised build includes the optional ISA-L 1.9.1 gzip reader. I used logical CPU 10 for those builds and CPU 4 for the isolated environment without either accelerator. All used one OpenBLAS thread and disabled JIT.
+I compared `46b6fe5` with `f35c77ad9e` in three configurations. The comparison uses CPython 3.13.5, NumPy 2.4.4, xarray 2026.4.0, pandas 3.0.3 and Hatanaka 2.8.1. The accelerated builds used separate `uv sync --all-extras --frozen --python 3.13` environments with each revision’s own native extension. The revised build includes the optional ISA-L 1.9.1 gzip reader. I used logical CPU 10 for those builds and CPU 4 for the isolated environment without either accelerator. All used one OpenBLAS thread and disabled JIT.
 
 I ran **three batches of seven reads** per revision and configuration, each with an untimed warm-up. For each case I took the median of its three batch medians for each revision, then divided the original time by the revised time. Every one of the 14 matching cases improved in each batch. The following ranges describe differences between workloads. The batch column shows variation between complete runs of the same suite.
 
@@ -784,7 +784,7 @@ I ran **three batches of seven reads** per revision and configuration, each with
 | NumPy fixed-width decoder, other acceleration installed | **7.32×** | 3.03–37.72× | 7.30 / 7.34 / 7.23× |
 | NumPy with no rinexpy native extension, ISA-L or Numba | **5.13×** | 2.60–39.66× | 5.24 / 5.06 / 5.11× |
 
-The first two rows use `RINEXPY_USE_NATIVE=1` and `0` respectively. The latter switches ordinary fixed-width parsing to NumPy. Compact and other independent kernels can still use an installed extension. For the third row I ran each checkout with `uv run --no-project --isolated --python 3.13 --with numpy==2.4.4 --with pandas==3.0.3 --with xarray==2026.4.0 --with hatanaka==2.8.1`. The table below reports the first and third configurations. Times include building the xarray results. Other checks ran on separate cores. An earlier single batch at `c570946` gave 5.24× for the first configuration and 7.21× for the second.
+The first two rows use `RINEXPY_USE_NATIVE=1` and `0` respectively. The latter switches ordinary fixed-width parsing to NumPy. Compact and other independent kernels can still use an installed extension. For the third row I ran each checkout with `uv run --no-project --isolated --python 3.13 --with numpy==2.4.4 --with pandas==3.0.3 --with xarray==2026.4.0 --with hatanaka==2.8.1`. The table below reports the first and third configurations. Times include building the xarray results. Other checks ran on separate cores. An earlier single batch at `a6fb8fe2e6` gave 5.24× for the first configuration and 7.21× for the second.
 
 | Input or query | Original native | Revised native | Ratio | Original without extension | Revised without extension | Ratio |
 |---|---:|---:|---:|---:|---:|---:|
@@ -823,7 +823,7 @@ Across all eight cases the paired speedups were 2.38–5.72× with acceleration 
 
 ### Installation and test matrix
 
-At `d252566` the full source suite passed **4,593 tests with no skips**. This is the exact check I repeated from a fresh locked environment. The optional packages after `--with` supply the comparison reader and the alternative NetCDF engine.
+At `f35c77ad9e` the full source suite passed **4,593 tests with no skips**. This is the exact check I repeated from a fresh locked environment. The optional packages after `--with` supply the comparison reader and the alternative NetCDF engine.
 
 ```sh
 OPENBLAS_NUM_THREADS=1 RINEXPY_USE_NATIVE=1 RINEXPY_USE_JIT=1 \
@@ -854,7 +854,7 @@ The existing checkout environment passed 4,465 tests with 128 optional skips. `u
 
 The [short benchmark log](benchmarks/last_run.txt) tracks startup and per-file costs on 16 small observation, navigation and precise orbit fixtures. All completed with `OPENBLAS_NUM_THREADS=1 RINEXPY_USE_NATIVE=1 taskset -c 10 uv run --no-sync python benchmarks/bench_obs3.py` on Python 3.13.5 without ISA-L. This script times up to three calls per reader and does no data comparison.
 
-To check both speed and data, I also ran `benchmarks/bench_readers.py --reader georinex --repeat 3` at `c7712cb` on CPU 6 with native parsing and ISA-L. After one warm-up the medians included construction of each xarray dataset. Eight cases agreed on satellite and time labels, variable names, blank locations and values within 10⁻⁷ absolute tolerance. The ninth case retained 80 additional empty timestamps in rinexpy after selecting Galileo C1C. Its shared data matched.
+To check both speed and data, I also ran `benchmarks/bench_readers.py --reader georinex --repeat 3` at `c81ce12d7e` on CPU 6 with native parsing and ISA-L. After one warm-up the medians included construction of each xarray dataset. Eight cases agreed on satellite and time labels, variable names, blank locations and values within 10⁻⁷ absolute tolerance. The ninth case retained 80 additional empty timestamps in rinexpy after selecting Galileo C1C. Its shared data matched.
 
 | Input | rinexpy | GeoRinex 1.16.2 | Paired ratio |
 |---|---:|---:|---:|
@@ -869,3 +869,7 @@ To check both speed and data, I also ran `benchmarks/bench_readers.py --reader g
 | VILL mixed navigation | 18.47 ms | 2,566.26 ms | 138.96× |
 
 The long RINEX 3 observation files account for the very large ratios. For example, the same comparison on the legacy YORK file gave 10.39×. Calculate ratios before rounding times.
+
+### Documentation updates
+
+- Updated the benchmark references after changing the dates of unpublished commits. Each referenced revision still has the same file tree. The measurements were made on 16 December 2026.
