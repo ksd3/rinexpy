@@ -11,7 +11,7 @@ and are not part of the public surface.
 
 | Module | Role |
 | --- | --- |
-| `_io` | file opener, gzip / bz2 / zip / Hatanaka / mmap |
+| `_io` | Detect containers and open plain, gzip, bzip2, ZIP, LZW and Compact RINEX input |
 | `_time` | epoch parsers and time-axis normalisation |
 | `_common` | Fortran float, time-system sniffer, globbing |
 | `_jit` | optional numba JIT path |
@@ -147,11 +147,12 @@ GPT2w empirical met / VMF1 grid evaluator.
 
 ### `rinexpy.streaming`
 
-Per-epoch generator for RINEX 3 OBS.
+See [streaming observations](../tooling/streaming.md) for memory limits and examples.
 
 | Symbol | Type | Notes |
 | --- | --- | --- |
-| `iter_obs3_epochs(fn, *, use=None, tlim=None, interval=None)` | generator | yields `(time, ds)` |
+| `iter_obs_chunks(fn, chunk_size=256, ...)` | generator | RINEX 2, 3 or 4 time blocks |
+| `iter_obs3_epochs(fn, ...)` | generator | RINEX 3 or 4 `(time, ds)` pairs |
 
 ### `rinexpy.rtcm3`
 
@@ -619,13 +620,19 @@ LAMBDA integer ambiguity resolution.
 
 | Symbol | Notes |
 | --- | --- |
-| `to_rinex_obs(obs, fn, *, version=3)` | round-trip back to RINEX |
+| `to_rinex_obs(obs, fn, *, version=None, wrap_phase=False)` | Export RINEX 2, 3 or 4 using the source major version by default |
 
-### `rinexpy.streaming`
+## Field processing modules
 
-| Symbol | Notes |
-| --- | --- |
-| `iter_obs3_epochs(fn, *, ...)` | per-epoch generator |
+| Module | Main entry points |
+|---|---|
+| `broadcast`, `spp`, `tdcp` | `BroadcastEphemeris`, `gps_transmit_states`, `spp_from_rinex`, `tdcp_from_rinex` |
+| `rtk_rinex` | `rtk_from_rinex` |
+| `ubx_obs`, `rtcm_obs` | `load_ubx`, `iter_ubx_chunks`, `load_rtcm3`, `msm_time` |
+| `receiver_clock`, `phase_shifts` | `align_receiver_clock`, `apply_receiver_clock`, `phase_shift_cycles` |
+| `sinex`, `tro`, `satellite_antenna` | `load_sinex`, `sinex_position`, `load_tro`, `gps_antenna_corrections` |
+| `ionosphere`, `tec`, `ionex_bias` | `roti`, `code_leveled_tec`, `estimate_receiver_dcb`, `read_ionex_dcb` |
+| `orbit_comparison`, `stability` | `compare_orbits`, `sisre`, `sisre_weights`, `clock_stability` |
 
 ## Related pages
 

@@ -879,3 +879,4 @@ The long RINEX 3 observation files account for the very large ratios. For exampl
 - Added a broadcast replay and carrier velocity example, clarified float and fixed RTK availability, and replaced generic PPP convergence claims with a reproducible station check. SSR corrections require matching broadcast inputs.
 - The clock example pairs matching station epochs and reports window counts. The orbit and SSR recipes keep differential corrections tied to their broadcast issue so readers avoid double corrections.
 - Linked all twelve example scripts and documented the inputs, sample selection and interpretation of the cycle slip, TEC, GPS orbit and station experiments. The guide distinguishes bundled examples from studies requiring public products.
+- Rebuilt the top-level API reference from the current exports and added a module map for receiver, clock, orbit and positioning work. This removes unsupported keywords and shows which parameters are keyword-only.
