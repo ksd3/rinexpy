@@ -1,19 +1,14 @@
 # Precise point positioning
 
-Precise point positioning (PPP) is the absolute-position cousin of RTK. It
-uses the IGS precise satellite orbit (SP3) and clock (CLK) products in
-place of a nearby reference station, plus a sequential Kalman filter that
-estimates the receiver position, the receiver clock, the wet zenith delay,
-and the carrier-phase ambiguities together.
+`rp.ppp_solve` estimates a static GPS receiver position, clock and
+carrier-phase ambiguities. Use `estimate_zwd=True` to estimate zenith
+wet delay. Match the observation day, satellite clock and orbit coverage,
+antenna calibrations, time system and reference frame before solving.
 
-A static receiver converges to centimetre-class accuracy in about thirty
-minutes of dual-frequency observations. A kinematic receiver tracks to a
-few centimetres in real time after convergence. With integer ambiguity
-resolution (PPP-AR) the convergence drops to roughly fifteen minutes.
-
-The main PPP driver in `rinexpy.ppp.ppp_solve` combines every layer
-into one call. Underneath, the `kalman` module exposes the EKF directly
-for custom workflows.
+The SP3 reader labels positions in kilometres. The solver converts them
+to metres. Unlabelled custom coordinates are interpreted as metres.
+Use `max_clock_gap` and `max_orbit_gap` in seconds to bound interpolation.
+Cover the observation interval with adjacent products when necessary.
 
 ## The high-level driver
 
@@ -50,15 +45,24 @@ The return dict has:
 | `obs_codes` | `tuple[str, str, str, str]` | chosen (C1, C2, L1, L2) labels |
 | `filter` | `StaticPPPFilter` | the filter object at the end of the run |
 
-The driver picks an L1/L2 observable code quadruple automatically from the
-dataset, falling back through a documented priority list
-(`C1C/C2W/L1C/L2W`, `C1W/C2W/L1W/L2W`, ...). Override with
-`obs_codes=("C1W", "C2W", "L1W", "L2W")` if you want.
+The solver chooses GPS L1 and L2 code and phase observations by joint
+coverage per satellite. Check `obs_codes_by_sv` for those choices.
+`obs_codes` reports the first tuple for compatibility. A supplied
+`obs_codes=("C1W", "C2W", "L1W", "L2W")` fixes the selection.
+
+Review `initial_position_source`, the effective elevation mask and the
+trace. `code_outliers` identifies rejected ranges. The default gross
+range threshold is 1,000 m. Setting `max_code_residual_m=None` disables
+that screen for comparison. `position_sigma_m` describes internal filter
+uncertainty. Compare against a reference solution in the same frame
+when assessing accuracy.
 
 ## The full correction stack
 
-For sub-centimetre PPP, supply the antenna, the troposphere grid, the DCB
-records, and turn on wind-up.
+The following example assumes local antenna and meteorological products.
+Match the antenna type and epoch to the observation header and check that
+the calibration lookup succeeds. Select corrections appropriate for the
+product reference point.
 
 ```python
 from rinexpy.antex import find_antenna, load_antex
@@ -104,25 +108,15 @@ The corrections compose like this inside the driver:
 
 ## Real-time PPP with SSR
 
-When you have a real-time SSR feed from an NTRIP caster instead of a CLK
-file, swap them.
+SSR messages supply corrections to a specific broadcast issue. Pass
+matching broadcast orbits and clocks with `ssr=`. Supply clock values
+via `clk` or the broadcast grid’s `clock` variable. A correction alone
+cannot substitute for the underlying clock. Applying these differences
+to final precise SP3 and CLK products would count corrections twice.
 
-```python
-from rinexpy.ssr import SSRCorrections
-from rinexpy.rtcm3 import iter_messages
-
-with open("ssr-stream.rtcm", "rb") as fp:
-    ssr = SSRCorrections(iter_messages(fp))
-
-out = ppp_solve(obs, sp3, clk=None, ssr=ssr)
-```
-
-The driver substitutes the SSR clock correction for the (missing) CLK
-lookup per satellite. SSR orbit corrections are applied as a delta to the
-broadcast or SP3-interpolated position. SSR code biases replace the DCB
-lookups when both are supplied.
-
-See [SSR corrections](../corrections/ssr.md) for the composer details.
+Check the reference point, issue of data and validity interval for
+each observation. A single snapshot is only suitable while valid.
+See [SSR corrections](../corrections/ssr.md).
 
 ## The Kalman filter
 
@@ -321,37 +315,31 @@ The output dict carries `position`, `position_cov`, `ambiguities_m` (float
 or integer-fixed depending on which variant), and a per-iteration trace
 of the residual norm.
 
-## PPP convergence
+## Check a station against a published solution
 
-The main timeline for a static receiver tracking GPS + Galileo at 1 Hz:
+This opt-in download uses checksum-verified public inputs for Yellowknife
+on 22 July 2018. Add `--folder PATH` for your cache and omit `--download`
+on subsequent offline runs.
 
-| Time | Float position accuracy | Notes |
-| --- | --- | --- |
-| 0 s | 5 m | bootstrap from broadcast nav |
-| 30 s | 1 m | first decent code-only fix |
-| 5 min | 30 cm | carrier-phase starts to bind ambiguities |
-| 15 min | 10 cm | mature float ambiguities |
-| 30 min | 3 cm | classic PPP convergence |
-| 1 hr | 2 cm | typical asymptote |
-| 24 hr | 1 cm | overnight observation session |
+```sh
+uv run --extra lzw python benchmarks/check_ppp_network.py --download --day 203 --site YELL --compare-screen
+```
 
-With integer ambiguity resolution (`ppp_solve_static_batch_with_ar`),
-times shrink by roughly a factor of two.
-
-A kinematic receiver tracks to a few cm after the static convergence
-finishes; if the kinematic mode starts cold, expect the same convergence
-timeline.
+With 17 faulty ranges rejected, the final position differed from the
+daily SINEX solution by 14.64 mm. Disabling that screen increased the
+difference to 12.37 m. This example measures one day with a known
+tracking fault. The daily solution and orbit products share IGS inputs.
+Use `--week` in place of `--day 203 --site YELL` to examine 84 station-days.
 
 ## CLI
 
 ```sh
-uv run rinexpy ppp obs.rnx sp3.sp3 clk.clk
+uv run rinexpy ppp station.obs precise.sp3 precise.clk --estimate-zwd --wind-up
 ```
 
-The CLI reads each input, calls `ppp_solve` with default options, and
-prints the final position plus sigma. It is mostly useful for one-shot
-spot checks; for serious work, drive the solver from Python so you can
-configure the corrections.
+`--no-prior` initializes from code ranges. `--no-code-screen` disables
+gross range rejection. See [all options](../tooling/cli.md) and
+[the static position example](https://github.com/ksd3/rinexpy/blob/main/examples/09_static_position.py).
 
 ## Related pages
 

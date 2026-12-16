@@ -265,25 +265,38 @@ The `tgd_gamma` factor depends on which frequency the pseudorange is on:
 For BeiDou the broadcast TGD is in two parts (`TGD1` for B1I, `TGD2` for
 B2I); for Galileo it is the BGD on E5a or E5b. Pass `field="TGD1"` etc.
 
-## NAV from RINEX 4
+## Query broadcasts without widening the grid
 
-If you need RINEX 4 NAV records in the same Dataset shape as RINEX 3, use
-`rinexnav3` against the file directly. The RINEX 4 EPH record set is
-backward-compatible.
+The default `rp.rinexnav` result is a time-by-satellite grid. Use
+`records=True` for a one-dimensional `record` layout with `time` and `sv`
+coordinates. It preserves file order, repeated broadcasts and original
+satellite identifiers. A single index can serve several station files.
 
-## Performance
+```python
+import rinexpy as rp
 
-The RINEX 3 NAV reader is the largest speedup over the upstream
-implementation; the per-SV `xarray.merge` pattern is gone, and the parser
-collects flat tuples into a single Dataset at the end. main numbers
-from the [benchmarks page](../internals/benchmarks.md):
+messages = rp.rinexnav("tests/data/14601736.18n", records=True)
+print(messages.sizes["record"])
+index = rp.BroadcastEphemeris(messages, respect_health_updates=True)
+fix = rp.spp_from_rinex("tests/data/14601736.18o", index, epoch=0,
+                        selection="available")
+print(fix.status.item())
+```
 
-| File | georinex | `rinexpy` | Speedup |
-| --- | --- | --- | --- |
-| `demo_nav3.17n` (RINEX 3 NAV, small) | 18 ms | 0.5 ms | 33x |
-| `ELKO...MN.rnx.gz` (RINEX 3 NAV, 188 KB) | 1003 ms | 31 ms | 33x |
-| `demo.10n` (RINEX 2 NAV, small) | 3.8 ms | 0.5 ms | 8x |
-| `brdc2800.15n` (RINEX 2 NAV, 263 KB) | 6.7 ms | 3.2 ms | 2x |
+For RINEX 4 ephemerides, `rp.rinexnav(path, message_types=["INAV", "FNAV"])`
+selects Galileo message families. Combine `use` and `tlim` as needed.
+`rp.rinexnav4` accepts these options directly. Use `rp.iter_nav4_records(path,
+kinds=["STO", "EOP", "ION"])` to scan system messages in file order.
+These filters apply to text navigation input.
+
+### Choose an orbit policy
+
+`selection="nearest"` can select a broadcast from later in an archive.
+For a replay of what a receiver could have used at transmission, set
+`selection="available"` and enable `respect_health_updates=True` on the
+index. A later warning can retire a previously healthy model before
+its age limit. Set `exclude_lnav_conflicts=True` on the index only for
+offline analysis. It consults the full archive, including future records.
 
 ## Bundled fixtures
 

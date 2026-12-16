@@ -7,6 +7,48 @@ position `(x, y, z)` and clock bias `dt_rx`. The solver in
 `rinexpy.spp_solve` is the iterative weighted least-squares algorithm that
 every textbook covers, plus a handful of extras.
 
+## Solve directly from observations and navigation
+
+```python
+import rinexpy as rp
+
+obs = "tests/data/14601736.18o"
+nav = rp.rinexnav("tests/data/14601736.18n", records=True)
+index = rp.BroadcastEphemeris(nav, respect_health_updates=True)
+fixes = rp.spp_from_rinex(obs, index, selection="available")
+print(fixes.status.values)           # three successful epochs
+print(fixes.n_used.isel(time=0).item())  # 5
+print(fixes.position.where(fixes.status == "ok", drop=True))
+```
+
+`spp_from_rinex` pairs GPS observations with broadcast states at signal
+transmission. Use `epoch=0` for just the first fix or omit it for the full
+series. Inspect `used`, `excluded`, `residual_m` and the dilution-of-precision
+fields before accepting a position. A higher elevation mask or `raim=True`
+can reduce the number of usable measurements. See the
+[orbit policy](../formats/rinex-nav.md#choose-an-orbit-policy) when
+comparing an offline solution with a live receiver.
+
+## Estimate motion from carrier phase
+
+```python
+import rinexpy as rp
+
+motion = rp.tdcp_from_rinex(
+    "tests/data/14601736.18o", "tests/data/14601736.18n",
+    selection="available", respect_health_updates=True,
+)
+print(motion.status.values)  # no_previous_epoch, ok, ok
+print(motion.velocity_enu_m_s.where(motion.status == "ok", drop=True))
+```
+
+Time-differenced carrier phase uses changes in GPS L1 measurements
+between observations with continuous lock. Each row refers to the end
+of the interval. `lag` counts samples and `max_gap_s` limits adjacent
+time steps. Check `interval_s` when the cadence changes. Use
+`receiver_ecef_m` only for a known stationary receiver. When passing
+a dataset, load its indicators so the solver can inspect loss of lock.
+
 ## The model
 
 The pseudorange to satellite `i` is
@@ -333,24 +375,15 @@ The float-ambiguity result is centimetre-class after about 30 minutes of
 data; integer ambiguity resolution lifts it to sub-centimetre. See
 `ppp_solve_static_batch_with_ar` for the closed-loop version.
 
-## Performance
-
-A 20-satellite SPP fix runs in about 200 microseconds on a modern CPU.
-The cost is dominated by the per-iteration linear algebra (a 4×4 normal
-equations system), not the residual evaluation. Geometry-strong epochs
-converge in 4-5 iterations; weak geometry can need 10-15.
-
 ## CLI
 
-The CLI subcommand combines an OBS file and a NAV file into a single fix.
-
 ```sh
-uv run rinexpy spp file.18o file.18n
+uv run rinexpy spp tests/data/14601736.18o tests/data/14601736.18n --epoch 0
+uv run rinexpy tdcp tests/data/14601736.18o tests/data/14601736.18n
 ```
 
-The CLI reads the OBS file, picks the C1 or C1C pseudoranges, evaluates
-the satellite positions from the NAV file at every epoch, and calls
-`spp_solve` per epoch. Output is one position per epoch.
+The first command displays one fix. The second writes a velocity series
+as CSV. See [the command reference](../tooling/cli.md#position-and-velocity).
 
 ## Related pages
 

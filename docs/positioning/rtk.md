@@ -337,15 +337,35 @@ when the search exceeds `max_nodes` or `max_seconds`. The exception
 carries the best partial candidates so the caller can apply a soft ratio
 test instead of failing outright.
 
+## Solve a short baseline from receiver files
+
+```python
+import rinexpy as rp
+
+track = rp.rtk_from_rinex("rover.obs", "base.obs", "broadcast.nav",
+                          selection="available", respect_health_updates=True)
+print(track.status.to_series().value_counts())
+```
+
+Supply two overlapping observation files and GPS navigation covering the
+same period. Use `base_position_ecef=(x, y, z)` in metres for a surveyed
+base. Check whether the coordinates describe the monument or the antenna
+before applying offsets. `antex` can supply receiver calibrations.
+
+The driver tracks lock over common GPS L1 observations. Separate
+`float`, `partial` and `fixed` solutions and report epochs where no
+solution was available. A passed ambiguity test cannot establish position
+accuracy by itself. Use a surveyed baseline or a reference trajectory for
+an external check.
+
 ## CLI
 
 ```sh
-uv run rinexpy rtk rover.obs base.obs nav.nav
+uv run rinexpy rtk rover.obs base.obs broadcast.nav --epoch -1
 ```
 
-The CLI reads both observation files, evaluates the satellite positions
-from the NAV file at every common epoch, calls `rtk_fix` per epoch, and
-prints one baseline per accepted epoch.
+The CLI reports one rover epoch, processing earlier pairs to establish
+lock. The default index is 0. Use `-1` for the last epoch.
 
 ## Related pages
 
