@@ -875,3 +875,4 @@ The long RINEX 3 observation files account for the very large ratios. For exampl
 - Updated the benchmark references after changing the dates of unpublished commits. Each referenced revision still has the same file tree. The measurements were made on 16 December 2026.
 - Replaced missing sample paths and synthetic first steps with a five-satellite fix, a filtered station day and a NetCDF round trip. The installation guide separates optional acceleration from ordinary decoding.
 - Separated block processing from deferred multi-file reads so users can budget memory per worker. The observation and storage examples show how to retain indicators, handle precise epochs and reopen grouped output.
+- Aligned the CLI examples with all 14 subcommands. The receiver guides explain GPS week anchoring, station selection and when phase wrapping loses the original cycle count.

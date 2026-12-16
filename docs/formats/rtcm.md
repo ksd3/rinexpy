@@ -21,6 +21,34 @@ HTTP-styled streaming protocol for delivering RTCM3 frames over TCP. A
 caster aggregates streams from N reference stations and serves them on
 named mountpoints.
 
+## Turn a recording into observations
+
+`rp.load_rtcm3` accepts a path, including gzip, binary data, an open
+binary stream or a finite sequence of byte chunks. A live connection needs
+to be divided into finite segments. The example assumes a recording from
+10 May 2024 and station 15. Substitute the GPS time and station for yours.
+
+```python
+import rinexpy as rp
+
+obs = rp.load_rtcm3("base.rtcm3", reference_time="2024-05-10T12:00:00",
+                    station_id=15, use={"G", "E"})
+print(obs.sizes, obs.attrs.get("skipped_frames", 0))
+```
+
+MSM4 through MSM7 provide full ranges. The observation converter skips
+MSM1 through MSM3 because those carry fractional ranges only. The first
+time anchor must be within half a GPS week of the measurement. Each later
+message uses the previous resolved time. Select a station explicitly for
+mixed recordings. The default BeiDou counter scale is BDT.
+
+For GLONASS, supply `glonass_channels={"R06": -4}` if neither the
+satellite extension nor message 1020 supplies the channel. Without a
+channel, code and strength may still be usable. Use `strict=True` to
+surface missing channels, checksum failures or incomplete measurements.
+The [receiver conversion commands](../tooling/cli.md#convert-receiver-recordings)
+can also write RINEX or NetCDF directly.
+
 ## RTCM 3.x decoder
 
 The decoder is `rinexpy.rtcm3`. It exposes the framing helpers and a

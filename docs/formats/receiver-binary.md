@@ -96,6 +96,26 @@ sentence = f"${body}*{checksum(body):02X}"
 
 ## u-blox UBX
 
+For observation data, use `rp.load_ubx` on RXM-RAWX version 1 frames.
+The reader returns RINEX 3.05 signal names and GPS calendar labels.
+A NAV-PVT position log alone cannot supply raw pseudoranges and phases.
+
+```python
+import rinexpy as rp
+
+obs = rp.load_ubx("rover.ubx", use="G", meas=["C1C", "L1C"], strict=True)
+print(obs.sizes)
+```
+
+Before pairing a rover and a base, inspect the recorded epochs. If a
+known 5 Hz clock grid has small offsets, `rp.align_receiver_clock(obs,
+0.2, max_offset_s=0.005)` adjusts the times and corresponding observations.
+Use tolerances appropriate for the recording. Simply rounding timestamps
+can leave a large clock term in the ranges. For export options see the
+[receiver CLI](../tooling/cli.md#convert-receiver-recordings).
+
+### Inspect individual frames
+
 u-blox UBX is a little-endian binary protocol with a two-byte sync
 (`0xB5 0x62`), a 1-byte class, a 1-byte ID, a 16-bit length, the payload,
 and a 16-bit (8-bit Fletcher) checksum.
