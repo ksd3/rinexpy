@@ -1,230 +1,109 @@
-# NetCDF and Zarr output
+# NetCDF, Zarr and Dask
 
-For long-term storage and fast subsequent loads, `rinexpy` can write the
-parsed datasets to NetCDF4 or Zarr. The same datasets can be re-read
-with `rinexpy.load`, so the round trip is a free win on archive
-workflows.
+Use NetCDF to keep several products from one station together, Zarr for
+chunked array storage, and Dask to delay reading observation files until a
+query needs them.
 
 ## NetCDF
 
-NetCDF4 / HDF5 is the default sink. The wire format mirrors the layout
-that georinex uses, so older code that reads the output keeps working.
+Install the `netcdf` extra or a compatible h5netcdf engine. `rp.load` can
+write a named product group while parsing. For example, store observations
+and broadcasts in one file.
 
-### One file at a time
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import rinexpy as rp
 
-The `out=` argument on `load` triggers a NetCDF write as the file is
-parsed.
+with TemporaryDirectory() as folder:
+    archive = Path(folder) / "station.nc"
+    rp.load("tests/data/14601736.18o", out=archive)
+    rp.load("tests/data/14601736.18n", out=archive)
+    products = rp.load(archive)
+    try:
+        print(sorted(products))  # ['nav', 'obs']
+    finally:
+        for dataset in products.values():
+            dataset.close()
+```
+
+A single product returns a dataset, which supports `with rp.load(path) as ds`.
+Multiple products return a dictionary keyed by lower-case product name.
+Use `rp.rinexobs(path)` or `rp.rinexnav(path)` to select just one group.
+The reader also handles MET, SP3 and CLK products. Stored indicators are
+preserved on selection. A new group can be added to an existing file.
+Writing an existing group fails by default. `overwrite=True` replaces
+the destination file, including other groups.
+
+## Parallel batch conversion
+
+```python
+from tempfile import TemporaryDirectory
+import rinexpy as rp
+
+if __name__ == "__main__":
+    with TemporaryDirectory() as folder:
+        paths = rp.batch_convert("tests/data", "demo.10?", folder,
+                                 workers=2, raise_on_error=True)
+        print([p.name for p in paths])
+```
+
+Run the parallel example from an importable script. With piped input,
+the converter may run serially. The default `workers=None` and `workers=1`
+are serial. Zero uses the available CPUs. A shared `.nc` target also
+serializes writes. Directory output keeps relative subdirectories and
+rejects collisions. By default the function logs file errors and returns
+successful paths. `raise_on_error=True` also reports an empty selection.
+For decimation during export, call `rp.load(source, out=dest, interval=60)`.
+
+## Zarr
+
+Install `zarr`. New stores default to format 2. Request `zarr_format=3`
+with compatible Zarr and xarray versions. The wrapper accepts a path or a
+URL supported by the filesystem driver, plus optional `storage_options`.
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import xarray as xr
+import rinexpy as rp
+
+with TemporaryDirectory() as folder:
+    data = rp.load("tests/data/demo.10o")
+    store = rp.to_zarr(data, Path(folder) / "day.zarr",
+                       chunks={"time": 1}, mode="w-")
+    with xr.open_zarr(store, chunks=None) as saved:
+        print(saved.sizes["time"])  # 2
+```
+
+`mode="w-"` protects an existing destination. The default `"w"` replaces
+it. `"a"` adds or replaces variables. Use `xr.open_zarr` to read a store.
+For an eager input, on-disk chunk sizes work without Dask.
+
+## Dask-backed multi-file reads
+
+Install `lazy`. Keep each station in a separate collection. The following
+example points at one bundled file. Extend the list with other days
+from the same station.
 
 ```python
 import rinexpy as rp
 
-rp.load("tests/data/demo.10o", out="demo.nc")
+paths = ["tests/data/CEBR00ESP_R_20182000000_01D_30S_MO.crx.gz"]
+days = rp.load_lazy(paths, use="G", meas=["C1C", "L1C"], strict=True)
+hour = days.sel(time="2018-07-19T12").compute()
+print(hour.sizes["time"])  # 120
 ```
 
-The output `demo.nc` is an HDF5 file with one group (`OBS` for
-observation files, `NAV` for navigation files). Re-reading is automatic
-because `load` sniffs the file kind.
+Pass signal filters to `load_lazy` so workers avoid unrequested columns.
+The time index is sorted and exact ties keep the first input. Decimation
+restarts for each file. `strict=True` rejects unreadable inputs and
+conflicting station identifiers. Incompatible corrections, conflicting
+channels and files that change before computation can also raise errors.
 
-```python
-re = rp.load("demo.nc")
-print(re)
-```
-
-For NetCDF files that hold both NAV and OBS (rare but supported), the
-return is a dict:
-
-```python
-out = rp.load("combined.nc")
-nav = out["nav"]
-obs = out["obs"]
-```
-
-### Header and data compression
-
-Every variable is written with `zlib` compression level 1 and a
-fletcher32 checksum. The compression level is conservative; level 1 is
-fast and still gives 2-3x size reduction over uncompressed.
-
-The encoding dict that the writer applies is exposed for inspection:
-
-```python
-from rinexpy.netcdf import ENC
-print(ENC)
-# {'zlib': True, 'complevel': 1, 'fletcher32': True}
-```
-
-### Group-merge safety
-
-When you write multiple files to the same NetCDF (writing OBS to a path
-that already contains NAV, or vice versa), the writer merges the new
-group into the existing file without touching the others.
-
-```python
-rp.load("station.rnx", out="station.nc")          # writes the OBS group
-rp.load("station.nav", out="station.nc")          # adds the NAV group, OBS survives
-
-# Re-reading sees both:
-out = rp.load("station.nc")
-print(out["nav"], out["obs"])
-```
-
-### Direct writer entry point
-
-For custom workflows the low-level entry point is exported.
-
-```python
-from rinexpy.netcdf import write_dataset
-from pathlib import Path
-
-write_dataset(my_dataset, Path("custom.nc"), group="OBS", overwrite=True)
-```
-
-`overwrite=` controls what happens when the target file (and group)
-exists. The default is `False`, which appends a new group if the file
-has room; with `True` the file is replaced.
-
-### Parallel batch conversion
-
-The recommended path for converting many files at once.
-
-```python
-written = rp.batch_convert(
-    path="data/2024",
-    glob="*.rnx.gz",
-    out="out/",
-    workers=0,                       # 0 = all CPUs
-    use={"G", "E"},
-    interval=30,
-)
-print(f"converted {len(written)} files")
-```
-
-Errors on individual files are logged and the conversion continues. The
-returned list is the paths of the successfully written files.
-
-The `workers=` argument:
-
-- `None` (default) or `1`: serial in the current process.
-- `> 1`: spawn `multiprocessing.Pool(workers)`.
-- `0` or negative: use every CPU.
-
-The parallel path is the natural place to use `batch_convert`: each file
-is independent, so the speedup is roughly linear in the number of CPUs.
-On a modern 8-core laptop, converting a directory of 100 daily RINEX 3
-OBS files drops from about 30 seconds (serial) to about 5 seconds
-(parallel).
-
-## Zarr
-
-For cloud workflows where multiple workers read partial slices of the
-same dataset, Zarr is the better answer. NetCDF stores the dataset as a
-single HDF5 file; Zarr stores it as a directory of compressed chunks.
-Zarr is also better at incremental writes (append-as-you-go) and at
-streaming reads from S3 / GCS.
-
-### Writing
-
-```python
-from rinexpy.zarr_io import to_zarr
-
-obs = rp.load("tests/data/obs3.01gage.10o")
-to_zarr(obs, "demo.zarr")
-```
-
-The Zarr store is a directory.
-
-```sh
-ls demo.zarr/
-# .zattrs .zgroup .zmetadata C1C/ C1P/ C2P/ L1C/ L2P/ S1C/ S1P/ S2P/ ...
-```
-
-### Reading
-
-Read with the standard xarray helper:
-
-```python
-import xarray as xr
-
-obs = xr.open_zarr("demo.zarr")
-```
-
-The result is identical to a Zarr-backed Dataset; you can index and
-compute over it the same way as the NetCDF return.
-
-### Options
-
-```python
-from rinexpy.zarr_io import to_zarr
-
-to_zarr(
-    obs,
-    "demo.zarr",
-    mode="w",                        # write (default), 'a' for append
-    consolidated=True,                # write consolidated metadata
-)
-```
-
-`consolidated=True` writes a single metadata file at the top of the
-store. This dramatically speeds up subsequent reads of the store's
-schema (no need to list the bucket); always leave it on unless you have
-a specific reason not to.
-
-### Cloud destination
-
-For an S3 destination, hand `to_zarr` an `s3fs.S3Map` rather than a
-local path. The `zarr` package handles the rest:
-
-```python
-import s3fs
-import zarr
-
-fs = s3fs.S3FileSystem(...)
-store = s3fs.S3Map(root="my-bucket/rinex/demo.zarr", s3=fs)
-to_zarr(obs, store)
-```
-
-`to_zarr` accepts a `MutableMapping` (Zarr's storage interface) wherever
-a path would normally go.
-
-## Dask-backed multi-file reads
-
-For datasets that exceed RAM but live in many smaller files (a directory
-of daily NetCDFs, for example), `lazy.load_lazy` builds a chunked,
-dask-backed Dataset.
-
-```python
-from rinexpy.lazy import load_lazy
-from pathlib import Path
-
-files = sorted(Path("data/2024").glob("*.nc"))
-ds = load_lazy(files, chunk_size={"time": 3600})
-
-# All xarray operations work lazily:
-mean_l1c = ds.L1C.mean(dim="time").compute()
-```
-
-The function falls back to eager `tools.concat_files` if dask is not
-installed.
-
-For a Zarr store there is no need for `load_lazy`; `xr.open_zarr` is
-already lazy.
-
-## Picking the right sink
-
-| Use case | Sink |
-| --- | --- |
-| Single-machine archival | NetCDF |
-| Multi-worker / cloud workflows | Zarr |
-| Quick re-read on the same machine | NetCDF |
-| Append-as-you-go data accumulation | Zarr |
-| Compatibility with georinex / older code | NetCDF |
-
-For the vast majority of single-machine workflows, NetCDF is the right
-choice. The Zarr option exists for the cases that need it.
-
-## Related pages
-
-- [RINEX observation files](../formats/rinex-obs.md): the source of the parsed dataset.
-- [Multi-file tools](multi-file.md): `concat_files`, `validate_file`, `diff_datasets`.
-- [Streaming over RAM-sized files](streaming.md): when the file is too big to load.
-- [Async loading](async.md): the asyncio wrappers.
+Each worker must see the same absolute paths. A time slice can skip
+unrelated files, but a worker can still decode a whole selected file.
+`chunk_size` controls Dask array chunks. It does not cap the file decoder’s
+working memory. Use [streaming](streaming.md) when one file exceeds RAM.
+Without Dask, the function loads eagerly. Inputs other than observation
+files are read eagerly before chunking.

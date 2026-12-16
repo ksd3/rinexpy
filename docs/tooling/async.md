@@ -1,60 +1,50 @@
 # Async loading
 
-For `asyncio`-based applications, `rinexpy` includes thread-pool wrappers
-around the synchronous loaders. They live in `rinexpy.asyncio`.
+The async functions move blocking reads off the event loop. `await rp.aload(path)`
+returns one result. `await rp.aload_many(paths)` collects results or exceptions
+in input order. The default concurrency limit is four files. NetCDF I/O is
+serialized.
 
-The wrappers do not parallelise the parsing itself; the GIL is released
-inside the NumPy / xarray inner loops, so concurrent loads on a single
-process see a small speedup, but the bulk of the cost is still Python.
-For genuine CPU parallelism, use `batch_convert(workers=N)` which spawns
-a `multiprocessing.Pool`.
-
-## One-file load
+## Consume results as they finish
 
 ```python
 import asyncio
-from rinexpy.asyncio import aload
+import rinexpy as rp
 
 async def main():
-    ds = await aload("tests/data/demo.10o")
-    print(ds.sv.size, "SVs")
-
-asyncio.run(main())
-```
-
-`aload` accepts every keyword argument that `load` does. The work runs in
-the default thread-pool executor; the caller's coroutine sees the result
-when the parse finishes.
-
-## Concurrent multi-file load
-
-```python
-import asyncio
-from rinexpy.asyncio import aload_many
-
-async def main():
-    results = await aload_many([
-        "tests/data/demo.10o",
-        "tests/data/obs3.01gage.10o",
-        "tests/data/brdc2800.15n",
-    ])
-    for r in results:
-        if isinstance(r, Exception):
-            print("error:", r)
+    files = ["tests/data/demo.10o", "tests/data/brdc2800.15n"]
+    async for path, result in rp.aiter_load(files, max_concurrency=2, ordered=False):
+        if isinstance(result, Exception):
+            print(path, result)
         else:
-            print(r.sv.size, "SVs")
+            print(path, result.sizes)
 
 asyncio.run(main())
 ```
 
-`aload_many` runs one parse per file concurrently. The result is a list
-of `xarray.Dataset` objects in the input order, with `Exception`
-instances in place of any file that errored.
+Use `ordered=True` for input order. The limit includes completed files still
+waiting for the caller. A read already running on a worker thread may finish
+after cancellation.
 
-For most workflows the synchronous `load` + `multiprocessing.Pool` is
-cleaner. The `asyncio` wrappers are for cases that already live in an
-asyncio event loop (e.g. an aiohttp web server that needs to parse user
-uploads on the fly).
+## Read part of one stream
+
+```python
+import asyncio
+from contextlib import aclosing
+import rinexpy as rp
+
+async def first_block():
+    stream = rp.aiter_obs_chunks("tests/data/demo.10o", chunk_size=1)
+    async with aclosing(stream):
+        block = await anext(stream)
+        print(block.sizes["time"])
+
+asyncio.run(first_block())
+```
+
+Use `aclosing` on an early exit to release resources. `prefetch=True`
+allows one additional block to be prepared while you process the current
+one. Account for both blocks in the memory budget.
 
 ## NTRIP astream
 
@@ -82,28 +72,12 @@ asyncio.run(main())
 
 `afetch_sourcetable` is the async equivalent of `fetch_sourcetable`.
 
-## Performance notes
+## Batch conversion
 
-The thread-pool wrappers do not give CPU parallelism. They give two
-benefits.
-
-**Concurrency with I/O.** A coroutine awaiting `aload` can do other work
-(an HTTP request, a database write) while the parse runs.
-
-**Backpressure.** With a bounded thread pool, you cannot saturate the
-machine with parses; `asyncio` queues the extras.
-
-For genuine CPU parallelism, the multiprocessing path is the right
-answer:
-
-```python
-import rinexpy as rp
-
-written = rp.batch_convert("data/", "*.rnx.gz", "out/", workers=0)
-```
-
-This forks a process per CPU and parses the inputs in parallel without
-the GIL.
+For parallel conversion of independent files to NetCDF, see
+[batch conversion](io.md#parallel-batch-conversion). The asynchronous
+iterators are useful when your application also needs to serve requests
+or consume a live feed.
 
 ## Related pages
 
