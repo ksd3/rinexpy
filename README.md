@@ -1,128 +1,94 @@
 # rinexpy
 
-A fast RINEX reader for Python that grew into a GNSS toolkit.
+Read RINEX observations into labelled xarray datasets, process receiver
+recordings, and estimate GNSS positions, motion and atmospheric delays.
+rinexpy grew out of [GeoRinex](https://github.com/geospace-code/georinex).
 
-**Docs:** [rinexpy.readthedocs.io](https://rinexpy.readthedocs.io) •
-**Repository:** [github.com/ksd3/rinexpy](https://github.com/ksd3/rinexpy)
+[Documentation](https://rinexpy.readthedocs.io/en/latest/) ·
+[Worked examples](examples/) · [Changes and measurements](IMPROVEMENTS.md)
 
-`rinexpy` is a fork of [georinex](https://github.com/geospace-code/georinex)
-with the OBS3 and NAV3 readers rewritten. Upstream builds an
-`xarray.Dataset` per epoch and merges them, which is O(N²) in epoch
-count. `rinexpy` fills a NumPy buffer in one pass and builds the
-Dataset once at the end. On the shared corpus that is 13-33× faster
-on RINEX-3 NAV/OBS (see the
-[benchmarks page](https://rinexpy.readthedocs.io/en/latest/internals/benchmarks/)).
+## Try a GPS fix
 
-On top of the readers, `rinexpy` includes:
-
-- SP3, CLK, IONEX, ANTEX readers.
-- RTCM 2 and 3 (including the full SSR family) with NTRIP, sync and async.
-- Vendor binary formats: UBX, SBF, NovAtel, BINEX, NMEA-0183.
-- Raw nav-message decoders for GPS LNAV / CNAV / CNAV-2, Galileo F-NAV /
-  I-NAV, GLONASS strings, NavIC, BeiDou D1 / D2, and the SBAS L1 stream.
-- SPP with RAIM, RTK with LAMBDA integer fixing plus a sequential variant
-  with ambiguity carry-over, a static-or-kinematic EKF, and a PPP driver
-  that combines SP3+CLK (or RTCM-SSR), ANTEX PCV, GPT2w+VMF1 troposphere,
-  DCB, and carrier-phase wind-up into one call.
-
-```python
-import rinexpy as rp
-
-obs = rp.load("ABMF00GLP_R_20181330000_01D_30S_MO.zip")
-obs.sel(sv="G07").C1C
-```
-
-## Install
-
-`rinexpy` isn't on PyPI. Clone it and let `uv` handle the rest.
-
-First, install `uv` if you don't have it:
-
-```sh
-# macOS / Linux
-curl -LsSf https://astral.sh/uv/install.sh | sh
-
-# Windows (PowerShell)
-powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
-
-# or via a package manager
-brew install uv     # macOS
-pipx install uv     # any OS
-```
-
-Then:
+From a checkout with [uv](https://docs.astral.sh/uv/) and Python 3.11 or later,
+run these commands. Both input files are included.
 
 ```sh
 git clone https://github.com/ksd3/rinexpy
 cd rinexpy
-uv sync --all-extras
+uv run rinexpy spp tests/data/14601736.18o tests/data/14601736.18n --selection available --respect-health-updates
 ```
 
-`--all-extras` pulls in every reader extension (CRINEX, LZW, NetCDF,
-matplotlib, Zarr, numba JIT, pymap3d) plus the local C++ extension
-under `native/`. Drop the flag for a minimal install:
+The first epoch uses five GPS satellites. The observation file provides measured
+ranges. The navigation file provides the satellite orbits and clocks. The
+selection flags restrict the fix to broadcasts available at that time and
+retire an orbit after a health warning.
+
+## Read the signals you need
+
+This example reads one day at Cebreros, Spain. It keeps GPS code and carrier
+phase at one-minute spacing. The source is a gzip-compressed Compact RINEX file.
+
+```python
+import rinexpy as rp
+
+path = "tests/data/CEBR00ESP_R_20182000000_01D_30S_MO.crx.gz"
+obs = rp.load(path, use="G", meas=["C1C", "L1C"], interval=60)
+print(obs.sizes["time"], obs.sizes["sv"])  # 1440 32
+print(obs.C1C.count("time"))               # valid ranges per satellite
+```
+
+| Task | Python entry point | Guide |
+|---|---|---|
+| Process a file larger than RAM | `iter_obs_chunks` | [Streaming](docs/tooling/streaming.md) |
+| Select one day from a collection | `load_lazy` with Dask | [Multi-file reads](docs/tooling/io.md) |
+| Convert raw receiver observations | `load_ubx`, `load_rtcm3` | [CLI](docs/tooling/cli.md) |
+| Estimate position or velocity | `spp_from_rinex`, `tdcp_from_rinex` | [GPS positioning](docs/positioning/spp.md) |
+| Compare two stations | `rtk_from_rinex` | [RTK](docs/positioning/rtk.md) |
+| Estimate a static position and wet delay | `ppp_solve` | [PPP](docs/positioning/ppp.md) |
+| Study the ionosphere, reflections or orbit errors | `roti`, `code_leveled_tec`, `reflector_heights`, `sisre` | [Research examples](examples/README.md) |
+
+## Install and accelerate
+
+The base package includes a Python Compact RINEX decoder. The optional
+native extension builds locally with a C++17 compiler. To enable native
+fixed-width observation parsing in a POSIX shell and inspect the configuration,
+run the following commands.
 
 ```sh
-uv sync                    # base: RINEX 2/3 + SP3 + NetCDF
-uv sync --extra native     # + CRINEX support (preferred) + ~40x OBS3 reader
-uv sync --extra hatanaka   # + CRINEX support (legacy pure-Python alt)
-uv sync --extra plot       # + matplotlib helpers
+uv sync --extra native --extra gzip --extra lazy
+export RINEXPY_USE_NATIVE=1
+uv run --no-sync rinexpy backends
 ```
 
-Python 3.11 or newer. Day-to-day development is on 3.13.
+Keep the environment variable set for subsequent reads. Some kernels,
+including Compact RINEX, detect a compatible installed extension automatically.
+See [installation](docs/installation.md) for optional dependencies and PowerShell.
 
-Run anything inside the project venv via `uv run`:
+## Performance and verification
 
-```sh
-uv run python -c "import rinexpy; print(rinexpy.__version__)"
-uv run pytest tests/ -q
-uv run rinexpy read tests/data/demo.21o
-```
-
-Or `source .venv/bin/activate` once and call `python` and `pytest`
-directly.
-
-## Documentation
-
-The full docs are published at
-**[rinexpy.readthedocs.io](https://rinexpy.readthedocs.io)**.
-
-| Page | What |
-|---|---|
-| [Installation](https://rinexpy.readthedocs.io/en/latest/installation/) | `uv` setup, optional extras, verification. |
-| [Quickstart](https://rinexpy.readthedocs.io/en/latest/quickstart/) | Five worked examples from a fresh clone. |
-| [Tutorial](https://rinexpy.readthedocs.io/en/latest/tutorial/) | Walk through every public layer. |
-| [Cookbook](https://rinexpy.readthedocs.io/en/latest/cookbook/) | Short recipes grouped by topic. |
-| [File formats](https://rinexpy.readthedocs.io/en/latest/formats/rinex-obs/) | RINEX, SP3, RTCM, NMEA, UBX, SBF, NovAtel, BINEX, ANTEX, IONEX, DCB. |
-| [Positioning](https://rinexpy.readthedocs.io/en/latest/positioning/spp/) | SPP, RTK, PPP, IMU, snapshot, GNSS-R, time transfer. |
-| [Corrections](https://rinexpy.readthedocs.io/en/latest/corrections/atmosphere/) | Atmosphere, tides, DCB, SSR, EOP, wind-up. |
-| [Quality](https://rinexpy.readthedocs.io/en/latest/quality/qc/) | Cycle slips, multipath, spoofing heuristics. |
-| [Tooling](https://rinexpy.readthedocs.io/en/latest/tooling/cli/) | CLI, streaming, NetCDF/Zarr, async, plotting. |
-| [API reference](https://rinexpy.readthedocs.io/en/latest/reference/top-level/) | Every public function and kwarg. |
-| [Architecture](https://rinexpy.readthedocs.io/en/latest/internals/architecture/) | Module map and dataflow. |
-| [Optimizations](https://rinexpy.readthedocs.io/en/latest/internals/optimizations/) | What changed vs georinex. |
-| [Benchmarks](https://rinexpy.readthedocs.io/en/latest/internals/benchmarks/) | Measured perf numbers. |
-| [Changelog](https://rinexpy.readthedocs.io/en/latest/project/changelog/) | Release notes. |
-| [examples/](examples/) | 8 runnable scripts in the repository. |
+Across 14 observation workloads with matching results, the median speedup over
+`46b6fe5` was **5.50×** with native parsing and **5.13×** without the native
+extension, ISA-L or Numba. Three workloads changed output and were excluded.
+On 136 archives the expanded text matched GSI CRX2RNX byte for byte.
+These measurements used Linux x86-64. See [benchmarks](docs/internals/benchmarks.md)
+for the workloads, comparison limits and reproduction commands.
 
 ## Compatibility
 
-Full support:
+The main readers and writers cover the following products.
 
 - RINEX 2, 3, and 4 OBS/NAV
 - SP3-a/c/d
 - RINEX clock products (`.clk`)
 - IONEX (`.inx`) TEC maps
 - ANTEX (`.atx`) phase-center variation
-- GZIP, BZ2, ZIP archives. LZW needs the `[lzw]` extra; Hatanaka
-  CRINEX (versions 1 and 3) ships with the `[native]` C++ extension
-  byte-for-byte against the reference decoder (the legacy `[hatanaka]`
-  Python package extra is still supported as a pure-Python fallback).
-- NTRIP v1/v2 client
-- NetCDF4/HDF5 read and write; Zarr write
-- StringIO input
+- gzip, bzip2 and ZIP archives, plus Unix compress (`.Z`) with `lzw`.
+- Compact RINEX 1 and 3 decoding, plus compression with `hatanaka`.
+- RINEX MET weather logs, station coordinates in SINEX and receiver clocks.
+- NTRIP v1/v2 clients, NetCDF product groups and Zarr output.
+- Open text streams for observation data.
 
-Partial:
+Supported subsets include the following messages and products.
 
 - RTCM 3.x. Decoders for 1004 (extended L1/L2 RTK obs), 1005, 1006,
   1019, 1020, 1029 (text), 1033, 1230 (GLONASS code-phase biases),
@@ -157,161 +123,51 @@ Partial:
   from AIUB for earlier dates. CDDIS path is wired but requires
   NASA Earthdata Login in `~/.netrc`.
 
-## Examples
+## More examples
 
-Auto-detect any file:
-
-```python
-obs = rp.load("file.rnx.gz")
-obs.sel(sv="G07").C1C
-```
-
-Stream a multi-GB file at constant memory:
+Process a day in blocks. Each block has its own satellite coordinates.
+A running total keeps memory bounded even when a satellite disappears.
 
 ```python
-for time, ds in rp.iter_obs3_epochs("huge.rnx.gz"):
-    process_one_epoch(time, ds)
+import rinexpy as rp
+
+path = "tests/data/CEBR00ESP_R_20182000000_01D_30S_MO.crx.gz"
+epochs = 0
+for block in rp.iter_obs_chunks(path, chunk_size=256, use="G", meas="C1C"):
+    epochs += block.sizes["time"]
+print(epochs)  # 2880
 ```
 
-Convert a directory in parallel:
-
-```python
-rp.batch_convert("data/", "*.rnx.gz", "out/", workers=8)
-```
-
-Single-point positioning, with optional RAIM fault detection:
-
-```python
-sol = rp.spp_solve(sv_ecef, pseudoranges_m, raim=True)
-print(sol["lla"], sol["excluded_svs"])
-```
-
-RTK with LAMBDA integer fix:
-
-```python
-from rinexpy.rtk import rtk_fix
-from rinexpy.multifreq import LAMBDA_L1
-
-sol = rtk_fix(pr_r, pr_b, phase_r, phase_b, sv_ecef, base_ecef,
-              wavelength=LAMBDA_L1, ratio_threshold=3.0)
-print(sol["fixed"]["baseline"])
-```
-
-Sequential RTK that carries the integer fix across epochs:
-
-```python
-from rinexpy.rtk import SequentialRTK
-rtk = SequentialRTK(base_ecef, wavelength=LAMBDA_L1)
-for epoch in epochs:
-    result = rtk.update(svs, rover_pr, base_pr, rover_phase, base_phase, sv_ecef)
-    if result["fixed_accepted"]:
-        print(result["baseline"], "carried:", result["carry_over_count"])
-```
-
-Static-receiver PPP with SP3 + CLK and the full correction stack:
-
-```python
-from rinexpy.ppp import ppp_solve
-from rinexpy.dcb_download import auto_load_dcb
-from rinexpy.antex import find_antenna, load_antex
-
-ant = find_antenna(load_antex("igs20.atx"), "TRM59800.00     NONE")
-dcb = auto_load_dcb(obs.time.values[0].astype("datetime64[D]").astype(object))
-out = ppp_solve(
-    obs, sp3, clk,
-    antenna=ant,
-    dcb_records=dcb,
-    apply_wind_up=True,
-)
-print(out["lla"], "1-sigma:", out["position_sigma_m"])
-```
-
-Same driver, but with real-time SSR replacing CLK:
-
-```python
-from rinexpy.ssr import SSRCorrections
-from rinexpy.rtcm3 import iter_messages
-
-ssr = SSRCorrections(iter_messages(open("ssr-stream.rtcm", "rb")))
-out = ppp_solve(obs, sp3, clk=None, ssr=ssr)
-```
-
-Read RTCM3 from an NTRIP caster:
-
-```python
-from rinexpy.ntrip import stream
-from rinexpy.rtcm3 import iter_messages
-import io
-
-buf = io.BytesIO()
-for chunk in stream("rtk2go.com", "MOUNT01", port=2101):
-    buf.write(chunk); break
-buf.seek(0)
-for msg in iter_messages(buf):
-    print(msg["msg_id"], msg.get("station_id"))
-```
+For workflows that start from arrays, `spp_solve` and `rinexpy.rtk.rtk_fix`
+remain available. The [API guide](docs/reference/top-level.md) covers the
+file-oriented functions and the [cookbook](docs/cookbook.md) has more recipes.
 
 ## CLI
 
 ```sh
-rinexpy read myfile.18o
-rinexpy times myfile.18o
-rinexpy info myfile.18o
-rinexpy convert path/to/data "*.rnx.gz" --out converted/ -j 4
-rinexpy spp myfile.18o myfile.18n
-rinexpy rtk rover.obs base.obs nav.nav
-rinexpy ppp obs.rnx sp3 clk
-rinexpy splice a.obs b.obs --out joined.obs
-rinexpy decimate myfile.obs --interval 30
+uv run rinexpy --help
+uv run rinexpy info tests/data/demo.10o
+uv run rinexpy times tests/data/demo.10o
+uv run rinexpy tdcp tests/data/14601736.18o tests/data/14601736.18n
 ```
 
-## Tests
+[All commands](docs/tooling/cli.md) include examples of receiver conversion,
+clock comparisons, positioning and NetCDF output.
+
+## Tests and documentation
 
 ```sh
-uv run pytest tests/ -q              # full suite, about 3 s
-uv run pytest tests/test_obs3.py -v  # one module
-uv run pytest tests/ -k native -v    # by keyword
+uv run python -m pytest -q
+uv run --all-extras --with georinex==1.16.2 python -m pytest tests/test_parity.py -q
+uv run ruff check src tests examples benchmarks
+uv run ruff format --check src tests examples benchmarks
+uv run mkdocs build --strict
+uv run mkdocs serve
 ```
 
-Cross-check against an installed georinex:
-
-```sh
-uv pip install georinex
-uv run pytest tests/test_parity.py -q
-```
-
-Benchmarks:
-
-```sh
-uv run python benchmarks/bench_obs3.py
-```
-
-Lint and format:
-
-```sh
-uv run ruff check src/ tests/ benchmarks/
-uv run ruff format src/ tests/ benchmarks/
-```
-
-No hosted CI. To verify across Python versions locally:
-
-```sh
-uv python install 3.11 3.12 3.13
-for v in 3.11 3.12 3.13; do
-  uv sync --all-extras --python "$v"
-  uv run --python "$v" pytest tests/ -q
-done
-```
-
-## Build the docs locally
-
-The published site at [rinexpy.readthedocs.io](https://rinexpy.readthedocs.io)
-builds automatically from `main`. To preview locally:
-
-```sh
-uv run mkdocs serve    # live preview at http://127.0.0.1:8000
-uv run mkdocs build    # static site under site/
-```
+The [contributing guide](CONTRIBUTING.md) covers the full test environment,
+benchmarking and commit conventions. Some tests need optional dependencies or
+cached public data.
 
 ## Citation
 
