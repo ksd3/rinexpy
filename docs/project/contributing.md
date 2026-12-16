@@ -7,20 +7,14 @@ What you need to know to get from a new clone to a merged PR.
 ```sh
 git clone https://github.com/ksd3/rinexpy
 cd rinexpy
-uv sync --all-extras        # package + every optional extra + dev tools
-uv run pytest tests/ -q     # full suite, a few seconds
+uv sync --frozen --all-extras
+uv run --no-sync python -m pytest -q
 ```
 
-The base package and every reader has no system dependencies. The
-`numba` JIT and the C++ extension are pulled in by `--all-extras`.
-
-If you have a system C++17 compiler and want to test the native build
-path:
-
-```sh
-uv pip install -e ./native      # builds rinexpy-native locally
-uv run pytest tests/test_native.py -q
-```
+The full environment builds the local C++ extension and needs a C++17
+compiler. For portable development, omit `--all-extras`. To check the
+selected observation decoder and installed kernels, use
+`uv run --no-sync rinexpy backends`.
 
 ## Repository layout
 
@@ -30,7 +24,7 @@ rinexpy/
 ├── native/             # the optional C++17 extension (rinexpy-native)
 ├── tests/              # test modules, fixtures under tests/data/
 ├── examples/           # runnable scripts
-├── benchmarks/         # bench_obs3.py + bench_numba.py
+├── benchmarks/         # reader timings and field comparisons
 ├── docs/               # this docs site (mkdocs-material)
 ├── pyproject.toml
 ├── CHANGELOG.md
@@ -44,19 +38,30 @@ table if you are hunting for where a feature is here.
 
 ### Tests
 
-```sh
-uv run pytest tests/ -q --tb=short          # all tests
-uv run pytest tests/test_obs3.py -v         # one module
-uv run pytest tests/ -k native -v           # by keyword
-```
-
-If you change the OBS3 reader, run the parity tests against
-`georinex` too:
+Run the full suite before a PR. The following commands keep the active
+project environment, select a module, and compare against GeoRinex.
 
 ```sh
-uv pip install georinex
-uv run pytest tests/test_parity.py -q
+uv run --no-sync python -m pytest -q
+uv run --no-sync python -m pytest tests/test_obs3.py -v
+uv run --with georinex==1.16.2 python -m pytest tests/test_parity.py -q
 ```
+
+For the full Linux configuration with native, JIT and both NetCDF
+engines, use this command from the repository root.
+
+```sh
+OPENBLAS_NUM_THREADS=1 RINEXPY_USE_NATIVE=1 RINEXPY_USE_JIT=1 \
+  uv run --frozen --all-extras --python 3.13 \
+  --with georinex==1.16.2 --with h5netcdf==1.9.0 --with h5py==3.16.0 \
+  python -m pytest -q -W error --tb=short
+```
+
+Some real-data checks need cached products. On a fresh machine, run
+`uv run --extra lzw python -m pytest -q tests/test_ppp_realdata.py tests/test_rtcm3_real.py`
+first to populate the orbit, clock and receiver examples. If a source
+is unreachable, inspect the skip report. Run `uv run mkdocs build --strict`
+after documentation changes.
 
 ### Linting and formatting
 
@@ -75,7 +80,7 @@ uv run ruff format src/ tests/ examples/ benchmarks/
 Optional locally, not gated yet:
 
 ```sh
-uv run mypy src/rinexpy
+uv run python -m mypy --python-version 3.13 src/rinexpy
 ```
 
 ### Benchmarks
@@ -83,8 +88,7 @@ uv run mypy src/rinexpy
 If a PR claims a perf change, include a fresh `bench_obs3.py` run:
 
 ```sh
-uv pip install georinex
-uv run python benchmarks/bench_obs3.py | tee benchmarks/last_run.txt
+uv run --with georinex==1.16.2 python benchmarks/bench_obs3.py | tee benchmarks/last_run.txt
 git add benchmarks/last_run.txt
 ```
 

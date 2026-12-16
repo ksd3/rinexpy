@@ -7,21 +7,14 @@ What you need to know to get from a fresh clone to a merged PR.
 ```sh
 git clone https://github.com/ksd3/rinexpy
 cd rinexpy
-uv sync --all-extras       # package + every optional extra + dev tools
-uv run pytest tests/ -q    # 373 tests, under 3 s
+uv sync --frozen --all-extras
+uv run --no-sync python -m pytest -q
 ```
 
-No system dependencies are needed for the base package or any of
-the readers. `numba` and the C++ extension are pulled in by
-`--all-extras`.
-
-If you have a system C++17 compiler and want to test the native
-build path:
-
-```sh
-uv pip install -e ./native     # builds rinexpy-native locally
-uv run pytest tests/test_native.py -q
-```
+The full environment builds the local C++ extension and needs a C++17
+compiler. For portable development, omit `--all-extras`. To check the
+selected observation decoder and installed kernels, use
+`uv run --no-sync rinexpy backends`.
 
 ## Repository layout
 
@@ -29,37 +22,46 @@ uv run pytest tests/test_native.py -q
 rinexpy/
 ├── src/rinexpy/        # the pure-Python package
 ├── native/             # the optional C++17 extension (rinexpy-native)
-├── tests/              # 24 test modules, fixtures under tests/data/
-├── examples/           # 8 runnable scripts
-├── benchmarks/         # bench_obs3.py + bench_numba.py
+├── tests/              # test modules, fixtures under tests/data/
+├── examples/           # runnable scripts and field studies
+├── benchmarks/         # reader timings and field comparisons
 ├── docs/               # mkdocs-material site
 ├── pyproject.toml
 ├── CHANGELOG.md
 └── README.md
 ```
 
-`docs/ARCHITECTURE.md` has a per-module table if you're hunting
+`docs/internals/architecture.md` has a per-module table if you're hunting
 for where a feature lives.
 
 ## Development workflow
 
 ### Tests
 
-pytest. The full suite has to pass before a PR can land:
+Run the full suite before a PR. The following commands keep the active
+project environment, select a module, and compare against GeoRinex.
 
 ```sh
-uv run pytest tests/ -q --tb=short          # all tests
-uv run pytest tests/test_obs3.py -v         # one module
-uv run pytest tests/ -k native -v           # by keyword
+uv run --no-sync python -m pytest -q
+uv run --no-sync python -m pytest tests/test_obs3.py -v
+uv run --with georinex==1.16.2 python -m pytest tests/test_parity.py -q
 ```
 
-If you change the OBS3 reader, run the parity tests against
-`georinex` too:
+For the full Linux configuration with native, JIT and both NetCDF
+engines, use this command from the repository root.
 
 ```sh
-uv pip install georinex
-uv run pytest tests/test_parity.py -q
+OPENBLAS_NUM_THREADS=1 RINEXPY_USE_NATIVE=1 RINEXPY_USE_JIT=1 \
+  uv run --frozen --all-extras --python 3.13 \
+  --with georinex==1.16.2 --with h5netcdf==1.9.0 --with h5py==3.16.0 \
+  python -m pytest -q -W error --tb=short
 ```
+
+Some real-data checks need cached products. On a fresh machine, run
+`uv run --extra lzw python -m pytest -q tests/test_ppp_realdata.py tests/test_rtcm3_real.py`
+first to populate the orbit, clock and receiver examples. If a source
+is unreachable, inspect the skip report. Run `uv run mkdocs build --strict`
+after documentation changes.
 
 ### Linting and formatting
 
@@ -78,7 +80,7 @@ target version is `py311`.
 Optional locally, not gated yet:
 
 ```sh
-uv run mypy src/rinexpy
+uv run python -m mypy --python-version 3.13 src/rinexpy
 ```
 
 ### Benchmarks
@@ -86,8 +88,7 @@ uv run mypy src/rinexpy
 If a PR claims a perf change, include a fresh `bench_obs3.py` run:
 
 ```sh
-uv pip install georinex
-uv run python benchmarks/bench_obs3.py | tee benchmarks/last_run.txt
+uv run --with georinex==1.16.2 python benchmarks/bench_obs3.py | tee benchmarks/last_run.txt
 git add benchmarks/last_run.txt
 ```
 
@@ -140,7 +141,7 @@ Before opening a PR:
 - [ ] New public functions are re-exported from `src/rinexpy/__init__.py` (`__all__`)
 - [ ] New features have at least one positive and one error-path test
 - [ ] If you added a new external file format, add a fixture under `tests/data/` (or synthesize one in the test module)
-- [ ] If you added a new module, list it in `docs/ARCHITECTURE.md`
+- [ ] If you added a new module, list it in `docs/internals/architecture.md`
 - [ ] If you changed the public API, add an entry to `CHANGELOG.md` (under `## [Unreleased]`)
 - [ ] Conventional-commit subject lines (`<type>(<scope>): <subject>`)
 
@@ -154,9 +155,9 @@ most recent one is the fastest path. Roughly:
    `load_X(fn)` returning an `xarray.Dataset` for archival formats.
 3. Tests at `tests/test_myformat.py`. Synthesize fixtures inline
    if you can't find a small public sample.
-4. Document in `docs/API.md` (per-symbol reference table).
+4. Document in `docs/reference/top-level.md` (per-symbol reference table).
 5. Add a row to the README compatibility table.
-6. Add a recipe to `docs/COOKBOOK.md` (3-5 lines).
+6. Add a recipe to `docs/cookbook.md` (3-5 lines).
 7. Re-export the public symbols from `src/rinexpy/__init__.py`.
 
 ## Releasing (maintainers only)

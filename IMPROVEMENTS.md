@@ -881,3 +881,4 @@ The long RINEX 3 observation files account for the very large ratios. For exampl
 - Linked all twelve example scripts and documented the inputs, sample selection and interpretation of the cycle slip, TEC, GPS orbit and station experiments. The guide distinguishes bundled examples from studies requiring public products.
 - Rebuilt the top-level API reference from the current exports and added a module map for receiver, clock, orbit and positioning work. This removes unsupported keywords and shows which parameters are keyword-only.
 - Replaced outdated performance estimates with paired timings, excluded outputs, memory limits and reproduction commands. The architecture and optimization pages now describe the current reader and fallback behavior.
+- The site now includes the repository changelog so the two cannot announce conflicting versions. The contributor guides explain how to prepare optional dependencies and public test data for the full suite.

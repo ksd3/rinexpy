@@ -5,12 +5,110 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-Tracked here until the first tagged release. Once `v0.1.0` lands,
-the contents below move into the `[0.1.0]` block.
+### Observation and navigation workflows
 
-## [0.1.0] - TBD
+- Read RINEX 2, 3 and 4 observations in bounded blocks with
+  `iter_obs_chunks` or `aiter_obs_chunks`. Select signals during decoding
+  and defer multi-file observation reads with the `lazy` extra.
+- Decode Compact RINEX 1 and 3 without an optional package. Choose the
+  `native` and `gzip` extras for acceleration. `rinexpy backends` reports
+  the active fixed-width reader and available kernels.
+- Keep repeated broadcasts in file order with `records=True`. Select
+  RINEX 4 ephemerides by message family. Index GPS broadcasts once for
+  multiple stations and replay availability or health changes.
+- Convert UBX RXM-RAWX and RTCM3 MSM4–7 recordings to labelled observations,
+  RINEX or NetCDF. Add station-aware clock alignment and loss-of-lock checks.
+- Read satellite and receiver clocks together. Compare receiver stability
+  and orbit errors, including signal-in-space range error.
 
-First public release.
+### Positioning and research
+
+- Solve GPS fixes, time-differenced carrier phase velocity and short
+  baselines from observation and navigation files. Inspect failure status
+  and satellite usage for each epoch.
+- Extend static PPP with code screening, phase restarts, station and
+  satellite antenna corrections, tides and optional wet-delay estimation.
+- Add phase slip experiments, ROTI, code-leveled slant TEC, station checks
+  against SINEX and a monthly GPS broadcast error comparison. The
+  [research guide](https://github.com/ksd3/rinexpy/blob/main/docs/research.md)
+  lists inputs and reproducible commands.
+
+### Changes that can affect existing results
+
+- `useindicators=True` can retain extra non-phase indicator columns.
+  Treat loss-of-lock bits as phase flags only on carrier observations.
+- Decimation uses elapsed time across sampling gaps. Some irregular
+  recordings return different epoch counts. Precise RINEX 4.02 reads
+  retain picosecond residuals.
+- `to_rinex_obs` preserves the source major version by default. Wrapping an
+  overflowing phase is opt-in because it changes the absolute cycle count.
+- Navigation time filtering includes out-of-order records. The offline
+  LNAV conflict check can look ahead in the archive.
+
+The [change report](https://github.com/ksd3/rinexpy/blob/main/IMPROVEMENTS.md)
+contains the full list, original field problems, tests and benchmark results.
+
+## Earlier development
+
+The following entries document earlier implementations. Current behavior
+and installation options are described in the
+[documentation](https://rinexpy.readthedocs.io/en/latest/).
+
+### Positioning and correction modules
+
+- **PPP driver.** `rinexpy.ppp.ppp_solve` combines SP3 interpolation,
+ CLK interpolation, optional ANTEX PCV, optional GPT2w + VMF1, optional
+ DCB, and carrier-phase wind-up into one call. The driver estimates a static GPS position.
+- **SSR composer.** `rinexpy.ssr.SSRCorrections` takes in decoded RTCM3
+ SSR messages and exposes per-(SV, epoch) orbit and clock corrections
+ plus per-(SV, obs code) code biases. SSR processing requires a matching
+ broadcast orbit and clock.
+- **Sequential RTK.** `rinexpy.rtk.SequentialRTK` carries the integer
+ ambiguity fix across epochs, detects per-SV cycle slips, and runs
+ partial AR on the SVs whose lock held.
+- **RTCM3 SSR family.** Decoders for 1057-1068 (GPS, GLONASS) and
+ 1240-1263 (Galileo, QZSS, SBAS, BeiDou), plus IGS-SSR MT 4076.
+- **Galileo HAS decoder.** Full HAS message-type coverage (MT 1-7).
+- **Real-time orbit/clock cache.** `RealtimeOrbitClock` in
+ `rinexpy.realtime` plus the NTRIP loop.
+- **PPP-RTK fusion.** `PPPRTKFusion` blends a parallel PPP filter and
+ RTK solver by inverse variance.
+- **Multi-constellation PPP.** `StaticPPPFilterMultiGNSS` adds
+ per-constellation ISBs.
+- **ZWD-augmented filter.** `StaticPPPFilterZTD` carries ZWD as a state.
+- **Tight GNSS/IMU EKF.** `TightINS16` accepts raw pseudoranges and
+ fuses with an IMU strapdown.
+- **Loose GNSS/IMU EKF.** `LooseINS15` accepts pre-computed GNSS fixes.
+- **Snapshot positioning.** Van Diggelen A-GPS code-phase-only short-
+ data SPP in `rinexpy.snapshot`.
+- **VRS synthesis.** `rinexpy.vrs.synthesize_vrs` builds a virtual base
+ from a network of physical bases.
+- **Network DD.** `network_dd_solve` and `network_dd_solve_ar` for joint
+ multi-baseline RTK.
+- **GNSS reflectometry.** Larson 2008/2013 reflector-height retrieval.
+- **Antenna calibration.** `calibrate_pcv` and `write_antex` build new
+ ANTEX entries from post-fit residuals.
+- **Time transfer.** P3 combination plus common-view.
+- **Tides.** Solid Earth (step 1 + step 2), pole, ocean pole, ocean tide
+ loading via Scherneck BLQ files.
+- **DCB autodownload.** Daily SINEX-BIAS from IGS BKG (post-2017) +
+ monthly CODE from AIUB (pre-2017). CDDIS path requires NASA Earthdata
+ Login.
+- **EOP reader.** IERS Bulletin A / C04 plus per-epoch interpolation.
+- **GW-10 framer.** Furuno GW-10 SBAS L1 extractor.
+- **GLONASS frequency helpers.** Per-channel L1 / L2 frequencies and
+ per-SV iono-free combinations.
+- **TCAR.** Three-Carrier Ambiguity Resolution for L1 + L2 + L5
+ receivers.
+- **Modernised-signal nav decoders.** GPS LNAV / CNAV / CNAV-2,
+ Galileo F-NAV / I-NAV, GLONASS strings 1-3, BeiDou D1 / D2, NavIC
+ subframes 1-2, SBAS L1 (MT 1, 2-5, 6, 7, 9, 17, 18, 24, 25, 26).
+- **RINEX 4 NAV.** STO / EOP / ION record reader (Klobuchar, NeQuick-G,
+ BDGIM) per RINEX 4.01 §5.
+- **Plugin system.** `rinexpy.plugins` discovers external readers via
+ entry points.
+- **`rinexpy.cors`.** IGS daily RINEX fetcher (CDDIS / SOPAC / BKG
+ mirrors).
 
 ### Added - readers
 
@@ -115,23 +213,12 @@ First public release.
   install only (no PyPI publish). The optional `rinexpy-native`
   extension resolves from `./native/` as a workspace dependency.
 
-### Added - documentation
+### Documentation and verification
 
-- `README.md`, `CHANGELOG.md` (this file), `CONTRIBUTING.md`.
-- `docs/`: `TUTORIAL.md` (install to RTK in 12 sections),
-  `COOKBOOK.md` (short recipes), `API.md` (per-symbol reference,
-  43 entries), `ARCHITECTURE.md` (module map and dataflow),
-  `OPTIMIZATIONS.md` (what changed vs georinex with rationale),
-  `BENCHMARKS.md` (measured perf numbers).
-- `examples/`: 8 runnable scripts covering the headline workflows.
-- `mkdocs.yml` for the docs site, built locally with
-  `uv run mkdocs serve` and `uv run mkdocs build`.
-
-### Tests
-
-- 373 pytest tests covering every public function, plus parity
-  tests against installed `georinex 1.16`. Full suite finishes in
-  under 3 s.
+- The MkDocs site includes a tutorial, worked recipes, reference pages,
+  measurement methods and a guide to the example scripts.
+- The [verification matrix](https://github.com/ksd3/rinexpy/blob/main/IMPROVEMENTS.md#installation-and-test-matrix)
+  describes tests on source checkouts and installed wheels.
 
 ### Known divergences from georinex
 
@@ -147,5 +234,4 @@ each:
    read back as uninitialized memory, producing nondeterministic
    output.
 
-[Unreleased]: https://github.com/ksd3/rinexpy/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/ksd3/rinexpy/releases/tag/v0.1.0
+[Unreleased]: https://github.com/ksd3/rinexpy/compare/46b6fe5...main
