@@ -42,6 +42,9 @@ ranges for any given satellite.
 
 ## Check a result
 
+The [research examples](research.md) cover cycle slips, the May 2024
+storm, GPS orbit and clock errors, and station position checks.
+
 [Benchmarks](internals/benchmarks.md) explain which comparisons checked all
 measurements and which measured time only. The
 [change report](https://github.com/ksd3/rinexpy/blob/main/IMPROVEMENTS.md)

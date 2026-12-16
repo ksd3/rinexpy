@@ -302,6 +302,8 @@ for p in sorted(Path("data/2024").glob("*.rnx.gz")):
 
 ## Related pages
 
+- [Reproduce a phase jump or storm analysis](../research.md)
+
 - [RINEX observation files](../formats/rinex-obs.md): the file reader.
 - [RTK and integer fixing](../positioning/rtk.md): how `SequentialRTK` uses slips.
 - [Precise point positioning](../positioning/ppp.md): the EKF slip-aware update.

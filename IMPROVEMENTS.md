@@ -878,3 +878,4 @@ The long RINEX 3 observation files account for the very large ratios. For exampl
 - Aligned the CLI examples with all 14 subcommands. The receiver guides explain GPS week anchoring, station selection and when phase wrapping loses the original cycle count.
 - Added a broadcast replay and carrier velocity example, clarified float and fixed RTK availability, and replaced generic PPP convergence claims with a reproducible station check. SSR corrections require matching broadcast inputs.
 - The clock example pairs matching station epochs and reports window counts. The orbit and SSR recipes keep differential corrections tied to their broadcast issue so readers avoid double corrections.
+- Linked all twelve example scripts and documented the inputs, sample selection and interpretation of the cycle slip, TEC, GPS orbit and station experiments. The guide distinguishes bundled examples from studies requiring public products.

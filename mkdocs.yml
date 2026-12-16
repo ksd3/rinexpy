@@ -50,6 +50,7 @@ nav:
       - Quickstart: quickstart.md
       - Tutorial: tutorial.md
       - Cookbook: cookbook.md
+      - Research examples: research.md
   - File formats:
       - RINEX observation files: formats/rinex-obs.md
       - RINEX navigation files: formats/rinex-nav.md
